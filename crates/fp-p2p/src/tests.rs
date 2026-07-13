@@ -1,0 +1,1633 @@
+//! Distributed `Evaluate`/`Combine` across the three tiers (client → gateway →
+//! nodes) over the simulated network. Covers the happy path (F matches a direct
+//! reference), Byzantine robustness (a node returning bad shards is dropped by
+//! the gateway, not poisoning the round), and liveness (a sub-quorum of node
+//! responders makes the gateway report failure rather than wedging).
+#![cfg(test)]
+
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use commonware_cryptography::bls12381::dkg::feldman_desmedt::{Dealer, Info, Player, SignedDealerLog};
+use commonware_cryptography::bls12381::primitives::sharing::Mode;
+use commonware_cryptography::ed25519;
+use commonware_cryptography::Signer;
+use commonware_math::algebra::Random as _;
+use commonware_p2p::simulated::{
+    Config as NetConfig, Link, Network,
+};
+use commonware_p2p::{Receiver, Recipients, Sender};
+use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Supervisor};
+
+use commonware_codec::{DecodeExt, Encode};
+use commonware_utils::ordered::Set;
+use bytes::Bytes;
+use rand::rngs::OsRng;
+use commonware_utils::{Participant, N3f1};
+
+use fp_state::management::{canonical_window, EpochDirectory};
+use fp_state::management::dkg::{DealtKey, LocalCommittee};
+use fp_core::{EpochStatus, FpSuite, Point, PsoFpV1, Scalar};
+
+use crate::frame::Frame;
+use crate::{
+    directory_refresh_channel, directory_serve, directory_serve_refreshing, dkg_run, gateway_serve,
+    node_control_channel, node_serve, DirectGateway, DirectoryClient, DkgAgreement, DkgShare,
+    GatewayClient, LocalAgreement, LocalGateway, OprfBackend,
+};
+use fp_state::management::QualifiedLogs;
+
+type Suite = PsoFpV1;
+type Var = <Suite as FpSuite>::Variant;
+type Client = GatewayClient;
+
+/// `(endpoint PK, share index)` membership built from the dealt key.
+fn members(node_pks: &[ed25519::PublicKey], dealt: &DealtKey<Suite>) -> Vec<(ed25519::PublicKey, u32)> {
+    node_pks.iter().cloned().zip(dealt.shares.iter().map(|s| s.index.get())).collect()
+}
+
+/// A Byzantine node: echoes the blinded points back as "shards" — structurally
+/// valid G1 points that fail per-shard verification against its `Y_{e,i}`.
+async fn byzantine_serve<S, R>(mut sender: S, mut receiver: R)
+where
+    S: Sender<PublicKey = ed25519::PublicKey>,
+    R: Receiver<PublicKey = ed25519::PublicKey>,
+{
+    while let Ok((from, buf)) = receiver.recv().await {
+        let Ok(Frame::Evaluate { rid, points, .. }) = Frame::decode(buf.as_ref()) else { continue };
+        // Echo the blinded points back as "shards": valid G1 points (they decode fine on the
+        // gateway) that fail the per-shard verify. Shards are raw bytes now, so echo directly.
+        sender.send(Recipients::One(from), Frame::Shards { rid, node_id: 999, generation: 0, shards: points }.encode(), false);
+    }
+}
+
+/// Build the network + three tiers (client, gateway, n nodes) and run `body`
+/// with the front-door `GatewayClient`, the dealt key, and `need`. `byzantine`
+/// indexes a node returning bad shards; `live` is how many node handlers to spawn
+/// (the rest stay silent); `gw_timeout` bounds the gateway's gather round.
+fn harness<F, Fut>(n: usize, byzantine: Option<usize>, live: usize, gw_timeout: Duration, body: F)
+where
+    F: FnOnce(Client, DealtKey<Suite>, usize) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let executor = deterministic::Runner::timed(Duration::from_secs(300));
+    executor.start(move |mut context| async move {
+        let epoch = 1u32;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
+        let pk_e = *dealt.sharing.public();
+
+        let node_pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let gateway_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let client_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let mut peers = node_pks.clone();
+        peers.push(gateway_pk.clone());
+        peers.push(client_pk.clone());
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            peers.clone(),
+        )
+        .await;
+        network.start();
+
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let (client_tx, client_rx) = oracle.control(client_pk.clone()).register(0, quota).await.unwrap();
+        let (gw_tx, gw_rx) = oracle.control(gateway_pk.clone()).register(0, quota).await.unwrap();
+
+        // The gateway (Combine).
+        let g_sharing = dealt.sharing.clone();
+        let g_members = members(&node_pks, &dealt);
+        let g_clock = context.child("gw");
+        context.child("gateway").spawn(move |_| async move {
+            gateway_serve(gw_tx, gw_rx, g_clock, g_sharing, g_members, need, gw_timeout).await
+        });
+
+        // The committee nodes (Evaluate).
+        for (i, pk) in node_pks.iter().enumerate().take(live) {
+            let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
+            if Some(i) == byzantine {
+                context.child("byz").spawn(move |_| byzantine_serve(tx, rx));
+            } else {
+                let mut node = fp_node::FpNode::<Suite>::new();
+                node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
+                context.child("node").spawn(move |_| {
+                    // OPRF-only test: epoch installed Live; the lifecycle control channel is idle.
+                    let (_control, control_rx) = node_control_channel();
+                    node_serve(tx, rx, node, control_rx)
+                });
+            }
+        }
+
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        for a in &peers {
+            for b in &peers {
+                if a != b {
+                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        // The front door's client backend → talks only to the gateway.
+        let client = GatewayClient::start(
+            context.child("client"),
+            epoch,
+            pk_e,
+            gateway_pk,
+            Duration::from_secs(10),
+            client_tx,
+            client_rx,
+        );
+        body(client, dealt, need).await;
+    });
+}
+
+/// Per-node OPRF batch-throughput benchmark (single-threaded, NO network/consensus).
+/// Isolates where a node's time actually goes per point: the raw shard `evaluate`
+/// (one G1 scalar-mult) vs the wire `decode` (decompress + S2 subgroup check per
+/// point) vs `encode` (compress each shard) vs the full node_serve path
+/// (decode→evaluate→encode). Also measures parallel eval across all cores, to show the
+/// multi-core headroom the serial per-batch `evaluate` leaves on the table (the likely
+/// reason a batched run underperforms an unbatched one that spread ops across cores).
+/// Run: `cargo test -p fp-p2p bench_node_batch_oprf -- --ignored --nocapture`
+#[test]
+#[ignore = "per-node OPRF throughput benchmark; run with --ignored --nocapture"]
+fn bench_node_batch_oprf() {
+    use std::time::Instant;
+    let executor = deterministic::Runner::timed(Duration::from_secs(600));
+    executor.start(|mut context| async move {
+        let epoch = 1u32;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", 4).unwrap().dealt_key();
+        let mut node = fp_node::FpNode::<Suite>::new();
+        node.install_epoch(epoch, 0, dealt.shares[0].clone(), EpochStatus::Live);
+        let cores = std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1);
+
+        // Reusable pool of valid in-subgroup G1 points (h1 outputs = the blinded inputs).
+        let all: Vec<_> = (0..10_000usize).map(|k| Suite::h1(format!("PSO-FP bench {k}").as_bytes())).collect();
+
+        eprintln!("\n=== per-node OPRF batch throughput (points/sec), single thread; {cores} cores available ===");
+        eprintln!("{:>7} | {:>12} | {:>12} | {:>12} | {:>12}", "batch", "eval", "decode", "encode", "full");
+        for &bsz in &[1usize, 10, 100, 1000, 10000] {
+            let batch = &all[..bsz];
+            let q_bytes =
+                Frame::Evaluate { rid: 1, epoch, generation: 0, points: batch.iter().map(crate::frame::compress_point).collect() }.encode();
+            let shards_frame = Frame::Shards {
+                rid: 1,
+                node_id: 0,
+                generation: 0,
+                shards: node.evaluate(epoch, 0, batch).unwrap().shards.iter().map(crate::frame::compress_point).collect(),
+            };
+            let iters = (20_000 / bsz).max(1);
+            let total = (iters * bsz) as f64;
+
+            let _ = node.evaluate(epoch, 0, batch).unwrap(); // warm
+            let t = Instant::now();
+            for _ in 0..iters {
+                std::hint::black_box(node.evaluate(epoch, 0, batch).unwrap());
+            }
+            let eval = total / t.elapsed().as_secs_f64();
+
+            let t = Instant::now();
+            for _ in 0..iters {
+                std::hint::black_box(Frame::decode(q_bytes.as_ref()).unwrap());
+            }
+            let decode = total / t.elapsed().as_secs_f64();
+
+            let t = Instant::now();
+            for _ in 0..iters {
+                std::hint::black_box(shards_frame.encode());
+            }
+            let encode = total / t.elapsed().as_secs_f64();
+
+            let t = Instant::now();
+            for _ in 0..iters {
+                let Ok(Frame::Evaluate { rid, epoch: e, generation: g, points }) = Frame::decode(q_bytes.as_ref()) else {
+                    unreachable!()
+                };
+                // evaluate_wire fuses the (parallel) decode+subgroup-check with the eval.
+                let sh = node.evaluate_wire(e, g, &points).unwrap();
+                std::hint::black_box(
+                    Frame::Shards {
+                        rid,
+                        node_id: sh.node_id,
+                        generation: g,
+                        shards: sh.shards.iter().map(crate::frame::compress_point).collect(),
+                    }
+                    .encode(),
+                );
+            }
+            let full = total / t.elapsed().as_secs_f64();
+
+            eprintln!("{bsz:>7} | {eval:>12.0} | {decode:>12.0} | {encode:>12.0} | {full:>12.0}");
+        }
+
+        // Multi-core headroom: split one 10k-point batch across `cores` per-thread nodes.
+        let nodes: Vec<_> = (0..cores)
+            .map(|_| {
+                let mut nd = fp_node::FpNode::<Suite>::new();
+                nd.install_epoch(epoch, 0, dealt.shares[0].clone(), EpochStatus::Live);
+                nd
+            })
+            .collect();
+        let chunk = all.len().div_ceil(cores);
+        let iters = 8;
+        let t = Instant::now();
+        for _ in 0..iters {
+            std::thread::scope(|s| {
+                for (i, c) in all.chunks(chunk).enumerate() {
+                    let nd = &nodes[i];
+                    s.spawn(move || std::hint::black_box(nd.evaluate(epoch, 0, c).unwrap()));
+                }
+            });
+        }
+        let par = (iters * all.len()) as f64 / t.elapsed().as_secs_f64();
+        eprintln!("\nparallel eval, batch=10000 across {cores} threads: {par:>.0} pts/s");
+    });
+}
+
+/// The parallel `evaluate` path (batch ≥ threshold) must produce **exactly** the same
+/// shards, in the same order, as a serial `node_eval` reference — parallelism is a
+/// throughput change, never a result change.
+#[test]
+fn parallel_evaluate_matches_serial() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(30));
+    executor.start(|mut context| async move {
+        let epoch = 1u32;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", 4).unwrap().dealt_key();
+        let mut node = fp_node::FpNode::<Suite>::new();
+        node.install_epoch(epoch, 0, dealt.shares[0].clone(), EpochStatus::Live);
+
+        // 200 points is well above the parallel threshold (64), so this exercises the
+        // rayon path (and would catch any order scramble or cross-thread corruption).
+        let batch: Vec<_> = (0..200usize).map(|k| Suite::h1(format!("parallel-correctness {k}").as_bytes())).collect();
+        let parallel = node.evaluate(epoch, 0, &batch).unwrap();
+        let serial: Vec<_> = batch.iter().map(|b| Suite::node_eval(&dealt.shares[0], b).value).collect();
+
+        assert_eq!(parallel.shards.len(), batch.len());
+        assert_eq!(parallel.shards, serial, "parallel evaluate must equal serial, in request order");
+    });
+}
+
+/// Decode microbench: **compressed (48 B, needs a field sqrt to recover `y`) vs
+/// uncompressed (96 B, no sqrt)** G1 point decode, plus the subgroup check in
+/// isolation. Answers "how much of the decode cost is the decompression sqrt, and
+/// would sending uncompressed points be faster?" (at 2× the wire size). Uses blst's
+/// G1 (`min_sig::Signature`) directly — the same curve/impl commonware wraps.
+/// Run: `cargo test -p fp-p2p bench_compressed_vs_uncompressed_decode -- --ignored --nocapture`
+#[test]
+#[ignore = "G1 decode microbench; run with --ignored --nocapture"]
+fn bench_compressed_vs_uncompressed_decode() {
+    use blst::min_sig::{SecretKey, Signature};
+    use std::time::Instant;
+
+    let sk = SecretKey::key_gen(&[7u8; 32], &[]).unwrap();
+    let sig = sk.sign(b"PSO-FP decode bench point", b"PSO-FP-BENCH-DST", &[]);
+    let comp = sig.compress(); // 48 bytes (compressed — decode needs a sqrt)
+    let uncomp = sig.serialize(); // 96 bytes (uncompressed — decode reads x,y directly)
+    assert!(Signature::uncompress(&comp).is_ok() && Signature::deserialize(&uncomp).is_ok());
+
+    let iters = 300_000u64;
+    let run = |label: &str, f: &dyn Fn()| {
+        f(); // warm
+        let t = Instant::now();
+        for _ in 0..iters {
+            f();
+        }
+        let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!("  {label:<46} {us:>7.2} µs/pt  ({:>9.0} pts/s)", 1e6 / us);
+    };
+
+    eprintln!("\n=== G1 decode: compressed (48B, sqrt) vs uncompressed (96B, no sqrt) ===");
+    run("decompress only (48B: sqrt + on-curve)", &|| {
+        std::hint::black_box(Signature::uncompress(&comp).unwrap());
+    });
+    run("deserialize only (96B: on-curve, NO sqrt)", &|| {
+        std::hint::black_box(Signature::deserialize(&uncomp).unwrap());
+    });
+    run("subgroup check only (validate)", &|| {
+        std::hint::black_box(sig.validate(true).is_ok());
+    });
+    run("FULL compressed decode (sqrt + subgroup)  [current]", &|| {
+        std::hint::black_box(Signature::uncompress(&comp).unwrap().validate(true).is_ok());
+    });
+    run("FULL uncompressed decode (subgroup, no sqrt)", &|| {
+        std::hint::black_box(Signature::deserialize(&uncomp).unwrap().validate(true).is_ok());
+    });
+}
+
+/// End-to-end OPRF pipeline **per-point cost breakdown** (the crypto stages, no
+/// network/consensus). Every stage is applied per point in the current code, so this
+/// shows which one dominates a batch. Front-door stages (h1, blind, verify, unblind,
+/// finalize) run serially on the requesting node; node_eval is distributed; combine +
+/// shard-decode run on the gateway. Run:
+/// `cargo test -p fp-p2p bench_oprf_pipeline_stages -- --ignored --nocapture`
+#[test]
+#[ignore = "OPRF pipeline per-point stage breakdown; run with --ignored --nocapture"]
+fn bench_oprf_pipeline_stages() {
+    use std::time::Instant;
+    let executor = deterministic::Runner::timed(Duration::from_secs(300));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize; // t
+        let pk_e = *dealt.sharing.public();
+
+        // One representative point through the whole pipeline (op cost is input-independent).
+        let preimage = b"PSO-FP pipeline stage bench tx".to_vec();
+        let p = Suite::h1(&preimage);
+        let rho = Scalar::random(&mut context);
+        let b = Suite::blind(&p, &rho);
+        let partials: Vec<_> = dealt.shares.iter().take(need).map(|s| Suite::node_eval(s, &b)).collect();
+        let sigma = Suite::combine(&dealt.sharing, &partials).unwrap();
+        let unblinded = Suite::unblind(&sigma, &rho);
+        let comp = Suite::compress(&sigma); // a shard's wire bytes (for the decode stage)
+
+        let iters = 500u64;
+        let run = |label: &str, f: &dyn Fn()| {
+            f(); // warm
+            let t = Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!("  {label:<40} {us:>8.2} µs/pt  ({:>10.0}/s)", 1e6 / us);
+        };
+
+        eprintln!("\n=== OPRF pipeline per-point cost (t={need}) ===");
+        eprintln!("  -- front-door (serial, on the requesting node) --");
+        run("h1 (hash-to-curve)", &|| {
+            std::hint::black_box(Suite::h1(&preimage));
+        });
+        run("blind  ([rho]P)", &|| {
+            std::hint::black_box(Suite::blind(&p, &rho));
+        });
+        run("verify_combined (PAIRING, per-point)", &|| {
+            std::hint::black_box(Suite::verify_combined(&pk_e, &b, &sigma));
+        });
+        {
+            // Batched: N points → 2 MSMs + 1 pairing. Point value is input-independent
+            // for cost, so replicate the one valid pair.
+            let m = 1000usize;
+            let bb = vec![b; m];
+            let ss = vec![sigma; m];
+            let mut rng = OsRng;
+            let biters = 50u64;
+            let t = Instant::now();
+            for _ in 0..biters {
+                std::hint::black_box(Suite::verify_combined_batch(&pk_e, &bb, &ss, &mut rng));
+            }
+            let per_pt = t.elapsed().as_secs_f64() * 1e6 / (biters * m as u64) as f64;
+            eprintln!("  {:<40} {per_pt:>8.2} µs/pt  ({:>10.0}/s)  [batched, {m} pts]", "verify BATCHED (amortized/pt)", 1e6 / per_pt);
+        }
+        run("unblind ([rho^-1]sigma)", &|| {
+            std::hint::black_box(Suite::unblind(&sigma, &rho));
+        });
+        run("finalize (-> F)", &|| {
+            std::hint::black_box(Suite::finalize(&unblinded).unwrap());
+        });
+        eprintln!("  -- node (distributed across the committee) --");
+        run("node_eval ([s]B, one node)", &|| {
+            std::hint::black_box(Suite::node_eval(&dealt.shares[0], &b));
+        });
+        eprintln!("  -- gateway (serial, per point x t shards) --");
+        run(&format!("combine (Lagrange, t={need})"), &|| {
+            std::hint::black_box(Suite::combine(&dealt.sharing, &partials).unwrap());
+        });
+        run("shard decode (1 point, subgroup)", &|| {
+            std::hint::black_box(<Point<Suite>>::decode(comp.as_slice()).unwrap());
+        });
+        eprintln!("  -- front-door PARALLELIZED (amortized/pt across cores) --");
+        {
+            let m = 1000usize;
+            let pres: Vec<Vec<u8>> = (0..m).map(|k| format!("bench parallel {k}").into_bytes()).collect();
+            let combined = vec![sigma; m];
+            let rhos = vec![rho; m];
+            let biters = 20u64;
+            let t = Instant::now();
+            for _ in 0..biters {
+                std::hint::black_box(crate::oprf::blind_batch(&pres));
+            }
+            let per = t.elapsed().as_secs_f64() * 1e6 / (biters * m as u64) as f64;
+            eprintln!("  {:<40} {per:>8.2} µs/pt  ({:>10.0}/s)  [PAR, {m} pts]", "blind_batch (h1+blind)", 1e6 / per);
+            let t = Instant::now();
+            for _ in 0..biters {
+                std::hint::black_box(crate::oprf::unblind_finalize(&combined, &rhos).unwrap());
+            }
+            let per = t.elapsed().as_secs_f64() * 1e6 / (biters * m as u64) as f64;
+            eprintln!("  {:<40} {per:>8.2} µs/pt  ({:>10.0}/s)  [PAR, {m} pts]", "unblind_finalize", 1e6 / per);
+            let raw: Vec<_> = (0..m).map(|_| crate::frame::compress_point(&sigma)).collect();
+            let t = Instant::now();
+            for _ in 0..biters {
+                std::hint::black_box(crate::frame::decode_points(&raw));
+            }
+            let per = t.elapsed().as_secs_f64() * 1e6 / (biters * m as u64) as f64;
+            eprintln!("  {:<40} {per:>8.2} µs/pt  ({:>10.0}/s)  [PAR, {m} pts]", "shard-decode (subgroup)", 1e6 / per);
+        }
+    });
+}
+
+/// The batched trust-anchor verify must be EQUIVALENT to N per-point verifies: accept
+/// an all-valid batch, and — the security property — REJECT a batch with even one bad σ
+/// (a faulty/malicious gateway must not slip a forged combined point through the sum).
+#[test]
+fn batched_verify_accepts_valid_rejects_tampered() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(30));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
+        let pk_e = *dealt.sharing.public();
+        let mut rng = OsRng;
+
+        let m = 64usize;
+        let mut blinded = Vec::new();
+        let mut sigmas = Vec::new();
+        for k in 0..m {
+            let p = Suite::h1(format!("batch-verify tx {k}").as_bytes());
+            let rho = Scalar::random(&mut context);
+            let b = Suite::blind(&p, &rho);
+            let partials: Vec<_> = dealt.shares.iter().take(need).map(|s| Suite::node_eval(s, &b)).collect();
+            sigmas.push(Suite::combine(&dealt.sharing, &partials).unwrap());
+            blinded.push(b);
+        }
+
+        // Valid batch → accepted, and consistent with the per-point check.
+        assert!(Suite::verify_combined_batch(&pk_e, &blinded, &sigmas, &mut rng), "valid batch must verify");
+        assert!((0..m).all(|j| Suite::verify_combined(&pk_e, &blinded[j], &sigmas[j])), "per-point sanity");
+
+        // Tamper ONE σ (wrong point) → the batch MUST reject. Repeat a few times so a
+        // fluke random-coefficient pass would be caught.
+        let mut bad = sigmas.clone();
+        bad[17] = sigmas[3];
+        assert!(!Suite::verify_combined(&pk_e, &blinded[17], &bad[17]), "tampered σ fails per-point");
+        for _ in 0..8 {
+            assert!(!Suite::verify_combined_batch(&pk_e, &blinded, &bad, &mut rng), "tampered σ must be caught");
+        }
+
+        // Length mismatch → reject; empty → vacuously ok.
+        assert!(!Suite::verify_combined_batch(&pk_e, &blinded, &sigmas[..m - 1], &mut rng), "length mismatch");
+        assert!(Suite::verify_combined_batch(&pk_e, &[], &[], &mut rng), "empty batch is ok");
+    });
+}
+
+fn reference_f(dealt: &DealtKey<Suite>, need: usize, bytes: &[u8]) -> ark_bn254::Fr {
+    let p = Suite::h1(bytes);
+    let parts: Vec<_> = dealt.shares.iter().take(need).map(|s| Suite::node_eval(s, &p)).collect();
+    Suite::finalize(&Suite::combine(&dealt.sharing, &parts).unwrap()).unwrap()
+}
+
+#[test]
+fn fingerprint_batch_matches_reference() {
+    harness(4, None, 4, Duration::from_secs(5), |client, dealt, need| async move {
+        let pre = vec![b"PSO-FP-v1 sample A".to_vec(), b"PSO-FP-v1 sample B".to_vec()];
+        let got = client.fingerprint_batch(1, pre.clone()).await.expect("p2p OPRF via gateway");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], reference_f(&dealt, need, &pre[0]), "F mismatch (A)");
+        assert_eq!(got[1], reference_f(&dealt, need, &pre[1]), "F mismatch (B)");
+        assert_ne!(got[0], got[1]);
+        assert!(client.fingerprint_batch(2, pre).await.is_err(), "wrong epoch rejected");
+    });
+}
+
+/// Exercises the PARALLEL front-door + gateway path (blind, gather-combine, unblind+
+/// finalize) at batch sizes straddling `OPRF_PARALLEL_THRESHOLD`. The load-bearing check
+/// is **per-index**: `F[j]` must equal the independently-computed reference for
+/// `preimages[j]` — a ρ↔σ or output misalignment produces no error, only wrong values, so
+/// this is the only thing that catches it. m=63 stays serial, m=64/200 go parallel; all
+/// must be identical to the reference.
+#[test]
+fn parallel_frontdoor_gateway_matches_reference() {
+    harness(4, None, 4, Duration::from_secs(60), |client, dealt, need| async move {
+        for m in [63usize, 64, 200] {
+            let pre: Vec<Vec<u8>> =
+                (0..m).map(|k| format!("PSO-FP parallel-path tx #{k}").into_bytes()).collect();
+            let got = client.fingerprint_batch(1, pre.clone()).await.expect("parallel-path OPRF via gateway");
+            assert_eq!(got.len(), m, "len at m={m}");
+            for (j, p) in pre.iter().enumerate() {
+                assert_eq!(got[j], reference_f(&dealt, need, p), "F[{j}] misaligned/incorrect at m={m}");
+            }
+        }
+    });
+}
+
+/// A fast Byzantine node returning bad shards is dropped by the gateway
+/// (per-shard verify); the round still succeeds from the t honest nodes.
+#[test]
+fn byzantine_node_is_dropped() {
+    harness(4, Some(0), 4, Duration::from_secs(5), |client, dealt, need| async move {
+        // A multi-point batch: the liar's whole shard vector must fail the BATCHED
+        // per-node verify (one pairing over all points) so the node is dropped.
+        let pre: Vec<Vec<u8>> =
+            (0..5).map(|k| format!("PSO-FP-v1 with one liar #{k}").into_bytes()).collect();
+        let got = client.fingerprint_batch(1, pre.clone()).await.expect("survives one Byzantine node");
+        for (j, p) in pre.iter().enumerate() {
+            assert_eq!(got[j], reference_f(&dealt, need, p), "Byzantine node must not change F[{j}]");
+        }
+    });
+}
+
+/// The `GetEpoch` directory served over p2p: a client fetches the canonical
+/// `EpochInfo` for `(epoch, day)` and reads back `PK_e`, the day-derived status,
+/// and every member's endpoint + `Y_{e,i}` byte-for-byte; an unfinalized epoch
+/// returns `None`.
+#[test]
+fn directory_get_epoch_over_p2p() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(60));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 2u32;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+
+        // Finalize the directory for `epoch` with (node_id, endpoint, ed25519 p2p key) members.
+        let mut dir = EpochDirectory::<Suite>::new();
+        let member_pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let dir_members: Vec<(u32, String, ed25519::PublicKey)> = dealt
+            .shares
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.index.get(), format!("node-{i}.fp.internal:9000"), member_pks[i].clone()))
+            .collect();
+        let (opens, expires) = canonical_window(epoch);
+        dir.finalize_epoch(epoch, 0, &dealt.sharing, &dir_members, opens, expires).unwrap();
+
+        // Two peers: the directory server and a querying client.
+        let dir_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let client_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let peers = vec![dir_pk.clone(), client_pk.clone()];
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            peers.clone(),
+        )
+        .await;
+        network.start();
+
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let (dir_tx, dir_rx) = oracle.control(dir_pk.clone()).register(0, quota).await.unwrap();
+        let (cli_tx, cli_rx) = oracle.control(client_pk.clone()).register(0, quota).await.unwrap();
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        oracle.add_link(dir_pk.clone(), client_pk.clone(), link.clone()).await.unwrap();
+        oracle.add_link(client_pk.clone(), dir_pk.clone(), link).await.unwrap();
+
+        context.child("dir").spawn(move |_| directory_serve(dir_tx, dir_rx, dir));
+        let client = DirectoryClient::start(context.child("cli"), dir_pk, Duration::from_secs(5), cli_tx, cli_rx);
+
+        // A day inside the window → Live, with the full committee published.
+        let day = opens + 1;
+        let info = client.fetch(epoch, day).await.expect("directory reachable").expect("epoch finalized");
+        assert_eq!(info.epoch, epoch);
+        assert_eq!(info.status, EpochStatus::Live);
+        assert_eq!((info.opens_day, info.expires_day), (opens, expires));
+        assert_eq!(info.pk_e.encode().to_vec(), dealt.sharing.public().encode().to_vec(), "PK_e must round-trip");
+        assert_eq!(info.members.len(), n);
+        for (m, want_pk) in info.members.iter().zip(member_pks.iter()) {
+            let y = dealt.sharing.partial_public(Participant::new(m.node_id)).unwrap();
+            assert_eq!(m.verification_key.encode().to_vec(), y.encode().to_vec(), "Y_i must round-trip");
+            assert!(m.endpoint.starts_with("node-") && m.endpoint.ends_with(":9000"));
+            assert_eq!(&m.p2p_key, want_pk, "the ed25519 p2p key must round-trip");
+        }
+        // The served sharing reconstructs PK_e (a light node combines against it).
+        assert_eq!(info.sharing.public().encode().to_vec(), dealt.sharing.public().encode().to_vec());
+
+        // A day past the window → the same record, but Expired.
+        let later = client.fetch(epoch, expires + 1).await.unwrap().unwrap();
+        assert_eq!(later.status, EpochStatus::Expired);
+
+        // An unfinalized epoch → None (not an error).
+        assert!(client.fetch(999, day).await.expect("directory reachable").is_none());
+    });
+}
+
+/// Reshare-aware `directory_serve`: the served `GetEpoch` record REFRESHES as generations
+/// advance. A client fetches the gen-0 committee; a reshare's gen-1 directory (same `k_e`/`PK_e`,
+/// refreshed `Y_i`) is pushed through the refresh feed; the client's next fetch sees the
+/// new-generation committee — `PK_e` unchanged, `Y_i` refreshed — proving a light node that
+/// bootstraps AFTER a reshare gets the current committee, not the stale gen-0 snapshot.
+#[test]
+fn directory_serve_refresh_advances_generation() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(60));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 2u32;
+        // Committee gen-0, then a reshare to gen-1 (all Continuing ⇒ same PK_e, fresh Y_i).
+        let comm = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap();
+        let gen0 = comm.dealt_key();
+        let spec: Vec<_> = (0..n).map(fp_state::management::dkg::MemberSpec::Continuing).collect();
+        let gen1 = comm.reshare(&mut context, b"dkg", 1, &spec).unwrap().dealt_key();
+        assert_eq!(gen1.sharing.public(), gen0.sharing.public(), "PK_e stable across reshare");
+
+        // The published members (node_id, endpoint, p2p key) are identical across generations —
+        // only each member's Y_i (derived internally from the sharing) changes on the reshare.
+        let member_pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let dir_members: Vec<(u32, String, ed25519::PublicKey)> = gen0
+            .shares
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.index.get(), format!("node-{i}.fp.internal:9000"), member_pks[i].clone()))
+            .collect();
+        let (opens, expires) = canonical_window(epoch);
+
+        // Initial served directory: gen-0 only.
+        let mut dir0 = EpochDirectory::<Suite>::new();
+        dir0.finalize_epoch(epoch, 0, &gen0.sharing, &dir_members, opens, expires).unwrap();
+        // Refreshed directory: gen-0 + gen-1 (so `get` returns the latest — gen-1).
+        let mut dir1 = dir0.clone();
+        dir1.finalize_epoch(epoch, 1, &gen1.sharing, &dir_members, opens, expires).unwrap();
+
+        // Two peers: the directory server and a querying client.
+        let dir_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let client_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let peers = vec![dir_pk.clone(), client_pk.clone()];
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            peers.clone(),
+        )
+        .await;
+        network.start();
+
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let (dir_tx, dir_rx) = oracle.control(dir_pk.clone()).register(0, quota).await.unwrap();
+        let (cli_tx, cli_rx) = oracle.control(client_pk.clone()).register(0, quota).await.unwrap();
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        oracle.add_link(dir_pk.clone(), client_pk.clone(), link.clone()).await.unwrap();
+        oracle.add_link(client_pk.clone(), dir_pk.clone(), link).await.unwrap();
+
+        // Serve the REFRESHING directory, starting from the gen-0 snapshot.
+        let (mut refresh_tx, refresh_rx) = directory_refresh_channel();
+        context.child("dir").spawn(move |_| directory_serve_refreshing(dir_tx, dir_rx, dir0, refresh_rx));
+        let client = DirectoryClient::start(context.child("cli"), dir_pk, Duration::from_secs(5), cli_tx, cli_rx);
+
+        let day = opens + 1;
+        // Fetch #1: the gen-0 committee.
+        let f0 = client.fetch(epoch, day).await.expect("reachable").expect("finalized");
+        let pk_e = f0.pk_e.encode().to_vec();
+        assert_eq!(pk_e, gen0.sharing.public().encode().to_vec());
+        let y0: Vec<Vec<u8>> = f0.members.iter().map(|m| m.verification_key.encode().to_vec()).collect();
+
+        // Push the reshared directory through the refresh feed, then let the actor install it.
+        assert!(refresh_tx.refresh(dir1), "refresh feed has capacity");
+        context.sleep(Duration::from_millis(50)).await;
+
+        // Fetch #2: the served record advanced to gen-1 — PK_e unchanged, Y_i refreshed.
+        let f1 = client.fetch(epoch, day).await.expect("reachable").expect("finalized");
+        assert_eq!(f1.pk_e.encode().to_vec(), pk_e, "PK_e must NOT change across the reshare refresh");
+        let y1: Vec<Vec<u8>> = f1.members.iter().map(|m| m.verification_key.encode().to_vec()).collect();
+        assert_ne!(y1, y0, "served Y_i did not refresh — the directory feed is still on gen-0");
+        // Every member's Y_i changed (a full reshare refreshes the whole committee).
+        for (a, b) in y0.iter().zip(y1.iter()) {
+            assert_ne!(a, b, "a member's Y_i was not refreshed by the reshare");
+        }
+    });
+}
+
+/// Distributed DKG (spec-0004 §4): `n` nodes each run [`dkg_run`] over the
+/// simulated network — every node is both a Dealer and a Player. They must all
+/// converge to the **same** `PK_e`, each finalize a **distinct** share, and `t`
+/// of those shares must combine to a `[k_e]B` that verifies against `PK_e` — i.e.
+/// the threshold key is usable — **without `k_e` ever being assembled** (each
+/// `dkg_run` only ever computes its own share).
+#[test]
+fn distributed_dkg_converges_and_key_is_usable() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(120));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let keys: Vec<ed25519::PrivateKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            pks.clone(),
+        )
+        .await;
+        network.start();
+
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        for a in &pks {
+            for b in &pks {
+                if a != b {
+                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        // Everyone is both a dealer and a player (initial DKG).
+        let set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
+
+        // Spawn one dkg_run per node; collect their (sharing, share) results.
+        let mut handles = Vec::with_capacity(n);
+        for key in &keys {
+            let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
+            let (k, dset, pset) = (key.clone(), set.clone(), set.clone());
+            let h = context.child("dkg").spawn(move |ctx| {
+                dkg_run(tx, rx, ctx, k, dset, pset, None, 0, b"pso-fp-dkg-test".to_vec(), None, Duration::from_secs(10), LocalAgreement)
+            });
+            handles.push(h);
+        }
+
+        let mut results = Vec::with_capacity(n);
+        for h in handles {
+            let out = h.await.expect("dkg task joined").expect("dkg finalized ok");
+            results.push(out);
+        }
+
+        // (1) Every node agreed on the same PK_e.
+        let pk_e = *results[0].sharing.public();
+        for r in &results {
+            assert_eq!(*r.sharing.public(), pk_e, "nodes disagree on PK_e (DKG forked)");
+        }
+
+        // (2) Distinct shares (one per participant index).
+        let mut indices: Vec<u32> = results.iter().map(|r| r.share.index.get()).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(indices.len(), n, "shares are not distinct");
+
+        // (3) Usable threshold key: t shards combine to σ that verifies vs PK_e —
+        //     k_e is never assembled (we combine node_evals [s_i]B, not the shares).
+        let t = results[0].sharing.required::<N3f1>() as usize;
+        let p = Suite::h1(b"PSO-FP-v1 dkg usability probe");
+        let parts: Vec<_> = results.iter().take(t).map(|r| Suite::node_eval(&r.share, &p)).collect();
+        let sigma = Suite::combine(&results[0].sharing, &parts).expect("combine t shards");
+        assert!(Suite::verify_combined(&pk_e, &p, &sigma), "distributed-DKG key fails PK_e verification");
+    });
+}
+
+/// Resharing (spec-0004 §4): an initial committee A births `k_e`; then a quorum
+/// of A **reshares the same `k_e`** to a new committee B (some members continue,
+/// one is new) over a second channel. `PK_e` MUST be **unchanged** (so already-
+/// issued fingerprints stay valid), and B's fresh shares must be a usable
+/// threshold sharing of the *same* key — all without ever reconstructing `k_e`.
+#[test]
+fn distributed_dkg_reshare_preserves_key() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(120));
+    executor.start(|mut context| async move {
+        // 5 identities: A = {0,1,2,3}, B = {1,2,3,4} (node 0 leaves, node 4 joins;
+        // continuing dealers {1,2,3} = a quorum of A carry k_e forward).
+        let keys: Vec<ed25519::PrivateKey> =
+            (0..5).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            pks.clone(),
+        )
+        .await;
+        network.start();
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        for a in &pks {
+            for b in &pks {
+                if a != b {
+                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        let a_set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks[0..4].iter().cloned());
+        let b_set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks[1..5].iter().cloned());
+        let cont_set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks[1..4].iter().cloned());
+        let ns = b"pso-fp-reshare".to_vec();
+        let timeout = Duration::from_secs(10);
+
+        // ----- Round 0: initial DKG for committee A, on channel 0. -----
+        let mut a_handles = Vec::with_capacity(4);
+        for i in 0..4 {
+            let (tx, rx) = oracle.control(pks[i].clone()).register(0, quota).await.unwrap();
+            let (k, ds, ps, nsc) = (keys[i].clone(), a_set.clone(), a_set.clone(), ns.clone());
+            a_handles.push(
+                context.child("a").spawn(move |c| dkg_run(tx, rx, c, k, ds, ps, None, 0, nsc, None, timeout, LocalAgreement)),
+            );
+        }
+        let mut a: Vec<DkgShare> = Vec::with_capacity(4);
+        for h in a_handles {
+            a.push(h.await.expect("A task joined").expect("A DKG ok"));
+        }
+        let pk_a = *a[0].sharing.public();
+        let output_a = a[0].output.clone(); // identical across A's nodes
+
+        // ----- Round 1: reshare the SAME k_e to committee B, on channel 1. -----
+        // Continuing nodes 1,2,3 deal from their A shares; node 4 joins (player only).
+        let mut b_handles = Vec::with_capacity(4);
+        for i in 1..5 {
+            let (tx, rx) = oracle.control(pks[i].clone()).register(1, quota).await.unwrap();
+            let prior = if i < 4 { Some(a[i].share.clone()) } else { None };
+            let (k, ds, ps, nsc, prev) =
+                (keys[i].clone(), cont_set.clone(), b_set.clone(), ns.clone(), output_a.clone());
+            b_handles.push(context.child("b").spawn(move |c| {
+                dkg_run(tx, rx, c, k, ds, ps, prior, 1, nsc, Some(prev), timeout, LocalAgreement)
+            }));
+        }
+        let mut b: Vec<DkgShare> = Vec::with_capacity(4);
+        for h in b_handles {
+            b.push(h.await.expect("B task joined").expect("B reshare ok"));
+        }
+
+        // PK_e MUST be preserved (same k_e) and agreed across B.
+        let pk_b = *b[0].sharing.public();
+        for r in &b {
+            assert_eq!(*r.sharing.public(), pk_b, "B nodes disagree on PK_e");
+        }
+        assert_eq!(pk_b, pk_a, "reshare CHANGED PK_e — k_e was not preserved");
+
+        // B's fresh shares are a usable threshold sharing of the SAME k_e.
+        let t = b[0].sharing.required::<N3f1>() as usize;
+        let p = Suite::h1(b"PSO-FP-v1 reshare usability probe");
+        let parts: Vec<_> = b.iter().take(t).map(|r| Suite::node_eval(&r.share, &p)).collect();
+        let sigma = Suite::combine(&b[0].sharing, &parts).expect("combine B shards");
+        assert!(Suite::verify_combined(&pk_a, &p, &sigma), "resharing produced an unusable key");
+    });
+}
+
+/// DKG fault tolerance: with one of `n=4` committee members **absent** (never
+/// participates), the remaining `t=3` honest nodes must still converge to a
+/// single `PK_e` and a usable threshold key — the absent dealer is excluded
+/// (its log never enters `Logs`) and `player.finalize` completes from the quorum.
+#[test]
+fn distributed_dkg_tolerates_absent_node() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(120));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let present = 3usize; // node 3 never starts
+        let keys: Vec<ed25519::PrivateKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            pks.clone(),
+        )
+        .await;
+        network.start();
+
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        for a in &pks {
+            for b in &pks {
+                if a != b {
+                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        // The agreed committee still names all n; only `present` of them run.
+        let set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
+        let mut handles = Vec::with_capacity(present);
+        for key in keys.iter().take(present) {
+            let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
+            let (k, dset, pset) = (key.clone(), set.clone(), set.clone());
+            // Shorter phase timeout: the missing member's slots time out each phase.
+            let h = context.child("dkg").spawn(move |ctx| {
+                dkg_run(tx, rx, ctx, k, dset, pset, None, 0, b"pso-fp-dkg-fault".to_vec(), None, Duration::from_secs(2), LocalAgreement)
+            });
+            handles.push(h);
+        }
+
+        let mut results = Vec::with_capacity(present);
+        for h in handles {
+            results.push(h.await.expect("dkg task joined").expect("dkg finalized despite absent node"));
+        }
+
+        let pk_e = *results[0].sharing.public();
+        for r in &results {
+            assert_eq!(*r.sharing.public(), pk_e, "present nodes disagree on PK_e");
+        }
+        // The t=3 present shares must combine to a usable key.
+        let t = results[0].sharing.required::<N3f1>() as usize;
+        assert_eq!(t, present, "expected t == present for n=4");
+        let p = Suite::h1(b"PSO-FP-v1 dkg fault probe");
+        let parts: Vec<_> = results.iter().map(|r| Suite::node_eval(&r.share, &p)).collect();
+        let sigma = Suite::combine(&results[0].sharing, &parts).expect("combine t shards");
+        assert!(Suite::verify_combined(&pk_e, &p, &sigma), "key from quorum fails PK_e verification");
+    });
+}
+
+/// A test stand-in for the **management consensus** agreement (spec-0004 §5).
+/// Real consensus replicates the canonical set through Simplex (no shared lock);
+/// here a `Mutex` models that single replicated log: it records every node's
+/// proposed set and returns the **first** as canonical to all — a faithful
+/// "everyone learns the same agreed set" oracle for the seam.
+#[derive(Clone, Default)]
+struct SharedAgreement {
+    inner: Arc<Mutex<AgreementInner>>,
+}
+
+#[derive(Default)]
+struct AgreementInner {
+    submissions: Vec<QualifiedLogs<PsoFpV1>>,
+    canonical: Option<QualifiedLogs<PsoFpV1>>,
+}
+
+impl DkgAgreement for SharedAgreement {
+    async fn agree(
+        &self,
+        _round: u64,
+        mine: QualifiedLogs<PsoFpV1>,
+    ) -> Result<QualifiedLogs<PsoFpV1>, fp_state::management::AgreementError> {
+        let mut g = self.inner.lock().unwrap();
+        g.submissions.push(mine.clone());
+        Ok(g.canonical.get_or_insert(mine).clone())
+    }
+}
+
+/// The DKG↔consensus seam (Inc 2, spec-0004 §5): each node proposes its qualified
+/// set — every qualified dealer's identity + the **SHA-256 digest** of its signed
+/// log — and finalizes over the canonical set the agreement returns. Because the
+/// digest is content-addressed, every honest node that receives a given dealer's
+/// log computes the **same** digest, so all `n` nodes submit the **identical**
+/// `(dealer, digest)` set; consensus returns one canonical set; all finalize the
+/// **same**, usable `PK_e` over exactly it. (Preventing a fork under a *Byzantine
+/// equivocating* dealer needs fetch-by-digest — the next increment.)
+#[test]
+fn distributed_dkg_finalizes_over_agreed_qualified_set() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(120));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let keys: Vec<ed25519::PrivateKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            pks.clone(),
+        )
+        .await;
+        network.start();
+
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        for a in &pks {
+            for b in &pks {
+                if a != b {
+                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        let set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
+        let agreement = SharedAgreement::default();
+        let mut handles = Vec::with_capacity(n);
+        for key in &keys {
+            let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
+            let (k, dset, pset, ag) = (key.clone(), set.clone(), set.clone(), agreement.clone());
+            let h = context.child("dkg").spawn(move |ctx| {
+                dkg_run(tx, rx, ctx, k, dset, pset, None, 0, b"pso-fp-dkg-agree".to_vec(), None, Duration::from_secs(10), ag)
+            });
+            handles.push(h);
+        }
+
+        let mut results = Vec::with_capacity(n);
+        for h in handles {
+            results.push(h.await.expect("dkg task joined").expect("dkg finalized over agreed set"));
+        }
+
+        // (1) Every honest node proposed the *identical* qualified set — the digest
+        //     is content-addressed, so cross-node agreement is well-defined.
+        let inner = agreement.inner.lock().unwrap();
+        assert_eq!(inner.submissions.len(), n, "every node should submit its set once");
+        let first = &inner.submissions[0];
+        assert_eq!(first.len(), n, "happy path: all n dealers qualify");
+        for s in &inner.submissions {
+            assert_eq!(s, first, "honest nodes disagree on the (dealer, digest) set");
+        }
+        // Sorted by dealer key (order-independent agreement).
+        let mut sorted = first.clone();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(first, &sorted, "submitted set must be sorted by dealer key");
+        // The canonical set consensus returned is that agreed set.
+        assert_eq!(inner.canonical.as_ref(), Some(first), "canonical set must match the agreed submission");
+        drop(inner);
+
+        // (2) All nodes finalized the same PK_e over the agreed set …
+        let pk_e = *results[0].sharing.public();
+        for r in &results {
+            assert_eq!(*r.sharing.public(), pk_e, "nodes disagree on PK_e despite an agreed set");
+        }
+        // (3) … and it is a usable threshold key (t shards combine, k_e never assembled).
+        let t = results[0].sharing.required::<N3f1>() as usize;
+        let p = Suite::h1(b"PSO-FP-v1 dkg agreement probe");
+        let parts: Vec<_> = results.iter().take(t).map(|r| Suite::node_eval(&r.share, &p)).collect();
+        let sigma = Suite::combine(&results[0].sharing, &parts).expect("combine t shards");
+        assert!(Suite::verify_combined(&pk_e, &p, &sigma), "agreed-set DKG key fails PK_e verification");
+    });
+}
+
+/// Drive the injection topology: 4 identities `{0,1,2,3}` where node 0 is a
+/// non-dealing **injector** that broadcasts `decoys` distinct self-signed logs for
+/// its own key to the first `victim_count` honest nodes, while nodes 1,2,3 run
+/// honest `dkg_run` through a shared agreement. Returns node 0's key, the agreed
+/// qualified set, every node's proposal, and the honest results.
+///
+/// - `decoys == 1, victim_count == 3` ⇒ node 0 is a single (bogus) dealer that
+///   **qualifies** (all see it) — the control that pins delivery.
+/// - `decoys == 2, victim_count == 3` ⇒ node 0 **equivocates** and is excluded.
+/// - `decoys == 1, victim_count == 2` ⇒ node 0 qualifies via nodes 1,2 (who gather
+///   it early and win the first-submission agreement), but node 3 never received it
+///   and must **fetch it by digest**.
+async fn run_injection_case(
+    mut context: deterministic::Context,
+    label: &'static str,
+    decoys: usize,
+    victim_count: usize,
+) -> (ed25519::PublicKey, QualifiedLogs<Suite>, Vec<QualifiedLogs<Suite>>, Vec<DkgShare>) {
+    let keys: Vec<ed25519::PrivateKey> =
+        (0..4).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+    let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
+
+    let (network, oracle) = Network::new_with_peers(
+        context.child("net"),
+        NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+        pks.clone(),
+    )
+    .await;
+    network.start();
+    let quota = Quota::per_second(NonZeroU32::MAX);
+    let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+    for a in &pks {
+        for b in &pks {
+            if a != b {
+                oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+            }
+        }
+    }
+
+    let set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
+    let namespace = format!("pso-fp-dkg-inj-{label}").into_bytes();
+
+    // `decoys` distinct self-signed logs for node 0's key (independent polynomials
+    // ⇒ distinct commitments ⇒ distinct digests), each validly signed so
+    // `SignedDealerLog::check` accepts it.
+    let info: Info<Var, ed25519::PublicKey> =
+        Info::new::<N3f1>(&namespace, 0, None, Mode::default(), set.clone(), set.clone()).expect("info");
+    let mut frames: Vec<Bytes> = Vec::with_capacity(decoys);
+    for _ in 0..decoys {
+        let (d, _, _) = Dealer::<Var, ed25519::PrivateKey>::start::<N3f1>(OsRng, info.clone(), keys[0].clone(), None)
+            .expect("decoy dealer");
+        let log: SignedDealerLog<Var, ed25519::PrivateKey> = d.finalize::<N3f1>();
+        let mut b = vec![b'L'];
+        b.extend_from_slice(log.encode().as_ref());
+        frames.push(Bytes::from(b));
+    }
+    if decoys == 2 {
+        assert_ne!(frames[0].as_ref(), frames[1].as_ref(), "the two equivocation variants must differ");
+    }
+    let victims: Vec<ed25519::PublicKey> = pks[1..1 + victim_count].to_vec();
+
+    // Byzantine injector on node 0's channel: spam every decoy frame to the victims
+    // from t≈0 so their demux buffers every variant before they finalize.
+    let (inj_tx, _inj_rx) = oracle.control(pks[0].clone()).register(0, quota).await.unwrap();
+    if !frames.is_empty() {
+        context.child("byz").spawn(move |ctx| async move {
+            let mut inj_tx = inj_tx;
+            for _ in 0..80 {
+                for f in &frames {
+                    inj_tx.send(Recipients::Some(victims.clone()), f.clone(), false);
+                }
+                ctx.sleep(Duration::from_millis(50)).await;
+            }
+        });
+    }
+
+    let agreement = SharedAgreement::default();
+    let mut handles = Vec::with_capacity(3);
+    for key in &keys[1..] {
+        let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
+        let (k, dset, pset, ag, ns) =
+            (key.clone(), set.clone(), set.clone(), agreement.clone(), namespace.clone());
+        let h = context.child("dkg").spawn(move |ctx| {
+            dkg_run(tx, rx, ctx, k, dset, pset, None, 0, ns, None, Duration::from_secs(1), ag)
+        });
+        handles.push(h);
+    }
+    let mut results = Vec::with_capacity(3);
+    for h in handles {
+        results.push(h.await.expect("dkg task joined").expect("honest node finalized"));
+    }
+    let inner = agreement.inner.lock().unwrap();
+    let canonical = inner.canonical.clone().expect("canonical agreed");
+    let submissions = inner.submissions.clone();
+    drop(inner);
+    (pks[0].clone(), canonical, submissions, results)
+}
+
+/// DKG equivocation defense (spec-0004 §5, Inc 3): a Byzantine dealer that
+/// **equivocates** — signs two different logs for the round and broadcasts both —
+/// is detected (≥2 variants land in a node's per-dealer multimap) and **excluded**
+/// from every honest node's proposed qualified set. With the equivocator dropped
+/// uniformly, all honest nodes finalize the **same** `PK_e` over the honest dealers
+/// (no silent fork) and the threshold key stays usable. Recording an equivocated
+/// variant would be unsound — `Player::finalize` pairs the selected commitment with
+/// the player's *own* received share — so exclusion, not variant-selection, is the
+/// sound policy.
+///
+/// A **control** case (one injected log ⇒ node 0 *qualifies*) pins the mechanism:
+/// it proves the injector actually delivers and that the equivocation exclusion is
+/// attributable to the *second* variant, not to node 0 being merely absent.
+#[test]
+fn distributed_dkg_excludes_equivocating_dealer() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(120));
+    executor.start(|context| async move {
+        // CONTROL: ONE injected log to ALL ⇒ node 0 is a single-variant dealer that
+        // QUALIFIES. If the injector failed to deliver, node 0 would be absent and
+        // this would be `3` — so the assertion positively proves delivery and that
+        // a single variant is NOT excluded.
+        let (n0, canon1, _subs1, _res1) = run_injection_case(context.child("ctrl"), "ctrl", 1, 3).await;
+        assert_eq!(canon1.len(), 4, "a single injected log must qualify the dealer (delivery + single-variant path)");
+        assert!(canon1.iter().any(|(pk, _)| *pk == n0), "the single-variant dealer must appear in the qualified set");
+
+        // EQUIVOCATION: TWO conflicting logs to ALL ⇒ node 0 is detected (≥2
+        // variants) and EXCLUDED. Same topology/injector — only the second variant
+        // differs — so the exclusion is attributable to equivocation, not absence.
+        let (e0, canon2, subs2, res2) = run_injection_case(context.child("equiv"), "equiv", 2, 3).await;
+        assert_eq!(canon2.len(), 3, "an equivocating dealer (≥2 variants) must be excluded");
+        assert!(canon2.iter().all(|(pk, _)| *pk != e0), "the equivocator must not appear in the qualified set");
+        for s in &subs2 {
+            assert_eq!(*s, canon2, "every honest node must exclude the equivocator identically");
+        }
+
+        // No fork: all honest nodes agree on PK_e …
+        let pk_e = *res2[0].sharing.public();
+        for r in &res2 {
+            assert_eq!(*r.sharing.public(), pk_e, "honest nodes forked under equivocation");
+        }
+        // … and the honest-only threshold key is still usable (t=3 shards combine).
+        let t = res2[0].sharing.required::<N3f1>() as usize;
+        assert_eq!(t, 3, "expected t=3 for n=4");
+        let p = Suite::h1(b"PSO-FP-v1 dkg equivocation probe");
+        let parts: Vec<_> = res2.iter().map(|r| Suite::node_eval(&r.share, &p)).collect();
+        let sigma = Suite::combine(&res2[0].sharing, &parts).expect("combine t shards");
+        assert!(Suite::verify_combined(&pk_e, &p, &sigma), "honest-only DKG key fails PK_e verification");
+    });
+}
+
+/// DKG fetch-by-digest (spec-0004 §5, Inc 3b): when consensus pins a dealer log a
+/// node never received, the node **fetches it by digest** from a peer that holds it
+/// rather than finalizing over fewer dealers and forking.
+///
+/// Node 0 deals a **genuinely selectable** log (it sends `P`+`V` to every player,
+/// so all hold a consistent view and node 0 CONTRIBUTES to `PK_e`), but its `log`
+/// is delivered only to nodes 1,2 — not node 3. Nodes 1,2 gather the full 4-dealer
+/// set and finish early, so they win the first-submission agreement and node 0 is
+/// in the canonical set. Node 3 (which proposed only `{1,2,3}`, never having node
+/// 0's log) must **fetch** it to finalize over the agreed set. Because node 0's
+/// contribution is load-bearing, `{0,1,2,3}` and `{1,2,3}` yield *different*
+/// `PK_e`, so the fetcher converging with nodes 1,2 proves the fetch succeeded —
+/// disabling the responder makes this test fork/fail.
+#[test]
+fn distributed_dkg_fetches_missing_agreed_log() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(120));
+    executor.start(|mut context| async move {
+        let keys: Vec<ed25519::PrivateKey> =
+            (0..4).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            pks.clone(),
+        )
+        .await;
+        network.start();
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        for a in &pks {
+            for b in &pks {
+                if a != b {
+                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        let set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
+        let namespace = b"pso-fp-dkg-fetch".to_vec();
+        let info: Info<Var, ed25519::PublicKey> =
+            Info::new::<N3f1>(&namespace, 0, None, Mode::default(), set.clone(), set.clone()).expect("info");
+
+        // Build node 0's SELECTABLE log offline: deal, then have every player ack it
+        // (0 reveals ⇒ passes `check_dealer_log`, so it enters the finalized key).
+        let (mut dealer0, pub0, privs0) =
+            Dealer::<Var, ed25519::PrivateKey>::start::<N3f1>(OsRng, info.clone(), keys[0].clone(), None)
+                .expect("node 0 deal");
+        for (ppk, priv_p) in &privs0 {
+            let key_p = keys.iter().find(|k| k.public_key() == *ppk).expect("player key").clone();
+            let mut player_p =
+                Player::<Var, ed25519::PrivateKey>::new(info.clone(), key_p).expect("player new");
+            if let Some(ack) = player_p.dealer_message::<N3f1>(pks[0].clone(), pub0.clone(), priv_p.clone()) {
+                let _ = dealer0.receive_player_ack(ppk.clone(), ack);
+            }
+        }
+        let log0: SignedDealerLog<Var, ed25519::PrivateKey> = dealer0.finalize::<N3f1>();
+
+        let mk = |tag: u8, bytes: &[u8]| -> Bytes {
+            let mut b = vec![tag];
+            b.extend_from_slice(bytes);
+            Bytes::from(b)
+        };
+        let p_frame = mk(b'P', pub0.encode().as_ref());
+        let v_frames: Vec<(ed25519::PublicKey, Bytes)> = privs0
+            .iter()
+            .filter(|(ppk, _)| *ppk != pks[0])
+            .map(|(ppk, pv)| (ppk.clone(), mk(b'V', pv.encode().as_ref())))
+            .collect();
+        let l0_frame = mk(b'L', log0.encode().as_ref());
+        let all_players = vec![pks[1].clone(), pks[2].clone(), pks[3].clone()];
+        let holders = vec![pks[1].clone(), pks[2].clone()]; // node 0's LOG goes only to 1,2
+
+        // Node 0 injector: deal (P+V) to every player so they hold a view, but send
+        // the LOG only to nodes 1,2 — node 3 must fetch it.
+        let (inj_tx, _inj_rx) = oracle.control(pks[0].clone()).register(0, quota).await.unwrap();
+        context.child("byz").spawn(move |ctx| async move {
+            let mut inj_tx = inj_tx;
+            for _ in 0..80 {
+                inj_tx.send(Recipients::Some(all_players.clone()), p_frame.clone(), false);
+                for (ppk, vf) in &v_frames {
+                    inj_tx.send(Recipients::One(ppk.clone()), vf.clone(), false);
+                }
+                inj_tx.send(Recipients::Some(holders.clone()), l0_frame.clone(), false);
+                ctx.sleep(Duration::from_millis(50)).await;
+            }
+        });
+
+        let agreement = SharedAgreement::default();
+        let mut handles = Vec::with_capacity(3);
+        for key in &keys[1..] {
+            let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
+            let (k, dset, pset, ag, ns) =
+                (key.clone(), set.clone(), set.clone(), agreement.clone(), namespace.clone());
+            let h = context.child("dkg").spawn(move |ctx| {
+                dkg_run(tx, rx, ctx, k, dset, pset, None, 0, ns, None, Duration::from_secs(1), ag)
+            });
+            handles.push(h);
+        }
+        let mut results = Vec::with_capacity(3);
+        for h in handles {
+            results.push(h.await.expect("dkg task joined").expect("honest node finalized (fetched node 0's log)"));
+        }
+
+        let inner = agreement.inner.lock().unwrap();
+        let canonical = inner.canonical.clone().expect("canonical agreed");
+        let submissions = inner.submissions.clone();
+        drop(inner);
+
+        // Nodes 1,2 gathered node 0's selectable log early and pinned the full set …
+        assert_eq!(canonical.len(), 4, "nodes 1,2 pin the full 4-dealer set incl. node 0");
+        assert!(canonical.iter().any(|(pk, _)| *pk == pks[0]), "node 0 must be in the agreed set");
+        // … and the fetcher proposed WITHOUT node 0 (it never received the log).
+        assert!(
+            submissions.iter().any(|s| s.len() == 3 && s.iter().all(|(pk, _)| *pk != pks[0])),
+            "expected the fetcher to have proposed only {{1,2,3}}",
+        );
+
+        // No fork: all three converge. Node 0 is load-bearing (selectable), so a
+        // fetcher that did NOT fetch would finalize over {1,2,3} and diverge — equal
+        // PK_e across a node that proposed {1,2,3} and nodes that proposed {0,1,2,3}
+        // is only possible if the fetch delivered node 0's log.
+        let pk_e = *results[0].sharing.public();
+        for r in &results {
+            assert_eq!(*r.sharing.public(), pk_e, "the fetcher failed to fetch and forked");
+        }
+        let t = results[0].sharing.required::<N3f1>() as usize;
+        assert_eq!(t, 3, "expected t=3 for n=4");
+        let p = Suite::h1(b"PSO-FP-v1 dkg fetch probe");
+        let parts: Vec<_> = results.iter().map(|r| Suite::node_eval(&r.share, &p)).collect();
+        let sigma = Suite::combine(&results[0].sharing, &parts).expect("combine t shards");
+        assert!(Suite::verify_combined(&pk_e, &p, &sigma), "fetched-set DKG key fails PK_e verification");
+    });
+}
+
+/// The co-located topology: the front-door backend ([`DirectGateway`]) calls the
+/// gateway via a **direct in-process call** ([`LocalGateway::combine`]), and the
+/// gateway reaches the committee **nodes over p2p**. `F` must match the reference
+/// (and a wrong epoch is rejected).
+#[test]
+fn direct_gateway_matches_reference() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(60));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 1u32;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
+        let pk_e = *dealt.sharing.public();
+
+        let node_pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let gw_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let mut peers = node_pks.clone();
+        peers.push(gw_pk.clone());
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            peers.clone(),
+        )
+        .await;
+        network.start();
+
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        // The gateway's node-facing channel (clients reach it by direct call, not p2p).
+        let (gw_tx, gw_rx) = oracle.control(gw_pk.clone()).register(0, quota).await.unwrap();
+        for (i, pk) in node_pks.iter().enumerate() {
+            let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
+            let mut node = fp_node::FpNode::<Suite>::new();
+            node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
+            context.child("node").spawn(move |_| {
+                    // OPRF-only test: epoch installed Live; the lifecycle control channel is idle.
+                    let (_control, control_rx) = node_control_channel();
+                    node_serve(tx, rx, node, control_rx)
+                });
+        }
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        for a in &peers {
+            for b in &peers {
+                if a != b {
+                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        let gw = LocalGateway::new(
+            context.child("gw"),
+            gw_tx,
+            gw_rx,
+            dealt.sharing.clone(),
+            members(&node_pks, &dealt),
+            need,
+            Duration::from_secs(5),
+            1, // single-generation test committee
+        );
+        let backend = DirectGateway::new(epoch, pk_e, gw);
+
+        let pre = vec![b"PSO-FP-v1 direct A".to_vec(), b"PSO-FP-v1 direct B".to_vec()];
+        let got = backend.fingerprint_batch(epoch, pre.clone()).await.expect("direct gateway OPRF");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], reference_f(&dealt, need, &pre[0]), "F mismatch (A)");
+        assert_eq!(got[1], reference_f(&dealt, need, &pre[1]), "F mismatch (B)");
+        assert_ne!(got[0], got[1]);
+        assert!(backend.fingerprint_batch(2, pre).await.is_err(), "wrong epoch rejected");
+    });
+}
+
+/// Slice 3 (gather-of-one-generation): after a reshare, the gateway pins the LATEST
+/// generation. The nodes hold ONLY generation 1; the gateway (which still knows generation
+/// 0) must pin generation 1, gather its shards, and combine to the SAME `F` (`PK_e`/`k_e`
+/// stable across the reshare). Had it pinned generation 0, no node would answer and the
+/// round would time out — so success proves both the latest-generation pin and PK_e stability.
+#[test]
+fn gateway_pins_latest_generation_after_reshare() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(60));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 1u32;
+        let comm = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap();
+        let gen0 = comm.dealt_key();
+        let need = gen0.sharing.required::<commonware_utils::N3f1>() as usize;
+        let pk_e = *gen0.sharing.public();
+        // Reshare the whole committee to generation 1 (same PK_e, refreshed Y_i).
+        let spec: Vec<_> = (0..n).map(fp_state::management::dkg::MemberSpec::Continuing).collect();
+        let gen1 = comm.reshare(&mut context, b"dkg", 1, &spec).unwrap().dealt_key();
+        assert_eq!(gen1.sharing.public(), &pk_e, "PK_e stable across reshare");
+
+        let node_pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let gw_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let mut peers = node_pks.clone();
+        peers.push(gw_pk.clone());
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            peers.clone(),
+        )
+        .await;
+        network.start();
+
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let (gw_tx, gw_rx) = oracle.control(gw_pk.clone()).register(0, quota).await.unwrap();
+        for (i, pk) in node_pks.iter().enumerate() {
+            let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
+            let mut node = fp_node::FpNode::<Suite>::new();
+            // Nodes hold ONLY generation 1 — a generation-0 request would go unanswered.
+            node.install_epoch(epoch, 1, gen1.shares[i].clone(), EpochStatus::Live);
+            context.child("node").spawn(move |_| {
+                let (_control, control_rx) = node_control_channel();
+                node_serve(tx, rx, node, control_rx)
+            });
+        }
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        for a in &peers {
+            for b in &peers {
+                if a != b {
+                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        // The gateway is seeded with generation 0, then the reshare publishes generation 1.
+        let gw = LocalGateway::new(
+            context.child("gw"),
+            gw_tx,
+            gw_rx,
+            gen0.sharing.clone(),
+            members(&node_pks, &gen0),
+            need,
+            Duration::from_secs(5),
+            3,
+        );
+        gw.install_generation(1, gen1.sharing.clone(), members(&node_pks, &gen1));
+        let backend = DirectGateway::new(epoch, pk_e, gw);
+
+        let pre = vec![b"PSO-FP-v1 reshare probe".to_vec()];
+        let got = backend.fingerprint_batch(epoch, pre.clone()).await.expect("gen-1 gather + combine");
+        // Same F as EITHER generation would compute — k_e is unchanged by the reshare.
+        assert_eq!(got[0], reference_f(&gen1, need, &pre[0]), "gen-1 combine wrong");
+        assert_eq!(got[0], reference_f(&gen0, need, &pre[0]), "F drifted across reshare");
+    });
+}
+
+/// The co-located gateway must keep **concurrent direct-call rounds** separate too:
+/// several `fingerprint_batch` calls fired at once on ONE shared [`DirectGateway`]
+/// run as overlapping [`LocalGateway::combine`] rounds over the single node channel.
+/// The background reader routes each node's shards to the right round by `rid`; a
+/// demux bug would starve or corrupt a round (a wrong `F` or a timeout). This is the
+/// co-located analogue of `concurrent_requests_do_not_cross_contaminate` — and it is
+/// exactly what the old `Mutex<(S,R)>` (one round at a time) precluded.
+#[test]
+fn concurrent_direct_gateway_rounds_dont_cross_talk() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(60));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 1u32;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
+        let pk_e = *dealt.sharing.public();
+
+        let node_pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let gw_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let mut peers = node_pks.clone();
+        peers.push(gw_pk.clone());
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            peers.clone(),
+        )
+        .await;
+        network.start();
+
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let (gw_tx, gw_rx) = oracle.control(gw_pk.clone()).register(0, quota).await.unwrap();
+        for (i, pk) in node_pks.iter().enumerate() {
+            let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
+            let mut node = fp_node::FpNode::<Suite>::new();
+            node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
+            context.child("node").spawn(move |_| {
+                    // OPRF-only test: epoch installed Live; the lifecycle control channel is idle.
+                    let (_control, control_rx) = node_control_channel();
+                    node_serve(tx, rx, node, control_rx)
+                });
+        }
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        for a in &peers {
+            for b in &peers {
+                if a != b {
+                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        let gw = LocalGateway::new(
+            context.child("gw"),
+            gw_tx,
+            gw_rx,
+            dealt.sharing.clone(),
+            members(&node_pks, &dealt),
+            need,
+            Duration::from_secs(5),
+            1, // single-generation test committee
+        );
+        let backend = DirectGateway::new(epoch, pk_e, gw);
+
+        // Fire many rounds at once on the ONE shared gateway (all borrow `&backend`),
+        // so their combine rounds overlap. Each must return exactly its own `F`.
+        let pres: Vec<Vec<u8>> =
+            (0..6).map(|k| format!("PSO-FP-v1 direct concurrent {k}").into_bytes()).collect();
+        let results = futures::future::join_all(
+            pres.iter().map(|p| backend.fingerprint_batch(epoch, vec![p.clone()])),
+        )
+        .await;
+        for (k, r) in results.into_iter().enumerate() {
+            let f = r.unwrap_or_else(|e| panic!("concurrent round {k} failed: {e}"));
+            assert_eq!(f.len(), 1);
+            assert_eq!(f[0], reference_f(&dealt, need, &pres[k]), "round {k} F wrong (concurrent cross-talk?)");
+        }
+    });
+}
+
+/// Concurrency (spec-0004 §12 HA): two clients fire **different** batches at the
+/// gateway at the same instant. The gateway runs each `Combine` as an independent
+/// task and routes every node's shards to the right round by its internal `rid`,
+/// so neither client's result is corrupted by the other. A demux bug would route
+/// a shard to the wrong round — per-shard verify drops it (wrong blinded point),
+/// surfacing as a verify failure or timeout, not a silently-wrong `F`.
+#[test]
+fn concurrent_requests_do_not_cross_contaminate() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(60));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 1u32;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
+        let pk_e = *dealt.sharing.public();
+
+        let node_pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let gateway_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let a_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let b_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let mut peers = node_pks.clone();
+        peers.extend([gateway_pk.clone(), a_pk.clone(), b_pk.clone()]);
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            peers.clone(),
+        )
+        .await;
+        network.start();
+
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let (a_tx, a_rx) = oracle.control(a_pk.clone()).register(0, quota).await.unwrap();
+        let (b_tx, b_rx) = oracle.control(b_pk.clone()).register(0, quota).await.unwrap();
+        let (gw_tx, gw_rx) = oracle.control(gateway_pk.clone()).register(0, quota).await.unwrap();
+
+        let g_sharing = dealt.sharing.clone();
+        let g_members = members(&node_pks, &dealt);
+        let g_clock = context.child("gw");
+        context.child("gateway").spawn(move |_| async move {
+            gateway_serve(gw_tx, gw_rx, g_clock, g_sharing, g_members, need, Duration::from_secs(5)).await
+        });
+        for (i, pk) in node_pks.iter().enumerate() {
+            let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
+            let mut node = fp_node::FpNode::<Suite>::new();
+            node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
+            context.child("node").spawn(move |_| {
+                    // OPRF-only test: epoch installed Live; the lifecycle control channel is idle.
+                    let (_control, control_rx) = node_control_channel();
+                    node_serve(tx, rx, node, control_rx)
+                });
+        }
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        for x in &peers {
+            for y in &peers {
+                if x != y {
+                    oracle.add_link(x.clone(), y.clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        let client_a =
+            GatewayClient::start(context.child("ca"), epoch, pk_e, gateway_pk.clone(), Duration::from_secs(10), a_tx, a_rx);
+        let client_b =
+            GatewayClient::start(context.child("cb"), epoch, pk_e, gateway_pk, Duration::from_secs(10), b_tx, b_rx);
+
+        let pre_a = vec![b"PSO-FP-v1 client A tx".to_vec()];
+        let pre_b = vec![b"PSO-FP-v1 client B tx".to_vec()];
+        // Both rounds in flight at once — the gateway must keep them separate.
+        let (ra, rb) = futures::future::join(
+            client_a.fingerprint_batch(epoch, pre_a.clone()),
+            client_b.fingerprint_batch(epoch, pre_b.clone()),
+        )
+        .await;
+        let ra = ra.expect("client A round");
+        let rb = rb.expect("client B round");
+        assert_eq!(ra[0], reference_f(&dealt, need, &pre_a[0]), "client A F wrong (cross-contamination?)");
+        assert_eq!(rb[0], reference_f(&dealt, need, &pre_b[0]), "client B F wrong (cross-contamination?)");
+        assert_ne!(ra[0], rb[0]);
+    });
+}
+
+/// With fewer than `t` node responders, the gateway hits its deadline and reports
+/// failure (error frame) rather than wedging; the client surfaces a transport error.
+#[test]
+fn insufficient_responders_time_out() {
+    harness(4, None, 2, Duration::from_millis(500), |client, _dealt, _need| async move {
+        let err = client
+            .fingerprint_batch(1, vec![b"PSO-FP-v1 under quorum".to_vec()])
+            .await
+            .expect_err("must fail without quorum");
+        assert!(matches!(err, crate::OprfError::Transport(_)), "expected transport error, got: {err}");
+    });
+}

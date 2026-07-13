@@ -1,0 +1,170 @@
+//! Client tier (the OPRF client / gRPC front door's backend).
+
+use std::time::Duration;
+
+use ark_bn254::Fr;
+use commonware_codec::{DecodeExt, Encode};
+use commonware_cryptography::ed25519::PublicKey;
+use commonware_p2p::{Receiver, Recipients, Sender};
+use commonware_runtime::{Clock, Spawner};
+use futures::channel::mpsc;
+use futures::{FutureExt, StreamExt};
+use rand::rngs::OsRng;
+
+use fp_core::{FpSuite, GroupKey, Point};
+
+use crate::frame::Frame;
+use crate::oprf::{blind_batch, unblind_finalize};
+use crate::{OprfBackend, OprfError, Suite};
+
+/// A `Combine` round request to the [`GatewayClient`]'s actor: the blinded batch plus the
+/// round's reply slot. Private protocol — callers use [`GatewayClient::fingerprint_batch`].
+type CombineRequest = (Vec<Point<Suite>>, futures::channel::oneshot::Sender<Result<Vec<Point<Suite>>, OprfError>>);
+
+/// The OPRF client that drives the committee **through a gateway**: it blinds,
+/// sends the blinded batch to one gateway's `Combine`, **verifies the returned
+/// `σ` against `PK_e`** (the trust anchor — a faulty/malicious gateway is caught
+/// here), then unblinds and finalizes. Implements [`OprfBackend`], so the gRPC
+/// front door is identical to the in-process path.
+///
+/// The handle is a plain cloneable mailbox: a spawned **actor owns the `(sender,
+/// receiver)` channel pair** and serves one round at a time (the same one-in-flight
+/// serialization the old channel `Mutex` enforced, expressed as single-owner actor +
+/// mailbox per the house rule). Blind/unblind (per-request CPU) stay on the caller's task.
+#[derive(Clone)]
+pub struct GatewayClient {
+    epoch: u32,
+    requests: mpsc::UnboundedSender<CombineRequest>,
+}
+
+impl GatewayClient {
+    /// Spawn the client actor for `epoch`, reaching `gateway` through `(sender, receiver)`
+    /// and verifying combined points against `pk_e`; `timeout` bounds each round trip.
+    /// Returns the cloneable handle. The actor runs until every handle is dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start<S, R, E>(
+        context: E,
+        epoch: u32,
+        pk_e: GroupKey<Suite>,
+        gateway: PublicKey,
+        timeout: Duration,
+        sender: S,
+        receiver: R,
+    ) -> Self
+    where
+        S: Sender<PublicKey = PublicKey>,
+        R: Receiver<PublicKey = PublicKey>,
+        E: Spawner + Clock,
+    {
+        let (requests, requests_rx) = mpsc::unbounded();
+        // Detached (`Handle` has no abort-on-drop): the actor exits when the request
+        // stream closes (all handles dropped) or the p2p channel dies.
+        drop(context.child("gw_client").spawn(move |ctx| {
+            gateway_client_actor(ctx, epoch, pk_e, gateway, timeout, sender, receiver, requests_rx)
+        }));
+        Self { epoch, requests }
+    }
+}
+
+/// The [`GatewayClient`] actor body: sole owner of the node-facing `(sender, receiver)`,
+/// serving `Combine` rounds serially off its mailbox.
+#[allow(clippy::too_many_arguments)]
+async fn gateway_client_actor<S, R, E>(
+    clock: E,
+    epoch: u32,
+    pk_e: GroupKey<Suite>,
+    gateway: PublicKey,
+    timeout: Duration,
+    mut sender: S,
+    mut receiver: R,
+    mut requests: mpsc::UnboundedReceiver<CombineRequest>,
+) where
+    S: Sender<PublicKey = PublicKey>,
+    R: Receiver<PublicKey = PublicKey>,
+    E: Clock,
+{
+    let mut req_id = 0u64;
+    while let Some((blinded, reply)) = requests.next().await {
+        req_id += 1;
+        let result =
+            combine_round(&clock, epoch, &pk_e, &gateway, timeout, &mut sender, &mut receiver, req_id, &blinded)
+                .await;
+        let _ = reply.send(result); // a cancelled caller just drops its receiver
+    }
+}
+
+/// One gateway `Combine` round: send the blinded batch, await THIS round's reply (by `rid`),
+/// verify the returned `σ` against `PK_e`.
+#[allow(clippy::too_many_arguments)]
+async fn combine_round<S, R, E>(
+    clock: &E,
+    epoch: u32,
+    pk_e: &GroupKey<Suite>,
+    gateway: &PublicKey,
+    timeout: Duration,
+    sender: &mut S,
+    receiver: &mut R,
+    req_id: u64,
+    blinded: &[Point<Suite>],
+) -> Result<Vec<Point<Suite>>, OprfError>
+where
+    S: Sender<PublicKey = PublicKey>,
+    R: Receiver<PublicKey = PublicKey>,
+    E: Clock,
+{
+    let n = blinded.len();
+    let sent = sender.send(
+        Recipients::One(gateway.clone()),
+        Frame::Combine { rid: req_id, epoch, points: blinded.to_vec() }.encode(),
+        false,
+    );
+    if sent.is_empty() {
+        return Err(OprfError::Transport("gateway unreachable".into()));
+    }
+
+    let deadline = clock.sleep(timeout).fuse();
+    futures::pin_mut!(deadline);
+    loop {
+        let (from, buf) = futures::select! {
+            _ = deadline => return Err(OprfError::Transport("gateway did not respond before deadline".into())),
+            msg = receiver.recv().fuse() => msg.map_err(|e| OprfError::Transport(format!("{e:?}")))?,
+        };
+        if from != *gateway {
+            continue; // only trust the configured gateway
+        }
+        match Frame::decode(buf.as_ref()) {
+            // Only the reply to THIS request (by rid) counts.
+            Ok(Frame::Failed { rid }) if rid == req_id => {
+                return Err(OprfError::Transport("gateway could not gather a quorum".into()));
+            }
+            Ok(Frame::Combined { rid, sigmas }) if rid == req_id && sigmas.len() == n => {
+                // Trust anchor: σ_j MUST verify e(σ_j,g₂)==e(B_j,PK_e); the untrusted
+                // gateway cannot forge a valid combined point.
+                if !Suite::verify_combined_batch(pk_e, blinded, &sigmas, &mut OsRng) {
+                    return Err(OprfError::VerificationFailed);
+                }
+                return Ok(sigmas);
+            }
+            _ => continue,
+        }
+    }
+}
+
+impl OprfBackend for GatewayClient {
+    async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfError> {
+        if epoch != self.epoch {
+            return Err(OprfError::UnknownEpoch(epoch));
+        }
+        // Client-side blind (the front door is the OPRF client) — parallel across cores.
+        let (blinded, rhos) = blind_batch(&preimages);
+        // gateway Combine (via the actor) → [k_e]B per point (verified vs PK_e) → unblind → finalize.
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.requests
+            .unbounded_send((blinded.clone(), tx))
+            .map_err(|_| OprfError::Transport("gateway client actor closed".into()))?;
+        let combined = rx
+            .await
+            .map_err(|_| OprfError::Transport("gateway client actor closed".into()))??;
+        unblind_finalize(&combined, &rhos)
+    }
+}

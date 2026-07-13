@@ -1,0 +1,62 @@
+# fp-canonical
+
+> The deterministic `canonical(tx)` preimage (spec-0001 §6) — the `H1` input, and the single byte string that distinguishes one transaction from another for cross-SRA dedup.
+
+The fingerprint is `F = H2(canonical(tx), H1(canonical(tx))^{k_e})`. This crate produces `canonical(tx)` and nothing else: it contains **no crypto**, just a total, deterministic serialization of a bank transaction's identifying fields into a fixed byte string.
+
+> ⚠️ **The single most fragile dependency in the system.** Every SRA, aggregator, and attester must produce byte-identical `canonical(tx)` for the same underlying bank transaction, or the same money is deduped twice. Any change to the field set, order, normalization, or encoding is a **new spec version** (`PSO-FP-v2`), never a mutation in place.
+
+## Preimage layout
+
+Spec-0001 §6, `PSO-FP-v1`. All integers big-endian:
+
+```text
+canonical(tx) :=
+    "PSO-FP-v1"              (9B ASCII DST, no terminator)
+ || 0x01                     (u8  spec_version)
+ || u16(len(bank_id_norm))   BE
+ || bank_id_norm             (UTF-8, "{scheme}:{value}", normalized)
+ || u16(currency_iso_num)    BE   (ISO-4217 numeric, e.g. GBP=826)
+ || u64(base)                BE   (Money whole units)
+ || u64(atto)                BE   (Money fractional, atto < 1e18)
+ || u8(direction)            (0 unspec | 1 debit | 2 credit)
+ || u64(settlement_secs)     BE   (Unix seconds when the tx settled)
+```
+
+The trailing date is the raw settlement **instant in seconds** — full precision, not truncated to a day. The key epoch is derived separately from the same seconds and is **not** part of the preimage.
+
+## Key items
+
+| Item | Role |
+|---|---|
+| `canonical` | Build the full preimage from tx fields (any scheme) |
+| `canonical_mandated` | Same, but rejects non-`dbc` identifiers — the production path |
+| `normalize_bank_id` | Per-scheme `{scheme}:{value}` normalization |
+| `scheme_of` | Lowercased scheme before the first colon |
+| `epoch_of` | Key epoch `⌊secs / 604800⌋` (not in preimage) |
+| `Direction` | Debit/credit/unspecified → one byte |
+| `CanonError` | Why a tx is not fingerprintable (exception path) |
+| `DST` / `SPEC_VERSION` | Preimage prefix constants (`PSO-FP-v1`, `1`) |
+| `EPOCH_LEN_DAYS` / `EPOCH_LEN_SECS` / `WINDOW_DAYS` | Epoch (`L=7`) and settlement-window (`W=21`) parameters |
+| `MANDATED_SCHEME` | The single accepted bank scheme, `dbc` |
+
+## Design notes
+
+- **Mandated `dbc` scheme.** The network mandates one bank-identifier scheme (`dbc`). `canonical_mandated` rejects every other scheme to the exception path — this, not normalization alone, eliminates the cross-SRA "same bank, different scheme" hazard. Unrestricted `canonical` remains for conformance against the full spec-0002 vector set (which exercises every scheme).
+- **Bank-id normalization.** Parses on the **first** colon only (so `dbc:GB:NWBK`'s value keeps its colon); lowercases the scheme. Per scheme: `bic` uppercases, strips spaces, and drops the `XXX` branch on 11→8; `dbc`/`infsc` uppercase; numeric schemes (`aba`, `clabe`, …) are kept verbatim (spaces stripped, **leading zeros and case preserved** — they are significant).
+- **Settlement precision.** The preimage carries the settlement instant to the second, so two settlements one second apart on the same day yield different preimages (and different fingerprints).
+- **Epoch derivation.** `epoch_of(secs) = ⌊secs / (L·86400)⌋` (one week per epoch) selects which per-epoch `k_e` evaluates the OPRF. It is derived from the same seconds but is **unlinked from the preimage** — changing key epochs never changes `canonical(tx)`.
+- **Byte-frozen invariant.** The layout is do-not-mutate. Any field/order/normalization/encoding change is `PSO-FP-v2`, never an in-place edit — the whole system's determinism rests on these exact bytes.
+- **Totality.** No panics: malformed input returns a typed `CanonError`, signaling the caller to take the exception path rather than emit a partial fingerprint.
+
+## Dependencies & consumers
+
+- **Depends on:** `thiserror` (typed errors) only. No crypto, no crate deps — this is deliberately the leaf of the dependency graph. `hex` is a dev-dependency for vector tests.
+- **Used by:**
+  - `fp-grpc` — `build_preimage` maps a `TransactionFingerprintData` to `(epoch_of(secs), canonical_mandated(...))` for the OPRF flow.
+  - `fp-state` — `dedup::window` imports `EPOCH_LEN_DAYS`/`WINDOW_DAYS`; management uses the same epoch/window parameters for the epoch directory.
+  - `fp-core` — hashes `canonical(tx)` bytes as the `H1` hash-to-curve input.
+
+## Testing
+
+Conformance is pinned by `tests/vectors.rs` against the **frozen spec-0002 test vectors** — the cross-SRA interop contract. Each vector asserts the byte-exact `canonical(tx)` hex (a single mismatched byte is a different fingerprint = silent dedup failure), plus its normalized `bank_id` and derived `epoch`. Additional tests cover per-scheme normalization (`bic` XXX-strip, numeric leading-zero preservation, first-colon split), seconds-level preimage sensitivity, `dbc`-only enforcement, direction round-trips, and rejection of unfingerprintable inputs. These vectors must never be relaxed.

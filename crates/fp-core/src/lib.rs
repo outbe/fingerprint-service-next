@@ -1,0 +1,84 @@
+//! # fp-core — FS v1 OPRF crypto core
+//!
+//! The threshold 2HashDH Oblivious PRF of spec-0004, written once against a
+//! swappable [`FpSuite`] — the same pattern as `pso-protocol`'s `Suite`. A
+//! suite selects the threshold BLS [`Variant`],
+//! the fault model, and the `H2` finalizer, and supplies the OPRF formulas as
+//! overridable defaults.
+//!
+//! - [`primitive`] — the swappable field-hash trait + instance (the BLS variant
+//!   is commonware's own `Variant`).
+//! - [`suite`] — the [`FpSuite`] trait + default formulas. The production
+//!   [`PsoFpV1`] selection lives at the crate root.
+//!
+//! ```text
+//!   client:      P = H1(x);  B = [rho]P
+//!   node i:      sigma_i = [s_i]B                      (the only non-lib crypto)
+//!   aggregator:  sigma   = combine t shards            (= [k_e]B)
+//!   client:      verify  e(sigma,g2) == e(B,PK_e)
+//!   client:      [k_e]P  = unblind(sigma, rho);  F = finalize([k_e]P)
+//! ```
+
+pub mod epoch;
+pub mod error;
+pub mod field;
+pub mod primitive;
+pub mod suite;
+
+pub use epoch::EpochStatus;
+pub use error::Error;
+pub use field::{fr_from_be32, fr_to_be32};
+pub use suite::{FpSuite, GroupKey, IdentityPublic, Point};
+
+// Re-export the commonware spine types that appear in the public OPRF surface,
+// so downstream crates (fp-node, fp-gateway) need not depend on commonware paths.
+pub use commonware_cryptography::bls12381::primitives::{
+    group::{Scalar, Share},
+    sharing::Sharing,
+    variant::{MinSig, PartialSignature, Variant},
+};
+pub use commonware_cryptography::ed25519;
+pub use commonware_utils::N3f1;
+
+use commonware_parallel::Rayon;
+
+/// Below this batch size, run OPRF batch crypto serially — the rayon dispatch overhead
+/// exceeds the per-point cost (~40–98 µs/pt) for tiny batches.
+pub const OPRF_PARALLEL_THRESHOLD: usize = 64;
+
+/// The single process-wide rayon pool for **all** OPRF batch crypto: the node's shard
+/// scalar-mults AND the front-door/gateway blind / unblind / finalize / combine loops.
+/// One pool per process — the co-located server/validator run the node and the gateway
+/// in-process, so a second pool would oversubscribe cores — sized to the machine and
+/// built lazily on first use. Order-preserving via `map_collect_vec`.
+pub fn oprf_pool() -> &'static Rayon {
+    use std::num::NonZeroUsize;
+    use std::sync::OnceLock;
+    static POOL: OnceLock<Rayon> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+        Rayon::new(threads).expect("build the shared OPRF rayon pool")
+    })
+}
+
+/// Production suite, version 1: BLS12-381 **MinSig** (shards in G1, keys in G2),
+/// `N3f1` fault model (`n=7 → t=5`), BN254 **Poseidon2** finalization.
+///
+/// The version is explicit in the type so future parameterization can coexist
+/// as `PsoFpV2`, etc. Every formula is inherited from the [`FpSuite`] defaults,
+/// so this is just the primitive selection: swapping `Hash` here would re-key
+/// every `F`; swapping `Variant` would flip the shard/key groups — with no
+/// other edits.
+pub struct PsoFpV1;
+
+impl FpSuite for PsoFpV1 {
+    type Variant = MinSig;
+    type Faults = N3f1;
+    type Field = ark_bn254::Fr;
+    type Hash = primitive::hash::Poseidon2;
+    type Identity = ed25519::PrivateKey;
+    type IdentityBatch = ed25519::Batch;
+
+    const DST_H2C: &'static [u8] = b"PSO-FP-v1-H2C_BLS12381G1_XMD:SHA-256_SSWU_RO_";
+    const DST_F: &'static [u8] = b"PSO-FP-v1-F";
+}

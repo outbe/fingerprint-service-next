@@ -1,0 +1,28 @@
+[package]
+name = "fp-p2p"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+fp-core = { path = "../fp-core" }
+fp-node = { path = "../fp-node" }
+fp-state = { path = "../fp-state" }
+commonware-p2p = "2026.5.0"
+commonware-runtime = "2026.5.0"
+commonware-cryptography.workspace = true
+commonware-math.workspace = true
+commonware-codec.workspace = true
+commonware-utils.workspace = true
+commonware-parallel.workspace = true
+ark-bn254.workspace = true
+bytes = "1"
+futures = "0.3"
+rand.workspace = true
+thiserror.workspace = true
+tracing = "0.1"
+
+[dev-dependencies]
+commonware-runtime = { version = "2026.5.0", features = ["test-utils"] }
+blst = "0.3.13"

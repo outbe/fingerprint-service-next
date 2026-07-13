@@ -1,0 +1,180 @@
+//! Test-only in-process OPRF reference backend for the front door.
+//!
+//! Stands up a committee per epoch (pre-dealt shares → [`FpNode`] backends → an
+//! in-process [`Gateway`]) and runs the full client-side OPRF for a canonical preimage:
+//! `H1 → blind → Gateway.combine → verify vs PK_e → unblind → finalize → F`. Used only by
+//! the gRPC service/server unit tests to validate the front door against a known-correct
+//! reference; the deployed path is [`fp_p2p::DirectGateway`]. (Folded from the former
+//! `fp-gateway` crate, which had no production consumer.)
+
+use core::marker::PhantomData;
+use std::collections::BTreeMap;
+
+use ark_bn254::Fr;
+use commonware_math::algebra::Random;
+use commonware_utils::Participant;
+use rand::rngs::OsRng;
+
+use fp_core::{EpochStatus, FpSuite, GroupKey, PartialSignature, Point, PsoFpV1, Scalar, Sharing};
+use fp_node::FpNode;
+use fp_p2p::{OprfBackend, OprfError};
+use fp_state::management::dkg::DealtKey;
+
+type Suite = PsoFpV1;
+type Var = <Suite as FpSuite>::Variant;
+
+/// Why an in-process `Combine` failed (availability / well-formedness only — a wrong
+/// result is caught by the BDP's `PK_e` pairing, not here).
+// Diagnostic-only (formatted via `{:?}` into an `OprfError::Combine` string); the fields
+// are read solely by the derived `Debug`, which the dead-code lint doesn't count.
+#[derive(Debug)]
+#[allow(dead_code)]
+enum GatewayError {
+    InsufficientShards { epoch: u32, got: usize, need: usize },
+    ShardCountMismatch { node_id: u32, got: usize, expected: usize },
+    Combine(String),
+}
+
+/// A backend call failure (a node down / refused); the gateway tops up from another.
+type BackendError = Box<dyn std::error::Error + Send + Sync>;
+
+/// One committee node's reply: its participant index + one shard per blinded point.
+struct NodeResponse<S: FpSuite> {
+    node_id: u32,
+    shards: Vec<Point<S>>,
+}
+
+/// A committee node the gateway can reach (in-process here).
+trait NodeBackend<S: FpSuite> {
+    fn evaluate(&self, epoch: u32, blinded: &[Point<S>]) -> Result<NodeResponse<S>, BackendError>;
+}
+
+/// The untrusted aggregator over a fixed set of node backends: fan out, gather `t`
+/// shards, Lagrange-combine each point into `σ_j = [k_e]B_j`. Correctness is not asserted
+/// here — the caller re-checks each `σ_j` against `PK_e`.
+struct Gateway<S: FpSuite, B: NodeBackend<S>> {
+    backends: Vec<B>,
+    _marker: PhantomData<S>,
+}
+
+impl<S: FpSuite, B: NodeBackend<S>> Gateway<S, B> {
+    fn new(backends: Vec<B>) -> Self {
+        Self { backends, _marker: PhantomData }
+    }
+
+    fn combine(
+        &self,
+        sharing: &Sharing<S::Variant>,
+        epoch: u32,
+        blinded: &[Point<S>],
+    ) -> Result<Vec<Point<S>>, GatewayError> {
+        let need = sharing.required::<S::Faults>() as usize;
+        let m = blinded.len();
+        let mut chosen: Vec<NodeResponse<S>> = Vec::with_capacity(need);
+        for backend in &self.backends {
+            let Ok(resp) = backend.evaluate(epoch, blinded) else { continue };
+            if resp.shards.len() != m {
+                return Err(GatewayError::ShardCountMismatch { node_id: resp.node_id, got: resp.shards.len(), expected: m });
+            }
+            chosen.push(resp);
+            if chosen.len() == need {
+                break;
+            }
+        }
+        if chosen.len() < need {
+            return Err(GatewayError::InsufficientShards { epoch, got: chosen.len(), need });
+        }
+        let mut combined = Vec::with_capacity(m);
+        for j in 0..m {
+            let partials: Vec<PartialSignature<S::Variant>> = chosen
+                .iter()
+                .map(|r| PartialSignature { index: Participant::new(r.node_id), value: r.shards[j] })
+                .collect();
+            let sigma = S::combine(sharing, &partials).map_err(|e| GatewayError::Combine(format!("{e:?}")))?;
+            combined.push(sigma);
+        }
+        Ok(combined)
+    }
+}
+
+/// One in-process committee node: an [`FpNode`] reached directly (no network).
+struct LocalNode {
+    node: FpNode<Suite>,
+}
+
+impl NodeBackend<Suite> for LocalNode {
+    fn evaluate(&self, epoch: u32, blinded: &[Point<Suite>]) -> Result<NodeResponse<Suite>, BackendError> {
+        let shards = self.node.evaluate(epoch, 0, blinded).map_err(|e| Box::new(e) as BackendError)?;
+        Ok(NodeResponse { node_id: shards.node_id, shards: shards.shards })
+    }
+}
+
+/// A committee serving a single epoch: the public sharing + the in-process gateway.
+struct EpochCommittee {
+    sharing: Sharing<Var>,
+    gateway: Gateway<Suite, LocalNode>,
+}
+
+/// The in-process OPRF reference backend: one committee per served epoch. Its async
+/// [`OprfBackend`] seam is the same one the distributed committee implements.
+pub struct InProcessOprf {
+    committees: BTreeMap<u32, EpochCommittee>,
+}
+
+impl InProcessOprf {
+    /// Build a single-epoch committee from a **pre-dealt** key — lets a test control the
+    /// DKG and compute a reference `F` independently.
+    pub fn from_dealt(epoch: u32, dealt: &DealtKey<Suite>) -> Self {
+        let backends = dealt
+            .shares
+            .iter()
+            .map(|s| {
+                let mut node = FpNode::new();
+                node.install_epoch(epoch, 0, s.clone(), EpochStatus::Live);
+                LocalNode { node }
+            })
+            .collect();
+        let mut committees = BTreeMap::new();
+        committees.insert(epoch, EpochCommittee { sharing: dealt.sharing.clone(), gateway: Gateway::new(backends) });
+        Self { committees }
+    }
+
+    /// Evaluate the OPRF for a batch of canonical preimages in one epoch (each blinded
+    /// with its own fresh `rho`; `F` is blind-agnostic). Synchronous (no I/O).
+    fn fingerprint_batch_sync(&self, epoch: u32, preimages: &[Vec<u8>]) -> Result<Vec<Fr>, OprfError> {
+        let committee = self.committees.get(&epoch).ok_or(OprfError::UnknownEpoch(epoch))?;
+        let mut rng = OsRng;
+        let mut rhos = Vec::with_capacity(preimages.len());
+        let mut blinded = Vec::with_capacity(preimages.len());
+        for pre in preimages {
+            let p = Suite::h1(pre);
+            let rho = Scalar::random(&mut rng);
+            blinded.push(Suite::blind(&p, &rho));
+            rhos.push(rho);
+        }
+        let combined = committee
+            .gateway
+            .combine(&committee.sharing, epoch, &blinded)
+            .map_err(|e| OprfError::Combine(format!("{e:?}")))?;
+        let pk_e: &GroupKey<Suite> = committee.sharing.public();
+        let mut out = Vec::with_capacity(preimages.len());
+        for (j, sigma) in combined.iter().enumerate() {
+            // The aggregator is untrusted — re-check σ against the finalized PK_e.
+            if !Suite::verify_combined(pk_e, &blinded[j], sigma) {
+                return Err(OprfError::VerificationFailed);
+            }
+            let kp = Suite::unblind(sigma, &rhos[j]);
+            let f = Suite::finalize(&kp).map_err(|e| OprfError::Finalize(format!("{e:?}")))?;
+            out.push(f);
+        }
+        Ok(out)
+    }
+}
+
+impl OprfBackend for InProcessOprf {
+    // Wholly synchronous (the in-process gateway needs no I/O); an immediately-ready
+    // future satisfies the async seam.
+    async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfError> {
+        self.fingerprint_batch_sync(epoch, &preimages)
+    }
+}

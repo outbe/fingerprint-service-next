@@ -1,0 +1,15 @@
+# volo-build configuration (mirrors pso-transaction-fingerprinting).
+# https://www.cloudwego.io/docs/volo/guide/config/
+entries:
+  proto:
+    filename: proto_gen.rs
+    protocol: protobuf
+    with_descriptor: true
+    services:
+      - idl:
+          source: local
+          path: proto/net/pso/transaction_fingerprinting/fingerprint/v1/external_service.proto
+          includes:
+            - proto
+        codegen_option:
+          keep_unknown_fields: true

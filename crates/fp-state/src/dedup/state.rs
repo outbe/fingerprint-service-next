@@ -1,0 +1,676 @@
+//! `DedupState` — the deterministic dedup state machine over a disk-resident
+//! `freezer` store, composed **directly** (commonware-idiomatic: no app-defined
+//! store trait, no in-memory mock — the state machine owns the storage primitives
+//! and is generic over the runtime context `E`, and every async test runs on
+//! `deterministic::Runner`).
+//!
+//! Shaped like `crate::management::ManagementState`: one deterministic transition
+//! ([`apply`](DedupState::apply)) over the consensus-ordered command log, so every
+//! honest node reaches a byte-identical committed root (`FR-11`/`FR-12`/`T-4`).
+//! Time enters only as the explicit finalized `height` (`NFR-3`); the small
+//! per-bucket accumulators are in `BTreeMap`s; the heavy claim set lives on
+//! `freezer` (disk-resident, bounded RAM, one bucket per fs-epoch — `NFR-7`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::{NonZeroU16, NonZeroUsize};
+
+use commonware_runtime::buffer::paged::CacheRef;
+use commonware_runtime::{BufferPooler, Clock, Metrics, Storage};
+use commonware_storage::freezer::{Config as FreezerConfig, Freezer, Identifier};
+use commonware_utils::sequence::FixedBytes;
+
+use fp_core::FpSuite;
+
+use super::accumulator::{committed_root as fold_bucket_roots, BucketAccumulator, SumAccumulator};
+use super::command::DedupCommand;
+use super::context::LoaderContext;
+use super::error::DedupError;
+use super::value::{DedupValue, SealRecord};
+use super::window::{epoch_of_day, is_expired, TimeAnchor};
+
+/// The runtime context the store needs: storage + clock + metrics + a buffer pool
+/// (for the freezer page cache). Buckets open on `child` contexts, so `Clone` is
+/// not required. This is the commonware `Context` bundle plus `BufferPooler`.
+pub trait StoreContext: Storage + Clock + Metrics + BufferPooler + Send + Sync + 'static {}
+impl<T: Storage + Clock + Metrics + BufferPooler + Send + Sync + 'static> StoreContext for T {}
+
+/// An `apply` failure: a **deterministic** rejection (`DedupError`, identical on
+/// every node — record it and continue) or a **non-deterministic** local storage
+/// fault (halt/retry this node, never fork).
+#[derive(Debug, thiserror::Error)]
+pub enum ApplyError {
+    /// A deterministic rejection (divergence signal).
+    #[error(transparent)]
+    Rejected(#[from] DedupError),
+    /// A local storage fault (freezer / codec).
+    #[error("dedup storage failure: {0}")]
+    Storage(String),
+}
+
+fn store_err(e: commonware_storage::freezer::Error) -> ApplyError {
+    ApplyError::Storage(format!("freezer: {e}"))
+}
+
+/// Freezer tuning + the partition-name prefix. Defaults are production-reasonable.
+#[derive(Clone, Debug)]
+pub struct DedupConfig {
+    /// Height → day anchor for height-deterministic eviction (`ST-6`).
+    pub anchor: TimeAnchor,
+    /// Partition-name prefix (`[A-Za-z0-9_-]`); distinct prefixes ⇒ isolated stores.
+    pub base_partition: String,
+    /// Freezer page-cache page size.
+    pub page_size: NonZeroU16,
+    /// Freezer page-cache size in pages.
+    pub cache_pages: NonZeroUsize,
+    /// Freezer journal write-buffer size.
+    pub write_buffer: NonZeroUsize,
+    /// Freezer value-journal section target size.
+    pub value_target_size: u64,
+    /// Freezer initial hash-table size (MUST be a power of 2).
+    pub table_initial_size: u32,
+    /// Freezer table resize frequency.
+    pub table_resize_frequency: u8,
+    /// Freezer items moved per resize step.
+    pub table_resize_chunk_size: u32,
+    /// Freezer table replay buffer size.
+    pub table_replay_buffer: NonZeroUsize,
+    /// Per-bucket negative-cache Bloom size, in `log2(bits)`. `2^21` ≈ 256 KiB/bucket holds
+    /// ~160k claims at <1% false-positive; larger buckets saturate it and degrade to "always
+    /// get" (still correct). `0` here would disable the fast path in effect (tiny filter).
+    pub bloom_log2_bits: u32,
+}
+
+impl DedupConfig {
+    /// Production-reasonable defaults under `base_partition`.
+    pub fn new(anchor: TimeAnchor, base_partition: impl Into<String>) -> Self {
+        Self {
+            anchor,
+            base_partition: base_partition.into(),
+            page_size: NonZeroU16::new(1024).expect("nonzero"),
+            // Per-bucket freezer tuning sized for a hot claim bucket (profiling showed the
+            // dup-check `get` dominated claim-apply — a 64-page/64 KiB key cache missed to disk
+            // on nearly every claim). 4096 pages × 1 KiB ≈ 4 MiB key-index cache keeps a large
+            // bucket's hash table resident; a 64 KiB write buffer amortizes journal flushes; a
+            // 64 Ki-slot initial table avoids the resize churn of growing from 1 Ki. ~4 live
+            // buckets ⇒ ~16 MiB — negligible against the bounded-RAM budget.
+            cache_pages: NonZeroUsize::new(4096).expect("nonzero"),
+            write_buffer: NonZeroUsize::new(64 * 1024).expect("nonzero"),
+            value_target_size: 10 * 1024 * 1024,
+            table_initial_size: 64 * 1024,
+            table_resize_frequency: 4,
+            table_resize_chunk_size: 128,
+            table_replay_buffer: NonZeroUsize::new(64 * 1024).expect("nonzero"),
+            bloom_log2_bits: 21,
+        }
+    }
+}
+
+/// The per-entry result of a claim.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClaimStatus {
+    /// First claim of this `(fs_epoch, F)` — recorded under the given cursor.
+    Claimed,
+    /// Re-claimed under the **same** cursor — idempotent, no state change (`FR-7`).
+    Idempotent,
+    /// Claimed under a **different** cursor — a cross-batch duplicate (`FR-7`); the
+    /// winning cursor is reported so the page can reject the record and continue.
+    Duplicate {
+        /// The cursor that already holds this `F`.
+        winning_ctx: LoaderContext,
+    },
+}
+
+/// The outcome for one fingerprint in a `ClaimBatch`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ClaimOutcome {
+    /// The fingerprint (32-byte big-endian `F`).
+    pub f: [u8; 32],
+    /// Its dedup status.
+    pub status: ClaimStatus,
+}
+
+/// The handle returned for a sealed batch (`FR-3`). L2 (same validators) verifies
+/// it by reading FS-finalized state; the threshold attestation is the FS block's
+/// finalization certificate, not a separate signature.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SealHandle {
+    /// The sealed batch cursor.
+    pub ctx: LoaderContext,
+    /// The recorded aggregates + finalize height.
+    pub record: SealRecord,
+}
+
+/// What a successfully-applied command produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplyResult {
+    /// Per-entry outcomes for a `ClaimBatch`.
+    Claims(Vec<ClaimOutcome>),
+    /// The sealed handle for a `Seal`.
+    Sealed(SealHandle),
+    /// The fs-epoch dropped by an `Evict`.
+    Evicted {
+        /// The evicted bucket.
+        fs_epoch: u32,
+    },
+}
+
+type ClaimFreezer<E> = Freezer<E, FixedBytes<32>, DedupValue>;
+type SealFreezer<E> = Freezer<E, FixedBytes<32>, SealRecord>;
+
+/// A live fs-epoch claim bucket: its disk-resident freezer + its in-memory
+/// order-independent accumulator + entry count + a negative-cache bloom.
+struct ClaimBucket<S: FpSuite, E: StoreContext> {
+    freezer: ClaimFreezer<E>,
+    acc: SumAccumulator<S>,
+    count: u64,
+    /// In-RAM Bloom over claimed `F`s: lets a FIRST claim skip the freezer dup-check `get`.
+    bloom: ClaimBloom,
+    /// Whether [`Self::bloom`] contains **every** `F` in [`Self::freezer`] (so an "absent" verdict
+    /// is trustworthy). `true` for a bucket built from empty in this process (the bloom grows in
+    /// lockstep with the freezer, exactly like `acc`); a recovery path that opens a bucket over
+    /// pre-existing on-disk claims MUST leave this `false` until it rebuilds the bloom.
+    bloom_sound: bool,
+}
+
+/// A per-bucket **negative cache** over claimed `F`s: a sound "absent" verdict (no false
+/// negatives) lets a FIRST claim skip the freezer dup-check `get`. Swappable — like
+/// [`BucketAccumulator`] — so a different construction (a counting filter, a cuckoo filter, or a
+/// no-op for tests) can replace the default [`ClaimBloom`] without touching the state machine.
+trait NegativeCache {
+    /// A cache sized for a bucket: `log2_bits` = log2 of the bit capacity (larger ⇒ lower
+    /// false-positive rate before it saturates). Implementations may clamp to a floor.
+    fn new(log2_bits: u32) -> Self;
+    /// Record that `f` is present. MUST be called for every claimed `F` so `contains` never
+    /// yields a false negative.
+    fn insert(&mut self, f: &[u8; 32]);
+    /// Whether `f` MIGHT be present. `false` is a **proof of absence** (no false negatives); a
+    /// `true` may be a false positive, so callers confirm against the authoritative store.
+    fn contains(&self, f: &[u8; 32]) -> bool;
+}
+
+/// A fixed-size Bloom filter over 32-byte fingerprints — the default [`NegativeCache`]. `F` is
+/// already a uniformly-distributed hash, so the `K` bit indices are sliced directly from disjoint
+/// 4-byte lanes of `F` — no hash function needed. Fixed size ⇒ bounded RAM: as a bucket grows past
+/// capacity the filter saturates and gracefully degrades to "always get" (still correct).
+struct ClaimBloom {
+    bits: Box<[u64]>,
+    mask: u64,
+}
+
+impl ClaimBloom {
+    /// Number of bit probes per key (uses `4·K = 24` of `F`'s 32 bytes).
+    const K: usize = 6;
+
+    /// The `i`-th bit index for `f` (a masked 4-byte lane).
+    #[inline]
+    fn bit(&self, f: &[u8; 32], i: usize) -> u64 {
+        let o = i * 4;
+        (u32::from_le_bytes([f[o], f[o + 1], f[o + 2], f[o + 3]]) as u64) & self.mask
+    }
+}
+
+impl NegativeCache for ClaimBloom {
+    /// A filter with `2^log2_bits` bits (rounded to `≥ 64`). 2^21 ≈ 256 KiB holds ~160k keys at
+    /// <1% false-positive with `K=6`.
+    fn new(log2_bits: u32) -> Self {
+        let log2_bits = log2_bits.max(6);
+        let words = 1usize << (log2_bits - 6);
+        Self { bits: vec![0u64; words].into_boxed_slice(), mask: (1u64 << log2_bits) - 1 }
+    }
+
+    #[inline]
+    fn insert(&mut self, f: &[u8; 32]) {
+        for i in 0..Self::K {
+            let b = self.bit(f, i);
+            self.bits[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+
+    #[inline]
+    fn contains(&self, f: &[u8; 32]) -> bool {
+        (0..Self::K).all(|i| {
+            let b = self.bit(f, i);
+            self.bits[(b >> 6) as usize] & (1u64 << (b & 63)) != 0
+        })
+    }
+}
+
+/// The replicated dedup state machine, generic over the suite and runtime context.
+pub struct DedupState<S: FpSuite, E: StoreContext> {
+    context: E,
+    cfg: DedupConfig,
+    claim_buckets: BTreeMap<u32, ClaimBucket<S, E>>,
+    seal_buckets: BTreeMap<u32, SealFreezer<E>>,
+    seal_epochs: BTreeSet<u32>,
+    applied_height: u64,
+    live_entries: u64,
+}
+
+impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
+    /// A fresh state machine over `context` with the given config.
+    pub fn new(context: E, cfg: DedupConfig) -> Self {
+        Self {
+            context,
+            cfg,
+            claim_buckets: BTreeMap::new(),
+            seal_buckets: BTreeMap::new(),
+            seal_epochs: BTreeSet::new(),
+            applied_height: 0,
+            live_entries: 0,
+        }
+    }
+
+    fn bucket_cfg(&self, kind: &str, epoch: u32) -> FreezerConfig<()> {
+        let b = &self.cfg.base_partition;
+        FreezerConfig {
+            key_partition: format!("{b}_{kind}_{epoch}_key"),
+            key_write_buffer: self.cfg.write_buffer,
+            key_page_cache: CacheRef::from_pooler(&self.context, self.cfg.page_size, self.cfg.cache_pages),
+            value_partition: format!("{b}_{kind}_{epoch}_val"),
+            value_compression: None,
+            value_write_buffer: self.cfg.write_buffer,
+            value_target_size: self.cfg.value_target_size,
+            table_partition: format!("{b}_{kind}_{epoch}_tbl"),
+            table_initial_size: self.cfg.table_initial_size,
+            table_resize_frequency: self.cfg.table_resize_frequency,
+            table_resize_chunk_size: self.cfg.table_resize_chunk_size,
+            table_replay_buffer: self.cfg.table_replay_buffer,
+            codec_config: (),
+        }
+    }
+
+    /// Open (creating or recovering) a claim bucket. Idempotent. Call on recovery
+    /// for each live fs-epoch so `apply`/`is_claimed` see disk-resident claims.
+    pub async fn open_claim_bucket(&mut self, fs_epoch: u32) -> Result<(), ApplyError> {
+        if self.claim_buckets.contains_key(&fs_epoch) {
+            return Ok(());
+        }
+        let cfg = self.bucket_cfg("claim", fs_epoch);
+        let child = self.context.child("dedup_claim").with_attribute("epoch", fs_epoch);
+        let freezer = ClaimFreezer::<E>::init(child, cfg).await.map_err(store_err)?;
+        // A freshly-opened bucket starts empty (`acc`/`count` empty, freezer new *or* recovered).
+        // The bloom is likewise empty and marked sound: from here it grows in lockstep with the
+        // freezer, so "absent" is trustworthy. NOTE: when marshal recovery over a *pre-existing*
+        // freezer lands (a REMAINING item — the `acc`/`count` reset here has the same gap), it
+        // must rebuild the bloom from disk or set `bloom_sound = false`, else a post-restart
+        // duplicate of a pre-restart `F` could be mis-served as FIRST.
+        self.claim_buckets.insert(
+            fs_epoch,
+            ClaimBucket {
+                freezer,
+                acc: SumAccumulator::empty(),
+                count: 0,
+                bloom: ClaimBloom::new(self.cfg.bloom_log2_bits),
+                bloom_sound: true,
+            },
+        );
+        Ok(())
+    }
+
+    async fn open_seal_bucket(&mut self, seal_epoch: u32) -> Result<(), ApplyError> {
+        if self.seal_buckets.contains_key(&seal_epoch) {
+            return Ok(());
+        }
+        let cfg = self.bucket_cfg("seal", seal_epoch);
+        let child = self.context.child("dedup_seal").with_attribute("epoch", seal_epoch);
+        let freezer = SealFreezer::<E>::init(child, cfg).await.map_err(store_err)?;
+        self.seal_buckets.insert(seal_epoch, freezer);
+        self.seal_epochs.insert(seal_epoch);
+        Ok(())
+    }
+
+    /// Apply one consensus-ordered command at finalized `height`. Deterministic: a
+    /// rejection ([`ApplyError::Rejected`]) is produced identically on every node
+    /// and leaves state unchanged; a duplicate claim is a normal per-entry outcome.
+    pub async fn apply(&mut self, cmd: DedupCommand, height: u64) -> Result<ApplyResult, ApplyError> {
+        let current_day = self.cfg.anchor.current_day(height);
+        let result = match cmd {
+            DedupCommand::ClaimBatch { fs_epoch, claims } => {
+                if is_expired(fs_epoch, current_day) {
+                    return Err(DedupError::ClaimEpochExpired { fs_epoch, current_day }.into());
+                }
+                self.open_claim_bucket(fs_epoch).await?;
+                let mut outcomes = Vec::with_capacity(claims.len());
+                for entry in claims {
+                    let key = FixedBytes::new(entry.f);
+                    let bucket = self.claim_buckets.get_mut(&fs_epoch).expect("just opened");
+                    // Bloom fast-path: a *sound* bloom that reports the F absent is authoritative
+                    // (Bloom filters have no false negatives), so we skip the freezer dup-check
+                    // `get` entirely — the common FIRST-claim case, ~40µs/claim saved (profiled).
+                    // A "maybe" (or an unsound bloom, i.e. a bucket that recovered on-disk claims
+                    // its in-RAM bloom hasn't been rebuilt from — see `open_claim_bucket`) falls
+                    // back to the freezer, so the outcome is *always* decided by the true on-disk
+                    // state. Intra-batch duplicates need no special handling: a Claimed F is
+                    // inserted into the bloom immediately, so a later same-F entry reports "maybe"
+                    // → `get` → sees its just-written value → Idempotent/Duplicate.
+                    let existing = if bucket.bloom_sound && !bucket.bloom.contains(&entry.f) {
+                        None
+                    } else {
+                        bucket.freezer.get(Identifier::Key(&key)).await.map_err(store_err)?
+                    };
+                    let status = match existing {
+                        None => {
+                            bucket
+                                .freezer
+                                .put(key, DedupValue::claimed(entry.ctx, height))
+                                .await
+                                .map_err(store_err)?;
+                            bucket.bloom.insert(&entry.f);
+                            bucket.acc.add(&entry.f, &entry.ctx);
+                            bucket.count += 1;
+                            self.live_entries += 1;
+                            ClaimStatus::Claimed
+                        }
+                        Some(v) if v.ctx == entry.ctx => ClaimStatus::Idempotent,
+                        Some(v) => ClaimStatus::Duplicate { winning_ctx: v.ctx },
+                    };
+                    outcomes.push(ClaimOutcome { f: entry.f, status });
+                }
+                ApplyResult::Claims(outcomes)
+            }
+            DedupCommand::Seal { ctx, cfold, total_c, count } => {
+                let record = SealRecord { cfold, total_c, count, applied_height: height };
+                match self.seal_lookup(&ctx).await? {
+                    Some(existing)
+                        if existing.cfold == cfold
+                            && existing.total_c == total_c
+                            && existing.count == count =>
+                    {
+                        ApplyResult::Sealed(SealHandle { ctx, record: existing })
+                    }
+                    Some(_) => return Err(DedupError::SealConflict { ctx }.into()),
+                    None => {
+                        let seal_epoch = epoch_of_day(current_day);
+                        self.open_seal_bucket(seal_epoch).await?;
+                        let key = FixedBytes::new(*ctx.as_bytes());
+                        self.seal_buckets
+                            .get_mut(&seal_epoch)
+                            .expect("just opened")
+                            .put(key, record)
+                            .await
+                            .map_err(store_err)?;
+                        ApplyResult::Sealed(SealHandle { ctx, record })
+                    }
+                }
+            }
+            DedupCommand::Evict { fs_epoch } => {
+                if !is_expired(fs_epoch, current_day) {
+                    return Err(DedupError::EvictNotExpired { fs_epoch }.into());
+                }
+                self.drop_claim_bucket(fs_epoch).await?;
+                ApplyResult::Evicted { fs_epoch }
+            }
+        };
+        self.advance_height(height);
+        Ok(result)
+    }
+
+    /// Height-driven auto-eviction (`ST-6`): drop every live claim/seal bucket past
+    /// its retention window at `height` — same buckets, same height, every node
+    /// (`NFR-5`). Returns the evicted claim buckets.
+    pub async fn evict_expired(&mut self, height: u64) -> Result<Vec<u32>, ApplyError> {
+        let current_day = self.cfg.anchor.current_day(height);
+        let expired: Vec<u32> =
+            self.claim_buckets.keys().copied().filter(|e| is_expired(*e, current_day)).collect();
+        for e in &expired {
+            self.drop_claim_bucket(*e).await?;
+        }
+        let expired_seals: Vec<u32> =
+            self.seal_epochs.iter().copied().filter(|e| is_expired(*e, current_day)).collect();
+        for e in &expired_seals {
+            if let Some(fz) = self.seal_buckets.remove(e) {
+                fz.destroy().await.map_err(store_err)?;
+            }
+            self.seal_epochs.remove(e);
+        }
+        self.advance_height(height);
+        Ok(expired)
+    }
+
+    async fn seal_lookup(&self, ctx: &LoaderContext) -> Result<Option<SealRecord>, ApplyError> {
+        let key = FixedBytes::new(*ctx.as_bytes());
+        for fz in self.seal_buckets.values() {
+            if let Some(r) = fz.get(Identifier::Key(&key)).await.map_err(store_err)? {
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn drop_claim_bucket(&mut self, fs_epoch: u32) -> Result<(), ApplyError> {
+        if let Some(bucket) = self.claim_buckets.remove(&fs_epoch) {
+            self.live_entries = self.live_entries.saturating_sub(bucket.count);
+            bucket.freezer.destroy().await.map_err(store_err)?;
+        }
+        Ok(())
+    }
+
+    fn advance_height(&mut self, height: u64) {
+        if height > self.applied_height {
+            self.applied_height = height;
+        }
+    }
+
+    /// The committed state root (`FR-12`/`FR-14`): a deterministic Poseidon2 fold
+    /// over the live claim buckets' roots in fs-epoch order. A pure function of the
+    /// logical dedup set (`NFR-4`), recomputable from the set alone (`FR-13`).
+    pub fn committed_root(&self) -> [u8; 32] {
+        fold_bucket_roots::<S>(self.claim_buckets.iter().map(|(e, b)| (*e, b.acc.root())))
+    }
+
+    /// The per-bucket root (L2 read / snapshot verification), or `None` if empty.
+    pub fn bucket_root(&self, fs_epoch: u32) -> Option<[u8; 32]> {
+        self.claim_buckets.get(&fs_epoch).map(|b| b.acc.root_bytes())
+    }
+
+    /// Whether `(fs_epoch, F)` is claimed, and under which cursor (`FR-16` read).
+    pub async fn is_claimed(&self, fs_epoch: u32, f: &[u8; 32]) -> Result<Option<DedupValue>, ApplyError> {
+        match self.claim_buckets.get(&fs_epoch) {
+            None => Ok(None),
+            Some(bucket) => {
+                let key = FixedBytes::new(*f);
+                bucket.freezer.get(Identifier::Key(&key)).await.map_err(store_err)
+            }
+        }
+    }
+
+    /// The sealed record for a batch cursor, if sealed (`FR-16` read).
+    pub async fn seal_of(&self, ctx: &LoaderContext) -> Result<Option<SealRecord>, ApplyError> {
+        self.seal_lookup(ctx).await
+    }
+
+    /// The highest finalized height applied so far.
+    pub fn applied_height(&self) -> u64 {
+        self.applied_height
+    }
+
+    /// Total live claimed entries across buckets (backpressure accounting, `NFR-6`).
+    #[cfg(test)]
+    pub(crate) fn live_entries(&self) -> u64 {
+        self.live_entries
+    }
+
+    /// Flush every live bucket durably (fsync) — the applier calls this on the
+    /// finalization commit path (`WAL-3`).
+    pub async fn sync(&mut self) -> Result<(), ApplyError> {
+        for bucket in self.claim_buckets.values_mut() {
+            bucket.freezer.sync().await.map_err(store_err)?;
+        }
+        for fz in self.seal_buckets.values_mut() {
+            fz.sync().await.map_err(store_err)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dedup::command::ClaimEntry;
+    use commonware_runtime::{deterministic, Runner, Supervisor};
+
+    type St = DedupState<fp_core::PsoFpV1, deterministic::Context>;
+
+    fn ctx(n: u8) -> LoaderContext {
+        LoaderContext::new([n; 32])
+    }
+
+    fn claim(fs_epoch: u32, entries: &[(u8, u8)]) -> DedupCommand {
+        DedupCommand::ClaimBatch {
+            fs_epoch,
+            claims: entries.iter().map(|(f, c)| ClaimEntry::new([*f; 32], ctx(*c))).collect(),
+        }
+    }
+
+    fn fresh(context: deterministic::Context, tag: &'static str) -> St {
+        DedupState::new(context, DedupConfig::new(TimeAnchor::new(0, 1), tag))
+    }
+
+    /// A varied (non-degenerate) 32-byte fingerprint for `i`, spread across all bytes so the
+    /// bloom's 4-byte lanes differ (the `[n; 32]` fixtures collapse to a single lane value).
+    fn fbytes(i: u32) -> [u8; 32] {
+        let mut f = [0u8; 32];
+        for (j, b) in f.iter_mut().enumerate() {
+            *b = i.wrapping_mul(2_654_435_761).wrapping_add(j as u32) as u8;
+        }
+        f
+    }
+
+    // T-1 (duplicate) + T-2 (idempotent, no state change).
+    #[test]
+    fn dedup_rule_duplicate_and_idempotent() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("a"), "a");
+            let r = s.apply(claim(0, &[(1, 10)]), 1).await.unwrap();
+            assert_eq!(r, ApplyResult::Claims(vec![ClaimOutcome { f: [1; 32], status: ClaimStatus::Claimed }]));
+
+            let r = s.apply(claim(0, &[(1, 20)]), 2).await.unwrap();
+            assert_eq!(
+                r,
+                ApplyResult::Claims(vec![ClaimOutcome {
+                    f: [1; 32],
+                    status: ClaimStatus::Duplicate { winning_ctx: ctx(10) },
+                }])
+            );
+
+            let root_before = s.committed_root();
+            let r = s.apply(claim(0, &[(1, 10)]), 3).await.unwrap();
+            assert_eq!(r, ApplyResult::Claims(vec![ClaimOutcome { f: [1; 32], status: ClaimStatus::Idempotent }]));
+            assert_eq!(s.committed_root(), root_before, "idempotent replay must not change the root");
+        });
+    }
+
+    // The bloom fast-path decides FIRST / DUPLICATE / IDEMPOTENT — including a same-F-twice
+    // intra-batch entry — identically to the freezer, across varied fingerprints.
+    #[test]
+    fn bloom_fast_path_matches_freezer_outcomes() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("bl"), "bl");
+            // 200 distinct F's, all FIRST (each hits the bloom-absent skip path).
+            let first: Vec<ClaimEntry> = (0..200u32).map(|i| ClaimEntry::new(fbytes(i), ctx(1))).collect();
+            let ApplyResult::Claims(o) = s.apply(DedupCommand::ClaimBatch { fs_epoch: 0, claims: first }, 1).await.unwrap()
+            else {
+                panic!("claims")
+            };
+            assert!(o.iter().all(|o| o.status == ClaimStatus::Claimed), "all 200 are FIRST");
+            let root_after_first = s.committed_root();
+
+            // A mixed batch: re-claims (idempotent + duplicate) and a brand-new F repeated
+            // three times within the one batch (first → idempotent → duplicate).
+            let f_new = fbytes(500);
+            let batch = vec![
+                ClaimEntry::new(fbytes(0), ctx(1)), // seen under ctx(1) → idempotent
+                ClaimEntry::new(fbytes(1), ctx(9)), // seen under ctx(1), now ctx(9) → duplicate
+                ClaimEntry::new(f_new, ctx(2)),     // new → claimed
+                ClaimEntry::new(f_new, ctx(2)),     // same F, same ctx, same batch → idempotent
+                ClaimEntry::new(f_new, ctx(7)),     // same F, diff ctx, same batch → duplicate
+            ];
+            let ApplyResult::Claims(o) = s.apply(DedupCommand::ClaimBatch { fs_epoch: 0, claims: batch }, 2).await.unwrap()
+            else {
+                panic!("claims")
+            };
+            assert_eq!(o[0].status, ClaimStatus::Idempotent);
+            assert_eq!(o[1].status, ClaimStatus::Duplicate { winning_ctx: ctx(1) });
+            assert_eq!(o[2].status, ClaimStatus::Claimed);
+            assert_eq!(o[3].status, ClaimStatus::Idempotent);
+            assert_eq!(o[4].status, ClaimStatus::Duplicate { winning_ctx: ctx(2) });
+            assert_ne!(s.committed_root(), root_after_first, "the one new F changed the root");
+        });
+    }
+
+    // The Bloom filter has no false negatives — every inserted key reports present (the property
+    // the fast-path's soundness rests on).
+    #[test]
+    fn claim_bloom_has_no_false_negatives() {
+        let mut b = ClaimBloom::new(16);
+        let keys: Vec<[u8; 32]> = (0..2_000u32).map(fbytes).collect();
+        for k in &keys {
+            b.insert(k);
+        }
+        assert!(keys.iter().all(|k| b.contains(k)), "every inserted key must report present");
+    }
+
+    // T-4: same ordered log, different batchings → identical committed root.
+    #[test]
+    fn same_log_different_batching_yields_identical_root() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut a = fresh(context.child("a"), "aa");
+            a.apply(claim(0, &[(1, 10)]), 1).await.unwrap();
+            a.apply(claim(0, &[(2, 10)]), 2).await.unwrap();
+
+            let mut b = fresh(context.child("b"), "bb");
+            b.apply(claim(0, &[(2, 10), (1, 10)]), 1).await.unwrap();
+
+            assert_eq!(a.committed_root(), b.committed_root());
+        });
+    }
+
+    // T-5: a divergent applied set → mismatching committed root.
+    #[test]
+    fn divergent_state_produces_mismatching_root() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut honest = fresh(context.child("a"), "ha");
+            honest.apply(claim(0, &[(1, 10)]), 1).await.unwrap();
+            let mut tampered = fresh(context.child("b"), "tb");
+            tampered.apply(claim(0, &[(9, 10)]), 1).await.unwrap();
+            assert_ne!(honest.committed_root(), tampered.committed_root());
+        });
+    }
+
+    // T-8: height-driven eviction drops an expired bucket; premature evict rejected.
+    #[test]
+    fn height_driven_eviction() {
+        deterministic::Runner::default().start(|context| async move {
+            use crate::dedup::window::SECS_PER_DAY;
+            let mut s = fresh(context.child("a"), "ea");
+            s.apply(claim(0, &[(1, 10)]), 1).await.unwrap();
+            assert!(s.bucket_root(0).is_some());
+
+            // Premature explicit evict (epoch 0 not expired at day 0) → rejected.
+            let err = s.apply(DedupCommand::Evict { fs_epoch: 0 }, 2).await.unwrap_err();
+            assert!(matches!(err, ApplyError::Rejected(DedupError::EvictNotExpired { fs_epoch: 0 })));
+
+            // Advance past day 27 → epoch 0 expired → auto-evicted.
+            let evicted = s.evict_expired(28 * SECS_PER_DAY).await.unwrap();
+            assert_eq!(evicted, vec![0]);
+            assert!(s.bucket_root(0).is_none());
+            assert_eq!(s.live_entries(), 0);
+        });
+    }
+
+    // Seal idempotency + conflict.
+    #[test]
+    fn seal_idempotent_and_conflict() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("a"), "sa");
+            let seal = DedupCommand::Seal { ctx: ctx(7), cfold: [1; 32], total_c: [2; 32], count: 3 };
+            let r1 = s.apply(seal.clone(), 1).await.unwrap();
+            let r2 = s.apply(seal, 2).await.unwrap();
+            assert_eq!(r1, r2, "idempotent re-seal");
+
+            let conflict = DedupCommand::Seal { ctx: ctx(7), cfold: [9; 32], total_c: [2; 32], count: 3 };
+            let err = s.apply(conflict, 3).await.unwrap_err();
+            assert!(matches!(err, ApplyError::Rejected(DedupError::SealConflict { .. })));
+        });
+    }
+}

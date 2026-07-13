@@ -1,0 +1,11 @@
+[package]
+name = "fp-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+hocon = { version = "0.9", features = ["serde-support"] }
+anyhow = "1"

@@ -1,0 +1,331 @@
+//! FS epoch directory — the `GetEpoch` surface (spec-0004 §6, `FingerprintDirectory`).
+//!
+//! The canonical, consensus-finalized `(epoch → PK_e, committee, window)` map
+//! that every SRA reads identically — the **S6 network-uniformity anchor**: a
+//! single `PK_e` per epoch, or cross-SRA dedup silently forks. The gateway reads
+//! it to find node endpoints + the sharing to combine against; the BDP reads it
+//! for `PK_e` (to verify) and each `Y_{e,i}` (per-shard fallback).
+//!
+//! This is committee / mgmt-plane state: in production the records are written
+//! by the mgmt half of the unified FS consensus (spec-0004 §5) on DKG
+//! finalization. Here the directory is the in-memory map + the day-derived
+//! [`EpochStatus`] lifecycle; the DKG lives alongside it at [`super::dkg`].
+
+use std::collections::BTreeMap;
+
+use commonware_codec::Encode;
+use commonware_utils::Participant;
+use fp_core::{EpochStatus, FpSuite, GroupKey, IdentityPublic, Sharing};
+
+use super::error::CommitteeError;
+
+/// Canonical epoch length in days (`L`, spec-0001 §5). `e = ⌊day / L⌋`.
+pub const EPOCH_LEN_DAYS: u64 = 7;
+/// Settlement-lag window in days (`W`, spec-0004 §4): a key lives until `e_end + W`.
+pub const WINDOW_DAYS: u64 = 21;
+
+/// How many reshare generations of an epoch the directory retains by default. A
+/// proactive reshare publishes a new generation's `Y_i` (same `PK_e`); the last few
+/// are kept so an in-flight OPRF round pinned to a generation still finds its `Y_i`
+/// while the newest rolls out. Tunable via [`EpochDirectory::with_keep_generations`].
+pub const DEFAULT_KEEP_GENERATIONS: usize = 3;
+
+/// The canonical `[opens_day, expires_day]` validity window for an epoch:
+/// `[e·L, e·L + L − 1 + W]` in absolute days (`absday = days since 1970-01-01`).
+pub fn canonical_window(epoch: u32) -> (u64, u64) {
+    let opens = epoch as u64 * EPOCH_LEN_DAYS;
+    let e_end = opens + EPOCH_LEN_DAYS - 1;
+    (opens, e_end + WINDOW_DAYS)
+}
+
+/// One committee member as published in the directory: its participant index,
+/// network endpoint (for fan-out), verification key `Y_{e,i} ∈ G2`, and ed25519
+/// p2p public key.
+pub struct Member<S: FpSuite> {
+    /// Participant index (`node_id`).
+    pub node_id: u32,
+    /// Network endpoint the gateway / BDP fan out to.
+    pub endpoint: String,
+    /// `Y_{e,i} = [s_{e,i}]g_2` — the per-shard verification key (S3).
+    pub verification_key: GroupKey<S>,
+    /// The node's ed25519 p2p public key — how a gateway / storage-less light node
+    /// authenticates and routes to it over the mesh. Published so a light node can
+    /// gateway to the committee without running its own DKG/consensus. Public data.
+    pub p2p_key: IdentityPublic<S>,
+}
+
+impl<S: FpSuite> Clone for Member<S> {
+    fn clone(&self) -> Self {
+        Self {
+            node_id: self.node_id,
+            endpoint: self.endpoint.clone(),
+            verification_key: self.verification_key,
+            p2p_key: self.p2p_key.clone(),
+        }
+    }
+}
+
+/// A directory record served for one epoch (mirrors the `EpochInfo` message):
+/// the day-derived status plus the finalized key material and window.
+pub struct EpochInfo<S: FpSuite> {
+    /// The epoch number.
+    pub epoch: u32,
+    /// The reshare generation this record is for (0 = the initial DKG).
+    pub generation: u32,
+    /// Status derived from the queried day and the window.
+    pub status: EpochStatus,
+    /// Group public key `PK_e ∈ G2`.
+    pub pk_e: GroupKey<S>,
+    /// Committee members + their `Y_{e,i}`.
+    pub members: Vec<Member<S>>,
+    /// First valid day (`e_start`).
+    pub opens_day: u64,
+    /// Last valid day (`e_end + W`).
+    pub expires_day: u64,
+    /// The finalized public sharing (`PK_e` + the commitment polynomial). Carried so a
+    /// storage-less light node can reconstruct a gateway (Lagrange combine) from the
+    /// directory alone — `commonware`'s `Sharing` has no public reconstruction API, so the
+    /// only way a non-DKG participant obtains one is to receive it. Public data (no secret).
+    pub sharing: Sharing<S::Variant>,
+}
+
+/// The finalized, immutable-once-set state for an epoch (the consensus output).
+struct EpochRecord<S: FpSuite> {
+    pk_e: GroupKey<S>,
+    members: Vec<Member<S>>,
+    opens_day: u64,
+    expires_day: u64,
+    /// The finalized public sharing — retained so the directory can serve it to a light
+    /// node (see [`EpochInfo::sharing`]).
+    sharing: Sharing<S::Variant>,
+}
+
+// Manual `Clone` so the marker `S` need not be `Clone` (the fields are).
+impl<S: FpSuite> Clone for EpochRecord<S> {
+    fn clone(&self) -> Self {
+        Self {
+            pk_e: self.pk_e, // `Public` is `Copy`
+            members: self.members.clone(),
+            opens_day: self.opens_day,
+            expires_day: self.expires_day,
+            sharing: self.sharing.clone(),
+        }
+    }
+}
+
+/// The canonical epoch directory: `epoch → (generation → record)`. A reshare adds a
+/// new generation for the same epoch (same `PK_e`, new `Y_i`); the last
+/// [`keep_generations`](EpochDirectory::with_keep_generations) are retained.
+pub struct EpochDirectory<S: FpSuite> {
+    epochs: BTreeMap<u32, BTreeMap<u32, EpochRecord<S>>>,
+    keep_generations: usize,
+}
+
+impl<S: FpSuite> Clone for EpochDirectory<S> {
+    fn clone(&self) -> Self {
+        Self { epochs: self.epochs.clone(), keep_generations: self.keep_generations }
+    }
+}
+
+impl<S: FpSuite> Default for EpochDirectory<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S: FpSuite> EpochDirectory<S> {
+    /// An empty directory retaining `DEFAULT_KEEP_GENERATIONS` generations per epoch.
+    pub fn new() -> Self {
+        Self { epochs: BTreeMap::new(), keep_generations: DEFAULT_KEEP_GENERATIONS }
+    }
+
+    /// Retain the last `n` reshare generations per epoch (≥ 1). Should be ≥ the
+    /// gateway's active-generation window so an in-flight round is never orphaned.
+    pub fn with_keep_generations(mut self, n: usize) -> Self {
+        self.keep_generations = n.max(1);
+        self
+    }
+
+    /// Finalize `(epoch, generation)` from a DKG/reshare's public `sharing` (`PK_e` +
+    /// each `Y_{e,i}`) and the committee `members` (`(node_id, endpoint)`), over the
+    /// `[opens_day, expires_day]` window. A new generation with the **same** `PK_e`
+    /// **coexists** (a proactive reshare — old `Y_i` kept until aged out); the
+    /// split-brain guard stays a pure per-epoch `PK_e` check (`PK_e` is reshare-stable,
+    /// so it never fires on a legit new generation). Re-finalizing the same
+    /// `(epoch, generation)` is idempotent for an identical `Y_i` set, else
+    /// [`GenerationConflict`](CommitteeError::GenerationConflict). The `sharing` carries
+    /// no secrets — only public keys.
+    pub fn finalize_epoch(
+        &mut self,
+        epoch: u32,
+        generation: u32,
+        sharing: &Sharing<S::Variant>,
+        members: &[(u32, String, IdentityPublic<S>)],
+        opens_day: u64,
+        expires_day: u64,
+    ) -> Result<(), CommitteeError> {
+        let pk_e = *sharing.public();
+
+        // Per-EPOCH split-brain: PK_e is stable across generations, so compare against
+        // any existing generation of this epoch — a legit reshare has the same PK_e.
+        if let Some(existing) = self.epochs.get(&epoch).and_then(|gens| gens.values().next()) {
+            if Self::pk_bytes(&existing.pk_e) != Self::pk_bytes(&pk_e) {
+                return Err(CommitteeError::SplitBrain(epoch));
+            }
+        }
+
+        let members: Vec<Member<S>> = members
+            .iter()
+            .map(|(node_id, endpoint, p2p_key)| {
+                let verification_key = sharing
+                    .partial_public(Participant::new(*node_id))
+                    .map_err(|_| CommitteeError::UnknownMember { epoch, node_id: *node_id })?;
+                Ok(Member {
+                    node_id: *node_id,
+                    endpoint: endpoint.clone(),
+                    verification_key,
+                    p2p_key: p2p_key.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, CommitteeError>>()?;
+
+        let keep = self.keep_generations; // capture before the &mut entry borrow
+        let gens = self.epochs.entry(epoch).or_default();
+        if let Some(existing) = gens.get(&generation) {
+            // Idempotent for an identical reshare record; a different Y_i set conflicts.
+            if !Self::members_match(&existing.members, &members) {
+                return Err(CommitteeError::GenerationConflict { epoch, generation });
+            }
+        } else {
+            gens.insert(
+                generation,
+                EpochRecord { pk_e, members, opens_day, expires_day, sharing: sharing.clone() },
+            );
+            // Keep only the last N generations — a superseded share's Y_i is dropped.
+            while gens.len() > keep {
+                let oldest = *gens.keys().next().expect("non-empty after insert");
+                gens.remove(&oldest);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether two committee member lists are byte-identical (`node_id` + encoded
+    /// `Y_i`, in order) — the idempotent-vs-conflict test for a re-finalized generation.
+    fn members_match(a: &[Member<S>], b: &[Member<S>]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                x.node_id == y.node_id
+                    && x.verification_key.encode() == y.verification_key.encode()
+            })
+    }
+
+    /// The record for `epoch`'s **latest** generation as seen on `current_day` (status
+    /// derived from the window), or `None` if the epoch was never finalized.
+    pub fn get(&self, epoch: u32, current_day: u64) -> Option<EpochInfo<S>> {
+        let (generation, rec) = self.epochs.get(&epoch)?.iter().next_back()?;
+        Some(Self::info(epoch, *generation, rec, current_day))
+    }
+
+    /// The record for a **specific** `(epoch, generation)` — the gateway's
+    /// gather-of-one-generation entry point (one combine must use one polynomial's `Y_i`).
+    pub fn get_generation(&self, epoch: u32, generation: u32, current_day: u64) -> Option<EpochInfo<S>> {
+        let rec = self.epochs.get(&epoch)?.get(&generation)?;
+        Some(Self::info(epoch, generation, rec, current_day))
+    }
+
+    /// The newest finalized generation of `epoch`, if any.
+    pub fn latest_generation(&self, epoch: u32) -> Option<u32> {
+        self.epochs.get(&epoch)?.keys().next_back().copied()
+    }
+
+    /// The retained generations of `epoch`, ascending.
+    pub fn list_generations(&self, epoch: u32) -> Vec<u32> {
+        self.epochs.get(&epoch).map(|g| g.keys().copied().collect()).unwrap_or_default()
+    }
+
+    /// The derived status of `epoch` on `current_day` (`None` if unknown). The window is
+    /// generation-invariant, so the latest generation's window is authoritative.
+    pub fn status(&self, epoch: u32, current_day: u64) -> Option<EpochStatus> {
+        let rec = self.epochs.get(&epoch)?.values().next_back()?;
+        Some(Self::derive_status(rec.opens_day, rec.expires_day, current_day))
+    }
+
+    /// The number of committee members for `epoch`'s latest generation (`None` if
+    /// unknown) — the `n` from which the threshold `t` is derived.
+    pub fn committee_size(&self, epoch: u32) -> Option<usize> {
+        self.epochs.get(&epoch)?.values().next_back().map(|r| r.members.len())
+    }
+
+    fn info(epoch: u32, generation: u32, rec: &EpochRecord<S>, current_day: u64) -> EpochInfo<S> {
+        EpochInfo {
+            epoch,
+            generation,
+            status: Self::derive_status(rec.opens_day, rec.expires_day, current_day),
+            pk_e: rec.pk_e,
+            members: rec.members.clone(),
+            opens_day: rec.opens_day,
+            expires_day: rec.expires_day,
+            sharing: rec.sharing.clone(),
+        }
+    }
+
+    fn derive_status(opens: u64, expires: u64, day: u64) -> EpochStatus {
+        if day < opens {
+            EpochStatus::Pending
+        } else if day <= expires {
+            EpochStatus::Live
+        } else {
+            EpochStatus::Expired
+        }
+    }
+
+    fn pk_bytes(pk: &GroupKey<S>) -> Vec<u8> {
+        pk.encode().to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::management::dkg::LocalCommittee;
+    use commonware_cryptography::Signer;
+    use commonware_math::algebra::Random as _;
+    use fp_core::{ed25519, PsoFpV1};
+    use rand::{rngs::StdRng, SeedableRng};
+
+    type Suite = PsoFpV1;
+
+    /// The directory retains EXACTLY `keep_generations` reshare generations per epoch — the
+    /// window is config-driven (not hardcoded to 3). This is the directory half of the three
+    /// aligned retention windows the reshare crossover relies on.
+    #[test]
+    fn keep_generations_retains_exactly_n() {
+        let mut rng = StdRng::seed_from_u64(0xD17);
+        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"dir-keep", 5).unwrap().dealt_key();
+        let members: Vec<(u32, String, IdentityPublic<Suite>)> = dealt
+            .shares
+            .iter()
+            .map(|s| {
+                let k = ed25519::PrivateKey::random(&mut StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                (s.index.get(), format!("n{}", s.index.get()), k)
+            })
+            .collect();
+        let (opens, expires) = canonical_window(0);
+
+        // keep = 2 → finalizing generations 0..4 (same PK_e each time) retains only the last 2.
+        let mut dir = EpochDirectory::<Suite>::new().with_keep_generations(2);
+        for g in 0..5 {
+            dir.finalize_epoch(0, g, &dealt.sharing, &members, opens, expires).unwrap();
+        }
+        assert_eq!(dir.list_generations(0), vec![3, 4], "keep=2 retains exactly the last 2");
+        assert_eq!(dir.latest_generation(0), Some(4));
+
+        // The default keeps 3.
+        let mut d3 = EpochDirectory::<Suite>::new();
+        for g in 0..5 {
+            d3.finalize_epoch(0, g, &dealt.sharing, &members, opens, expires).unwrap();
+        }
+        assert_eq!(d3.list_generations(0), vec![2, 3, 4], "default keeps the last 3");
+    }
+}

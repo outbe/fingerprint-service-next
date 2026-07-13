@@ -1,0 +1,20 @@
+[package]
+name = "fp-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+fp-core = { path = "../fp-core" }
+commonware-codec.workspace = true
+commonware-parallel.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+fp-state = { path = "../fp-state" }
+commonware-cryptography.workspace = true
+commonware-math.workspace = true
+commonware-utils.workspace = true
+rand.workspace = true
+hex.workspace = true

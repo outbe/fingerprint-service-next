@@ -1,0 +1,36 @@
+//! # fp-bin — the consolidated FS-node + CLI crate.
+//!
+//! Shared library half for the three binaries:
+//! - `node-full` (`src/bin/node-full.rs`): one FS committee node per process
+//!   (the deployment target — real p2p mesh, distributed DKG, always-on FS engine,
+//!   co-located gateway, gRPC `FingerprintService`).
+//! - `node-light` (`src/bin/node-light.rs`): a storage-less light node — joins the mesh,
+//!   fetches the epoch directory from a full node, and serves compute-only fingerprints
+//!   through a co-located gateway (no key material, no dedup store).
+//! - `cli` (`src/bin/cli.rs`): a thin gRPC client for the `FingerprintService`.
+//!
+//! The boot flow lives inline in each binary; this library exposes what the binaries and
+//! the e2e tests build against: [`config`] (per-process HOCON config), [`fs_adapter`]
+//! (the FS-handle → gRPC `DedupBackend` seam), [`mesh`] (deterministic identity/address
+//! derivation), and [`init_tracing`].
+
+pub mod config;
+pub mod fs_adapter;
+pub mod mesh;
+
+/// Install the tracing subscriber both binaries boot with. `RUST_LOG` wins when set (so a
+/// traced benchmark can dial in per-component targets like
+/// `fp_p2p=debug,fp_consensus=debug,commonware_consensus=info` without touching the config);
+/// otherwise fall back to the config `level` with `commonware_consensus` quieted. Spawned
+/// children inherit this process's env, so `RUST_LOG=…` propagates to every node.
+/// `with_target(true)` surfaces the emitting module; `FmtSpan::CLOSE` logs each instrumented
+/// span's busy/idle duration on close (the span-timing the perf analysis reads).
+pub fn init_tracing(level: &str) {
+    use tracing_subscriber::fmt::format::FmtSpan;
+    use tracing_subscriber::{fmt, EnvFilter};
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        let directive = format!("commonware_consensus=warn,{level}");
+        EnvFilter::try_new(&directive).unwrap_or_else(|_| EnvFilter::new("info"))
+    });
+    fmt().with_env_filter(filter).with_target(true).with_span_events(FmtSpan::CLOSE).init();
+}

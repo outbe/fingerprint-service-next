@@ -1,0 +1,12 @@
+[package]
+name = "fp-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# Suite alias (the production OPRF selection) + the Simplex certificate scheme alias,
+# mirroring alto's `types/` crate (NAMESPACE + channel consts + Scheme aliases).
+fp-core = { path = "../fp-core" }
+commonware-consensus = "2026.5.0"

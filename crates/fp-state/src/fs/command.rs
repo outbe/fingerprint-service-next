@@ -1,0 +1,367 @@
+//! `FsCommand` — the unified, totally-ordered input to the one FS state machine.
+//!
+//! Folds the management plane's `Command` (DKG agreement + epoch lifecycle) and the dedup
+//! plane's `DedupCommand` (Claim/Seal/Evict) into one enum carried inline in each block.
+//!
+//! Wire tags are a single flat space `0..=5`: the dedup variants keep `0/1/2` and the
+//! management variants are **renumbered** `0/1/2 → 3/4/5`. This is a fresh codec (not a
+//! verbatim reuse of the mgmt codec) — safe because the transient mgmt plane persists no
+//! log, so no old frame can mis-decode. The dedup variants stay byte-identical to
+//! `DedupCommand` (asserted by test). `Finalize` gains a `generation` field for the
+//! proactive-reshare model (same `PK_e`, refreshed shares → new per-node `Y_i`).
+
+use std::num::NonZeroU32;
+
+use bytes::{Buf, BufMut};
+use commonware_codec::{EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt, Write};
+use commonware_cryptography::bls12381::primitives::sharing::ModeVersion;
+use fp_core::{FpSuite, IdentityPublic, Sharing};
+use crate::dedup::{ClaimEntry, LoaderContext, MAX_CLAIMS_PER_BATCH};
+use crate::management::QualifiedLogs;
+// Decode bounds + the members codec live in [`crate::wire`] — the single source of truth
+// shared with the byte-compatible mgmt `Command` codec and fp-p2p's directory frame.
+use crate::wire::{members_size, read_members, write_members, MAX_PARTICIPANTS, MAX_QUALIFIED};
+
+// Flat wire tags for the unified codec. Dedup `0/1/2` unchanged; mgmt renumbered `3/4/5`.
+const TAG_CLAIM_BATCH: u8 = 0;
+const TAG_SEAL: u8 = 1;
+const TAG_EVICT: u8 = 2;
+const TAG_FINALIZE: u8 = 3;
+const TAG_DESTRUCTION_ACK: u8 = 4;
+const TAG_AGREE_QUALIFIED: u8 = 5;
+
+/// A single mutation the FS Simplex totally-orders — the union of the committee/key
+/// lifecycle (from the mgmt `Command`) and the dedup mutations (from `DedupCommand`).
+pub enum FsCommand<S: FpSuite> {
+    // ── dedup (tags 0..=2, byte-identical to `DedupCommand`) ─────────────────────
+    /// Claim a page of fingerprints under one batch cursor.
+    ClaimBatch {
+        /// The FS fingerprint-epoch bucket.
+        fs_epoch: u32,
+        /// The page's claims `(F, loader_context)`.
+        claims: Vec<ClaimEntry>,
+    },
+    /// Finalize a sealed batch (opaque BDP-attested commitments).
+    Seal {
+        /// The batch cursor being sealed.
+        ctx: LoaderContext,
+        /// BDP-attested chained fold over the batch's records.
+        cfold: [u8; 32],
+        /// BDP-attested `ΣC` (opaque commitment).
+        total_c: [u8; 32],
+        /// BDP-attested record count.
+        count: u64,
+    },
+    /// Drop a whole fs-epoch bucket past its retention window.
+    Evict {
+        /// The fs-epoch bucket to drop.
+        fs_epoch: u32,
+    },
+    // ── committee / key lifecycle (tags 3..=5, from the mgmt `Command`) ──────────
+    /// Publish an epoch/generation's PUBLIC key material (`PK_e` + each `Y_e,i` + members +
+    /// window). A reshare carries the SAME `PK_e` with a new `generation`'s `Y_i`; a
+    /// different `PK_e` for a finalized epoch is a split-brain. Never a secret share.
+    Finalize {
+        /// Epoch number.
+        epoch: u32,
+        /// Reshare generation within the epoch (`0` = initial DKG); same `PK_e`, new `Y_i`.
+        generation: u32,
+        /// First valid day (`e_start`).
+        opens_day: u64,
+        /// Last valid day (`e_end + W`).
+        expires_day: u64,
+        /// The finalized public sharing (`PK_e` + each `Y_{e,i}`).
+        sharing: Sharing<S::Variant>,
+        /// Committee members `(node_id, endpoint, ed25519 p2p public key)`. The p2p key is
+        /// published so a storage-less light node can gateway to the committee.
+        members: Vec<(u32, String, IdentityPublic<S>)>,
+    },
+    /// A committee node confirms it erased its share of `epoch` (key-erasure quorum).
+    DestructionAck {
+        /// The epoch whose share was erased.
+        epoch: u32,
+        /// The confirming node's participant index.
+        node_id: u32,
+    },
+    /// Agree the canonical qualified-dealer-log set for a DKG/reshare `round`.
+    AgreeQualifiedLogs {
+        /// The DKG/reshare round.
+        round: u64,
+        /// `(dealer identity, log digest)`, sorted by dealer key.
+        qualified: QualifiedLogs<S>,
+    },
+}
+
+// Manual `Clone` so the marker `S` need not be `Clone` (every payload is).
+impl<S: FpSuite> Clone for FsCommand<S> {
+    fn clone(&self) -> Self {
+        match self {
+            FsCommand::ClaimBatch { fs_epoch, claims } => {
+                FsCommand::ClaimBatch { fs_epoch: *fs_epoch, claims: claims.clone() }
+            }
+            FsCommand::Seal { ctx, cfold, total_c, count } => {
+                FsCommand::Seal { ctx: *ctx, cfold: *cfold, total_c: *total_c, count: *count }
+            }
+            FsCommand::Evict { fs_epoch } => FsCommand::Evict { fs_epoch: *fs_epoch },
+            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
+                FsCommand::Finalize {
+                    epoch: *epoch,
+                    generation: *generation,
+                    opens_day: *opens_day,
+                    expires_day: *expires_day,
+                    sharing: sharing.clone(),
+                    members: members.clone(),
+                }
+            }
+            FsCommand::DestructionAck { epoch, node_id } => {
+                FsCommand::DestructionAck { epoch: *epoch, node_id: *node_id }
+            }
+            FsCommand::AgreeQualifiedLogs { round, qualified } => {
+                FsCommand::AgreeQualifiedLogs { round: *round, qualified: qualified.clone() }
+            }
+        }
+    }
+}
+
+impl<S: FpSuite> Write for FsCommand<S> {
+    fn write(&self, buf: &mut impl BufMut) {
+        match self {
+            FsCommand::ClaimBatch { fs_epoch, claims } => {
+                TAG_CLAIM_BATCH.write(buf);
+                fs_epoch.write(buf);
+                claims.write(buf);
+            }
+            FsCommand::Seal { ctx, cfold, total_c, count } => {
+                TAG_SEAL.write(buf);
+                ctx.write(buf);
+                cfold.write(buf);
+                total_c.write(buf);
+                count.write(buf);
+            }
+            FsCommand::Evict { fs_epoch } => {
+                TAG_EVICT.write(buf);
+                fs_epoch.write(buf);
+            }
+            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
+                TAG_FINALIZE.write(buf);
+                epoch.write(buf);
+                generation.write(buf);
+                opens_day.write(buf);
+                expires_day.write(buf);
+                sharing.write(buf);
+                write_members::<S>(members, buf);
+            }
+            FsCommand::DestructionAck { epoch, node_id } => {
+                TAG_DESTRUCTION_ACK.write(buf);
+                epoch.write(buf);
+                node_id.write(buf);
+            }
+            FsCommand::AgreeQualifiedLogs { round, qualified } => {
+                TAG_AGREE_QUALIFIED.write(buf);
+                round.write(buf);
+                qualified.write(buf);
+            }
+        }
+    }
+}
+
+impl<S: FpSuite> EncodeSize for FsCommand<S> {
+    fn encode_size(&self) -> usize {
+        1 + match self {
+            FsCommand::ClaimBatch { claims, .. } => 4 + claims.encode_size(),
+            FsCommand::Seal { .. } => LoaderContext::SIZE + 32 + 32 + 8,
+            FsCommand::Evict { .. } => 4,
+            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
+                epoch.encode_size()
+                    + generation.encode_size()
+                    + opens_day.encode_size()
+                    + expires_day.encode_size()
+                    + sharing.encode_size()
+                    + members_size::<S>(members)
+            }
+            FsCommand::DestructionAck { epoch, node_id } => epoch.encode_size() + node_id.encode_size(),
+            FsCommand::AgreeQualifiedLogs { round, qualified } => round.encode_size() + qualified.encode_size(),
+        }
+    }
+}
+
+impl<S: FpSuite> Read for FsCommand<S> {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        match u8::read(buf)? {
+            TAG_CLAIM_BATCH => {
+                let fs_epoch = u32::read(buf)?;
+                let range: RangeCfg<usize> = (0..=MAX_CLAIMS_PER_BATCH).into();
+                let claims = Vec::<ClaimEntry>::read_cfg(buf, &(range, ()))?;
+                Ok(FsCommand::ClaimBatch { fs_epoch, claims })
+            }
+            TAG_SEAL => {
+                let ctx = LoaderContext::read(buf)?;
+                let cfold = <[u8; 32]>::read(buf)?;
+                let total_c = <[u8; 32]>::read(buf)?;
+                let count = u64::read(buf)?;
+                Ok(FsCommand::Seal { ctx, cfold, total_c, count })
+            }
+            TAG_EVICT => {
+                let fs_epoch = u32::read(buf)?;
+                Ok(FsCommand::Evict { fs_epoch })
+            }
+            TAG_FINALIZE => {
+                let epoch = u32::read(buf)?;
+                let generation = u32::read(buf)?;
+                let opens_day = u64::read(buf)?;
+                let expires_day = u64::read(buf)?;
+                let sharing = Sharing::<S::Variant>::read_cfg(
+                    buf,
+                    &(NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"), ModeVersion::v0()),
+                )?;
+                let members = read_members::<S>(buf, "FsCommand")?;
+                Ok(FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members })
+            }
+            TAG_DESTRUCTION_ACK => {
+                let epoch = u32::read(buf)?;
+                let node_id = u32::read(buf)?;
+                Ok(FsCommand::DestructionAck { epoch, node_id })
+            }
+            TAG_AGREE_QUALIFIED => {
+                let round = u64::read(buf)?;
+                let qual_cfg = (RangeCfg::from(0..=MAX_QUALIFIED), ((), ()));
+                let qualified = Vec::<(IdentityPublic<S>, [u8; 32])>::read_cfg(buf, &qual_cfg)?;
+                Ok(FsCommand::AgreeQualifiedLogs { round, qualified })
+            }
+            _ => Err(CodecError::Invalid("FsCommand", "unknown variant tag")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_codec::{DecodeExt, Encode};
+    use commonware_cryptography::Signer;
+    use commonware_math::algebra::Random as _;
+    use fp_core::{ed25519, PsoFpV1};
+    use crate::dedup::DedupCommand;
+    use crate::management::dkg::{DealtKey, LocalCommittee};
+    use rand::{rngs::StdRng, SeedableRng};
+
+    type Cmd = FsCommand<PsoFpV1>;
+
+    /// A deterministic dummy ed25519 p2p key from a seed (the codec only carries it).
+    fn pk(seed: u64) -> IdentityPublic<PsoFpV1> {
+        ed25519::PrivateKey::random(&mut StdRng::seed_from_u64(seed)).public_key()
+    }
+
+    /// `FsCommand` has no `PartialEq` (its `Sharing`/`QualifiedLogs` payloads aren't `Eq`),
+    /// so round-trip is checked by re-encoding equality: encode → size-check → decode →
+    /// re-encode → assert byte-stable.
+    fn assert_roundtrip(cmd: &Cmd) {
+        let bytes = cmd.encode();
+        assert_eq!(bytes.len(), cmd.encode_size(), "encode_size mismatch");
+        let back = Cmd::decode(bytes.clone()).expect("decode");
+        assert_eq!(back.encode(), bytes, "round-trip not byte-stable");
+    }
+
+    fn ctx(n: u8) -> LoaderContext {
+        LoaderContext::new([n; 32])
+    }
+
+    fn dealt() -> DealtKey<PsoFpV1> {
+        let mut rng = StdRng::seed_from_u64(0xF5);
+        LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-state-fs", 5).unwrap().dealt_key()
+    }
+
+    fn members_of(d: &DealtKey<PsoFpV1>) -> Vec<(u32, String, IdentityPublic<PsoFpV1>)> {
+        d.shares.iter().map(|s| (s.index.get(), format!("n{}:0", s.index.get()), pk(s.index.get() as u64))).collect()
+    }
+
+    fn qualified_of(d: &DealtKey<PsoFpV1>) -> QualifiedLogs<PsoFpV1> {
+        d.members.iter().map(|id| (id.clone(), [7u8; 32])).collect()
+    }
+
+    #[test]
+    fn dedup_variants_round_trip() {
+        assert_roundtrip(&Cmd::ClaimBatch {
+            fs_epoch: 12345,
+            claims: vec![ClaimEntry::new([1; 32], ctx(9)), ClaimEntry::new([2; 32], ctx(9))],
+        });
+        assert_roundtrip(&Cmd::ClaimBatch { fs_epoch: 0, claims: vec![] });
+        assert_roundtrip(&Cmd::Seal { ctx: ctx(3), cfold: [7; 32], total_c: [8; 32], count: 42 });
+        assert_roundtrip(&Cmd::Evict { fs_epoch: 99 });
+    }
+
+    #[test]
+    fn destruction_ack_round_trips() {
+        assert_roundtrip(&Cmd::DestructionAck { epoch: 7, node_id: 3 });
+    }
+
+    #[test]
+    fn finalize_round_trips_with_generation() {
+        let d = dealt();
+        assert_roundtrip(&Cmd::Finalize {
+            epoch: 3,
+            generation: 2,
+            opens_day: 10,
+            expires_day: 40,
+            sharing: d.sharing.clone(),
+            members: members_of(&d),
+        });
+    }
+
+    #[test]
+    fn agree_qualified_logs_round_trips() {
+        let d = dealt();
+        assert_roundtrip(&Cmd::AgreeQualifiedLogs { round: 5, qualified: qualified_of(&d) });
+    }
+
+    #[test]
+    fn tags_are_zero_through_five() {
+        let d = dealt();
+        let cases: [(Cmd, u8); 6] = [
+            (Cmd::ClaimBatch { fs_epoch: 1, claims: vec![] }, 0),
+            (Cmd::Seal { ctx: ctx(1), cfold: [0; 32], total_c: [0; 32], count: 1 }, 1),
+            (Cmd::Evict { fs_epoch: 1 }, 2),
+            (
+                Cmd::Finalize {
+                    epoch: 1,
+                    generation: 0,
+                    opens_day: 0,
+                    expires_day: 1,
+                    sharing: d.sharing.clone(),
+                    members: members_of(&d),
+                },
+                3,
+            ),
+            (Cmd::DestructionAck { epoch: 1, node_id: 1 }, 4),
+            (Cmd::AgreeQualifiedLogs { round: 1, qualified: qualified_of(&d) }, 5),
+        ];
+        for (cmd, tag) in &cases {
+            assert_eq!(cmd.encode()[0], *tag, "wrong wire tag");
+        }
+    }
+
+    #[test]
+    fn unknown_tag_is_rejected() {
+        // Tag 6 is past the last (AgreeQualifiedLogs = 5).
+        assert!(Cmd::decode(bytes::Bytes::from_static(&[0x06, 0x00])).is_err());
+    }
+
+    #[test]
+    fn dedup_variants_are_wire_identical_to_dedup_command() {
+        // The dedup variants MUST be byte-identical to `DedupCommand` so the existing dedup
+        // wire format (and any log semantics) survive unification unchanged.
+        let claims = vec![ClaimEntry::new([1; 32], ctx(9)), ClaimEntry::new([2; 32], ctx(9))];
+        assert_eq!(
+            Cmd::ClaimBatch { fs_epoch: 42, claims: claims.clone() }.encode(),
+            DedupCommand::ClaimBatch { fs_epoch: 42, claims }.encode(),
+        );
+        assert_eq!(
+            Cmd::Seal { ctx: ctx(3), cfold: [7; 32], total_c: [8; 32], count: 42 }.encode(),
+            DedupCommand::Seal { ctx: ctx(3), cfold: [7; 32], total_c: [8; 32], count: 42 }.encode(),
+        );
+        assert_eq!(
+            Cmd::Evict { fs_epoch: 99 }.encode(),
+            DedupCommand::Evict { fs_epoch: 99 }.encode(),
+        );
+    }
+}

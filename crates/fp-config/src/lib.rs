@@ -1,0 +1,170 @@
+//! Shared, HOCON-parsed configuration for the FS binaries.
+//!
+//! Both binaries — `node-full` and `node-light` — share the bin crate's single
+//! top-level `Config` (`node { }` identity, `committee { }` timing, plus the sections
+//! defined here: `dedup { }`, `grpc { }`, `log { }`). Everything reusable (the dedup /
+//! FS-consensus knobs, the gRPC listener, the log level) lives in this crate, and both
+//! binaries load via [`load`] (HOCON, not TOML).
+
+use std::net::SocketAddr;
+
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+
+/// The dedup + FS-consensus plane knobs (shared by both binaries).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DedupConfig {
+    /// Expose the dedup gRPC surface (Claim / Seal). The unified FS engine runs regardless
+    /// (it carries the DKG agreement + epoch lifecycle); this only gates the client-facing
+    /// dedup calls. Defaults **off** — a node is compute-only until dedup is opted in.
+    #[serde(default)]
+    pub enabled: bool,
+    /// UTC seconds at consensus genesis (height 0) — the time anchor for eviction and the
+    /// epoch-status day. Should sit within the served epoch's validity window.
+    #[serde(default)]
+    pub genesis_secs: u64,
+    /// Fixed seconds per FS block (the Simplex cadence), for the height→day mapping.
+    #[serde(default = "default_block_interval_secs")]
+    pub block_interval_secs: u64,
+    /// Marshal/cert epoch length in blocks (the `FixedEpocher` window).
+    #[serde(default = "default_blocks_per_epoch")]
+    pub blocks_per_epoch: u64,
+    /// Proactive-reshare cadence in blocks (`0` = disabled). Every `R` blocks the committee
+    /// reshares (same `k_e` / `PK_e`, refreshed `Y_i`) → a new generation.
+    #[serde(default)]
+    pub reshare_interval_blocks: u64,
+    /// How many reshare generations to keep live concurrently (`≥ 1`). Aligns the directory
+    /// (`keep_generations`), the node share-ring, and the gateway's pinned-generation window.
+    #[serde(default = "default_active_generations")]
+    pub active_generations: u32,
+}
+
+impl Default for DedupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            genesis_secs: 0,
+            block_interval_secs: default_block_interval_secs(),
+            blocks_per_epoch: default_blocks_per_epoch(),
+            reshare_interval_blocks: 0,
+            active_generations: default_active_generations(),
+        }
+    }
+}
+
+/// The gRPC front-door listener.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrpcConfig {
+    /// `host:port` the `FingerprintService` binds.
+    pub listen: SocketAddr,
+}
+
+/// Tracing verbosity.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogConfig {
+    /// `error` | `warn` | `info` | `debug` | `trace`.
+    #[serde(default = "default_log_level")]
+    pub level: String,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self { level: default_log_level() }
+    }
+}
+
+/// Seconds per FS block (default `1`).
+pub fn default_block_interval_secs() -> u64 {
+    1
+}
+/// Blocks per marshal epoch (default `1_000_000`).
+pub fn default_blocks_per_epoch() -> u64 {
+    1_000_000
+}
+/// Live reshare generations retained (default `3`).
+pub fn default_active_generations() -> u32 {
+    3
+}
+/// Default log level (`info`).
+pub fn default_log_level() -> String {
+    "info".to_string()
+}
+/// Default gateway combine deadline in ms (`5_000`).
+pub fn default_combine_timeout_ms() -> u64 {
+    5_000
+}
+/// Default p2p mesh warmup in seconds (`10`).
+pub fn default_mesh_warmup_secs() -> u64 {
+    10
+}
+
+/// Parse the HOCON config file at `path` into `T` (any serde `Deserialize`). HOCON is a
+/// superset of JSON — `key = value` and `section { ... }` blocks (note: NOT TOML's
+/// `[section]` table headers, which HOCON reads as arrays).
+pub fn load<T: DeserializeOwned>(path: &str) -> anyhow::Result<T> {
+    hocon::HoconLoader::new()
+        .load_file(path)
+        .map_err(|e| anyhow::anyhow!("read config {path}: {e}"))?
+        .resolve::<T>()
+        .map_err(|e| anyhow::anyhow!("parse config {path}: {e}"))
+}
+
+/// Parse an in-memory HOCON string into `T` (for tests / embedded configs).
+pub fn load_str<T: DeserializeOwned>(src: &str) -> anyhow::Result<T> {
+    hocon::HoconLoader::new()
+        .load_str(src)
+        .map_err(|e| anyhow::anyhow!("read config: {e}"))?
+        .resolve::<T>()
+        .map_err(|e| anyhow::anyhow!("parse config: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Deserialize)]
+    struct Sample {
+        #[serde(default)]
+        dedup: DedupConfig,
+        grpc: GrpcConfig,
+        #[serde(default)]
+        log: LogConfig,
+    }
+
+    /// HOCON parses `section { … }` blocks, `SocketAddr` strings, the new reshare knobs, and
+    /// honors serde field/struct defaults for omitted keys/sections.
+    #[test]
+    fn hocon_sections_defaults_and_reshare_knobs() {
+        let src = r#"
+            grpc { listen = "127.0.0.1:50051" }
+            dedup { enabled = true, genesis_secs = 1758628800, reshare_interval_blocks = 64, active_generations = 4 }
+        "#;
+        let s: Sample = hocon::HoconLoader::new().load_str(src).unwrap().resolve().unwrap();
+        assert_eq!(s.grpc.listen.port(), 50051);
+        assert!(s.dedup.enabled);
+        assert_eq!(s.dedup.genesis_secs, 1_758_628_800);
+        assert_eq!(s.dedup.reshare_interval_blocks, 64);
+        assert_eq!(s.dedup.active_generations, 4);
+        // Field-level defaults honored for omitted dedup keys.
+        assert_eq!(s.dedup.block_interval_secs, 1);
+        assert_eq!(s.dedup.blocks_per_epoch, 1_000_000);
+        // Whole [log] section omitted → LogConfig::default().
+        assert_eq!(s.log.level, "info");
+    }
+
+    /// An omitted `[dedup]` section falls back to `DedupConfig::default()` (dedup off, R off).
+    #[test]
+    fn hocon_omitted_dedup_is_default_off() {
+        let s: Sample = hocon::HoconLoader::new()
+            .load_str(r#"grpc { listen = "0.0.0.0:1" }"#)
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert!(!s.dedup.enabled);
+        assert_eq!(s.dedup.reshare_interval_blocks, 0);
+        assert_eq!(s.dedup.active_generations, 3);
+    }
+}

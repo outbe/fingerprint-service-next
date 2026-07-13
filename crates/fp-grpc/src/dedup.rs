@@ -1,0 +1,75 @@
+//! The dedup seam the single [`FingerprintService`](crate::FingerprintService) uses
+//! to record computed fingerprints into the replicated dedup store — in the batch's
+//! context — and await the finalized first/duplicate outcome.
+//!
+//! Defined as a trait here (like `fp_p2p::OprfBackend`) so this transport crate has
+//! no dependency on the consensus engine: the binary adapts a
+//! `fp_consensus::FsHandle` to this trait (avoiding an `fp-grpc → fp-consensus`
+//! cycle). The outcome types come from the lightweight state crate.
+
+use std::future::Future;
+
+use fp_state::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle};
+
+/// Why a dedup backend could not produce an outcome — **typed** so the service maps each
+/// class to its own gRPC status code instead of a blanket `Aborted`:
+/// [`NotConfigured`](DedupBackendError::NotConfigured) → `FailedPrecondition` (permanent for
+/// this node — don't retry here), [`Busy`](DedupBackendError::Busy) → `ResourceExhausted`
+/// (retryable — shed load, NFR-6), [`Failed`](DedupBackendError::Failed) → `Aborted`.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum DedupBackendError {
+    /// This deployment does not expose dedup (compute-only): permanent for this node.
+    #[error("dedup not configured on this service")]
+    NotConfigured,
+    /// The node is overloaded (consensus mempool at capacity): retryable.
+    #[error("dedup overloaded (retry later)")]
+    Busy,
+    /// The claim/seal could not complete (a consensus rejection or closure), stringified at
+    /// this transport boundary.
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// A consensus-backed dedup backend. `claim`/`seal` **submit to the log and await
+/// finalization**, returning the finalized outcome (the synchronous single-service
+/// model).
+pub trait DedupBackend: Send + Sync + 'static {
+    /// Claim a page of fingerprints (all in `fs_epoch`) under one cursor; await
+    /// finalization; return the per-entry first/duplicate outcome, in entry order.
+    fn claim(
+        &self,
+        fs_epoch: u32,
+        entries: Vec<ClaimEntry>,
+    ) -> impl Future<Output = Result<Vec<ClaimOutcome>, DedupBackendError>> + Send;
+
+    /// Seal a batch (BDP-attested aggregates); await finalization; return the handle.
+    fn seal(
+        &self,
+        ctx: LoaderContext,
+        cfold: [u8; 32],
+        total_c: [u8; 32],
+        count: u64,
+    ) -> impl Future<Output = Result<SealHandle, DedupBackendError>> + Send;
+}
+
+/// A dedup backend that is not wired to a consensus instance: the compute-only
+/// path (empty `loader_context`) never calls it, and it errors if asked to. Used by
+/// tests and by a deployment that only exposes the fingerprint-compute API.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct NoDedup;
+
+impl DedupBackend for NoDedup {
+    async fn claim(&self, _fs_epoch: u32, _entries: Vec<ClaimEntry>) -> Result<Vec<ClaimOutcome>, DedupBackendError> {
+        Err(DedupBackendError::NotConfigured)
+    }
+
+    async fn seal(
+        &self,
+        _ctx: LoaderContext,
+        _cfold: [u8; 32],
+        _total_c: [u8; 32],
+        _count: u64,
+    ) -> Result<SealHandle, DedupBackendError> {
+        Err(DedupBackendError::NotConfigured)
+    }
+}

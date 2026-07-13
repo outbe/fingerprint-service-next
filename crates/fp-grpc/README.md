@@ -1,0 +1,97 @@
+# fp-grpc
+
+> The SRA-facing gRPC front door of the FS (Fingerprint Service) — one `FingerprintService` that computes threshold-VOPRF fingerprints and (optionally) records/deduplicates them through consensus.
+
+`fp-grpc` is the public edge an SRA calls. It is built with the same **volo + pilota**
+approach as the deployed `pso-transaction-fingerprinting` (buf-generated bindings, no
+`protoc`) and is wire-compatible with it — same package, messages, and single-fingerprint
+RPC. Per request it builds the spec-0001 `canonical(tx)` preimage, selects the tx's key
+epoch, and drives the OPRF (`H1 → blind → gateway Combine → nodes Evaluate → combine/verify
+vs PK_e → unblind → finalize`) to a fingerprint `F`.
+
+The front door is the one component trusted with plaintext transaction data — it performs
+the blinding, so the committee only ever sees blinded points. Computing a fingerprint *is*
+recording it: when the batch carries a `loader_context`, each `F` is claimed through the FS
+consensus log and the first/duplicate outcome is returned synchronously. The gRPC layer
+stays decoupled from both transport and consensus behind two backend traits.
+
+## API (proto)
+
+Package `net.pso.transaction_fingerprinting.fingerprint.v1` (`proto/…/external_service.proto`):
+
+- **`ComputeSingleFingerprint`** — one `TransactionFingerprintData` → one `Fingerprint`.
+- **`ComputeBatchFingerprint`** — unary **batch-in/batch-out** (deliberately not a stream): a
+  whole batch of blinded points is evaluated in one committee fan-out round per epoch.
+  Optional `loader_context` turns on dedup; response is one `ItemFingerprint` per item
+  (order not guaranteed).
+- **`SealBatch`** — finalize a sealed batch (BDP-attested aggregates `cfold` / `total_c` /
+  `count`) in the replicated store; returns `sealed` + `applied_height`.
+
+Message shapes at a glance:
+
+- `TransactionFingerprintData` = `bank_identifier` (self-describing `{scheme}:{value}`, the
+  mandated `dbc` scheme only, e.g. `dbc:GB:NWBK`) · `Money amount` (`Currency` ISO-4217 +
+  `units` + `atto` 10⁻¹⁸) · `settlement_date` (UTC **Unix seconds**; `0` ⇒ pending/unset) ·
+  `direction` (`DEBIT` / `CREDIT`).
+- `Fingerprint` = `fingerprint` (32-byte BE field element `F`) + `compact_fingerprint`
+  (Base58).
+- `loader_context` = 32-byte opaque batch cursor; **empty ⇒ compute-only** (dedup skipped).
+- `DedupStatus` = `UNSPECIFIED` (compute-only) · `FIRST` (first claim, recorded) ·
+  `DUPLICATE` (already claimed under a *different* context — `winning_context` names it) ·
+  `IDEMPOTENT` (re-claim under the *same* context / retry).
+
+The generated wire code lives under `src/net/**` and is not documented here.
+
+## Key types & seams
+
+| Item | Role |
+|---|---|
+| `FingerprintService<B, D>` | The single gRPC service, generic over an OPRF backend `B` and a dedup backend `D`. `build_preimage` maps each tx → `(key_epoch, canonical(tx))`; the batch handler groups items by epoch, runs one OPRF round per epoch via `B`, then claims that epoch's `F`s via `D`. Maps failures to `Status` (`InvalidArgument` bad input, `FailedPrecondition` unknown epoch, `Unavailable` committee unreachable, `Aborted` failed compute/dedup). |
+| `OprfBackend` (trait) | The OPRF seam (re-exported from `fp-p2p`): `fingerprint_batch(epoch, preimages) → Vec<Fr>`. Implemented by `fp-p2p`'s `GatewayClient` / `DirectGateway` (distributed) and by the test-only in-process `InProcessOprf` reference gateway. Keeps this crate off the p2p mesh. |
+| `DedupBackend` (trait) / `NoDedup` | The dedup seam: `claim` (page of `ClaimEntry` under one cursor) and `seal` both **submit to the consensus log and await finalization**. Defined here so the transport crate has no dependency on the consensus engine (the binary adapts an `FsHandle`, avoiding an `fp-grpc → fp-consensus` cycle). `NoDedup` is the compute-only stub — never called on the empty-context path, errors if invoked. |
+| `serve` / `serve_mtls` | Bind the volo `FingerprintServiceServer` on a TCP socket. `serve` = plaintext h2c; `serve_mtls` (behind the `tls` feature → `volo-grpc/rustls`) takes a `ServerTlsConfig` for the mutually-authenticated public edge. Cert provisioning is a deployment concern outside this crate. |
+
+## Design notes
+
+- **compute → claim pipeline.** `build_preimage` derives the key epoch from the settlement
+  seconds (`epoch_of` = ⌊secs/604800⌋) and builds `canonical_mandated(...)`. The batch
+  handler groups items into a `BTreeMap<epoch, …>` so each epoch is exactly one committee
+  fan-out round; it then claims that epoch's `F`s (if a context is set) and maps each `F`
+  back to its item.
+- **The amount is part of the preimage.** Currency + `units` + `atto` and the `direction`
+  all enter `canonical(tx)`, so a £10 debit and a £10 credit — or two different amounts —
+  produce distinct `F`s (v1 replaces the deployed `is_spending` bool).
+- **Two seams keep gRPC decoupled.** `OprfBackend` abstracts the transport (in-process vs
+  distributed committee) and `DedupBackend` abstracts consensus, so the same service struct
+  serves a compute-only light node and a full consensus node unchanged.
+- **volo / pilota / buf, no `protoc`.** Bindings are generated at build time by `volo-build`
+  from the vendored `.proto`; `F` is emitted both as raw 32 bytes and as a Base58 compact
+  form matching the deployed service.
+- **Empty `loader_context` = compute-only.** The dedup backend is never called, preserving
+  the plain SRA-facing fingerprint API even when a real consensus backend is wired in.
+
+## Dependencies & consumers
+
+- **Depends on:** `fp-core` (`PsoFpV1` suite, `fr_to_be32`, group types), `fp-canonical`
+  (`canonical_mandated` / `epoch_of` / `Direction`), `fp-state` (dedup `ClaimEntry` /
+  `ClaimStatus` / `LoaderContext` / `SealHandle`, and management-plane DKG in tests),
+  `fp-p2p` (the `OprfBackend` seam + `GatewayClient`), `fp-node` (`FpNode`, for the in-process
+  reference gateway), `volo` / `volo-grpc` / `pilota` (transport), `bs58`, `tokio`,
+  `thiserror`; `volo-build` at build time.
+- **Used by:** the FS node binaries — `node-full` wires a distributed/co-located
+  `OprfBackend` + the `FsBackendAdapter` (an `FsHandle` → `DedupBackend` adapter) and calls
+  `serve`; `node-light` wires an `OprfBackend` + `NoDedup` for the compute-only deployment.
+  The binary supplies the concrete backends.
+
+## Testing
+
+- **Service tests (`service.rs`)** run `FingerprintService` over the in-process
+  `InProcessOprf` reference committee: single/batch `F` equal a directly-computed reference
+  OPRF, and a `MockDedup` drives the compute → claim → outcome mapping for `FIRST`,
+  `DUPLICATE` (with `winning_context`), and compute-only (`UNSPECIFIED`, backend never
+  called).
+- **`p2p_wiring.rs`** stands up the full topology in one process on commonware's deterministic
+  runtime — gRPC service → `GatewayClient` → `gateway_serve` → committee `node_serve` over
+  simulated p2p — and confirms the gRPC-driven `F` matches the reference.
+- **`server.rs`** binds the volo server on a real TCP socket and round-trips a call with a
+  volo gRPC client (TCP smoke test), asserting the returned `F` equals the reference OPRF.

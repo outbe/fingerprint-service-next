@@ -1,0 +1,180 @@
+//! Conformance against the **frozen** spec-0002 test vectors — the cross-SRA
+//! interop contract. A single mismatched byte = a different fingerprint = silent
+//! dedup failure, so these are byte-exact and must never be relaxed.
+//!
+//! v1 (seconds-precision settlement date): the trailing date field is the
+//! settlement instant as `u64` Unix seconds, big-endian (not a day-truncated
+//! `worldwide_day`). The bank/amount/direction/normalization columns are
+//! unchanged from the original vectors.
+
+use fp_canonical::{
+    canonical, canonical_mandated, epoch_of, normalize_bank_id, CanonError, Direction,
+};
+
+/// (input bank_id, normalized, ccy, base, atto, direction, settlement_secs, epoch, canonical hex)
+struct Vector {
+    raw_bank: &'static str,
+    norm_bank: &'static str,
+    ccy: u16,
+    base: u64,
+    atto: u64,
+    dir: Direction,
+    secs: u64,
+    epoch: u32,
+    canonical_hex: &'static str,
+}
+
+const VECTORS: &[Vector] = &[
+    Vector {
+        raw_bank: "dbc:GB:NWBK",
+        norm_bank: "dbc:GB:NWBK",
+        ccy: 826,
+        base: 12,
+        atto: 340_000_000_000_000_000,
+        dir: Direction::Debit,
+        secs: 1_758_628_800,
+        epoch: 2907,
+        canonical_hex: "50534f2d46502d763101000b6462633a47423a4e57424b033a000000000000000c04b7ec32d7a20000010000000068d28bc0",
+    },
+    Vector {
+        raw_bank: "aba:021000021",
+        norm_bank: "aba:021000021",
+        ccy: 840,
+        base: 100,
+        atto: 0,
+        dir: Direction::Debit,
+        secs: 1_758_628_800,
+        epoch: 2907,
+        canonical_hex: "50534f2d46502d763101000d6162613a303231303030303231034800000000000000640000000000000000010000000068d28bc0",
+    },
+    Vector {
+        raw_bank: "BIC:nwbkgb2lXXX",
+        norm_bank: "bic:NWBKGB2L",
+        ccy: 978,
+        base: 0,
+        atto: 50_000_000_000_000_000,
+        dir: Direction::Credit,
+        secs: 1_759_320_000,
+        epoch: 2908,
+        canonical_hex: "50534f2d46502d763101000c6269633a4e57424b4742324c03d2000000000000000000b1a2bc2ec50000020000000068dd17c0",
+    },
+    Vector {
+        raw_bank: "infsc:sbin0001234",
+        norm_bank: "infsc:SBIN0001234",
+        ccy: 356,
+        base: 2500,
+        atto: 0,
+        dir: Direction::Debit,
+        secs: 1_755_259_200,
+        epoch: 2902,
+        canonical_hex: "50534f2d46502d7631010011696e6673633a5342494e30303031323334016400000000000009c400000000000000000100000000689f2140",
+    },
+    Vector {
+        raw_bank: "clabe:002010077777777771",
+        norm_bank: "clabe:002010077777777771",
+        ccy: 484,
+        base: 1,
+        atto: 999_999_999_999_999_999,
+        dir: Direction::Debit,
+        secs: 1_767_182_400,
+        epoch: 2921,
+        canonical_hex: "50534f2d46502d7631010018636c6162653a30303230313030373737373737373737373101e400000000000000010de0b6b3a763ffff010000000069551040",
+    },
+];
+
+#[test]
+fn canonical_matches_spec0002_bytes() {
+    for v in VECTORS {
+        let bytes = canonical(v.raw_bank, v.ccy, v.base, v.atto, v.dir, v.secs).unwrap();
+        assert_eq!(hex::encode(&bytes), v.canonical_hex, "canonical(tx) byte mismatch for {}", v.raw_bank);
+    }
+}
+
+#[test]
+fn epoch_derives_from_settlement_seconds() {
+    for v in VECTORS {
+        assert_eq!(epoch_of(v.secs), v.epoch, "epoch for {}", v.raw_bank);
+    }
+    // Epoch is ⌊secs / (7·86400)⌋ — one week per epoch, seconds-derived.
+    assert_eq!(epoch_of(0), 0);
+    assert_eq!(epoch_of(604_799), 0);
+    assert_eq!(epoch_of(604_800), 1);
+}
+
+/// Seconds precision is real: two settlements one second apart on the same day
+/// yield different preimages (and thus different fingerprints).
+#[test]
+fn one_second_difference_changes_preimage() {
+    let a = canonical("dbc:GB:NWBK", 826, 12, 0, Direction::Debit, 1_758_628_800).unwrap();
+    let b = canonical("dbc:GB:NWBK", 826, 12, 0, Direction::Debit, 1_758_628_801).unwrap();
+    assert_ne!(a, b, "1s difference must change the preimage");
+}
+
+#[test]
+fn bank_id_normalization_matches_spec0002() {
+    for v in VECTORS {
+        assert_eq!(normalize_bank_id(v.raw_bank).unwrap(), v.norm_bank, "norm {}", v.raw_bank);
+    }
+}
+
+/// spec-0001 §4: parse on the FIRST colon only — `dbc`'s value keeps its colon.
+#[test]
+fn first_colon_split_preserves_inner_colons() {
+    assert_eq!(normalize_bank_id("dbc:GB:NWBK").unwrap(), "dbc:GB:NWBK");
+    assert_eq!(normalize_bank_id("  DBC : gb:nwbk ").unwrap(), "dbc:GB:NWBK");
+}
+
+/// `bic`: lowercase input, 11→8 `XXX`-branch strip, spaces removed.
+#[test]
+fn bic_uppercases_and_strips_xxx_branch() {
+    assert_eq!(normalize_bank_id("BIC:nwbkgb2lXXX").unwrap(), "bic:NWBKGB2L");
+    assert_eq!(normalize_bank_id("bic: nwbk gb2l ").unwrap(), "bic:NWBKGB2L");
+    assert_eq!(normalize_bank_id("bic:NWBKGB2L").unwrap(), "bic:NWBKGB2L");
+    assert_eq!(normalize_bank_id("bic:NWBKGB2L123").unwrap(), "bic:NWBKGB2L123");
+}
+
+/// Numeric schemes keep leading zeros and case verbatim (spaces removed).
+#[test]
+fn numeric_schemes_keep_leading_zeros() {
+    assert_eq!(normalize_bank_id("aba:021000021").unwrap(), "aba:021000021");
+    assert_eq!(normalize_bank_id("aba: 0210 00021 ").unwrap(), "aba:021000021");
+    assert_eq!(normalize_bank_id("clabe:002010077777777771").unwrap(), "clabe:002010077777777771");
+}
+
+/// The network mandates `dbc`: `canonical_mandated` accepts only `dbc`, and
+/// produces the identical bytes as `canonical` for a `dbc` identifier.
+#[test]
+fn mandated_scheme_is_dbc_only() {
+    let v = &VECTORS[0]; // dbc
+    let strict = canonical_mandated(v.raw_bank, v.ccy, v.base, v.atto, v.dir, v.secs).unwrap();
+    assert_eq!(hex::encode(&strict), v.canonical_hex);
+    // Every non-dbc scheme is rejected to the exception path.
+    for raw in ["aba:021000021", "bic:NWBKGB2L", "infsc:SBIN0001234", "clabe:002010077777777771"] {
+        assert_eq!(
+            canonical_mandated(raw, 826, 1, 0, Direction::Debit, 1_758_628_800),
+            Err(CanonError::UnsupportedScheme),
+            "{raw} must be rejected (only dbc accepted)",
+        );
+    }
+}
+
+/// Rejected inputs (spec-0002 §Rejected) take the exception path — never a
+/// partial fingerprint.
+#[test]
+fn unfingerprintable_inputs_are_rejected() {
+    assert_eq!(normalize_bank_id(""), Err(CanonError::MissingScheme));
+    assert_eq!(normalize_bank_id("NWBKGB2L"), Err(CanonError::MissingScheme)); // no scheme
+    assert_eq!(normalize_bank_id(":value"), Err(CanonError::EmptyScheme));
+    assert_eq!(normalize_bank_id("bic:   "), Err(CanonError::EmptyValue));
+    assert_eq!(canonical("", 826, 1, 0, Direction::Debit, 1), Err(CanonError::MissingScheme));
+}
+
+/// Direction byte round-trips and rejects out-of-range values.
+#[test]
+fn direction_bytes() {
+    assert_eq!(Direction::Unspecified.as_u8(), 0);
+    assert_eq!(Direction::Debit.as_u8(), 1);
+    assert_eq!(Direction::Credit.as_u8(), 2);
+    assert_eq!(Direction::from_u8(2), Ok(Direction::Credit));
+    assert_eq!(Direction::from_u8(3), Err(CanonError::InvalidDirection(3)));
+}

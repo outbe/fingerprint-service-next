@@ -1,0 +1,57 @@
+[package]
+name = "fp-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "fp_bin"
+path = "src/lib.rs"
+
+[[bin]]
+name = "node-full"
+path = "src/bin/node-full.rs"
+
+[[bin]]
+name = "node-light"
+path = "src/bin/node-light.rs"
+
+[[bin]]
+name = "cli"
+path = "src/bin/cli.rs"
+
+[dependencies]
+# Service crates (the crate lives at the repo root, one level up from `crates/`).
+fp-core = { path = "../crates/fp-core" }
+fp-node = { path = "../crates/fp-node" }
+fp-p2p = { path = "../crates/fp-p2p" }
+fp-grpc = { path = "../crates/fp-grpc" }
+fp-consensus = { path = "../crates/fp-consensus" }
+fp-state = { path = "../crates/fp-state" } # all state machines: management + dedup + fs
+fp-config = { path = "../crates/fp-config" }
+fp-types = { path = "../crates/fp-types" } # shared namespaces + channel ids + Suite/Scheme aliases
+# commonware runtime (tokio) + real authenticated p2p + identities + Simplex.
+commonware-runtime = "2026.5.0"
+commonware-p2p = "2026.5.0"
+commonware-consensus = "2026.5.0"
+commonware-cryptography.workspace = true
+commonware-math.workspace = true
+commonware-utils.workspace = true
+# Binary glue.
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand.workspace = true
+hex.workspace = true # cli: hex-encode the fingerprint / decode the ctx cursor
+
+[dev-dependencies]
+# Multi-process e2e: spawn N node-full processes, drive them with the volo client.
+pilota = "0.13"
+# In-process light-node wiring test: build the committee + directory + light node on the
+# deterministic runtime + simulated p2p network, and call the gRPC service directly.
+commonware-runtime = { version = "2026.5.0", features = ["test-utils"] }
+volo-grpc = "0.12"
+fp-canonical = { path = "../crates/fp-canonical" }

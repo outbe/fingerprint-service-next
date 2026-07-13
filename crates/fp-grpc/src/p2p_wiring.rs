@@ -1,0 +1,148 @@
+//! One-process wiring of the full topology: the gRPC `FingerprintService` →
+//! `GatewayClient` → **gateway** (`gateway_serve`) → committee **nodes**
+//! (`node_serve`), all over commonware-p2p on one deterministic runtime. The
+//! service's async handler awaits the gateway round-trip; the resulting `F`
+//! matches a direct in-process reference.
+#![cfg(test)]
+
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::time::Duration;
+
+use commonware_cryptography::Signer;
+use commonware_math::algebra::Random as _;
+use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
+use commonware_runtime::{deterministic, Quota, Runner, Spawner, Supervisor};
+use pilota::FastStr;
+use volo_grpc::Request;
+
+use fp_canonical::{canonical_mandated, epoch_of, Direction};
+use fp_state::management::dkg::LocalCommittee;
+use fp_core::{ed25519, EpochStatus, FpSuite, PsoFpV1, N3f1};
+use fp_node::FpNode;
+use fp_p2p::{gateway_serve, node_serve, GatewayClient};
+
+use crate::net::pso::transaction_fingerprinting::common::v1 as common;
+use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
+// The generated service trait (brings `compute_*` into scope) + our struct.
+use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintService as _;
+use crate::dedup::NoDedup;
+use fp_core::fr_to_be32;
+use crate::FingerprintService;
+
+type Suite = PsoFpV1;
+
+#[test]
+fn grpc_front_door_over_p2p_committee() {
+    let n = 4usize; // 3f+1, f=1
+    // A settlement instant whose key epoch is 1 (⌊700000/604800⌋ = 1).
+    const SECS: u64 = 700_000;
+    let epoch = epoch_of(SECS);
+    assert_eq!(epoch, 1);
+
+    let executor = deterministic::Runner::timed(Duration::from_secs(300));
+    executor.start(move |mut context| async move {
+        // ----- committee key -----
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let need = dealt.sharing.required::<N3f1>() as usize;
+        let pk_e = *dealt.sharing.public();
+
+        // ----- p2p identities: n nodes + 1 gateway + 1 client (the front door) -----
+        let node_pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let gateway_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let client_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let mut peers = node_pks.clone();
+        peers.push(gateway_pk.clone());
+        peers.push(client_pk.clone());
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig {
+                max_size: 1 << 20,
+                disconnect_on_block: true,
+                tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+            },
+            peers.clone(),
+        )
+        .await;
+        network.start();
+
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let (client_tx, client_rx) = oracle.control(client_pk.clone()).register(0, quota).await.unwrap();
+        let (gw_tx, gw_rx) = oracle.control(gateway_pk.clone()).register(0, quota).await.unwrap();
+
+        // The gateway (Combine) over the committee.
+        let g_sharing = dealt.sharing.clone();
+        let g_members: Vec<(ed25519::PublicKey, u32)> =
+            node_pks.iter().cloned().zip(dealt.shares.iter().map(|s| s.index.get())).collect();
+        let g_clock = context.child("gw");
+        context.child("gateway").spawn(move |_| async move {
+            gateway_serve(gw_tx, gw_rx, g_clock, g_sharing, g_members, need, Duration::from_secs(5)).await
+        });
+
+        // The committee nodes (Evaluate).
+        for (i, pk) in node_pks.iter().enumerate() {
+            let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
+            let mut node = FpNode::<Suite>::new();
+            node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
+            // Pure-OPRF wiring test: the epoch is installed Live directly, so the lifecycle
+            // control channel is left idle (its sender is dropped immediately).
+            let (_control_tx, control_rx) = fp_p2p::node_control_channel();
+            context.child("node").spawn(move |_| node_serve(tx, rx, node, control_rx));
+        }
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        for a in &peers {
+            for b in &peers {
+                if a != b {
+                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        // ----- the front door: client → gateway → nodes -----
+        let client = GatewayClient::start(
+            context.child("client"),
+            epoch,
+            pk_e,
+            gateway_pk,
+            Duration::from_secs(10),
+            client_tx,
+            client_rx,
+        );
+        let service = FingerprintService::new(client, NoDedup);
+
+        // A `dbc` transaction settling in epoch 1.
+        let data = pb::TransactionFingerprintData {
+            bank_identifier: FastStr::new("dbc:GB:NWBK"),
+            amount: Some(common::Money {
+                currency: common::Currency::CURRENCY_GBP,
+                units: 12,
+                atto: 340_000_000_000_000_000,
+                _unknown_fields: Default::default(),
+            }),
+            settlement_date: SECS,
+            direction: pb::Direction::DIRECTION_DEBIT,
+            _unknown_fields: Default::default(),
+        };
+
+        // Reference F: canonical → P → combine the committee's shards (rho=1) → finalize.
+        let preimage =
+            canonical_mandated("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, SECS).unwrap();
+        let p = Suite::h1(&preimage);
+        let parts: Vec<_> = dealt.shares.iter().take(need).map(|s| Suite::node_eval(s, &p)).collect();
+        let f_ref = fr_to_be32(&Suite::finalize(&Suite::combine(&dealt.sharing, &parts).unwrap()).unwrap());
+
+        // ----- gRPC call → drives the p2p committee → F -----
+        let resp = service
+            .compute_single_fingerprint(Request::new(pb::ComputeSingleFingerprintRequest {
+                transaction_data: Some(data),
+                _unknown_fields: Default::default(),
+            }))
+            .await
+            .expect("compute_single over p2p");
+        let fp = resp.into_inner().fingerprint.expect("fingerprint present");
+
+        let got: &[u8] = fp.fingerprint.as_ref();
+        assert_eq!(got, &f_ref[..], "front-door-over-p2p F != reference OPRF");
+    });
+}

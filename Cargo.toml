@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fp-core",
+    "crates/fp-config",
+    "crates/fp-types",
+    "crates/fp-canonical",
+    "crates/fp-node",
+    "crates/fp-state",
+    "crates/fp-consensus",
+    "crates/fp-p2p",
+    "crates/fp-grpc",
+    "bin",
+]
+default-members = [
+    "crates/fp-core",
+    "crates/fp-config",
+    "crates/fp-types",
+    "crates/fp-canonical",
+    "crates/fp-node",
+    "crates/fp-state",
+    "crates/fp-consensus",
+    "crates/fp-p2p",
+    "crates/fp-grpc",
+    "bin",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.90.0"
+license = "GPL-3.0-only"
+repository = "https://github.com/psobn/pso-transaction-fingerprinting-research"
+
+[workspace.dependencies]
+# Threshold BLS / DKG / consensus spine (matches pso-chain-research pin)
+commonware-cryptography = "2026.5.0"
+commonware-math = "2026.5.0"      # algebra traits: HashToGroup, Field, CryptoGroup, Random
+commonware-utils = "2026.5.0"     # NZU32!, N3f1 (the 3f+1 fault model → quorum)
+commonware-parallel = "2026.5.0"  # Sequential strategy for recover
+commonware-codec = "2026.5.0"     # Encode/Decode (48-byte compressed G1 bytes)
+commonware-storage = "2026.5.0"   # freezer (disk-resident dedup KV) + journal WAL + metadata
+commonware-runtime = "2026.5.0"   # Storage/Clock/Metrics context for the store
+# Chain BN254 Poseidon2 (noir/barretenberg-compatible) — same instance as imt.rs
+pso-poseidon = { path = "../pso-poseidon" }
+ark-bn254 = "0.6"
+ark-ff = "0.6"
+rand = "0.8"
+rand_core = "0.6.4"
+hex = "0.4"
+sha2 = "0.10"
+thiserror = "2.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
