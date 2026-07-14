@@ -16,10 +16,10 @@ use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
 use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
 use commonware_runtime::{deterministic, Clock, Quota, Runner, Supervisor};
 
-use fp_consensus::marshal::FsEngine;
+use fp_consensus::marshal::{FsEngine, FsSubmitError};
 use fp_core::{EpochStatus, PsoFpV1};
-use fp_state::dedup::{ClaimEntry, ClaimStatus, DedupConfig, LoaderContext, TimeAnchor};
-use fp_state::fs::{FsCommand, FsState};
+use fp_state::dedup::{ClaimEntry, ClaimStatus, DedupConfig, DedupError, LoaderContext, TimeAnchor};
+use fp_state::fs::{FsCommand, FsRejection, FsState};
 use fp_state::management::dkg::LocalCommittee;
 use rand::{rngs::StdRng, SeedableRng};
 
@@ -122,6 +122,50 @@ fn live_marshal_fs_converges() {
             "second cursor must be a duplicate, got {:?}",
             dup[0].status
         );
+
+        // Seal count binding (FR-3 weak form), over the replicated log. Seal-before-claims:
+        // a cursor with no finalized first-claims is deterministically rejected.
+        let premature = fs_handles[0].seal(LoaderContext::new([30; 32]), [7; 32], [8; 32], 1).await;
+        assert!(
+            matches!(
+                premature,
+                Err(FsSubmitError::Rejected(FsRejection::Dedup(DedupError::SealCountMismatch {
+                    declared: 1,
+                    counted: 0,
+                    ..
+                })))
+            ),
+            "seal before claims must be rejected, got {premature:?}"
+        );
+
+        // The losing cursor's duplicate never entered its pool — its seal is rejected too.
+        let loser = fs_handles[2].seal(LoaderContext::new([20; 32]), [7; 32], [8; 32], 1).await;
+        assert!(
+            matches!(
+                loser,
+                Err(FsSubmitError::Rejected(FsRejection::Dedup(DedupError::SealCountMismatch {
+                    declared: 1,
+                    counted: 0,
+                    ..
+                })))
+            ),
+            "a cursor whose only record lost must not seal, got {loser:?}"
+        );
+
+        // Seal after all claims: cursor 10 won exactly one first-claim; a matching count
+        // seals — submitted on a DIFFERENT node than the one that claimed.
+        let sealed = fs_handles[1]
+            .seal(LoaderContext::new([10; 32]), [7; 32], [8; 32], 1)
+            .await
+            .expect("seal finalized");
+        assert_eq!(sealed.record.count, 1);
+
+        // Replay: an identical re-seal is an idempotent no-op returning the same record.
+        let replay = fs_handles[0]
+            .seal(LoaderContext::new([10; 32]), [7; 32], [8; 32], 1)
+            .await
+            .expect("re-seal finalized");
+        assert_eq!(replay, sealed, "identical re-seal must return the original record");
 
         // Lifecycle: node 0 records the epoch directory THROUGH consensus with a generation-0
         // Finalize; every replica finalizes it and can read back the day-derived status via the

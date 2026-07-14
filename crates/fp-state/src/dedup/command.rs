@@ -89,7 +89,9 @@ pub enum DedupCommand {
         cfold: [u8; 32],
         /// BDP-attested `ΣC` (opaque commitment).
         total_c: [u8; 32],
-        /// BDP-attested record count.
+        /// BDP-attested record count. Apply requires it nonzero and equal to the
+        /// ctx's finalized first-claim pool for a single fs-epoch (the count binding,
+        /// `FR-3` weak form), else the deterministic `SealCountMismatch` rejection.
         count: u64,
     },
     /// Drop a whole fs-epoch bucket past its retention window (`ST-6`). Ordered so

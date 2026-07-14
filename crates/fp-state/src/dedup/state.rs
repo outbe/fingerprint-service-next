@@ -163,6 +163,13 @@ struct ClaimBucket<S: FpSuite, E: StoreContext> {
     freezer: ClaimFreezer<E>,
     acc: SumAccumulator<S>,
     count: u64,
+    /// Finalized first-claims per batch cursor in this fs-epoch bucket — the
+    /// epoch-scoped per-batch claim accounting the `Seal` count binding checks
+    /// (`FR-3` weak form). Only a `Claimed` outcome increments (`Idempotent`
+    /// re-claims and `Duplicate` losers do not), so the entry is the ctx's won
+    /// pool size: O(1) per claim, no `C`, no amounts (`SEC-2`-clean). Dropped
+    /// with the bucket, so eviction needs no separate sweep.
+    claims_by_ctx: BTreeMap<LoaderContext, u64>,
     /// In-RAM Bloom over claimed `F`s: lets a FIRST claim skip the freezer dup-check `get`.
     bloom: ClaimBloom,
     /// Whether [`Self::bloom`] contains **every** `F` in [`Self::freezer`] (so an "absent" verdict
@@ -291,15 +298,18 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         // A freshly-opened bucket starts empty (`acc`/`count` empty, freezer new *or* recovered).
         // The bloom is likewise empty and marked sound: from here it grows in lockstep with the
         // freezer, so "absent" is trustworthy. NOTE: when marshal recovery over a *pre-existing*
-        // freezer lands (a REMAINING item — the `acc`/`count` reset here has the same gap), it
-        // must rebuild the bloom from disk or set `bloom_sound = false`, else a post-restart
-        // duplicate of a pre-restart `F` could be mis-served as FIRST.
+        // freezer lands (a REMAINING item — the `acc`/`count`/`claims_by_ctx` reset here has the
+        // same gap), it must rebuild the bloom from disk or set `bloom_sound = false`, else a
+        // post-restart duplicate of a pre-restart `F` could be mis-served as FIRST — and it must
+        // rebuild `claims_by_ctx` the same way, else a post-restart `Seal` would see an empty
+        // pool and reject a legitimate batch.
         self.claim_buckets.insert(
             fs_epoch,
             ClaimBucket {
                 freezer,
                 acc: SumAccumulator::empty(),
                 count: 0,
+                claims_by_ctx: BTreeMap::new(),
                 bloom: ClaimBloom::new(self.cfg.bloom_log2_bits),
                 bloom_sound: true,
             },
@@ -358,6 +368,7 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
                             bucket.bloom.insert(&entry.f);
                             bucket.acc.add(&entry.f, &entry.ctx);
                             bucket.count += 1;
+                            *bucket.claims_by_ctx.entry(entry.ctx).or_insert(0) += 1;
                             self.live_entries += 1;
                             ClaimStatus::Claimed
                         }
@@ -380,6 +391,42 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
                     }
                     Some(_) => return Err(DedupError::SealConflict { ctx }.into()),
                     None => {
+                        // Count binding (`FR-3` weak form, the settled check 3):
+                        // `count == n_claims(ctx, fs_epoch)` — keyed by `(ctx, fs_epoch)` for the
+                        // batch's SINGLE epoch, never ctx alone. `Seal` carries no fs_epoch on the
+                        // wire in I0, so the epoch is not named; we bind `count` to the ctx's one
+                        // live `(ctx, fs_epoch)` pool and require there to be EXACTLY one. This
+                        // fails closed on ambiguity: a ctx present in ≥2 live epoch buckets is
+                        // rejected outright, because (a) a conforming batch has one worldwide day ⇒
+                        // one epoch (the settled "an attempt never spans epochs"), so ≥2 pools is a
+                        // malformed cross-epoch batch, and (b) matching *some* pool among several
+                        // would let a seal substitute a foreign epoch's count for its own — with no
+                        // `f_fold` recheck yet (phase 3), `count` is the only binding to the claim
+                        // set, so an over- or under-count would carry phantom/dropped records into
+                        // settlement. Only `Claimed` outcomes populate a pool (a live pool is thus
+                        // always ≥1), so "exactly one pool equal to count" also subsumes FR-3's
+                        // claimed/clean and nonzero checks: a ctx whose every record lost to another
+                        // batch, or sealed before any claim, or whose pool has evicted, has zero live
+                        // pools → rejected. Phase 3's `ProposeSeal` carries `worldwide_day` under
+                        // `bdp_sig`, naming the epoch, and supersedes this with the exact per-epoch
+                        // lookup (including the rollover overlap this conservatively rejects). Checked
+                        // only here — the idempotent-replay arm above answers first, so a re-delivered
+                        // `Seal` stays a no-op even after its claim buckets evict.
+                        let mut live_pools: u32 = 0;
+                        let mut pool: u64 = 0;
+                        let mut total: u64 = 0;
+                        for b in self.claim_buckets.values() {
+                            if let Some(&p) = b.claims_by_ctx.get(&ctx) {
+                                live_pools += 1;
+                                pool = p;
+                                total = total.saturating_add(p);
+                            }
+                        }
+                        if live_pools != 1 || pool != count {
+                            // `total` (first-claims across every live epoch pool) is a diagnostic;
+                            // the binding compares against a single pool, never the sum.
+                            return Err(DedupError::SealCountMismatch { ctx, declared: count, counted: total }.into());
+                        }
                         let seal_epoch = epoch_of_day(current_day);
                         self.open_seal_bucket(seal_epoch).await?;
                         let key = FixedBytes::new(*ctx.as_bytes());
@@ -658,19 +705,183 @@ mod tests {
         });
     }
 
-    // Seal idempotency + conflict.
+    // Seal idempotency + conflict (the pool must exist first — count binding).
     #[test]
     fn seal_idempotent_and_conflict() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "sa");
+            s.apply(claim(0, &[(1, 7), (2, 7), (3, 7)]), 1).await.unwrap();
             let seal = DedupCommand::Seal { ctx: ctx(7), cfold: [1; 32], total_c: [2; 32], count: 3 };
-            let r1 = s.apply(seal.clone(), 1).await.unwrap();
-            let r2 = s.apply(seal, 2).await.unwrap();
+            let r1 = s.apply(seal.clone(), 2).await.unwrap();
+            let r2 = s.apply(seal, 3).await.unwrap();
             assert_eq!(r1, r2, "idempotent re-seal");
 
-            let conflict = DedupCommand::Seal { ctx: ctx(7), cfold: [9; 32], total_c: [2; 32], count: 3 };
-            let err = s.apply(conflict, 3).await.unwrap_err();
+            // A conflicting re-seal (different aggregates) is a SealConflict even when its count
+            // ALSO mismatches the pool — the equivocation signal is checked before the count
+            // binding and must not be masked as a benign SealCountMismatch (`FR-5`/`SEC-3`).
+            let conflict = DedupCommand::Seal { ctx: ctx(7), cfold: [9; 32], total_c: [2; 32], count: 2 };
+            let err = s.apply(conflict, 4).await.unwrap_err();
             assert!(matches!(err, ApplyError::Rejected(DedupError::SealConflict { .. })));
+        });
+    }
+
+    // Count binding: with no live pool for the cursor, every seal is rejected — before
+    // any claim (`counted == 0`), and a zero-count seal too (a live pool is always ≥1,
+    // so count 0 can never equal one — the claimed/clean + nonzero checks). A rejected
+    // seal leaves state unchanged (the correct seal still lands afterward).
+    #[test]
+    fn seal_before_claims_rejected() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("a"), "sb");
+            let err = s
+                .apply(DedupCommand::Seal { ctx: ctx(7), cfold: [1; 32], total_c: [2; 32], count: 3 }, 1)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                ApplyError::Rejected(DedupError::SealCountMismatch { declared: 3, counted: 0, .. })
+            ));
+
+            // A zero-count seal is rejected as well (no live pool is ever 0 to match it).
+            let err = s
+                .apply(DedupCommand::Seal { ctx: ctx(7), cfold: [1; 32], total_c: [2; 32], count: 0 }, 2)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                ApplyError::Rejected(DedupError::SealCountMismatch { declared: 0, counted: 0, .. })
+            ));
+
+            // The rejections recorded nothing: after the claims, the same seal succeeds.
+            s.apply(claim(0, &[(1, 7), (2, 7), (3, 7)]), 3).await.unwrap();
+            let sealed = s
+                .apply(DedupCommand::Seal { ctx: ctx(7), cfold: [1; 32], total_c: [2; 32], count: 3 }, 4)
+                .await
+                .unwrap();
+            assert!(matches!(sealed, ApplyResult::Sealed(_)));
+        });
+    }
+
+    // Only WON first-claims enter the pool: an idempotent re-claim and a duplicate
+    // that lost to another cursor leave the count untouched, and the rejection
+    // reports the true pool size.
+    #[test]
+    fn only_first_claims_count_toward_seal() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("a"), "sc");
+            // ctx 7 wins F1. ctx 8 then loses F1 (duplicate), wins F2, re-claims F2 (idempotent).
+            s.apply(claim(0, &[(1, 7)]), 1).await.unwrap();
+            s.apply(claim(0, &[(1, 8), (2, 8), (2, 8)]), 2).await.unwrap();
+
+            // ctx 8's pool is exactly one won record — a seal declaring 3 (its page size) fails.
+            let err = s
+                .apply(DedupCommand::Seal { ctx: ctx(8), cfold: [1; 32], total_c: [2; 32], count: 3 }, 3)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                ApplyError::Rejected(DedupError::SealCountMismatch { declared: 3, counted: 1, .. })
+            ));
+            let sealed = s
+                .apply(DedupCommand::Seal { ctx: ctx(8), cfold: [1; 32], total_c: [2; 32], count: 1 }, 4)
+                .await
+                .unwrap();
+            assert!(matches!(sealed, ApplyResult::Sealed(SealHandle { record, .. }) if record.count == 1));
+        });
+    }
+
+    // The count binding is keyed by `(ctx, fs_epoch)` and binds to EXACTLY ONE live
+    // pool: a cursor spanning two live epoch pools is rejected for every declared
+    // count — neither the cross-epoch sum (inflation) nor either single pool
+    // (substitution of a foreign epoch's count) is accepted, since `Seal` names no
+    // epoch and matching one of several would let a seal describe the wrong claim set.
+    // A cursor in exactly one pool binds precisely.
+    #[test]
+    fn seal_binds_to_exactly_one_epoch_pool_never_a_foreign_one() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("a"), "sd");
+            // ctx 7 spans two live epochs: pool(e0)=2, pool(e1)=4 (total 6).
+            s.apply(claim(0, &[(1, 7), (2, 7)]), 1).await.unwrap();
+            s.apply(claim(1, &[(3, 7), (4, 7), (5, 7), (6, 7)]), 2).await.unwrap();
+
+            // Every count is rejected while two pools are live: the sum (6) and BOTH single-pool
+            // substitutions (2 and 4). `counted` reports the cross-epoch total as a diagnostic.
+            for bad in [6u64, 2, 4] {
+                let err = s
+                    .apply(DedupCommand::Seal { ctx: ctx(7), cfold: [1; 32], total_c: [2; 32], count: bad }, 3)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, ApplyError::Rejected(DedupError::SealCountMismatch { counted: 6, .. })),
+                    "cross-epoch cursor must reject count {bad}, got {err:?}"
+                );
+            }
+
+            // A DIFFERENT cursor in exactly one pool (pool(e0)=3) binds precisely: 3 seals, 5 fails.
+            s.apply(claim(0, &[(7, 8), (8, 8), (9, 8)]), 4).await.unwrap();
+            let err = s
+                .apply(DedupCommand::Seal { ctx: ctx(8), cfold: [1; 32], total_c: [2; 32], count: 5 }, 5)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                ApplyError::Rejected(DedupError::SealCountMismatch { declared: 5, counted: 3, .. })
+            ));
+            let sealed = s
+                .apply(DedupCommand::Seal { ctx: ctx(8), cfold: [1; 32], total_c: [2; 32], count: 3 }, 6)
+                .await
+                .unwrap();
+            assert!(matches!(sealed, ApplyResult::Sealed(SealHandle { record, .. }) if record.count == 3));
+        });
+    }
+
+    // The per-`(ctx, fs_epoch)` pool is bucket-scoped: it is dropped with the claim
+    // bucket on eviction, so a FIRST seal against an evicted batch's stale count is
+    // rejected (`counted == 0`) — the scoping property a state-level pool would break.
+    #[test]
+    fn seal_pool_drops_with_its_evicted_bucket() {
+        deterministic::Runner::default().start(|context| async move {
+            use crate::dedup::window::SECS_PER_DAY;
+            let mut s = fresh(context.child("a"), "sf");
+            s.apply(claim(0, &[(1, 7)]), 1).await.unwrap();
+
+            // Day 28: epoch-0 claim bucket (and its per-ctx pool) is past the window → evicted.
+            let evicted = s.apply(DedupCommand::Evict { fs_epoch: 0 }, 28 * SECS_PER_DAY).await.unwrap();
+            assert_eq!(evicted, ApplyResult::Evicted { fs_epoch: 0 });
+
+            // A NEW seal now finds no pool (not the idempotent arm) → count binding rejects.
+            let err = s
+                .apply(
+                    DedupCommand::Seal { ctx: ctx(7), cfold: [1; 32], total_c: [2; 32], count: 1 },
+                    28 * SECS_PER_DAY + 1,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                ApplyError::Rejected(DedupError::SealCountMismatch { declared: 1, counted: 0, .. })
+            ));
+        });
+    }
+
+    // Replay stays a no-op even after the claim bucket (and its pool) evicts: the
+    // idempotent arm answers before the count check ever runs.
+    #[test]
+    fn seal_replay_is_noop_after_claim_bucket_eviction() {
+        deterministic::Runner::default().start(|context| async move {
+            use crate::dedup::window::SECS_PER_DAY;
+            let mut s = fresh(context.child("a"), "se");
+            s.apply(claim(0, &[(1, 7)]), 1).await.unwrap();
+            let seal = DedupCommand::Seal { ctx: ctx(7), cfold: [1; 32], total_c: [2; 32], count: 1 };
+            let r1 = s.apply(seal.clone(), 2).await.unwrap();
+
+            // Day 28: epoch-0 claim bucket (and its per-ctx pool) is evictable and dropped.
+            let evicted = s.apply(DedupCommand::Evict { fs_epoch: 0 }, 28 * SECS_PER_DAY).await.unwrap();
+            assert_eq!(evicted, ApplyResult::Evicted { fs_epoch: 0 });
+
+            // The re-delivered identical Seal is answered from the seal store, pool or no pool.
+            let replay = s.apply(seal, 28 * SECS_PER_DAY + 1).await.unwrap();
+            assert_eq!(r1, replay, "idempotent re-seal after eviction");
         });
     }
 }
