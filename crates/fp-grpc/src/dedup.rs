@@ -9,7 +9,7 @@
 
 use std::future::Future;
 
-use fp_state::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle};
+use fp_state::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord};
 
 /// Why a dedup backend could not produce an outcome — **typed** so the service maps each
 /// class to its own gRPC status code instead of a blanket `Aborted`:
@@ -50,6 +50,14 @@ pub trait DedupBackend: Send + Sync + 'static {
         total_c: [u8; 32],
         count: u64,
     ) -> impl Future<Output = Result<SealHandle, DedupBackendError>> + Send;
+
+    /// Read the finalized seal record for a batch cursor (`GetSealedBatch`), or `None` if
+    /// the ctx is not sealed. A pure read of finalized state (no consensus submission), so a
+    /// lost seal response is recoverable (`FR-3`).
+    fn get_sealed_batch(
+        &self,
+        ctx: LoaderContext,
+    ) -> impl Future<Output = Result<Option<SealRecord>, DedupBackendError>> + Send;
 }
 
 /// A dedup backend that is not wired to a consensus instance: the compute-only
@@ -70,6 +78,10 @@ impl DedupBackend for NoDedup {
         _total_c: [u8; 32],
         _count: u64,
     ) -> Result<SealHandle, DedupBackendError> {
+        Err(DedupBackendError::NotConfigured)
+    }
+
+    async fn get_sealed_batch(&self, _ctx: LoaderContext) -> Result<Option<SealRecord>, DedupBackendError> {
         Err(DedupBackendError::NotConfigured)
     }
 }

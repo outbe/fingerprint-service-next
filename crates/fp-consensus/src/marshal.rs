@@ -53,7 +53,7 @@ use rand::Rng;
 
 use fp_core::{EpochStatus, FpSuite};
 use fp_state::dedup::{
-    ApplyResult, ClaimEntry, ClaimOutcome, DedupValue, LoaderContext, SealHandle, StoreContext,
+    ApplyResult, ClaimEntry, ClaimOutcome, DedupValue, LoaderContext, SealHandle, SealRecord, StoreContext,
 };
 use fp_state::fs::{FsApplyError, FsCommand, FsOutcome, FsRejection, FsState};
 use fp_state::management::{EpochDirectory, QualifiedLogs};
@@ -257,6 +257,8 @@ enum StoreMessage<S: FpSuite> {
     CommittedRoot { response: oneshot::Sender<[u8; 32]> },
     /// Query whether `(fs_epoch, F)` is claimed.
     IsClaimed { fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>> },
+    /// Query the finalized seal record for a batch cursor, if sealed (`GetSealedBatch`).
+    SealOf { ctx: LoaderContext, response: oneshot::Sender<Option<SealRecord>> },
 }
 
 /// A cloneable handle to the FS actor: the Simplex `Application`, the marshal `Reporter`,
@@ -351,6 +353,23 @@ impl<S: FpSuite> FsHandle<S> {
         self.sender.send_lossy(StoreMessage::IsClaimed { fs_epoch, f, response });
         rx.await.ok().flatten()
     }
+
+    /// The finalized [`SealRecord`] for a batch cursor, if it has been sealed — the read
+    /// backing `GetSealedBatch`, so a lost seal response is recoverable from finalized
+    /// state (`FR-3`). `None` if the ctx is unsealed (or the FS actor has closed).
+    ///
+    /// Like [`Self::is_claimed`], this routes through the state-owning applier's FIFO, so a
+    /// read is drained in order with block applies (it can never observe a partially-applied
+    /// block). NOTE: `GetSealedBatch` is the first *client-driven* read on that queue, and a
+    /// miss scans the live seal buckets — so the external edge needs the same rate-limiting /
+    /// authentication that gates the whole client surface (arrives with the identity milestone)
+    /// before it can be trusted against a hostile caller; until then it shares the front door's
+    /// existing (unauthenticated) exposure with claim/seal.
+    pub async fn seal_of(&self, ctx: LoaderContext) -> Option<SealRecord> {
+        let (response, rx) = oneshot::channel();
+        self.sender.send_lossy(StoreMessage::SealOf { ctx, response });
+        rx.await.ok().flatten()
+    }
 }
 
 impl<S: FpSuite, E> Application<E> for FsHandle<S>
@@ -416,6 +435,7 @@ enum ApplierMsg<S: FpSuite> {
     Directory { response: oneshot::Sender<EpochDirectory<S>> },
     CommittedRoot { response: oneshot::Sender<[u8; 32]> },
     IsClaimed { fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>> },
+    SealOf { ctx: LoaderContext, response: oneshot::Sender<Option<SealRecord>> },
 }
 
 /// The applier's report to the front actor once a finalized block is durably applied: the new
@@ -441,6 +461,8 @@ trait StateMailbox<S: FpSuite> {
     fn committed_root(&self, response: oneshot::Sender<[u8; 32]>);
     /// Route the `(fs_epoch, f)` claimed-lookup.
     fn is_claimed(&self, fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>>);
+    /// Route the seal-by-cursor lookup.
+    fn seal_of(&self, ctx: LoaderContext, response: oneshot::Sender<Option<SealRecord>>);
     /// Route the DKG qualified-log-set query for `round`.
     fn dkg_qualified(&self, round: u64, response: oneshot::Sender<Option<QualifiedLogs<S>>>);
     /// Route the finalized epoch-status query.
@@ -474,6 +496,9 @@ impl<S: FpSuite> StateMailbox<S> for ApplierMailbox<S> {
     }
     fn is_claimed(&self, fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>>) {
         self.sender.send_lossy(ApplierMsg::IsClaimed { fs_epoch, f, response });
+    }
+    fn seal_of(&self, ctx: LoaderContext, response: oneshot::Sender<Option<SealRecord>>) {
+        self.sender.send_lossy(ApplierMsg::SealOf { ctx, response });
     }
     fn dkg_qualified(&self, round: u64, response: oneshot::Sender<Option<QualifiedLogs<S>>>) {
         self.sender.send_lossy(ApplierMsg::DkgQualified { round, response });
@@ -550,6 +575,10 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
                     }
                     ApplierMsg::IsClaimed { fs_epoch, f, response } => {
                         let v = self.state.dedup.is_claimed(fs_epoch, &f).await.ok().flatten();
+                        response.send_lossy(v);
+                    }
+                    ApplierMsg::SealOf { ctx, response } => {
+                        let v = self.state.dedup.seal_of(&ctx).await.ok().flatten();
                         response.send_lossy(v);
                     }
                 }
@@ -832,6 +861,9 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
                     }
                     StoreMessage::IsClaimed { fs_epoch, f, response } => {
                         self.applier.is_claimed(fs_epoch, f, response);
+                    }
+                    StoreMessage::SealOf { ctx, response } => {
+                        self.applier.seal_of(ctx, response);
                     }
                 }
             },

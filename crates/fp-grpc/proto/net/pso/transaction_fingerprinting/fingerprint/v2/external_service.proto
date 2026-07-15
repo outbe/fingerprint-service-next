@@ -111,6 +111,20 @@ message SealBatchResponse {
   uint64 applied_height = 2; // the finalized height the seal was applied at
 }
 
+// Recover a sealed batch's finalized record from FS state (so a lost SealBatch response
+// is recoverable — FR-3). A pure read of finalized state; nothing is submitted.
+message GetSealedBatchRequest {
+  bytes loader_context = 1;  // the batch cursor to look up
+}
+
+message GetSealedBatchResponse {
+  bool sealed = 1;            // false ⇒ the cursor is not (yet) sealed; the fields below are unset
+  bytes cfold = 2;            // BDP-attested chained fold (opaque)
+  bytes total_c = 3;          // BDP-attested ΣC (opaque)
+  uint64 count = 4;           // BDP-attested record count
+  uint64 applied_height = 5;  // the finalized height the seal was applied at
+}
+
 /**
  * v2 trust-surface fingerprint service: compute + in-context dedup + two-step seal.
  *
@@ -124,4 +138,8 @@ service FingerprintService {
 
   // Finalize a sealed batch (BDP-attested aggregates) in the replicated store.
   rpc SealBatch(SealBatchRequest) returns (SealBatchResponse);
+
+  // Read a sealed batch's finalized record by cursor — recovers a lost SealBatch response
+  // from finalized state (a pure read; nothing is submitted to consensus).
+  rpc GetSealedBatch(GetSealedBatchRequest) returns (GetSealedBatchResponse);
 }
