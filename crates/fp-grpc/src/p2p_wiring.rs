@@ -23,11 +23,10 @@ use fp_p2p::{gateway_serve, node_serve, GatewayClient};
 
 use crate::net::pso::transaction_fingerprinting::common::v1 as common;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
-// The generated service trait (brings `compute_*` into scope) + our struct.
+// The generated v1 service trait (brings `compute_*` into scope) + our compute-only struct.
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintService as _;
-use crate::dedup::NoDedup;
 use fp_core::fr_to_be32;
-use crate::FingerprintService;
+use crate::ComputeService;
 
 type Suite = PsoFpV1;
 
@@ -109,7 +108,7 @@ fn grpc_front_door_over_p2p_committee() {
             client_tx,
             client_rx,
         );
-        let service = FingerprintService::new(client, NoDedup);
+        let service = ComputeService::new(client);
 
         // A `dbc` transaction settling in epoch 1.
         let data = pb::TransactionFingerprintData {

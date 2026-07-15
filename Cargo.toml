@@ -10,6 +10,7 @@ members = [
     "crates/fp-consensus",
     "crates/fp-p2p",
     "crates/fp-grpc",
+    "crates/fp-client",
     "bin",
 ]
 default-members = [
@@ -22,6 +23,7 @@ default-members = [
     "crates/fp-consensus",
     "crates/fp-p2p",
     "crates/fp-grpc",
+    "crates/fp-client",
     "bin",
 ]
 

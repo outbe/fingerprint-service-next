@@ -37,6 +37,8 @@ use pilota::{Bytes, FastStr};
 
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceClient;
+use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
+use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
 use common::ClusterOpts;
 
@@ -79,17 +81,24 @@ fn tx_data(units: u64) -> pb::TransactionFingerprintData {
     common::tx_data(units, 0, SECS)
 }
 
-/// A `batch()`-item request of unique tx (units `base..base+batch()`) claimed under `ctx`.
-fn batch_req(base: u64, ctx: [u8; 32]) -> pb::ComputeBatchFingerprintRequest {
+fn tx_data_v2(units: u64) -> pbv2::TransactionFingerprintData {
+    common::tx_data_v2(units, 0, SECS)
+}
+
+/// A `batch()`-item request of unique tx (units `base..base+batch()`) claimed under `ctx`
+/// (v2 dedup path).
+fn batch_req(base: u64, ctx: [u8; 32]) -> pbv2::ComputeBatchFingerprintRequest {
     let transaction_batch = (0..batch())
-        .map(|j| pb::compute_batch_fingerprint_request::Item {
+        .map(|j| pbv2::compute_batch_fingerprint_request::Item {
             item_id: FastStr::new(format!("{}", base + j)),
-            transaction_data: Some(tx_data(base + j)),
+            transaction_data: Some(tx_data_v2(base + j)),
         })
         .collect();
-    pb::ComputeBatchFingerprintRequest {
+    pbv2::ComputeBatchFingerprintRequest {
         transaction_batch,
         loader_context: Bytes::copy_from_slice(&ctx),
+        bdp_sig: Bytes::new(),
+        page_sig: Bytes::new(),
         _unknown_fields: Default::default(),
     }
 }
@@ -112,7 +121,7 @@ async fn probe(c: &FingerprintServiceClient) -> Result<usize, String> {
 }
 
 /// One claim of a single tx under `ctx` → its dedup status (for the correctness check).
-async fn claim_one(c: &FingerprintServiceClient, units: u64, ctx: [u8; 32]) -> Option<pb::DedupStatus> {
+async fn claim_one(c: &FingerprintServiceClientV2, units: u64, ctx: [u8; 32]) -> Option<pbv2::DedupStatus> {
     let resp = tokio::time::timeout(Duration::from_secs(30), c.compute_batch_fingerprint(batch_req_one(units, ctx)))
         .await
         .ok()?
@@ -120,20 +129,22 @@ async fn claim_one(c: &FingerprintServiceClient, units: u64, ctx: [u8; 32]) -> O
     Some(resp.into_inner().results.into_iter().next()?.dedup_status)
 }
 
-fn batch_req_one(units: u64, ctx: [u8; 32]) -> pb::ComputeBatchFingerprintRequest {
-    pb::ComputeBatchFingerprintRequest {
-        transaction_batch: vec![pb::compute_batch_fingerprint_request::Item {
+fn batch_req_one(units: u64, ctx: [u8; 32]) -> pbv2::ComputeBatchFingerprintRequest {
+    pbv2::ComputeBatchFingerprintRequest {
+        transaction_batch: vec![pbv2::compute_batch_fingerprint_request::Item {
             item_id: FastStr::new(format!("{units}")),
-            transaction_data: Some(tx_data(units)),
+            transaction_data: Some(tx_data_v2(units)),
         }],
         loader_context: Bytes::copy_from_slice(&ctx),
+        bdp_sig: Bytes::new(),
+        page_sig: Bytes::new(),
         _unknown_fields: Default::default(),
     }
 }
 
 /// Shared load state across the worker pool.
 struct Load {
-    clients: Vec<FingerprintServiceClient>,
+    clients: Vec<FingerprintServiceClientV2>,
     dead: Vec<AtomicBool>,
     units: AtomicU64,  // global unique-tx cursor (every tx is a fresh FIRST claim)
     claimed: AtomicU64, // tx successfully claimed this phase
@@ -246,14 +257,14 @@ async fn throughput_100_batches_1000_tx_kill_one_of_five() {
     const CANARY: u64 = 42;
     const CTX_A: [u8; 32] = [0xA1; 32];
     const CTX_B: [u8; 32] = [0xB2; 32];
-    let canary = claim_one(&OPTS.client(0), CANARY, CTX_A).await;
+    let canary = claim_one(&OPTS.client_v2(0), CANARY, CTX_A).await;
     assert!(
-        matches!(canary, Some(pb::DedupStatus::DEDUP_STATUS_FIRST | pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT)),
+        matches!(canary, Some(pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT)),
         "canary claim should hold F, got {canary:?}"
     );
 
     let load = Arc::new(Load {
-        clients: (0..N).map(|i| OPTS.client(i)).collect(),
+        clients: (0..N).map(|i| OPTS.client_v2(i)).collect(),
         dead: (0..N).map(|_| AtomicBool::new(false)).collect(),
         units: AtomicU64::new(1_000_000),
         claimed: AtomicU64::new(0),
@@ -286,7 +297,7 @@ async fn throughput_100_batches_1000_tx_kill_one_of_five() {
     let status = claim_one(&load.clients[live], CANARY, CTX_B).await;
     assert_eq!(
         status,
-        Some(pb::DedupStatus::DEDUP_STATUS_DUPLICATE),
+        Some(pbv2::DedupStatus::DEDUP_STATUS_DUPLICATE),
         "the canary must be a DUPLICATE under a new ctx on a surviving node, got {status:?}"
     );
 

@@ -1,16 +1,23 @@
 //! # fp-grpc — SRA-facing fingerprint service (transport layer)
 //!
-//! The public gRPC edge of the v1 (threshold-OPRF) fingerprint service, built
-//! with the same **volo + pilota** approach as the deployed
-//! `pso-transaction-fingerprinting`. It exposes the wire-compatible
-//! [`FingerprintService`] (`ComputeSingleFingerprint` + unary-batch
-//! `ComputeBatchFingerprint`); the implementation drives the OPRF
-//! (`canonical(tx) → H1 → blind → committee Evaluate → Combine → unblind →
-//! finalize → F`) rather than the v0 keyed-Poseidon2.
+//! The public gRPC edge of the threshold-OPRF fingerprint service, built with the
+//! same **volo + pilota** approach as the deployed `pso-transaction-fingerprinting`.
+//! It exposes **two versioned services** on one socket:
 //!
-//! Internode committee traffic rides commonware-p2p (a later increment); this
-//! crate is the SRA-facing front door, trusted with plaintext transaction data
-//! (it performs the blinding, so the committee only ever sees blinded points).
+//! - **v1** [`ComputeService`] — the compute-only API (`ComputeSingleFingerprint` +
+//!   unary-batch `ComputeBatchFingerprint`), wire-compatible with the deployed
+//!   service's package/messages. The TP's I0 path: fingerprint a pulled batch, no
+//!   dedup, no sealing.
+//! - **v2** [`FingerprintService`] — the trust surface: `ComputeBatchFingerprint`
+//!   with an in-context dedup `loader_context`, and `SealBatch`. Carries the optional
+//!   BDP/TEE signature fields for the later identity milestone (not yet verified).
+//!
+//! Both drive the OPRF (`canonical(tx) → H1 → blind → committee Evaluate → Combine →
+//! unblind → finalize → F`). Error handling follows the BDP pattern (see [`error`]):
+//! a domain [`FpError`] mapped centrally to a `Status` with a typed detail. Internode
+//! committee traffic rides commonware-p2p; this crate is the SRA-facing front door,
+//! trusted with plaintext transaction data (it blinds, so the committee only ever
+//! sees blinded points).
 
 // gRPC `Status` is an inherently large error type; returning it in `Result` is
 // idiomatic for a tonic/volo service, so the large-Err lint doesn't apply.
@@ -24,16 +31,21 @@ mod generator {
 
 pub use generator::proto_gen::*;
 
+mod compute;
+mod convert;
 pub mod dedup;
+pub mod error;
 #[cfg(test)]
 mod oprf;
 mod server;
 mod service;
 
+pub use compute::ComputeService;
 pub use dedup::{DedupBackend, DedupBackendError, NoDedup};
-pub use server::serve;
+pub use error::{fp_error_to_status, FpError};
+pub use server::{serve, serve_compute};
 #[cfg(feature = "tls")]
-pub use server::serve_mtls;
+pub use server::{serve_compute_mtls, serve_mtls};
 pub use service::FingerprintService;
 
 #[cfg(test)]

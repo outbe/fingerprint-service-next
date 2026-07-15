@@ -26,7 +26,7 @@ use commonware_p2p::AddressableManager;
 use commonware_runtime::{Clock, Handle, Quota, Supervisor};
 
 use fp_core::{ed25519::PublicKey, N3f1};
-use fp_grpc::{FingerprintService, NoDedup};
+use fp_grpc::ComputeService;
 use fp_p2p::{DirectGateway, DirectoryClient, LocalGateway};
 use fp_state::management::canonical_window;
 
@@ -138,10 +138,10 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
     );
     let backend = DirectGateway::new(epoch, pk_e, gateway);
 
-    // ----- 5. Serve the gRPC front door (compute-only: NoDedup). -----
-    tracing::info!(listen = %cfg.grpc.listen, "node-light ready — serving FingerprintService (compute-only)");
-    let service = FingerprintService::new(backend, NoDedup);
-    let result = fp_grpc::serve(cfg.grpc.listen, service).await;
+    // ----- 5. Serve the gRPC front door (v1 compute-only). -----
+    tracing::info!(listen = %cfg.grpc.listen, "node-light ready — serving FingerprintService v1 (compute-only)");
+    let service = ComputeService::new(backend);
+    let result = fp_grpc::serve_compute(cfg.grpc.listen, service).await;
     drop(net_handles); // keep the p2p peer alive until the server returns
     result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))
 }

@@ -14,6 +14,10 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::{
     FingerprintServiceClient, FingerprintServiceClientBuilder,
 };
+use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::{
+    FingerprintServiceClient as FingerprintServiceClientV2,
+    FingerprintServiceClientBuilder as FingerprintServiceClientBuilderV2,
+};
 
 /// Kills every child process on drop so the test never leaks a cluster.
 pub struct KillAll(pub Vec<Child>);
@@ -56,10 +60,16 @@ pub struct ClusterOpts {
 }
 
 impl ClusterOpts {
-    /// gRPC client for node `i`.
+    /// v1 (compute-only) gRPC client for node `i`.
     pub fn client(&self, i: usize) -> FingerprintServiceClient {
         let addr: SocketAddr = ([127, 0, 0, 1], self.grpc_base + i as u16).into();
         FingerprintServiceClientBuilder::new(self.client_name).address(addr).build()
+    }
+
+    /// v2 (dedup + seal) gRPC client for node `i`.
+    pub fn client_v2(&self, i: usize) -> FingerprintServiceClientV2 {
+        let addr: SocketAddr = ([127, 0, 0, 1], self.grpc_base + i as u16).into();
+        FingerprintServiceClientBuilderV2::new(self.client_name).address(addr).build()
     }
 }
 
@@ -128,6 +138,28 @@ pub fn tx_data(units: u64, atto: u64, settlement_date: u64) -> pb::TransactionFi
         }),
         settlement_date,
         direction: pb::Direction::DIRECTION_DEBIT,
+        _unknown_fields: Default::default(),
+    }
+}
+
+/// The same demo transaction in the v2 message shape (distinct generated type) — used by
+/// the dedup/seal path.
+pub fn tx_data_v2(
+    units: u64,
+    atto: u64,
+    settlement_date: u64,
+) -> fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::TransactionFingerprintData {
+    use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
+    pbv2::TransactionFingerprintData {
+        bank_identifier: FastStr::new("dbc:GB:NWBK"),
+        amount: Some(pbc::Money {
+            currency: pbc::Currency::CURRENCY_GBP,
+            units,
+            atto,
+            _unknown_fields: Default::default(),
+        }),
+        settlement_date,
+        direction: pbv2::Direction::DIRECTION_DEBIT,
         _unknown_fields: Default::default(),
     }
 }

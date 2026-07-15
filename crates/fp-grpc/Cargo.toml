@@ -30,6 +30,7 @@ ark-ff.workspace = true
 rand.workspace = true
 rand_core.workspace = true
 thiserror.workspace = true
+tracing = "0.1"
 
 [dev-dependencies]
 # One-process wiring test: gRPC front door → p2p committee on the det. runtime.

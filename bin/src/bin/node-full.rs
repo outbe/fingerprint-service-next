@@ -29,7 +29,7 @@ use fp_consensus::marshal::{FsEngine, FsHandle};
 use fp_consensus::reshare::{run_reshare_driver, ReshareParams};
 use fp_core::ed25519::{PrivateKey, PublicKey};
 use fp_core::{EpochStatus, FpSuite, GroupKey, N3f1, Share, Sharing};
-use fp_grpc::FingerprintService;
+use fp_grpc::{ComputeService, FingerprintService};
 use fp_node::FpNode;
 use fp_p2p::{
     directory_refresh_channel, directory_serve_refreshing, dkg_run, node_control_channel, node_serve,
@@ -174,10 +174,12 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
         });
     }
 
-    // ----- 8. The gRPC front door: compute + (when dedup is on) in-context dedup. -----
-    tracing::info!(listen = %cfg.grpc.listen, dedup = cfg.dedup.enabled, boot_ms = boot_start.elapsed().as_millis() as u64, "node-full ready — serving FingerprintService");
-    let service = FingerprintService::new(backend, FsBackendAdapter::new(fs_handle.clone(), cfg.dedup.enabled));
-    let result = fp_grpc::serve(cfg.grpc.listen, service).await;
+    // ----- 8. The gRPC front door: v1 compute-only + v2 dedup/seal, one shared backend. -----
+    tracing::info!(listen = %cfg.grpc.listen, dedup = cfg.dedup.enabled, boot_ms = boot_start.elapsed().as_millis() as u64, "node-full ready — serving FingerprintService v1+v2");
+    let compute = ComputeService::new(backend);
+    let fingerprint =
+        FingerprintService::from_arc(compute.oprf(), FsBackendAdapter::new(fs_handle.clone(), cfg.dedup.enabled));
+    let result = fp_grpc::serve(cfg.grpc.listen, compute, fingerprint).await;
     drop(net_handles); // keep the p2p peers alive until the server returns
     drop(fs_engine_handles); // and the always-on FS engine
     result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))

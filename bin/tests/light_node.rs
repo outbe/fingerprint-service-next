@@ -33,7 +33,7 @@ use fp_grpc::net::pso::transaction_fingerprinting::common::v1 as common;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 // The generated service trait (brings `compute_single_fingerprint` into scope).
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintService as _;
-use fp_grpc::{FingerprintService, NoDedup};
+use fp_grpc::ComputeService;
 use fp_node::FpNode;
 use fp_p2p::{directory_serve, node_control_channel, node_serve, DirectGateway, DirectoryClient, LocalGateway};
 use fp_state::management::dkg::LocalCommittee;
@@ -154,7 +154,7 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
             1, // active generations
         );
         let backend = DirectGateway::new(epoch, fetched.pk_e, gateway);
-        let service = FingerprintService::new(backend, NoDedup);
+        let service = ComputeService::new(backend);
 
         // ----- a `dbc` transaction settling in epoch 1 -----
         let data = pb::TransactionFingerprintData {

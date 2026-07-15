@@ -1,29 +1,31 @@
-//! The `FingerprintService` gRPC implementation: per request it builds the
-//! spec-0001 `canonical(tx)`, selects the tx's key epoch, and drives the OPRF to
-//! `F`. Mirrors the deployed service's volo shape; the field/error conventions
-//! match `pso-transaction-fingerprinting` (`Status` with `InvalidArgument` for
-//! bad input, `Aborted` for a failed computation).
+//! The **v2** trust-surface [`FingerprintService`]: compute + in-context dedup +
+//! two-step seal. Per `ComputeBatchFingerprint` it builds the spec-0001
+//! `canonical(tx)`, drives the OPRF to `F`, and records/deduplicates each `F` in the
+//! batch's `loader_context` through consensus (returning the first/duplicate
+//! outcome); `SealBatch` finalizes the BDP-attested aggregates. The optional
+//! `bdp_sig`/`page_sig`/`attestation` fields are carried on the wire but not yet
+//! verified (the identity-enforcement milestone). Error handling mirrors the BDP
+//! pattern via `crate::error`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pilota::{Bytes, FastStr};
-use volo_grpc::{Code, Request, Response, Status};
+use tracing::{info, warn};
+use volo_grpc::{Request, Response, Status};
 
-use fp_canonical::{canonical_mandated, epoch_of, Direction};
-use fp_p2p::{OprfBackend, OprfError};
-use fp_state::dedup::{ClaimEntry, ClaimStatus, LoaderContext};
-
-use crate::dedup::DedupBackend;
-use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 use fp_core::fr_to_be32;
+use fp_p2p::OprfBackend;
+use fp_state::dedup::{ClaimEntry, ClaimStatus};
 
-/// The single SRA-facing service: computes fingerprints over any [`OprfBackend`]
-/// AND records/deduplicates them (in the batch's `loader_context`) via any
-/// [`DedupBackend`] — one gRPC surface. Computing a fingerprint *is* recording it
-/// into the replicated store; the dedup outcome is returned synchronously (the
-/// claim is awaited through consensus). Compute-only (empty `loader_context`) keeps
-/// the plain fingerprint API.
+use crate::convert::{fingerprint_parts, fixed32, preimage_from, require_loader_context};
+use crate::dedup::DedupBackend;
+use crate::error::{fp_error_to_status, invalid_argument, FpError};
+use crate::net::pso::transaction_fingerprinting::fingerprint::v2 as pb;
+
+/// The v2 service: computes fingerprints over any [`OprfBackend`] AND
+/// records/deduplicates them (in the batch's `loader_context`) via any
+/// [`DedupBackend`], plus finalizes seals. Cheap to clone (backends behind `Arc`).
 pub struct FingerprintService<B, D> {
     oprf: Arc<B>,
     dedup: Arc<D>,
@@ -36,45 +38,43 @@ impl<B, D> Clone for FingerprintService<B, D> {
 }
 
 impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
-    /// Build the service over a committee backend + a dedup backend (use
-    /// [`crate::dedup::NoDedup`] for the compute-only deployment).
+    /// Build the service over a committee backend + a dedup backend.
     pub fn new(oprf: B, dedup: D) -> Self {
         Self { oprf: Arc::new(oprf), dedup: Arc::new(dedup) }
+    }
+
+    /// Build over an already-shared OPRF backend (so v1 and v2 can share one committee).
+    pub fn from_arc(oprf: Arc<B>, dedup: D) -> Self {
+        Self { oprf, dedup: Arc::new(dedup) }
+    }
+
+    fn to_fingerprint(be: [u8; 32]) -> pb::Fingerprint {
+        let (fingerprint, compact_fingerprint) = fingerprint_parts(be);
+        pb::Fingerprint { fingerprint, compact_fingerprint, _unknown_fields: Default::default() }
+    }
+}
+
+/// Map a dedup [`ClaimStatus`] to the wire `(DedupStatus, winning_context)` pair.
+fn dedup_status(status: &ClaimStatus) -> (pb::DedupStatus, Bytes) {
+    match status {
+        ClaimStatus::Claimed => (pb::DedupStatus::DEDUP_STATUS_FIRST, Bytes::new()),
+        ClaimStatus::Idempotent => (pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT, Bytes::new()),
+        ClaimStatus::Duplicate { winning_ctx } => {
+            (pb::DedupStatus::DEDUP_STATUS_DUPLICATE, Bytes::copy_from_slice(winning_ctx.as_bytes()))
+        }
     }
 }
 
 impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintService<B, D> {
-    async fn compute_single_fingerprint(
-        &self,
-        req: Request<pb::ComputeSingleFingerprintRequest>,
-    ) -> Result<Response<pb::ComputeSingleFingerprintResponse>, Status> {
-        let data = req
-            .into_inner()
-            .transaction_data
-            .ok_or_else(|| Status::new(Code::InvalidArgument, "transaction_data missing"))?;
-        let (epoch, preimage) = build_preimage(&data)?;
-        let f = self
-            .oprf
-            .fingerprint_batch(epoch, vec![preimage])
-            .await
-            .map_err(oprf_status)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Status::new(Code::Internal, "empty fingerprint result"))?;
-        Ok(Response::new(pb::ComputeSingleFingerprintResponse {
-            fingerprint: Some(to_fingerprint(fr_to_be32(&f))),
-            _unknown_fields: Default::default(),
-        }))
-    }
-
     async fn compute_batch_fingerprint(
         &self,
         req: Request<pb::ComputeBatchFingerprintRequest>,
     ) -> Result<Response<pb::ComputeBatchFingerprintResponse>, Status> {
         let inner = req.into_inner();
         let batch = inner.transaction_batch;
-        // Empty loader_context ⇒ compute-only; 32 bytes ⇒ record/dedup in this context.
-        let ctx = parse_loader_context(inner.loader_context.as_ref())?;
+        // v2 always dedups: the batch cursor is required.
+        let ctx = require_loader_context(inner.loader_context.as_ref()).map_err(fp_error_to_status)?;
+        info!(items = batch.len(), "gRPC v2 ComputeBatchFingerprint");
 
         // Build every preimage, grouping by key epoch so each epoch is one committee
         // fan-out round (the gateway combines all its points at once).
@@ -83,41 +83,46 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
             let data = item
                 .transaction_data
                 .as_ref()
-                .ok_or_else(|| Status::new(Code::InvalidArgument, "transaction_data missing"))?;
-            let (epoch, preimage) = build_preimage(data)?;
+                .ok_or_else(|| invalid_argument("transaction_data missing"))?;
+            let (epoch, preimage) = preimage_from(
+                data.bank_identifier.as_ref(),
+                data.amount.as_ref(),
+                data.settlement_date,
+                data.direction.inner(),
+            )
+            .map_err(fp_error_to_status)?;
             by_epoch.entry(epoch).or_default().push((item.item_id.clone(), preimage));
         }
 
         let mut results = Vec::with_capacity(batch.len());
         for (epoch, items) in by_epoch {
-            // Move (not clone) the preimages out — `unzip` splits the owned pairs, keeping
-            // `ids` index-aligned with the returned fingerprints.
             let (ids, preimages): (Vec<FastStr>, Vec<Vec<u8>>) = items.into_iter().unzip();
-            let fingerprints =
-                self.oprf.fingerprint_batch(epoch, preimages).await.map_err(oprf_status)?;
+            let fingerprints = self.oprf.fingerprint_batch(epoch, preimages).await.map_err(|e| {
+                warn!(epoch, error = %e, "v2 ComputeBatchFingerprint OPRF failed");
+                fp_error_to_status(FpError::from(e))
+            })?;
             let fps: Vec<[u8; 32]> = fingerprints.iter().map(fr_to_be32).collect();
 
             // Record/deduplicate this epoch's F's in context (submit → await
-            // finalization). Map each F to its first/duplicate outcome; compute-only
-            // (no cursor) leaves an empty map ⇒ UNSPECIFIED.
-            let outcomes: HashMap<[u8; 32], (pb::DedupStatus, Bytes)> = match ctx {
-                Some(ctx) => {
-                    let entries: Vec<ClaimEntry> = fps.iter().map(|f| ClaimEntry::new(*f, ctx)).collect();
-                    let applied = self.dedup.claim(epoch, entries).await.map_err(dedup_backend_status)?;
-                    applied.into_iter().map(|o| (o.f, dedup_status(&o.status))).collect()
-                }
-                None => HashMap::new(),
-            };
+            // finalization). `claim` returns exactly one outcome per entry in entry
+            // order, so `ids` / `fps` / `applied` are index-aligned — map POSITIONALLY.
+            // We must NOT key the outcome by F: two items in one batch can share an F
+            // (identical tx fields), and the store reports them distinctly (the first
+            // Claimed, the second Idempotent under the same cursor). An F-keyed map
+            // would collapse those two into one entry and mis-report both.
+            let entries: Vec<ClaimEntry> = fps.iter().map(|f| ClaimEntry::new(*f, ctx)).collect();
+            let applied = self.dedup.claim(epoch, entries).await.map_err(|e| {
+                warn!(epoch, error = %e, "v2 ComputeBatchFingerprint dedup failed");
+                fp_error_to_status(FpError::from(e))
+            })?;
+            debug_assert_eq!(applied.len(), fps.len(), "dedup returns one outcome per entry");
 
-            for (item_id, f) in ids.into_iter().zip(fps) {
-                let (dedup_status, winning_context) = outcomes
-                    .get(&f)
-                    .cloned()
-                    .unwrap_or((pb::DedupStatus::DEDUP_STATUS_UNSPECIFIED, Bytes::new()));
+            for ((item_id, f), outcome) in ids.into_iter().zip(fps).zip(applied) {
+                let (status, winning_context) = dedup_status(&outcome.status);
                 results.push(pb::compute_batch_fingerprint_response::ItemFingerprint {
                     item_id,
-                    fingerprint: Some(to_fingerprint(f)),
-                    dedup_status,
+                    fingerprint: Some(Self::to_fingerprint(f)),
+                    dedup_status: status,
                     winning_context,
                 });
             }
@@ -133,15 +138,14 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         req: Request<pb::SealBatchRequest>,
     ) -> Result<Response<pb::SealBatchResponse>, Status> {
         let r = req.into_inner();
-        let ctx = parse_loader_context(r.loader_context.as_ref())?
-            .ok_or_else(|| Status::new(Code::InvalidArgument, "loader_context required"))?;
-        let cfold = fixed32(r.cfold.as_ref(), "cfold")?;
-        let total_c = fixed32(r.total_c.as_ref(), "total_c")?;
-        let handle = self
-            .dedup
-            .seal(ctx, cfold, total_c, r.count)
-            .await
-            .map_err(dedup_backend_status)?;
+        let ctx = require_loader_context(r.loader_context.as_ref()).map_err(fp_error_to_status)?;
+        let cfold = fixed32(r.cfold.as_ref(), "cfold").map_err(fp_error_to_status)?;
+        let total_c = fixed32(r.total_c.as_ref(), "total_c").map_err(fp_error_to_status)?;
+        info!(count = r.count, "gRPC v2 SealBatch");
+        let handle = self.dedup.seal(ctx, cfold, total_c, r.count).await.map_err(|e| {
+            warn!(count = r.count, error = %e, "v2 SealBatch failed");
+            fp_error_to_status(FpError::from(e))
+        })?;
         Ok(Response::new(pb::SealBatchResponse {
             sealed: true,
             applied_height: handle.record.applied_height,
@@ -150,235 +154,60 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
     }
 }
 
-/// Map a `TransactionFingerprintData` to `(key_epoch, canonical(tx))`. The
-/// committee key is selected by the tx's settlement epoch (⌊secs/604800⌋); the
-/// settlement instant (Unix seconds) enters the preimage at full precision.
-fn build_preimage(data: &pb::TransactionFingerprintData) -> Result<(u32, Vec<u8>), Status> {
-    let amount = data
-        .amount
-        .as_ref()
-        .ok_or_else(|| Status::new(Code::InvalidArgument, "amount missing"))?;
-
-    let ccy = u16::try_from(amount.currency.inner())
-        .ok()
-        .filter(|c| *c != 0)
-        .ok_or_else(|| Status::new(Code::InvalidArgument, "currency unspecified or out of range"))?;
-    let direction = Direction::from_u8(
-        u8::try_from(data.direction.inner())
-            .map_err(|_| Status::new(Code::InvalidArgument, "direction out of range"))?,
-    )
-    .map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))?;
-    // `settlement_date` is UTC Unix seconds (full precision, in the preimage); 0
-    // (proto default) means unset → pending, not yet fingerprintable (§5).
-    if data.settlement_date == 0 {
-        return Err(Status::new(Code::InvalidArgument, "settlement_date missing (pending)"));
-    }
-    let secs = data.settlement_date;
-
-    // Enforces the mandated `dbc` scheme (spec-0001 §7 #2); other schemes are
-    // rejected to the exception path. The key epoch is derived from the same
-    // seconds (⌊secs/604800⌋), independent of the preimage.
-    let preimage =
-        canonical_mandated(data.bank_identifier.as_ref(), ccy, amount.units, amount.atto, direction, secs)
-            .map_err(|e| Status::new(Code::InvalidArgument, format!("not fingerprintable: {e}")))?;
-    Ok((epoch_of(secs), preimage))
-}
-
-/// `F` (32-byte BE field element) → the wire `Fingerprint` (bytes + Base58 compact
-/// form, matching the deployed service's compact encoding).
-fn to_fingerprint(be: [u8; 32]) -> pb::Fingerprint {
-    pb::Fingerprint {
-        fingerprint: Bytes::copy_from_slice(&be),
-        compact_fingerprint: FastStr::new(bs58::encode(be).into_string()),
-        _unknown_fields: Default::default(),
-    }
-}
-
-/// Parse the batch cursor: empty ⇒ `None` (compute-only), 32 bytes ⇒ the context.
-fn parse_loader_context(bytes: &[u8]) -> Result<Option<LoaderContext>, Status> {
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(LoaderContext::new(fixed32(bytes, "loader_context")?)))
-}
-
-/// A required fixed 32-byte wire field.
-fn fixed32(bytes: &[u8], name: &str) -> Result<[u8; 32], Status> {
-    bytes
-        .try_into()
-        .map_err(|_| Status::new(Code::InvalidArgument, format!("{name} must be 32 bytes")))
-}
-
-/// Map a dedup `ClaimStatus` to the wire `(DedupStatus, winning_context)` pair.
-fn dedup_status(status: &ClaimStatus) -> (pb::DedupStatus, Bytes) {
-    match status {
-        ClaimStatus::Claimed => (pb::DedupStatus::DEDUP_STATUS_FIRST, Bytes::new()),
-        ClaimStatus::Idempotent => (pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT, Bytes::new()),
-        ClaimStatus::Duplicate { winning_ctx } => {
-            (pb::DedupStatus::DEDUP_STATUS_DUPLICATE, Bytes::copy_from_slice(winning_ctx.as_bytes()))
-        }
-    }
-}
-
-fn oprf_status(e: OprfError) -> Status {
-    match e {
-        // The epoch's key isn't served (not yet born, or destroyed past `W`).
-        OprfError::UnknownEpoch(ep) => {
-            Status::new(Code::FailedPrecondition, format!("no key for epoch {ep}"))
-        }
-        // The committee couldn't be reached / too few responders.
-        OprfError::Transport(msg) => Status::new(Code::Unavailable, format!("committee unreachable: {msg}")),
-        other => Status::new(Code::Aborted, other.to_string()),
-    }
-}
-
-/// Map a typed [`DedupBackendError`](crate::dedup::DedupBackendError) to its gRPC status:
-/// not-configured is a **permanent** condition on this node (`FailedPrecondition`, don't
-/// retry here), overload is **retryable** (`ResourceExhausted`, NFR-6), and everything else
-/// is the transaction-aborted class the API doc promises (`Aborted`).
-fn dedup_backend_status(e: crate::dedup::DedupBackendError) -> Status {
-    use crate::dedup::DedupBackendError as E;
-    match e {
-        E::NotConfigured => Status::new(Code::FailedPrecondition, e.to_string()),
-        E::Busy => Status::new(Code::ResourceExhausted, e.to_string()),
-        E::Failed(_) => Status::new(Code::Aborted, format!("dedup: {e}")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dedup::NoDedup;
-    use crate::net::pso::transaction_fingerprinting::common::v1 as common;
-    // The generated trait (brings compute_* methods into scope); anonymous to
-    // avoid clashing with our `FingerprintService` struct.
-    use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintService as _;
-    use crate::oprf::InProcessOprf;
-    use fp_state::management::dkg::{DealtKey, LocalCommittee};
-    use fp_core::{FpSuite, PsoFpV1, N3f1};
-    use rand::{rngs::StdRng, SeedableRng};
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Mutex;
 
-    // A V1-style settlement instant: 2025-09-23 00:00:00 UTC ⇒ key epoch 2907.
+    use rand::{rngs::StdRng, SeedableRng};
+    use volo_grpc::Code;
+
+    use fp_state::dedup::{ClaimOutcome, LoaderContext, SealHandle, SealRecord};
+    use fp_state::management::dkg::LocalCommittee;
+    use fp_core::PsoFpV1;
+
+    use crate::dedup::{DedupBackend, DedupBackendError};
+    use crate::net::pso::transaction_fingerprinting::common::v1 as common;
+    use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintService as _;
+    use crate::oprf::InProcessOprf;
+
     const SECS_V1: u64 = 20_354 * 86_400;
     const EPOCH_V1: u32 = 2907;
 
-    /// The reference fingerprint: run the OPRF directly over the committee with
-    /// `rho = 1` (B = P). `F` is blind-agnostic, so this equals the service's `F`
-    /// (which uses a random `rho`).
-    fn reference_f(dealt: &DealtKey<PsoFpV1>, preimage: &[u8]) -> [u8; 32] {
-        let p = PsoFpV1::h1(preimage);
-        let t = dealt.sharing.required::<N3f1>() as usize;
-        let parts: Vec<_> = dealt.shares.iter().take(t).map(|s| PsoFpV1::node_eval(s, &p)).collect();
-        let kp = PsoFpV1::combine(&dealt.sharing, &parts).unwrap();
-        fr_to_be32(&PsoFpV1::finalize(&kp).unwrap())
-    }
+    /// The captured argument tuple of a `seal` call (so a test can assert the handler
+    /// extracted the wire fields correctly, since the response echoes none of them).
+    type SealArgs = (LoaderContext, [u8; 32], [u8; 32], u64);
 
-    fn data(units: u64) -> pb::TransactionFingerprintData {
-        pb::TransactionFingerprintData {
-            bank_identifier: FastStr::new("dbc:GB:NWBK"),
-            amount: Some(common::Money {
-                currency: common::Currency::CURRENCY_GBP,
-                units,
-                atto: 340_000_000_000_000_000,
-                _unknown_fields: Default::default(),
-            }),
-            settlement_date: SECS_V1,
-            direction: pb::Direction::DIRECTION_DEBIT,
-            _unknown_fields: Default::default(),
-        }
-    }
-
-    fn committee(seed: u64) -> DealtKey<PsoFpV1> {
-        let mut rng = StdRng::seed_from_u64(seed);
-        LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7).unwrap().dealt_key()
-    }
-
-    #[tokio::test]
-    async fn single_fingerprint_matches_reference_oprf() {
-        let dealt = committee(0xF1);
-        let service = FingerprintService::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt), NoDedup);
-
-        // The service builds canonical(V1) internally; reference uses the same bytes.
-        let preimage =
-            canonical_mandated("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, SECS_V1).unwrap();
-        let f_ref = reference_f(&dealt, &preimage);
-
-        let resp = service
-            .compute_single_fingerprint(Request::new(pb::ComputeSingleFingerprintRequest {
-                transaction_data: Some(data(12)),
-                _unknown_fields: Default::default(),
-            }))
-            .await
-            .expect("compute_single ok");
-        let fp = resp.into_inner().fingerprint.expect("fingerprint present");
-
-        let got: &[u8] = fp.fingerprint.as_ref();
-        assert_eq!(got, &f_ref[..], "service F != reference OPRF (blind-agnostic)");
-        let compact: &str = fp.compact_fingerprint.as_ref();
-        assert_eq!(compact, bs58::encode(f_ref).into_string().as_str(), "compact (Base58) form");
-    }
-
-    #[tokio::test]
-    async fn batch_one_round_matches_reference() {
-        let dealt = committee(0xB2);
-        let service = FingerprintService::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt), NoDedup);
-
-        // Two same-epoch items (one fan-out round) differing only in amount.
-        let pre_a =
-            canonical_mandated("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, SECS_V1).unwrap();
-        let pre_b =
-            canonical_mandated("dbc:GB:NWBK", 826, 99, 340_000_000_000_000_000, Direction::Debit, SECS_V1).unwrap();
-        let f_a = reference_f(&dealt, &pre_a);
-        let f_b = reference_f(&dealt, &pre_b);
-        assert_ne!(f_a, f_b, "distinct transactions must have distinct F");
-
-        let req = pb::ComputeBatchFingerprintRequest {
-            transaction_batch: vec![
-                pb::compute_batch_fingerprint_request::Item {
-                    item_id: FastStr::new("a"),
-                    transaction_data: Some(data(12)),
-                },
-                pb::compute_batch_fingerprint_request::Item {
-                    item_id: FastStr::new("b"),
-                    transaction_data: Some(data(99)),
-                },
-            ],
-            loader_context: Bytes::new(), // compute-only (no dedup) in this test
-            _unknown_fields: Default::default(),
-        };
-        let results = service
-            .compute_batch_fingerprint(Request::new(req))
-            .await
-            .expect("batch ok")
-            .into_inner()
-            .results;
-        assert_eq!(results.len(), 2);
-
-        let got: std::collections::HashMap<String, Vec<u8>> = results
-            .into_iter()
-            .map(|r| {
-                let id: &str = r.item_id.as_ref();
-                (id.to_owned(), r.fingerprint.unwrap().fingerprint.to_vec())
-            })
-            .collect();
-        assert_eq!(got["a"].as_slice(), &f_a[..]);
-        assert_eq!(got["b"].as_slice(), &f_b[..]);
-    }
-
-    // A dedup backend that returns a fixed status for every claimed entry (records
-    // nothing) — enough to test the service's compute→claim→outcome mapping.
+    /// A dedup backend that replays a scripted sequence of [`ClaimStatus`] (one per
+    /// claimed entry, in order) so the wire-mapping is tested independently of real
+    /// consensus; `seal` records its args (shared handle) and echoes the aggregates at
+    /// a fixed height.
     struct MockDedup {
-        status: ClaimStatus,
+        statuses: Mutex<VecDeque<ClaimStatus>>,
+        seals: Arc<Mutex<Vec<SealArgs>>>,
+    }
+    impl MockDedup {
+        fn new(statuses: impl IntoIterator<Item = ClaimStatus>) -> Self {
+            Self { statuses: Mutex::new(statuses.into_iter().collect()), seals: Arc::new(Mutex::new(Vec::new())) }
+        }
+        /// The mock plus a shared handle to inspect the seal args it captured.
+        fn with_seal_capture() -> (Self, Arc<Mutex<Vec<SealArgs>>>) {
+            let m = Self::new([]);
+            let seals = m.seals.clone();
+            (m, seals)
+        }
     }
     impl DedupBackend for MockDedup {
         async fn claim(
             &self,
             _fs_epoch: u32,
             entries: Vec<ClaimEntry>,
-        ) -> Result<Vec<fp_state::dedup::ClaimOutcome>, crate::dedup::DedupBackendError> {
+        ) -> Result<Vec<ClaimOutcome>, DedupBackendError> {
+            let mut q = self.statuses.lock().unwrap();
             Ok(entries
-                .into_iter()
-                .map(|e| fp_state::dedup::ClaimOutcome { f: e.f, status: self.status })
+                .iter()
+                .map(|e| ClaimOutcome { f: e.f, status: q.pop_front().expect("scripted status") })
                 .collect())
         }
         async fn seal(
@@ -387,82 +216,156 @@ mod tests {
             cfold: [u8; 32],
             total_c: [u8; 32],
             count: u64,
-        ) -> Result<fp_state::dedup::SealHandle, crate::dedup::DedupBackendError> {
-            Ok(fp_state::dedup::SealHandle {
-                ctx,
-                record: fp_state::dedup::SealRecord { cfold, total_c, count, applied_height: 7 },
-            })
+        ) -> Result<SealHandle, DedupBackendError> {
+            self.seals.lock().unwrap().push((ctx, cfold, total_c, count));
+            Ok(SealHandle { ctx, record: SealRecord { cfold, total_c, count, applied_height: 7 } })
         }
     }
 
-    fn batch_req(id: &'static str, units: u64, ctx: [u8; 32]) -> pb::ComputeBatchFingerprintRequest {
-        pb::ComputeBatchFingerprintRequest {
-            transaction_batch: vec![pb::compute_batch_fingerprint_request::Item {
-                item_id: FastStr::new(id),
-                transaction_data: Some(data(units)),
-            }],
-            loader_context: Bytes::copy_from_slice(&ctx),
+    fn oprf() -> InProcessOprf {
+        let mut rng = StdRng::seed_from_u64(0x5e);
+        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7).unwrap().dealt_key();
+        InProcessOprf::from_dealt(EPOCH_V1, &dealt)
+    }
+
+    fn item(id: &str, units: u64) -> pb::compute_batch_fingerprint_request::Item {
+        pb::compute_batch_fingerprint_request::Item {
+            item_id: FastStr::new(id),
+            transaction_data: Some(pb::TransactionFingerprintData {
+                bank_identifier: FastStr::new("dbc:GB:NWBK"),
+                amount: Some(common::Money {
+                    currency: common::Currency::CURRENCY_GBP,
+                    units,
+                    atto: 0,
+                    _unknown_fields: Default::default(),
+                }),
+                settlement_date: SECS_V1,
+                direction: pb::Direction::DIRECTION_DEBIT,
+                _unknown_fields: Default::default(),
+            }),
+        }
+    }
+
+    // v2 compute_batch maps each dedup outcome to the wire (DedupStatus, winning_context).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_maps_dedup_outcomes() {
+        let winner = LoaderContext::new([0x77; 32]);
+        // Distinct units ⇒ distinct F, so each item maps to its own scripted status.
+        let svc = FingerprintService::new(
+            oprf(),
+            MockDedup::new([
+                ClaimStatus::Claimed,
+                ClaimStatus::Duplicate { winning_ctx: winner },
+                ClaimStatus::Idempotent,
+            ]),
+        );
+        let req = pb::ComputeBatchFingerprintRequest {
+            transaction_batch: vec![item("a", 11), item("b", 22), item("c", 33)],
+            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
+            bdp_sig: Bytes::new(),
+            page_sig: Bytes::new(),
             _unknown_fields: Default::default(),
-        }
+        };
+        let resp = svc.compute_batch_fingerprint(Request::new(req)).await.expect("v2 batch").into_inner();
+        let by_id: HashMap<_, _> = resp.results.into_iter().map(|r| (r.item_id.to_string(), r)).collect();
+        assert_eq!(by_id["a"].dedup_status, pb::DedupStatus::DEDUP_STATUS_FIRST);
+        assert_eq!(by_id["b"].dedup_status, pb::DedupStatus::DEDUP_STATUS_DUPLICATE);
+        assert_eq!(by_id["b"].winning_context.as_ref(), winner.as_bytes(), "duplicate echoes winning cursor");
+        assert_eq!(by_id["c"].dedup_status, pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT);
+        assert!(by_id["a"].winning_context.is_empty(), "first claim has no winner");
     }
 
-    // With a loader_context set, the batch RPC computes F AND records it, returning
-    // the first-claim outcome alongside the (still-correct) fingerprint.
-    #[tokio::test]
-    async fn batch_with_context_returns_first_claim() {
-        let dealt = committee(0xC3);
-        let service = FingerprintService::new(
-            InProcessOprf::from_dealt(EPOCH_V1, &dealt),
-            MockDedup { status: ClaimStatus::Claimed },
+    // Two items in ONE batch sharing an F (identical tx fields ⇒ identical F) must keep
+    // DISTINCT dedup verdicts by position — the first Claimed (FIRST), the second
+    // Idempotent (IDEMPOTENT). A regression to an F-keyed map would collapse both to the
+    // last verdict; this pins the positional mapping.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_same_fingerprint_items_do_not_collapse() {
+        let svc = FingerprintService::new(
+            oprf(),
+            MockDedup::new([ClaimStatus::Claimed, ClaimStatus::Idempotent]),
         );
-        let results = service
-            .compute_batch_fingerprint(Request::new(batch_req("a", 12, [7; 32])))
-            .await
-            .expect("batch ok")
-            .into_inner()
-            .results;
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].dedup_status, pb::DedupStatus::DEDUP_STATUS_FIRST);
-        assert!(results[0].winning_context.is_empty());
-        assert!(results[0].fingerprint.is_some(), "F is still returned");
+        let req = pb::ComputeBatchFingerprintRequest {
+            transaction_batch: vec![item("a", 11), item("b", 11)], // same units ⇒ same F
+            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
+            bdp_sig: Bytes::new(),
+            page_sig: Bytes::new(),
+            _unknown_fields: Default::default(),
+        };
+        let resp = svc.compute_batch_fingerprint(Request::new(req)).await.expect("v2 batch").into_inner();
+        let by_id: HashMap<_, _> = resp.results.iter().map(|r| (r.item_id.to_string(), r)).collect();
+        assert_eq!(by_id["a"].dedup_status, pb::DedupStatus::DEDUP_STATUS_FIRST);
+        assert_eq!(by_id["b"].dedup_status, pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT);
+        assert_eq!(
+            by_id["a"].fingerprint.as_ref().unwrap().fingerprint,
+            by_id["b"].fingerprint.as_ref().unwrap().fingerprint,
+            "same tx ⇒ same F on both items"
+        );
     }
 
-    // A duplicate is surfaced with the winning cursor.
-    #[tokio::test]
-    async fn batch_with_context_reports_duplicate_and_winner() {
-        let dealt = committee(0xC4);
-        let service = FingerprintService::new(
-            InProcessOprf::from_dealt(EPOCH_V1, &dealt),
-            MockDedup { status: ClaimStatus::Duplicate { winning_ctx: LoaderContext::new([9; 32]) } },
-        );
-        let results = service
-            .compute_batch_fingerprint(Request::new(batch_req("a", 12, [7; 32])))
-            .await
-            .expect("batch ok")
-            .into_inner()
-            .results;
-        assert_eq!(results[0].dedup_status, pb::DedupStatus::DEDUP_STATUS_DUPLICATE);
-        assert_eq!(results[0].winning_context.as_ref(), &[9u8; 32][..]);
+    // v2 requires a loader_context (it always dedups) — empty is rejected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_requires_loader_context() {
+        let svc = FingerprintService::new(oprf(), MockDedup::new([]));
+        let req = pb::ComputeBatchFingerprintRequest {
+            transaction_batch: vec![item("a", 11)],
+            loader_context: Bytes::new(),
+            bdp_sig: Bytes::new(),
+            page_sig: Bytes::new(),
+            _unknown_fields: Default::default(),
+        };
+        let status = svc.compute_batch_fingerprint(Request::new(req)).await.expect_err("must reject");
+        assert_eq!(status.code(), Code::InvalidArgument);
     }
 
-    // Compute-only (empty loader_context) leaves the dedup status UNSPECIFIED even
-    // with a real backend wired — the service never calls it.
-    #[tokio::test]
-    async fn batch_without_context_is_compute_only() {
-        let dealt = committee(0xC5);
-        let service = FingerprintService::new(
-            InProcessOprf::from_dealt(EPOCH_V1, &dealt),
-            MockDedup { status: ClaimStatus::Claimed },
-        );
-        let mut req = batch_req("a", 12, [0; 32]);
-        req.loader_context = Bytes::new(); // empty ⇒ compute-only; the backend is never called
-        let results = service
-            .compute_batch_fingerprint(Request::new(req))
-            .await
-            .expect("batch ok")
-            .into_inner()
-            .results;
-        assert_eq!(results[0].dedup_status, pb::DedupStatus::DEDUP_STATUS_UNSPECIFIED);
-        assert!(results[0].fingerprint.is_some());
+    // v2 seal_batch echoes the finalized handle AND extracts the wire fields correctly
+    // (cursor, cfold, total_c, count) — verified via the captured backend args, since the
+    // response echoes none of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_returns_handle_and_forwards_fields() {
+        let (mock, seals) = MockDedup::with_seal_capture();
+        let svc = FingerprintService::new(oprf(), mock);
+        let req = pb::SealBatchRequest {
+            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
+            cfold: Bytes::copy_from_slice(&[1; 32]),
+            total_c: Bytes::copy_from_slice(&[2; 32]),
+            count: 5,
+            attestation: Bytes::new(),
+            bdp_sig: Bytes::new(),
+            _unknown_fields: Default::default(),
+        };
+        let resp = svc.seal_batch(Request::new(req)).await.expect("seal").into_inner();
+        assert!(resp.sealed);
+        assert_eq!(resp.applied_height, 7);
+        let captured = seals.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let (ctx, cfold, total_c, count) = captured[0];
+        assert_eq!(ctx.as_bytes(), &[0x33; 32], "cursor forwarded");
+        assert_eq!(cfold, [1; 32], "cfold forwarded (not swapped)");
+        assert_eq!(total_c, [2; 32], "total_c forwarded (not swapped)");
+        assert_eq!(count, 5, "count forwarded");
+    }
+
+    // seal_batch rejects malformed input: empty cursor and non-32-byte cfold/total_c.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_rejects_bad_input() {
+        let svc = FingerprintService::new(oprf(), MockDedup::new([]));
+        let base = || pb::SealBatchRequest {
+            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
+            cfold: Bytes::copy_from_slice(&[1; 32]),
+            total_c: Bytes::copy_from_slice(&[2; 32]),
+            count: 5,
+            attestation: Bytes::new(),
+            bdp_sig: Bytes::new(),
+            _unknown_fields: Default::default(),
+        };
+        // Empty cursor → InvalidArgument.
+        let mut r = base();
+        r.loader_context = Bytes::new();
+        assert_eq!(svc.seal_batch(Request::new(r)).await.expect_err("empty ctx").code(), Code::InvalidArgument);
+        // Short cfold → InvalidArgument.
+        let mut r = base();
+        r.cfold = Bytes::copy_from_slice(&[1; 16]);
+        assert_eq!(svc.seal_batch(Request::new(r)).await.expect_err("short cfold").code(), Code::InvalidArgument);
     }
 }

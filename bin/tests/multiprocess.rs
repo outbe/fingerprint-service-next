@@ -28,6 +28,8 @@ use pilota::{Bytes, FastStr};
 
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceClient;
+use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
+use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
 use common::ClusterOpts;
 
@@ -57,6 +59,10 @@ fn fp_data(units: u64) -> pb::TransactionFingerprintData {
     common::tx_data(units, 340_000_000_000_000_000, SECS)
 }
 
+fn fp_data_v2(units: u64) -> pbv2::TransactionFingerprintData {
+    common::tx_data_v2(units, 340_000_000_000_000_000, SECS)
+}
+
 /// Compute-only fingerprint; `None` if the node isn't answering yet.
 async fn try_fp(client: &FingerprintServiceClient, units: u64) -> Option<Vec<u8>> {
     let req = pb::ComputeSingleFingerprintRequest {
@@ -70,18 +76,21 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64) -> Option<Vec<u8>
     Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
 }
 
-/// Compute + claim a one-item batch under `ctx`: `(F, dedup_status, winning_context)`.
+/// Compute + claim a one-item batch under `ctx` (v2 dedup path): `(F, dedup_status,
+/// winning_context)`.
 async fn try_claim(
-    client: &FingerprintServiceClient,
+    client: &FingerprintServiceClientV2,
     units: u64,
     ctx: [u8; 32],
-) -> Option<(Vec<u8>, pb::DedupStatus, Vec<u8>)> {
-    let req = pb::ComputeBatchFingerprintRequest {
-        transaction_batch: vec![pb::compute_batch_fingerprint_request::Item {
+) -> Option<(Vec<u8>, pbv2::DedupStatus, Vec<u8>)> {
+    let req = pbv2::ComputeBatchFingerprintRequest {
+        transaction_batch: vec![pbv2::compute_batch_fingerprint_request::Item {
             item_id: FastStr::new("x"),
-            transaction_data: Some(fp_data(units)),
+            transaction_data: Some(fp_data_v2(units)),
         }],
         loader_context: Bytes::copy_from_slice(&ctx),
+        bdp_sig: Bytes::new(),
+        page_sig: Bytes::new(),
         _unknown_fields: Default::default(),
     };
     let resp = tokio::time::timeout(Duration::from_secs(25), client.compute_batch_fingerprint(req))
@@ -93,11 +102,11 @@ async fn try_claim(
 }
 
 async fn claim_until(
-    client: &FingerprintServiceClient,
+    client: &FingerprintServiceClientV2,
     units: u64,
     ctx: [u8; 32],
     label: &str,
-) -> (Vec<u8>, pb::DedupStatus, Vec<u8>) {
+) -> (Vec<u8>, pbv2::DedupStatus, Vec<u8>) {
     for _ in 0..30 {
         if let Some(r) = try_claim(client, units, ctx).await {
             return r;
@@ -137,18 +146,19 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // finalized consensus order over the replicated log.
     let ctx_a = [0xAA_u8; 32];
     let ctx_b = [0xBB_u8; 32];
-    let (f_a, status_a, _) = claim_until(&c0, 12, ctx_a, "first@node0").await;
+    let c0v2 = OPTS.client_v2(0);
+    let (f_a, status_a, _) = claim_until(&c0v2, 12, ctx_a, "first@node0").await;
     assert!(
-        matches!(status_a, pb::DedupStatus::DEDUP_STATUS_FIRST | pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT),
+        matches!(status_a, pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT),
         "ctx_a must hold F, got {status_a:?}"
     );
 
-    let c1 = OPTS.client(1);
-    let (f_b, status_b, winner) = claim_until(&c1, 12, ctx_b, "duplicate@node1").await;
+    let c1v2 = OPTS.client_v2(1);
+    let (f_b, status_b, winner) = claim_until(&c1v2, 12, ctx_b, "duplicate@node1").await;
     assert_eq!(f_a, f_b, "same tx yields the same F on every node");
     assert_eq!(
         status_b,
-        pb::DedupStatus::DEDUP_STATUS_DUPLICATE,
+        pbv2::DedupStatus::DEDUP_STATUS_DUPLICATE,
         "same F under a different cursor, seen on a DIFFERENT node, must be a duplicate"
     );
     assert_eq!(winner.as_slice(), &ctx_a[..], "the winning cursor is node 0's first claim");

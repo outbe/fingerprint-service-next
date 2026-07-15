@@ -1,0 +1,18 @@
+[package]
+name = "fp-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# The generated volo clients + message types live in fp-grpc; this crate is the thin,
+# ergonomic client library the TP (and other callers) depend on instead of reaching into
+# the transport crate's generated modules directly.
+fp-grpc = { path = "../fp-grpc" }
+volo = "0.12"
+volo-grpc = "0.12"
+pilota = "0.13"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
