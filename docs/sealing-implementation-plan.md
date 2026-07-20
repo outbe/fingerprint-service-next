@@ -19,10 +19,14 @@ into that document.
    deterministically rejects a **new** claim under a `SEALED` ctx (proposals do not
    freeze the pool; idempotent re-claims stay allowed — replay-safe). The seal-by-ctx
    lookup already exists (`seal_of`).
-3. **`GetSealedBatch(ctx)` read surface:** expose the existing `seal_of` state read
-   through `FsHandle` and a gRPC RPC, so a lost response is recoverable from finalized
-   state. May be **owner-scoped** for metadata privacy (batch sizes/timing are
-   business-sensitive even though the aggregates are opaque); validators/L2 read
+3. **`GetSealedBatch(ctx)` read surface:** ✅ **landed** (`PL-265`). Exposes the existing
+   `DedupState::seal_of` state read through `FsHandle::seal_of` (a new `SealOf` query routed
+   to the state-owning applier, mirroring `IsClaimed`) and a v2 gRPC `GetSealedBatch` RPC
+   (a sealed-batch read is a trust-surface op ⇒ v2), so a lost `SealBatch` response is
+   recoverable from finalized state; an unsealed cursor reads back `sealed=false` (a normal
+   negative, not an error). Owner-scoping for metadata privacy (batch sizes/timing are
+   business-sensitive even though the aggregates are opaque) is **deferred** — it needs the
+   caller identity that arrives with the identity-on-the-wire milestone; validators/L2 read
    finalized state directly regardless.
 
 **Phase 2 — attester ownership + the `AttestationVerifier` seam** (FR-2/FR-3):

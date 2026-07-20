@@ -5,7 +5,7 @@
 use fp_consensus::marshal::{FsHandle, FsSubmitError};
 use fp_core::PsoFpV1;
 use fp_grpc::{DedupBackend, DedupBackendError};
-use fp_state::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle};
+use fp_state::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord};
 
 /// A [`DedupBackend`] backed by this node's [`FsHandle`]. `[dedup] enabled = false` gates the
 /// client-facing claim/seal calls here (mirroring [`fp_grpc::NoDedup`]'s compute-only behavior)
@@ -53,5 +53,13 @@ impl DedupBackend for FsBackendAdapter {
             return Err(DedupBackendError::NotConfigured);
         }
         self.handle.seal(ctx, cfold, total_c, count).await.map_err(to_backend_error)
+    }
+
+    async fn get_sealed_batch(&self, ctx: LoaderContext) -> Result<Option<SealRecord>, DedupBackendError> {
+        if !self.enabled {
+            return Err(DedupBackendError::NotConfigured);
+        }
+        // A pure read of finalized state via the FS handle — no consensus submission.
+        Ok(self.handle.seal_of(ctx).await)
     }
 }

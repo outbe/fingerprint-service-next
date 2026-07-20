@@ -116,6 +116,63 @@ async fn claim_until(
     panic!("{label}: dedup claim never finalized");
 }
 
+/// Seal a batch (v2), retrying until it finalizes; returns whether it sealed.
+async fn seal_until(
+    client: &FingerprintServiceClientV2,
+    ctx: [u8; 32],
+    cfold: [u8; 32],
+    total_c: [u8; 32],
+    count: u64,
+    label: &str,
+) -> bool {
+    let req = || pbv2::SealBatchRequest {
+        loader_context: Bytes::copy_from_slice(&ctx),
+        cfold: Bytes::copy_from_slice(&cfold),
+        total_c: Bytes::copy_from_slice(&total_c),
+        count,
+        attestation: Bytes::new(),
+        bdp_sig: Bytes::new(),
+        _unknown_fields: Default::default(),
+    };
+    for _ in 0..30 {
+        if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(25), client.seal_batch(req())).await {
+            return r.into_inner().sealed;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    panic!("{label}: seal never finalized");
+}
+
+/// One GetSealedBatch read (v2).
+async fn get_sealed_once(
+    client: &FingerprintServiceClientV2,
+    ctx: [u8; 32],
+) -> Option<pbv2::GetSealedBatchResponse> {
+    let req = pbv2::GetSealedBatchRequest {
+        loader_context: Bytes::copy_from_slice(&ctx),
+        _unknown_fields: Default::default(),
+    };
+    let resp = tokio::time::timeout(Duration::from_secs(25), client.get_sealed_batch(req)).await.ok()?.ok()?;
+    Some(resp.into_inner())
+}
+
+/// GetSealedBatch, retrying until the cursor reads back as sealed.
+async fn get_sealed_until(
+    client: &FingerprintServiceClientV2,
+    ctx: [u8; 32],
+    label: &str,
+) -> pbv2::GetSealedBatchResponse {
+    for _ in 0..30 {
+        if let Some(r) = get_sealed_once(client, ctx).await {
+            if r.sealed {
+                return r;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    panic!("{label}: sealed batch never became readable");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "heavy multi-process e2e: spawns N node-full processes; run with --ignored"]
 async fn multiprocess_dkg_and_cross_node_dedup() {
@@ -162,6 +219,24 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "same F under a different cursor, seen on a DIFFERENT node, must be a duplicate"
     );
     assert_eq!(winner.as_slice(), &ctx_a[..], "the winning cursor is node 0's first claim");
+
+    // Seal ctx_a on node 0, then RECOVER the sealed record via GetSealedBatch on a
+    // DIFFERENT node (the read serves finalized state, so a lost SealBatch response is
+    // recoverable from any replica). An unsealed cursor reads back sealed=false.
+    let cfold = [0xC1_u8; 32];
+    let total_c = [0xC2_u8; 32];
+    // Setup: seal ctx_a on node 0 (seal_until panics if it never finalizes). The real
+    // assertion is the cross-node recovery below.
+    seal_until(&c0v2, ctx_a, cfold, total_c, 1, "seal@node0").await;
+
+    let got = get_sealed_until(&c1v2, ctx_a, "get-sealed@node1").await;
+    assert!(got.sealed, "sealed ctx must be recoverable on another node");
+    assert_eq!(got.cfold.as_ref(), &cfold[..], "recovered cfold matches");
+    assert_eq!(got.total_c.as_ref(), &total_c[..], "recovered total_c matches");
+    assert_eq!(got.count, 1, "recovered count matches");
+
+    let unsealed = get_sealed_once(&c1v2, [0xEE_u8; 32]).await.expect("read");
+    assert!(!unsealed.sealed, "an unsealed cursor reads back sealed=false");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

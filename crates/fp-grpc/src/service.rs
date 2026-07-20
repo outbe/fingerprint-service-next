@@ -152,6 +152,29 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
             _unknown_fields: Default::default(),
         }))
     }
+
+    async fn get_sealed_batch(
+        &self,
+        req: Request<pb::GetSealedBatchRequest>,
+    ) -> Result<Response<pb::GetSealedBatchResponse>, Status> {
+        let ctx = require_loader_context(req.into_inner().loader_context.as_ref()).map_err(fp_error_to_status)?;
+        let resp = match self.dedup.get_sealed_batch(ctx).await.map_err(|e| {
+            warn!(error = %e, "v2 GetSealedBatch failed");
+            fp_error_to_status(FpError::from(e))
+        })? {
+            Some(r) => pb::GetSealedBatchResponse {
+                sealed: true,
+                cfold: Bytes::copy_from_slice(&r.cfold),
+                total_c: Bytes::copy_from_slice(&r.total_c),
+                count: r.count,
+                applied_height: r.applied_height,
+                _unknown_fields: Default::default(),
+            },
+            // Unsealed cursor: a normal negative answer, not an error.
+            None => pb::GetSealedBatchResponse { sealed: false, ..Default::default() },
+        };
+        Ok(Response::new(resp))
+    }
 }
 
 #[cfg(test)]
@@ -167,7 +190,7 @@ mod tests {
     use fp_state::management::dkg::LocalCommittee;
     use fp_core::PsoFpV1;
 
-    use crate::dedup::{DedupBackend, DedupBackendError};
+    use crate::dedup::{DedupBackend, DedupBackendError, NoDedup};
     use crate::net::pso::transaction_fingerprinting::common::v1 as common;
     use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintService as _;
     use crate::oprf::InProcessOprf;
@@ -186,16 +209,26 @@ mod tests {
     struct MockDedup {
         statuses: Mutex<VecDeque<ClaimStatus>>,
         seals: Arc<Mutex<Vec<SealArgs>>>,
+        /// The record `get_sealed_batch` returns (None ⇒ unsealed).
+        stored_seal: Option<SealRecord>,
     }
     impl MockDedup {
         fn new(statuses: impl IntoIterator<Item = ClaimStatus>) -> Self {
-            Self { statuses: Mutex::new(statuses.into_iter().collect()), seals: Arc::new(Mutex::new(Vec::new())) }
+            Self {
+                statuses: Mutex::new(statuses.into_iter().collect()),
+                seals: Arc::new(Mutex::new(Vec::new())),
+                stored_seal: None,
+            }
         }
         /// The mock plus a shared handle to inspect the seal args it captured.
         fn with_seal_capture() -> (Self, Arc<Mutex<Vec<SealArgs>>>) {
             let m = Self::new([]);
             let seals = m.seals.clone();
             (m, seals)
+        }
+        /// A mock whose `get_sealed_batch` returns `record`.
+        fn with_stored_seal(record: SealRecord) -> Self {
+            Self { stored_seal: Some(record), ..Self::new([]) }
         }
     }
     impl DedupBackend for MockDedup {
@@ -219,6 +252,9 @@ mod tests {
         ) -> Result<SealHandle, DedupBackendError> {
             self.seals.lock().unwrap().push((ctx, cfold, total_c, count));
             Ok(SealHandle { ctx, record: SealRecord { cfold, total_c, count, applied_height: 7 } })
+        }
+        async fn get_sealed_batch(&self, _ctx: LoaderContext) -> Result<Option<SealRecord>, DedupBackendError> {
+            Ok(self.stored_seal)
         }
     }
 
@@ -367,5 +403,59 @@ mod tests {
         let mut r = base();
         r.cfold = Bytes::copy_from_slice(&[1; 16]);
         assert_eq!(svc.seal_batch(Request::new(r)).await.expect_err("short cfold").code(), Code::InvalidArgument);
+    }
+
+    // GetSealedBatch returns the finalized record for a sealed cursor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_get_sealed_batch_returns_record() {
+        let record = SealRecord { cfold: [1; 32], total_c: [2; 32], count: 9, applied_height: 42 };
+        let svc = FingerprintService::new(oprf(), MockDedup::with_stored_seal(record));
+        let req = pb::GetSealedBatchRequest {
+            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
+            _unknown_fields: Default::default(),
+        };
+        let resp = svc.get_sealed_batch(Request::new(req)).await.expect("read").into_inner();
+        assert!(resp.sealed);
+        assert_eq!(resp.cfold.as_ref(), &[1; 32]);
+        assert_eq!(resp.total_c.as_ref(), &[2; 32]);
+        assert_eq!(resp.count, 9);
+        assert_eq!(resp.applied_height, 42);
+    }
+
+    // GetSealedBatch on an unsealed cursor is a normal negative answer (sealed=false), not an error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_get_sealed_batch_unsealed_is_negative() {
+        let svc = FingerprintService::new(oprf(), MockDedup::new([]));
+        let req = pb::GetSealedBatchRequest {
+            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
+            _unknown_fields: Default::default(),
+        };
+        let resp = svc.get_sealed_batch(Request::new(req)).await.expect("read").into_inner();
+        assert!(!resp.sealed);
+        assert_eq!(resp.count, 0);
+        assert!(resp.cfold.is_empty());
+    }
+
+    // GetSealedBatch requires a cursor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_get_sealed_batch_requires_loader_context() {
+        let svc = FingerprintService::new(oprf(), MockDedup::new([]));
+        let req = pb::GetSealedBatchRequest { loader_context: Bytes::new(), _unknown_fields: Default::default() };
+        let status = svc.get_sealed_batch(Request::new(req)).await.expect_err("must reject");
+        assert_eq!(status.code(), Code::InvalidArgument);
+    }
+
+    // On a compute-only deployment (NoDedup) GetSealedBatch is not configured →
+    // FailedPrecondition (so a regression that reads FS state on a dedup-disabled node
+    // would be caught).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_get_sealed_batch_not_configured_without_dedup() {
+        let svc = FingerprintService::new(oprf(), NoDedup);
+        let req = pb::GetSealedBatchRequest {
+            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
+            _unknown_fields: Default::default(),
+        };
+        let status = svc.get_sealed_batch(Request::new(req)).await.expect_err("no dedup");
+        assert_eq!(status.code(), Code::FailedPrecondition);
     }
 }
