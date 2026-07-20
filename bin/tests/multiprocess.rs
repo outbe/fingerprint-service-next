@@ -28,6 +28,8 @@ use pilota::{Bytes, FastStr};
 
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceClient;
+use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
+use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
 use common::ClusterOpts;
 
@@ -57,6 +59,10 @@ fn fp_data(units: u64) -> pb::TransactionFingerprintData {
     common::tx_data(units, 340_000_000_000_000_000, SECS)
 }
 
+fn fp_data_v2(units: u64) -> pbv2::TransactionFingerprintData {
+    common::tx_data_v2(units, 340_000_000_000_000_000, SECS)
+}
+
 /// Compute-only fingerprint; `None` if the node isn't answering yet.
 async fn try_fp(client: &FingerprintServiceClient, units: u64) -> Option<Vec<u8>> {
     let req = pb::ComputeSingleFingerprintRequest {
@@ -70,18 +76,21 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64) -> Option<Vec<u8>
     Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
 }
 
-/// Compute + claim a one-item batch under `ctx`: `(F, dedup_status, winning_context)`.
+/// Compute + claim a one-item batch under `ctx` (v2 dedup path): `(F, dedup_status,
+/// winning_context)`.
 async fn try_claim(
-    client: &FingerprintServiceClient,
+    client: &FingerprintServiceClientV2,
     units: u64,
     ctx: [u8; 32],
-) -> Option<(Vec<u8>, pb::DedupStatus, Vec<u8>)> {
-    let req = pb::ComputeBatchFingerprintRequest {
-        transaction_batch: vec![pb::compute_batch_fingerprint_request::Item {
+) -> Option<(Vec<u8>, pbv2::DedupStatus, Vec<u8>)> {
+    let req = pbv2::ComputeBatchFingerprintRequest {
+        transaction_batch: vec![pbv2::compute_batch_fingerprint_request::Item {
             item_id: FastStr::new("x"),
-            transaction_data: Some(fp_data(units)),
+            transaction_data: Some(fp_data_v2(units)),
         }],
         loader_context: Bytes::copy_from_slice(&ctx),
+        bdp_sig: Bytes::new(),
+        page_sig: Bytes::new(),
         _unknown_fields: Default::default(),
     };
     let resp = tokio::time::timeout(Duration::from_secs(25), client.compute_batch_fingerprint(req))
@@ -93,11 +102,11 @@ async fn try_claim(
 }
 
 async fn claim_until(
-    client: &FingerprintServiceClient,
+    client: &FingerprintServiceClientV2,
     units: u64,
     ctx: [u8; 32],
     label: &str,
-) -> (Vec<u8>, pb::DedupStatus, Vec<u8>) {
+) -> (Vec<u8>, pbv2::DedupStatus, Vec<u8>) {
     for _ in 0..30 {
         if let Some(r) = try_claim(client, units, ctx).await {
             return r;
@@ -105,6 +114,63 @@ async fn claim_until(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     panic!("{label}: dedup claim never finalized");
+}
+
+/// Seal a batch (v2), retrying until it finalizes; returns whether it sealed.
+async fn seal_until(
+    client: &FingerprintServiceClientV2,
+    ctx: [u8; 32],
+    cfold: [u8; 32],
+    total_c: [u8; 32],
+    count: u64,
+    label: &str,
+) -> bool {
+    let req = || pbv2::SealBatchRequest {
+        loader_context: Bytes::copy_from_slice(&ctx),
+        cfold: Bytes::copy_from_slice(&cfold),
+        total_c: Bytes::copy_from_slice(&total_c),
+        count,
+        attestation: Bytes::new(),
+        bdp_sig: Bytes::new(),
+        _unknown_fields: Default::default(),
+    };
+    for _ in 0..30 {
+        if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(25), client.seal_batch(req())).await {
+            return r.into_inner().sealed;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    panic!("{label}: seal never finalized");
+}
+
+/// One GetSealedBatch read (v2).
+async fn get_sealed_once(
+    client: &FingerprintServiceClientV2,
+    ctx: [u8; 32],
+) -> Option<pbv2::GetSealedBatchResponse> {
+    let req = pbv2::GetSealedBatchRequest {
+        loader_context: Bytes::copy_from_slice(&ctx),
+        _unknown_fields: Default::default(),
+    };
+    let resp = tokio::time::timeout(Duration::from_secs(25), client.get_sealed_batch(req)).await.ok()?.ok()?;
+    Some(resp.into_inner())
+}
+
+/// GetSealedBatch, retrying until the cursor reads back as sealed.
+async fn get_sealed_until(
+    client: &FingerprintServiceClientV2,
+    ctx: [u8; 32],
+    label: &str,
+) -> pbv2::GetSealedBatchResponse {
+    for _ in 0..30 {
+        if let Some(r) = get_sealed_once(client, ctx).await {
+            if r.sealed {
+                return r;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    panic!("{label}: sealed batch never became readable");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -137,21 +203,40 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // finalized consensus order over the replicated log.
     let ctx_a = [0xAA_u8; 32];
     let ctx_b = [0xBB_u8; 32];
-    let (f_a, status_a, _) = claim_until(&c0, 12, ctx_a, "first@node0").await;
+    let c0v2 = OPTS.client_v2(0);
+    let (f_a, status_a, _) = claim_until(&c0v2, 12, ctx_a, "first@node0").await;
     assert!(
-        matches!(status_a, pb::DedupStatus::DEDUP_STATUS_FIRST | pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT),
+        matches!(status_a, pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT),
         "ctx_a must hold F, got {status_a:?}"
     );
 
-    let c1 = OPTS.client(1);
-    let (f_b, status_b, winner) = claim_until(&c1, 12, ctx_b, "duplicate@node1").await;
+    let c1v2 = OPTS.client_v2(1);
+    let (f_b, status_b, winner) = claim_until(&c1v2, 12, ctx_b, "duplicate@node1").await;
     assert_eq!(f_a, f_b, "same tx yields the same F on every node");
     assert_eq!(
         status_b,
-        pb::DedupStatus::DEDUP_STATUS_DUPLICATE,
+        pbv2::DedupStatus::DEDUP_STATUS_DUPLICATE,
         "same F under a different cursor, seen on a DIFFERENT node, must be a duplicate"
     );
     assert_eq!(winner.as_slice(), &ctx_a[..], "the winning cursor is node 0's first claim");
+
+    // Seal ctx_a on node 0, then RECOVER the sealed record via GetSealedBatch on a
+    // DIFFERENT node (the read serves finalized state, so a lost SealBatch response is
+    // recoverable from any replica). An unsealed cursor reads back sealed=false.
+    let cfold = [0xC1_u8; 32];
+    let total_c = [0xC2_u8; 32];
+    // Setup: seal ctx_a on node 0 (seal_until panics if it never finalizes). The real
+    // assertion is the cross-node recovery below.
+    seal_until(&c0v2, ctx_a, cfold, total_c, 1, "seal@node0").await;
+
+    let got = get_sealed_until(&c1v2, ctx_a, "get-sealed@node1").await;
+    assert!(got.sealed, "sealed ctx must be recoverable on another node");
+    assert_eq!(got.cfold.as_ref(), &cfold[..], "recovered cfold matches");
+    assert_eq!(got.total_c.as_ref(), &total_c[..], "recovered total_c matches");
+    assert_eq!(got.count, 1, "recovered count matches");
+
+    let unsealed = get_sealed_once(&c1v2, [0xEE_u8; 32]).await.expect("read");
+    assert!(!unsealed.sealed, "an unsealed cursor reads back sealed=false");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

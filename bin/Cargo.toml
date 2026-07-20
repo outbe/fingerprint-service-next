@@ -27,6 +27,7 @@ fp-core = { path = "../crates/fp-core" }
 fp-node = { path = "../crates/fp-node" }
 fp-p2p = { path = "../crates/fp-p2p" }
 fp-grpc = { path = "../crates/fp-grpc" }
+fp-client = { path = "../crates/fp-client" }
 fp-consensus = { path = "../crates/fp-consensus" }
 fp-state = { path = "../crates/fp-state" } # all state machines: management + dedup + fs
 fp-config = { path = "../crates/fp-config" }

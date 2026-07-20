@@ -1,0 +1,60 @@
+syntax = "proto3";
+
+package net.pso.transaction_fingerprinting.common.v1;
+
+// Typed gRPC error details for the fingerprint service. Each is packed as a
+// `google.protobuf.Any` into the `grpc-status-details-bin` trailer alongside the
+// `Status` code/message (mirrors the Bank Data Provider's error-detail convention),
+// so a client can branch on the concrete error type, not just the numeric code.
+//
+// Mapping (domain error → gRPC code → detail) is owned by `crate::error`:
+//   InvalidArgumentError       INVALID_ARGUMENT
+//   KeyUnavailableError        FAILED_PRECONDITION
+//   CommitteeUnavailableError  UNAVAILABLE
+//   ComputationAbortedError    ABORTED
+//   DedupNotConfiguredError    FAILED_PRECONDITION
+//   DedupOverloadedError       RESOURCE_EXHAUSTED
+//   DedupRejectedError         ABORTED
+//   InternalError              INTERNAL
+
+// Malformed / unfingerprintable request input.
+message InvalidArgumentError {
+  string message = 1;
+}
+
+// The transaction's key epoch has no served key — not yet born, or destroyed past
+// the retention window `W`.
+message KeyUnavailableError {
+  uint32 epoch = 1;
+  string message = 2;
+}
+
+// The threshold committee could not be reached, or too few nodes responded.
+message CommitteeUnavailableError {
+  string message = 1;
+}
+
+// The fingerprint computation could not complete (a non-transport OPRF failure).
+message ComputationAbortedError {
+  string message = 1;
+}
+
+// Dedup/seal is not configured on this node (a compute-only deployment).
+message DedupNotConfiguredError {
+  string message = 1;
+}
+
+// The node is overloaded (consensus mempool at capacity); retry later.
+message DedupOverloadedError {
+  string message = 1;
+}
+
+// A claim or seal was rejected or could not be finalized by consensus.
+message DedupRejectedError {
+  string message = 1;
+}
+
+// An unexpected internal failure.
+message InternalError {
+  string message = 1;
+}
