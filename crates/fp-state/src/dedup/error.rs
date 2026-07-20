@@ -35,6 +35,30 @@ pub enum DedupError {
         ctx: LoaderContext,
     },
 
+    /// A new `Seal` that does not bind to exactly one finalized first-claim pool of
+    /// `declared` records — the count binding, `FR-3`'s weak form (settled check 3:
+    /// `count == n_claims(ctx, fs_epoch)`). Accepted only when the cursor occupies
+    /// exactly one live `(ctx, fs_epoch)` pool whose size equals `declared`; rejected
+    /// when it has none (sealed before any claim, every record lost to another batch,
+    /// or the pool has evicted → `counted == 0`), when it spans two or more live
+    /// epoch pools (a cross-epoch batch is malformed — `Seal` names no epoch, so the
+    /// binding fails closed rather than substitute a foreign epoch's count), or when
+    /// the single pool's size differs from `declared`. Only a `Claimed` outcome
+    /// populates a pool (`Idempotent` re-claims and `Duplicate` losers do not), so a
+    /// live pool is always ≥1 and the rule subsumes FR-3's claimed/clean and nonzero
+    /// checks. `counted` is the cursor's total live first-claims across every epoch
+    /// pool — a diagnostic, not the compared value (the binding is against a single
+    /// pool, never the sum).
+    #[error("loader_context {ctx:?}: seal declares {declared} records but no single fs-epoch pool matches ({counted} first-claims live under this batch across epoch pools)")]
+    SealCountMismatch {
+        /// The batch cursor being sealed.
+        ctx: LoaderContext,
+        /// The record count the seal declared.
+        declared: u64,
+        /// The cursor's total live finalized first-claims across all epoch buckets.
+        counted: u64,
+    },
+
     /// An explicit `Evict` was ordered for a bucket that is not yet past its
     /// retention window at the current height — refused so eviction stays
     /// height-deterministic (`ST-6`, `NFR-5`).

@@ -8,13 +8,33 @@ into that document.
 
 **Phase 1 — no spec change needed** (closes the FR-3 gaps we simply owe):
 
-1. **Per-`(ctx, fs_epoch)` claim accounting.** `DedupState` maintains
-   `claims_by_ctx: BTreeMap<(LoaderContext, u32), u64>` — O(1) per claim, no `C`, no
-   amounts, SEC-2-clean. `Seal` requires `claims_by_ctx[(ctx, fs_epoch)] == count`, else
-   a new deterministic rejection `SealCountMismatch` (count binding — the weak form of
-   obligation F). The claimed/clean check is the same counter being nonzero and equal (a
-   claim that lost to another cursor recorded `Duplicate` and did not increment this
-   ctx's count).
+1. **Per-`(ctx, fs_epoch)` claim accounting.** ✅ **landed** (`PL-255`). Each fs-epoch
+   `ClaimBucket` carries `claims_by_ctx: BTreeMap<LoaderContext, u64>` — the `(ctx,
+   fs_epoch)` key, split by bucket so the pool drops with its bucket on eviction (no
+   separate sweep). O(1) per claim, no `C`, no amounts, SEC-2-clean. `Seal` requires the
+   declared `count` to be **nonzero and equal a single epoch's pool** — check 3's
+   `count == n_claims(ctx, fs_epoch)`, keyed by `(ctx, fs_epoch)` and **never the
+   cross-epoch sum** — else the new deterministic rejection `SealCountMismatch` (count
+   binding — the weak form of obligation F). Summing would be unsound: cross-epoch
+   boundary duplicates are permitted, so the same `F` re-claimed under one ctx in an
+   adjacent epoch wins a fresh `Claimed`, and a summed check would let those phantom
+   records inflate the count. Since `Seal` carries no `fs_epoch` on the wire in I0, apply
+   requires the cursor to occupy **exactly one** live `(ctx, fs_epoch)` pool and binds
+   `count` to it — **failing closed** on a cursor spanning two or more live pools. Failing
+   closed is load-bearing: matching *some* pool among several would let a seal substitute a
+   foreign epoch's count for its own (and with no `f_fold` recheck until phase 3, `count`
+   is the sole binding to the claim set), and a cross-epoch cursor is malformed anyway
+   under the settled "an attempt never spans epochs." `ProposeSeal` carries `worldwide_day`
+   under `bdp_sig` in phase 3, naming the epoch, and supersedes this with the exact
+   per-`(ctx, fs_epoch)` lookup (including the rollover overlap I0 conservatively rejects).
+   The claimed/clean + nonzero checks are subsumed: only a `Claimed` outcome populates a
+   pool (a live pool is always ≥1), so a cursor whose every record lost to another batch
+   has no pool → rejected. *Follow-ups (out of `PL-255` scope, noted for later hardening):*
+   the front-door groups claims per settlement-week under one ctx, so a genuinely
+   multi-week batch fails closed here — the BDP keeps a batch single-epoch by design; and
+   `ClaimBatch` bounds `fs_epoch` only from below (`ClaimEpochExpired`), so a Byzantine
+   future-dated claim can outlive its seal bucket — an upper-bound claim-epoch check belongs
+   with the claim-path epoch validation, not this counter.
 2. **`ClaimAfterSeal` freeze:** the claim apply consults the seal store and
    deterministically rejects a **new** claim under a `SEALED` ctx (proposals do not
    freeze the pool; idempotent re-claims stay allowed — replay-safe). The seal-by-ctx
@@ -49,7 +69,9 @@ into that document.
 
 Each phase gates on the standard suite + the multiprocess/throughput e2es; phase 1 adds
 `SealCountMismatch` unit + live tests (seal-before-claims must fail;
-seal-after-all-claims must succeed; replay stays a no-op), `ClaimAfterSeal` tests
-(new-F-after-seal rejected; idempotent re-claim after seal allowed; full-batch replay
-end-to-end harmless), and a `GetSealedBatch` round-trip.
+seal-after-all-claims must succeed; replay stays a no-op — all landed with `PL-255`,
+plus per-epoch-not-the-sum, pool-drops-with-its-bucket, only-first-claims-count, and
+conflict-beats-count-mismatch), `ClaimAfterSeal` tests (new-F-after-seal rejected;
+idempotent re-claim after seal allowed; full-batch replay end-to-end harmless), and a
+`GetSealedBatch` round-trip.
 
