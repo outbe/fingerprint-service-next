@@ -1,0 +1,76 @@
+name: fp-genesis
+
+# Phase-0 FS genesis deployment: a 5-node `node-full` validator set (N3f1: quorum/t = 4,
+# tolerates f = 1) + one `node-light` client-facing gateway.
+#
+# IMPORTANT — single host. The p2p mesh is loopback-addressed (`derive_mesh` binds every
+# peer at 127.0.0.1:base_port+i), so all processes must share ONE network namespace:
+# every service runs with `network_mode: host`. This deploys a genesis phase-0 committee
+# on a single Linux host. True multi-host operation needs configurable per-node peer
+# addresses in the mesh (a follow-up — see deploy/README.md).
+
+x-node: &node
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  image: fp-node:local
+  network_mode: host
+  restart: unless-stopped
+  stop_grace_period: 15s
+
+services:
+  node0:
+    <<: *node
+    container_name: fp-node0
+    volumes:
+      - ./config/node0.conf:/etc/fp/node.conf:ro
+      - node0-data:/data
+    command: ["/etc/fp/node.conf"]
+
+  node1:
+    <<: *node
+    container_name: fp-node1
+    volumes:
+      - ./config/node1.conf:/etc/fp/node.conf:ro
+      - node1-data:/data
+    command: ["/etc/fp/node.conf"]
+
+  node2:
+    <<: *node
+    container_name: fp-node2
+    volumes:
+      - ./config/node2.conf:/etc/fp/node.conf:ro
+      - node2-data:/data
+    command: ["/etc/fp/node.conf"]
+
+  node3:
+    <<: *node
+    container_name: fp-node3
+    volumes:
+      - ./config/node3.conf:/etc/fp/node.conf:ro
+      - node3-data:/data
+    command: ["/etc/fp/node.conf"]
+
+  node4:
+    <<: *node
+    container_name: fp-node4
+    volumes:
+      - ./config/node4.conf:/etc/fp/node.conf:ro
+      - node4-data:/data
+    command: ["/etc/fp/node.conf"]
+
+  # Client-facing gateway (compute-only). Stateless: no volume.
+  light0:
+    <<: *node
+    container_name: fp-light0
+    entrypoint: ["node-light"]
+    volumes:
+      - ./config/light0.conf:/etc/fp/node.conf:ro
+    command: ["/etc/fp/node.conf"]
+
+volumes:
+  node0-data:
+  node1-data:
+  node2-data:
+  node3-data:
+  node4-data:
