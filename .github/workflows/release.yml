@@ -20,7 +20,9 @@ on:
         required: true
 
 concurrency:
-  group: release-${{ github.ref }}
+  # Key on the tag (not github.ref) so a manual workflow_dispatch re-release and an
+  # automatic tag-push of the same version don't race to move :latest.
+  group: release-${{ github.event.inputs.tag || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -38,10 +40,11 @@ jobs:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          case "$TAG" in
-            v*) ;;
-            *) echo "release tag must start with 'v' (got '$TAG')"; exit 1;;
-          esac
+          # Accept vX.Y.Z or vX.Y.Z-<prerelease>; reject junk (e.g. `vfoo`) so a bad tag
+          # can never derive a bogus image tag.
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "release tag must be vX.Y.Z[-prerelease] (got '$TAG')"; exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
   image:
@@ -138,8 +141,14 @@ jobs:
         run: |
           set -euo pipefail
           v="${RELEASE_TAG#v}"
-          majmin="$(printf '%s' "$v" | cut -d. -f1-2)"
-          list="${IMAGE}:${v} ${IMAGE}:${majmin} ${IMAGE}:latest"
+          # Always publish the exact version. Only move the floating :X.Y and :latest for a
+          # STABLE release (X.Y.Z with no pre-release suffix) — a pre-release like
+          # 0.1.0-rc1 must not become :latest or move :0.1.
+          list="${IMAGE}:${v}"
+          if printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            majmin="$(printf '%s' "$v" | cut -d. -f1-2)"
+            list="$list ${IMAGE}:${majmin} ${IMAGE}:latest"
+          fi
           echo "list=$list" >> "$GITHUB_OUTPUT"
           echo "first=${list%% *}" >> "$GITHUB_OUTPUT"
           echo "image tags: $list"

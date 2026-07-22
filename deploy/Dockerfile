@@ -8,6 +8,12 @@
 # Build context is the REPO ROOT (compose points `context: ..`, `dockerfile: deploy/Dockerfile`).
 
 FROM rust:1.95-bookworm AS builder
+# aws-lc-sys (via commonware-cryptography → aws-lc-rs) drives a CMake native build; the
+# minimal rust image lacks cmake (unlike ubuntu-latest CI runners), so install it here.
+# clang is cheap insurance for aws-lc-sys's bindgen fallback.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake clang \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY . .
 # pso-poseidon (and any other git dep) resolves from the committed Cargo.lock; --locked
