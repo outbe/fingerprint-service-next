@@ -18,6 +18,14 @@ x-node: &node
   restart: unless-stopped
   stop_grace_period: 15s
 
+# Liveness probe timing (shared). The `test` differs per service (its gRPC port). The
+# generous start_period covers mesh warmup + the distributed DKG before the first serve.
+x-healthcheck: &hc
+  interval: 30s
+  timeout: 10s
+  start_period: 180s
+  retries: 5
+
 services:
   node0:
     <<: *node
@@ -26,6 +34,9 @@ services:
       - ./config/node0.conf:/etc/fp/node.conf:ro
       - node0-data:/data
     command: ["/etc/fp/node.conf"]
+    healthcheck:
+      <<: *hc
+      test: ["CMD", "cli", "compute", "127.0.0.1:53000", "1"]
 
   node1:
     <<: *node
@@ -34,6 +45,9 @@ services:
       - ./config/node1.conf:/etc/fp/node.conf:ro
       - node1-data:/data
     command: ["/etc/fp/node.conf"]
+    healthcheck:
+      <<: *hc
+      test: ["CMD", "cli", "compute", "127.0.0.1:53001", "1"]
 
   node2:
     <<: *node
@@ -42,6 +56,9 @@ services:
       - ./config/node2.conf:/etc/fp/node.conf:ro
       - node2-data:/data
     command: ["/etc/fp/node.conf"]
+    healthcheck:
+      <<: *hc
+      test: ["CMD", "cli", "compute", "127.0.0.1:53002", "1"]
 
   node3:
     <<: *node
@@ -50,6 +67,9 @@ services:
       - ./config/node3.conf:/etc/fp/node.conf:ro
       - node3-data:/data
     command: ["/etc/fp/node.conf"]
+    healthcheck:
+      <<: *hc
+      test: ["CMD", "cli", "compute", "127.0.0.1:53003", "1"]
 
   node4:
     <<: *node
@@ -58,6 +78,9 @@ services:
       - ./config/node4.conf:/etc/fp/node.conf:ro
       - node4-data:/data
     command: ["/etc/fp/node.conf"]
+    healthcheck:
+      <<: *hc
+      test: ["CMD", "cli", "compute", "127.0.0.1:53004", "1"]
 
   # Client-facing gateway (compute-only). Stateless: no volume.
   light0:
@@ -67,6 +90,9 @@ services:
     volumes:
       - ./config/light0.conf:/etc/fp/node.conf:ro
     command: ["/etc/fp/node.conf"]
+    healthcheck:
+      <<: *hc
+      test: ["CMD", "cli", "compute", "127.0.0.1:53100", "1"]
 
 volumes:
   node0-data:

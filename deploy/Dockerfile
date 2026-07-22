@@ -1,21 +1,17 @@
 # syntax=docker/dockerfile:1
 #
-# Phase-0 FS deployment image: builds node-full / node-light / cli. Self-contained — it
-# clones the sibling path-dependency `../pso-poseidon` (public, pinned to the commit the
-# lockfile records) so `docker build` needs only this repo as context.
+# Phase-0 FS deployment image: builds node-full / node-light / cli. Self-contained — the
+# cross-repo `pso-poseidon` dep is a git dependency (pinned in Cargo.lock), so `cargo
+# build` fetches it; no clone step needed. Base images match the org convention
+# (rust:1.95-bookworm builder -> debian:bookworm-slim runtime, cf. pso-chain-next).
 #
 # Build context is the REPO ROOT (compose points `context: ..`, `dockerfile: deploy/Dockerfile`).
 
 FROM rust:1.95-bookworm AS builder
-
-# The workspace path-depends on ../pso-poseidon; pin to the lockfile's commit (tag v0.4.0).
-ARG PSO_POSEIDON_REF=14fbb4616af90189a38b50449e026b7f5762f74b
-RUN git clone https://github.com/psonet/pso-poseidon.git /build/pso-poseidon \
- && git -C /build/pso-poseidon checkout "${PSO_POSEIDON_REF}"
-
-# The service repo goes in /build/fs so `../pso-poseidon` resolves to /build/pso-poseidon.
-WORKDIR /build/fs
+WORKDIR /build
 COPY . .
+# pso-poseidon (and any other git dep) resolves from the committed Cargo.lock; --locked
+# keeps the image build byte-reproducible.
 RUN cargo build --release --locked --bin node-full --bin node-light --bin cli
 
 FROM debian:bookworm-slim AS runtime
@@ -24,13 +20,14 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --uid 10001 fs
 COPY --from=builder \
-     /build/fs/target/release/node-full \
-     /build/fs/target/release/node-light \
-     /build/fs/target/release/cli \
+     /build/target/release/node-full \
+     /build/target/release/node-light \
+     /build/target/release/cli \
      /usr/local/bin/
 USER fs
 # Persistent dedup/FS store lives here (node-full writes $FP_STORAGE_DIR/node<index>);
 # mount a volume at /data in the deployment.
 ENV FP_STORAGE_DIR=/data
 # Overridden per service in compose; the config path is passed as the command argument.
+# Liveness is checked per-service in compose (a `cli compute` probe on that node's port).
 ENTRYPOINT ["node-full"]
