@@ -3,8 +3,13 @@ name: CI
 # The milestone-I0 exit gate (PL-271): every PR into `main` must pass the standard
 # suite AND the multi-node claim -> seal -> replay + TP-compute e2e, so the "new FS
 # serves the TP's fingerprint call as a drop-in, with hardened seal accounting" property
-# is proven continuously. Make the `lint`, `test`, and `e2e-gate` checks **required** in
-# the repo's branch-protection rules for `main` (see .github/README.md).
+# is proven continuously. The `lint`, `standard suite`, and `I0 e2e gate` checks are
+# marked required in branch protection for `main` (see .github/README.md).
+#
+# Layout note: the workspace path-depends on the sibling repo `../pso-poseidon`
+# (public, psonet/pso-poseidon). Each job checks the service repo out into `fs/` and
+# pso-poseidon into `pso-poseidon/` beside it, so `../pso-poseidon` resolves; cargo runs
+# in `fs/`. pso-poseidon is pinned to the commit the lockfile records (v0.4.0).
 
 on:
   pull_request:
@@ -20,18 +25,31 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Sibling path-dependency, pinned to the commit the Cargo.lock records (tag v0.4.0).
+  PSO_POSEIDON_REF: 14fbb4616af90189a38b50449e026b7f5762f74b
 
 jobs:
   lint:
     name: lint (clippy)
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: fs
     steps:
       - uses: actions/checkout@v4
-      # Toolchain pinned to match rust-toolchain.toml (channel 1.95.0).
+        with:
+          path: fs
+      - uses: actions/checkout@v4
+        with:
+          repository: psonet/pso-poseidon
+          ref: ${{ env.PSO_POSEIDON_REF }}
+          path: pso-poseidon
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fs
       - name: clippy (all targets, warnings = errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -39,10 +57,22 @@ jobs:
     name: standard suite
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: fs
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: fs
+      - uses: actions/checkout@v4
+        with:
+          repository: psonet/pso-poseidon
+          ref: ${{ env.PSO_POSEIDON_REF }}
+          path: pso-poseidon
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fs
       # The workspace unit/integration suite. Includes the deterministic live-consensus
       # test (fp-consensus `marshal_live`: claim -> seal -> replay -> ClaimAfterSeal freeze
       # over a 4-node simulated network) — the CI-speed half of the I0 gate.
@@ -53,10 +83,22 @@ jobs:
     name: I0 e2e gate (multi-node claim -> seal -> replay + TP compute)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: fs
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: fs
+      - uses: actions/checkout@v4
+        with:
+          repository: psonet/pso-poseidon
+          ref: ${{ env.PSO_POSEIDON_REF }}
+          path: pso-poseidon
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fs
       # The cross-process e2e (`bin/tests/multiprocess.rs`, #[ignore]d by default): spawns
       # a real multi-node `node-full` committee, boots the distributed DKG, then drives the
       # unchanged TP compute path (v1 ComputeSingle/Batch) AND the hardened dedup/seal path
@@ -67,17 +109,29 @@ jobs:
 
   # Load / fault-tolerance measurement — NOT a merge gate (thermally sensitive; it reports
   # sustained throughput and proves liveness under a 1-node fault). Run on demand from the
-  # Actions tab; concurrency is capped so a shared runner is not oversubscribed.
+  # Actions tab.
   throughput:
     name: throughput (manual)
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: fs
     env:
       FP_TP_CONCURRENCY: "16"
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: fs
+      - uses: actions/checkout@v4
+        with:
+          repository: psonet/pso-poseidon
+          ref: ${{ env.PSO_POSEIDON_REF }}
+          path: pso-poseidon
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fs
       - name: throughput e2e (--ignored, release)
         run: cargo test -p fp-bin --test throughput --release --locked -- --ignored --nocapture
