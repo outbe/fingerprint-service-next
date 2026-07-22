@@ -340,6 +340,48 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
                     return Err(DedupError::ClaimEpochExpired { fs_epoch, current_day }.into());
                 }
                 self.open_claim_bucket(fs_epoch).await?;
+
+                // ClaimAfterSeal freeze: a SEALED batch's claim set is immutable, so a NEW
+                // first-claim under a sealed ctx is rejected. Done BEFORE the mutation loop
+                // so the rejection leaves state unchanged. Idempotent re-claims (the F is
+                // already claimed under this ctx) and Duplicates (the F is held by another
+                // cursor) are not new claims — they add nothing to the sealed pool — so a
+                // full replay of a sealed batch passes as harmless no-ops. Cost on the common
+                // unsealed path: one `seal_lookup` per DISTINCT ctx (usually one), and no
+                // freezer probe; the per-entry freezer probe runs only under a sealed ctx.
+                //
+                // Durability: the freeze holds as long as its seal record is live. For an
+                // honestly-dated batch (`fs_epoch = ⌊settlement/604800⌋ ≤` the seal's apply
+                // epoch, since a batch is fingerprinted after it settles) the seal bucket
+                // expires no earlier than the claim bucket, so the freeze covers the claim
+                // bucket's whole live window, and past that the `is_expired` guard above
+                // rejects (`ClaimEpochExpired`). A *future-dated* `fs_epoch` (the seal bucket
+                // evicting before the claim bucket) can lift the freeze early — but that is the
+                // documented no-upper-bound-on-`fs_epoch` claim-path gap (see the `PL-255` note
+                // in docs/sealing-implementation-plan.md), deterministic on every node, and
+                // closed by the claim-epoch upper-bound check, not here.
+                {
+                    let mut sealed_ctxs = BTreeSet::new();
+                    let mut checked = BTreeSet::new();
+                    for entry in &claims {
+                        if checked.insert(entry.ctx) && self.seal_lookup(&entry.ctx).await?.is_some() {
+                            sealed_ctxs.insert(entry.ctx);
+                        }
+                    }
+                    if !sealed_ctxs.is_empty() {
+                        let bucket = self.claim_buckets.get(&fs_epoch).expect("just opened");
+                        for entry in &claims {
+                            if sealed_ctxs.contains(&entry.ctx) {
+                                let key = FixedBytes::new(entry.f);
+                                // A brand-new (would-be-`Claimed`) F under a sealed ctx is frozen.
+                                if bucket.freezer.get(Identifier::Key(&key)).await.map_err(store_err)?.is_none() {
+                                    return Err(DedupError::ClaimAfterSeal { ctx: entry.ctx }.into());
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let mut outcomes = Vec::with_capacity(claims.len());
                 for entry in claims {
                     let key = FixedBytes::new(entry.f);
@@ -882,6 +924,110 @@ mod tests {
             // The re-delivered identical Seal is answered from the seal store, pool or no pool.
             let replay = s.apply(seal, 28 * SECS_PER_DAY + 1).await.unwrap();
             assert_eq!(r1, replay, "idempotent re-seal after eviction");
+        });
+    }
+
+    // ClaimAfterSeal freeze: a NEW claim under a SEALED ctx is rejected, and the rejection
+    // leaves state unchanged (the new F is not recorded).
+    #[test]
+    fn claim_after_seal_rejects_new_claim() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("a"), "cf");
+            s.apply(claim(0, &[(1, 7)]), 1).await.unwrap();
+            s.apply(DedupCommand::Seal { ctx: ctx(7), cfold: [1; 32], total_c: [2; 32], count: 1 }, 2).await.unwrap();
+            let root_before = s.committed_root();
+
+            let err = s.apply(claim(0, &[(2, 7)]), 3).await.unwrap_err();
+            assert!(matches!(err, ApplyError::Rejected(DedupError::ClaimAfterSeal { .. })));
+            assert_eq!(s.committed_root(), root_before, "a frozen claim must not mutate state");
+            assert!(s.is_claimed(0, &[2; 32]).await.unwrap().is_none(), "the frozen F was not recorded");
+        });
+    }
+
+    // An idempotent re-claim of the sealed batch's own record stays allowed (replay-safe).
+    #[test]
+    fn claim_after_seal_allows_idempotent_reclaim() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("a"), "ci");
+            s.apply(claim(0, &[(1, 7)]), 1).await.unwrap();
+            s.apply(DedupCommand::Seal { ctx: ctx(7), cfold: [1; 32], total_c: [2; 32], count: 1 }, 2).await.unwrap();
+            let r = s.apply(claim(0, &[(1, 7)]), 3).await.unwrap();
+            assert_eq!(
+                r,
+                ApplyResult::Claims(vec![ClaimOutcome { f: [1; 32], status: ClaimStatus::Idempotent }]),
+                "re-claim of the sealed set is a harmless Idempotent"
+            );
+        });
+    }
+
+    // A full-batch replay of a sealed batch is a harmless no-op: every entry re-claims
+    // Idempotent, nothing is rejected, and the committed root is unchanged.
+    #[test]
+    fn full_batch_replay_after_seal_is_harmless() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("a"), "cr");
+            s.apply(claim(0, &[(1, 7), (2, 7)]), 1).await.unwrap();
+            s.apply(DedupCommand::Seal { ctx: ctx(7), cfold: [1; 32], total_c: [2; 32], count: 2 }, 2).await.unwrap();
+            let root_before = s.committed_root();
+            let ApplyResult::Claims(o) = s.apply(claim(0, &[(1, 7), (2, 7)]), 3).await.unwrap() else {
+                panic!("claims")
+            };
+            assert!(o.iter().all(|o| o.status == ClaimStatus::Idempotent), "replay is all-idempotent");
+            assert_eq!(s.committed_root(), root_before, "replay must not change the root");
+        });
+    }
+
+    // A Duplicate under a SEALED ctx (the F is held by ANOTHER cursor) is NOT frozen — it
+    // is excluded as a Duplicate, exactly like a foreign winner (it adds nothing to the
+    // sealed pool).
+    #[test]
+    fn duplicate_under_sealed_ctx_is_not_frozen() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("a"), "cd");
+            s.apply(claim(0, &[(1, 7)]), 1).await.unwrap(); // ctx7 wins F1
+            s.apply(claim(0, &[(2, 8)]), 2).await.unwrap(); // ctx8 wins F2
+            s.apply(DedupCommand::Seal { ctx: ctx(8), cfold: [1; 32], total_c: [2; 32], count: 1 }, 3).await.unwrap();
+            // Claim F1 (held by ctx7) under the SEALED ctx8 → Duplicate, not ClaimAfterSeal.
+            let r = s.apply(claim(0, &[(1, 8)]), 4).await.unwrap();
+            assert_eq!(
+                r,
+                ApplyResult::Claims(vec![ClaimOutcome {
+                    f: [1; 32],
+                    status: ClaimStatus::Duplicate { winning_ctx: ctx(7) },
+                }]),
+                "a duplicate under a sealed ctx is excluded as a duplicate, not frozen"
+            );
+        });
+    }
+
+    // The freeze is durable across the claim bucket's whole live window (honest dating):
+    // mid-window a new claim under the sealed ctx is frozen; once the bucket expires the
+    // epoch guard (`ClaimEpochExpired`, checked before the freeze) covers the ctx. For an
+    // honestly-dated batch the seal bucket co-expires with (never before) the claim bucket,
+    // so the freeze never lifts while claims are still accepted.
+    #[test]
+    fn freeze_holds_across_the_claim_bucket_lifetime() {
+        deterministic::Runner::default().start(|context| async move {
+            use crate::dedup::window::SECS_PER_DAY;
+            let mut s = fresh(context.child("a"), "cw");
+            s.apply(claim(0, &[(1, 7)]), 1).await.unwrap();
+            s.apply(DedupCommand::Seal { ctx: ctx(7), cfold: [1; 32], total_c: [2; 32], count: 1 }, 2)
+                .await
+                .unwrap();
+
+            // Day 20: epoch-0 claim bucket still live (expires day 27) → freeze still active.
+            let err = s.apply(claim(0, &[(2, 7)]), 20 * SECS_PER_DAY).await.unwrap_err();
+            assert!(
+                matches!(err, ApplyError::Rejected(DedupError::ClaimAfterSeal { .. })),
+                "mid-window the freeze must still reject a new claim, got {err:?}"
+            );
+
+            // Day 28: the bucket has expired → the epoch guard rejects first (freeze moot).
+            let err = s.apply(claim(0, &[(2, 7)]), 28 * SECS_PER_DAY).await.unwrap_err();
+            assert!(
+                matches!(err, ApplyError::Rejected(DedupError::ClaimEpochExpired { .. })),
+                "past the window the epoch guard covers the ctx, got {err:?}"
+            );
         });
     }
 }
