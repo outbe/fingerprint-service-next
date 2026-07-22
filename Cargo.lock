@@ -3858,6 +3858,7 @@ dependencies = [
 [[package]]
 name = "pso-poseidon"
 version = "0.4.0"
+source = "git+https://github.com/psonet/pso-poseidon?tag=v0.4.0#14fbb4616af90189a38b50449e026b7f5762f74b"
 dependencies = [
  "ark-bn254",
  "ark-ff 0.6.0",
