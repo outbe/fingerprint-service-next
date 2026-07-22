@@ -167,6 +167,28 @@ fn live_marshal_fs_converges() {
             .expect("re-seal finalized");
         assert_eq!(replay, sealed, "identical re-seal must return the original record");
 
+        // ClaimAfterSeal freeze (over the replicated log): a NEW claim under the now-SEALED
+        // cursor 10 is rejected on every node — submitted on a DIFFERENT node than sealed.
+        let frozen = fs_handles[2]
+            .claim(0, vec![ClaimEntry::new([99; 32], LoaderContext::new([10; 32]))])
+            .await;
+        assert!(
+            matches!(frozen, Err(FsSubmitError::Rejected(FsRejection::Dedup(DedupError::ClaimAfterSeal { .. })))),
+            "a new claim under a sealed ctx must be frozen, got {frozen:?}"
+        );
+
+        // But an idempotent re-claim of the sealed batch's own record stays allowed — a full
+        // replay of a sealed batch is harmless end-to-end.
+        let replayed = fs_handles[3]
+            .claim(0, vec![ClaimEntry::new([1; 32], LoaderContext::new([10; 32]))])
+            .await
+            .expect("idempotent re-claim finalized");
+        assert!(
+            matches!(replayed[0].status, ClaimStatus::Idempotent),
+            "re-claim of the sealed set must be Idempotent, got {:?}",
+            replayed[0].status
+        );
+
         // Lifecycle: node 0 records the epoch directory THROUGH consensus with a generation-0
         // Finalize; every replica finalizes it and can read back the day-derived status via the
         // new `epoch_status` surface (what the keyring bridge polls). The sharing is a local
