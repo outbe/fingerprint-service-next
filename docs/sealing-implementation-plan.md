@@ -35,10 +35,19 @@ into that document.
    `ClaimBatch` bounds `fs_epoch` only from below (`ClaimEpochExpired`), so a Byzantine
    future-dated claim can outlive its seal bucket — an upper-bound claim-epoch check belongs
    with the claim-path epoch validation, not this counter.
-2. **`ClaimAfterSeal` freeze:** the claim apply consults the seal store and
-   deterministically rejects a **new** claim under a `SEALED` ctx (proposals do not
-   freeze the pool; idempotent re-claims stay allowed — replay-safe). The seal-by-ctx
-   lookup already exists (`seal_of`).
+2. **`ClaimAfterSeal` freeze:** ✅ **landed** (`PL-260`). The claim apply consults the seal
+   store (`seal_lookup`) and deterministically rejects a **new** first-claim under a
+   `SEALED` ctx (`DedupError::ClaimAfterSeal`), checked **before** the mutation loop so the
+   rejection leaves state unchanged. Idempotent re-claims (the `F` is already claimed under
+   the ctx) and `Duplicate`s (the `F` is held by another cursor) are not new claims and
+   pass, so a full replay of a sealed batch is a harmless no-op. Wire-invisible (the error
+   is not encoded). Cost on the common unsealed claim path: one `seal_lookup` per distinct
+   ctx (throughput unchanged, ~6.5k tx/s). *Durability:* the freeze holds while its seal
+   record is live; for an honestly-dated batch (`fs_epoch ≤` the seal's apply epoch) the
+   seal bucket outlives (co-expires with) the claim bucket, so the freeze covers the whole
+   live window and `ClaimEpochExpired` covers it after — the freeze only lifts early under a
+   *future-dated* `fs_epoch`, which is the same no-upper-bound-on-`fs_epoch` claim-path gap
+   noted under item 1 (deterministic; closed by the claim-epoch upper-bound check, not here).
 3. **`GetSealedBatch(ctx)` read surface:** ✅ **landed** (`PL-265`). Exposes the existing
    `DedupState::seal_of` state read through `FsHandle::seal_of` (a new `SealOf` query routed
    to the state-owning applier, mirroring `IsClaimed`) and a v2 gRPC `GetSealedBatch` RPC

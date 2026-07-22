@@ -35,6 +35,19 @@ pub enum DedupError {
         ctx: LoaderContext,
     },
 
+    /// A **new** first-claim was attempted under a `ctx` that is already `SEALED` — the
+    /// post-seal claim freeze (`ClaimAfterSeal`). A sealed batch's claim set is immutable,
+    /// so growing it post-seal is refused; the whole `ClaimBatch` is rejected (leaving
+    /// state unchanged). Idempotent re-claims (the `F` is already claimed under this ctx)
+    /// and `Duplicate`s (the `F` is held by another cursor) are **not** new claims — they
+    /// add nothing to the sealed pool and are allowed, so a full replay of a sealed batch
+    /// is a harmless no-op.
+    #[error("loader_context {ctx:?}: new claim rejected — the batch is already sealed")]
+    ClaimAfterSeal {
+        /// The sealed batch cursor a new claim targeted.
+        ctx: LoaderContext,
+    },
+
     /// A new `Seal` that does not bind to exactly one finalized first-claim pool of
     /// `declared` records — the count binding, `FR-3`'s weak form (settled check 3:
     /// `count == n_claims(ctx, fs_epoch)`). Accepted only when the cursor occupies
