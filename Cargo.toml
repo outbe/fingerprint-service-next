@@ -55,7 +55,7 @@ ark-ff = "0.6"
 rand = "0.8"
 rand_core = "0.6.4"
 hex = "0.4"
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror = "2.0"
 
 [profile.release]
