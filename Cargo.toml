@@ -43,8 +43,13 @@ commonware-parallel = "2026.5.0"  # Sequential strategy for recover
 commonware-codec = "2026.5.0"     # Encode/Decode (48-byte compressed G1 bytes)
 commonware-storage = "2026.5.0"   # freezer (disk-resident dedup KV) + journal WAL + metadata
 commonware-runtime = "2026.5.0"   # Storage/Clock/Metrics context for the store
-# Chain BN254 Poseidon2 (noir/barretenberg-compatible) — same instance as imt.rs
-pso-poseidon = { path = "../pso-poseidon" }
+# Chain BN254 Poseidon2 (noir/barretenberg-compatible) — same instance as imt.rs.
+# Cross-repo git dependency (org convention, cf. pso-chain-next) so every build — CI, a
+# fresh clone, the deployment image — resolves it uniformly; the committed Cargo.lock pins
+# the exact commit. To co-develop against a local checkout, add a gitignored patch:
+#   [patch."https://github.com/psonet/pso-poseidon"]
+#   pso-poseidon = { path = "../pso-poseidon" }
+pso-poseidon = { git = "https://github.com/psonet/pso-poseidon", tag = "v0.4.0" }
 ark-bn254 = "0.6"
 ark-ff = "0.6"
 rand = "0.8"
