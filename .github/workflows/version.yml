@@ -1,0 +1,102 @@
+name: Version
+
+# Automatic versioning via cocogitto (org convention, cf. psonet/pso-chain-next).
+# Conventional commits drive the bump: on push to main, `cog bump --auto` computes the
+# next vX.Y.Z from history, rewrites the workspace version + syncs Cargo.lock (cog.toml
+# hooks), commits + tags, and dispatches release.yml to publish the image. On a PR it just
+# previews the next version (never blocks).
+#
+# ACTIVATION PREREQUISITES (one-time, by a maintainer):
+#   1. Baseline tag — create an initial `v0.0.1` on main so cog computes bumps from a clean
+#      baseline (the repo's initial commit predates Conventional Commits):
+#        git tag v0.0.1 <initial-commit> && git push origin v0.0.1
+#   2. Branch protection — allow the github-actions bot to push the bump commit to `main`
+#      (the required-status-checks rule otherwise blocks the direct push). Add a ruleset
+#      bypass for the GitHub Actions app, or have the bump push via an admin PAT secret.
+# Until both are in place the `tag` job is a safe no-op (nothing to bump / push blocked).
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  preview-version:
+    name: Preview next version (dry-run)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # cog reads the full history + tags
+          persist-credentials: false
+      - uses: cocogitto/cocogitto-action@v4
+        # Installs cog; `check` over pre-baseline (non-conventional) history must not block a PR.
+        continue-on-error: true
+        with:
+          command: check
+      - name: Preview bump
+        run: |
+          set -euo pipefail
+          # Neutralise cog.toml's branch_whitelist for this read-only preview (a PR ref is
+          # not `main`); nothing is committed/tagged/pushed.
+          cfg="$(mktemp -d)/cog.toml"
+          sed 's/^branch_whitelist.*/branch_whitelist = []/' cog.toml > "$cfg"
+          if out="$(cog --config "$cfg" bump --auto --dry-run --skip-untracked 2>/dev/null)"; then
+            tag="$(printf '%s\n' "$out" | grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*' | tail -n1 || true)"
+            echo "::notice::next release would be: ${tag:-<no bump warranted>}"
+          else
+            echo "::notice::no bump warranted"
+          fi
+
+  # main only: bump + tag, then dispatch release.yml.
+  tag:
+    name: Bump version & tag
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !startsWith(github.event.head_commit.message, 'chore(version):')
+    permissions:
+      contents: write # cog's post-bump hooks push the bump commit + tag
+      actions: write # dispatch release.yml for the new tag
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # GITHUB_TOKEN has contents:write, so cog's post-bump `git push` works.
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - uses: cocogitto/cocogitto-action@v4
+        continue-on-error: true # installs cog; the real bump runs below
+        with:
+          command: check
+      - name: Cocogitto bump
+        id: bump
+        # The pre_bump `cargo update --workspace` uses the runner's preinstalled cargo (it
+        # only rewrites the lock's workspace-member versions — no toolchain pin needed).
+        run: |
+          set -euo pipefail
+          # Neutralise branch_whitelist (the CI checkout ref isn't seen as `main`); the
+          # job-level `if:` already restricts this to a push on main.
+          cfg="$(mktemp -d)/cog.toml"
+          sed 's/^branch_whitelist.*/branch_whitelist = []/' cog.toml > "$cfg"
+          if ! cog --config "$cfg" bump --auto; then
+            echo "::notice::no bump warranted on this push"
+            exit 0
+          fi
+          tag="$(git tag --points-at HEAD | grep '^v' | head -n1 || true)"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          [ -n "$tag" ] && echo "::notice::cut ${tag}" || true
+      - name: Trigger release (release.yml)
+        if: steps.bump.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh workflow run release.yml --repo "${{ github.repository }}" --ref "$TAG" -f tag="$TAG"
+          echo "::notice::dispatched release.yml for ${TAG}"
