@@ -24,7 +24,7 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
- && useradd --create-home --uid 10001 fs
+ && useradd --create-home --uid 10001 fs \
  && mkdir -p /data && chown fs:fs /data
 COPY --from=builder \
      /build/target/release/node-full \
