@@ -1,0 +1,30 @@
+tag_prefix = "v"
+branch_whitelist = ["main"]
+ignore_merge_commits = true
+generate_mono_repository_global_tag = false
+
+# Bump the workspace version, then sync Cargo.lock, before cog assembles its
+# `chore(version): vX.Y.Z` commit:
+#   1. Rewrite the first `^version = "..."` line — by Cargo.toml convention the
+#      [workspace.package] version (dependency versions are nested in `{ version = "..." }`
+#      tables and don't anchor at column 0). Every member inherits via
+#      `version.workspace = true`, so one bump rolls node/CLI/crates forward coherently.
+#   2. `cargo update --workspace` rewrites only the workspace members' version lines in
+#      Cargo.lock (external deps untouched), so the release image's `cargo build --locked`
+#      stays valid at the tagged commit. (Requires cargo on PATH — the bump job installs it.)
+pre_bump_hooks = [
+    "sed -i '0,/^version/{s/^version.*/version = \"{{version}}\"/}' Cargo.toml",
+    "cargo update --workspace",
+]
+
+# Push the bump commit + tag so the release pipeline (release.yml) picks up the new tag.
+# (The version job dispatches release.yml explicitly, since a GITHUB_TOKEN-pushed tag does
+# not re-trigger workflows.)
+post_bump_hooks = [
+    "git push origin HEAD:main",
+    "git push origin v{{version}}",
+]
+
+[changelog]
+path = "CHANGELOG.md"
+authors = []

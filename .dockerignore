@@ -1,0 +1,6 @@
+# Keep the Docker build context small + reproducible.
+target/
+.git/
+.github/
+**/*.rs.bk
+.idea/
