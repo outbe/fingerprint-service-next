@@ -56,12 +56,20 @@ HOCON, parsed with `deny_unknown_fields`. Fields (see `bin/src/config.rs` / `fp-
 node      { seed, size, index, epoch, base_port, light_nodes }
 committee { combine_timeout_ms, mesh_warmup_secs, ... }
 dedup     { enabled, genesis_secs, block_interval_secs, ... }   # node-full only
+fingerprint { financial_institution_id_schemes = ["dbc", "aba"] }
 grpc      { listen = "0.0.0.0:PORT" }
 log       { level = "info" }
 ```
 
+`fingerprint.financial_institution_id_schemes` is the set of `{scheme}:{value}` identifier
+schemes the node accepts as fingerprintable (default `dbc` + `aba`); anything else is
+rejected as `INVALID_ARGUMENT` (the exception path). An empty or malformed list fails at
+startup.
+
 All nodes in a committee MUST share `seed`/`size`/`base_port`/`epoch`/`genesis_secs` (they
-derive the identical mesh + committee); only `index` and the gRPC port differ. `node-light`
+derive the identical mesh + committee) **and `financial_institution_id_schemes`** (it gates
+what enters `canonical(tx)`, so a mismatch silently splits one institution across dedup
+buckets); only `index` and the gRPC port differ. `node-light`
 needs `light_nodes >= 1` and its `index` selects a light slot.
 
 ## ⚠️ Single-host committee (current)
