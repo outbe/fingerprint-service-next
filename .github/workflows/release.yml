@@ -1,0 +1,183 @@
+# Release pipeline — the release half, split out from ci.yml (org convention,
+# cf. psonet/pso-chain-next). Reacts to a `v*` tag (created either by ci.yml's
+# cog auto-bump on a main merge, or by a maintainer pushing a tag by hand) and a
+# manual workflow_dispatch for re-releasing an existing tag.
+#
+#   push: tags v*     -> resolve -> release-binaries -> github-release
+#   workflow_dispatch -> same, against the `tag` input
+#
+# ci.yml's `tag` job pushes with GITHUB_TOKEN, and a GITHUB_TOKEN-authored tag
+# push does NOT re-trigger workflows — so that job dispatches this one explicitly
+# for the tag it just cut.
+#
+# No tests here: the commit the tag points at already passed ci.yml (including
+# the multi-node e2e gate) before the tag was cut.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to (re-)release, e.g. "v0.1.0".'
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write # create the GitHub release + upload assets
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # --------------------------------------------------------------- #
+  # Resolve the release tag once; every downstream job reads it.
+  # --------------------------------------------------------------- #
+  resolve:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.r.outputs.tag }}
+    steps:
+      - id: r
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          case "$tag" in
+            v*) ;;
+            *) echo "::error::expected a v* tag, got '$tag'"; exit 1 ;;
+          esac
+          echo "tag=$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  # --------------------------------------------------------------- #
+  # Build the release binaries. x86-64-v3 baseline (Haswell+ /
+  # Skylake / Zen2+) so the pairing-heavy OPRF path gets the wider
+  # instruction set; the artifact names carry the baseline so nobody
+  # runs them on an older host by accident.
+  # --------------------------------------------------------------- #
+  release-binaries:
+    name: Release binaries (x86-64-v3 linux)
+    runs-on: ubuntu-latest
+    needs: [resolve]
+    timeout-minutes: 60
+    env:
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      RUSTFLAGS: "-D warnings -C target-cpu=x86-64-v3"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+          persist-credentials: false
+
+      - uses: jdx/mise-action@v2
+        with:
+          install: true
+          cache: true
+
+      # rustfmt is not optional here: fp-grpc's volo-build protobuf codegen
+      # shells out to it, so the build fails without it (same as ci.yml).
+      - name: Install rust components
+        run: rustup component add rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: "false" # tag-scoped, unreachable from branches
+
+      # No --locked: a hand-cut tag can point at a commit where cog's version
+      # bump rewrote Cargo.toml but not Cargo.lock's workspace-crate lines, and
+      # --locked then refuses to update them. Without it cargo refreshes just
+      # those (deterministic) lines; every dependency version stays pinned by
+      # the lock. cog.toml's pre-bump hook keeps the two in sync for bumps it
+      # cuts itself.
+      - name: Build release binaries
+        run: cargo build --release -p fp-bin
+
+      - name: Stage artifacts
+        run: |
+          set -eux
+          mkdir -p dist
+          version="${RELEASE_TAG#v}"
+          for bin in node-full node-light cli; do
+            strip "target/release/${bin}" || true
+            cp "target/release/${bin}" "dist/fp-${bin}-${version}-linux-x86_64-v3"
+          done
+          ( cd dist && sha256sum -- * > SHA256SUMS )
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fingerprint-service-${{ env.RELEASE_TAG }}-x86_64-linux
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # --------------------------------------------------------------- #
+  # Publish the GitHub release with the built binaries.
+  # --------------------------------------------------------------- #
+  github-release:
+    name: GitHub release
+    runs-on: ubuntu-latest
+    needs: [resolve, release-binaries]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fingerprint-service-${{ needs.resolve.outputs.tag }}-x86_64-linux
+          path: artifacts
+
+      # Self-contained release notes: artifact table plus how to stand a
+      # committee up from the binaries. Written with a literal heredoc + sed so
+      # the markdown backticks survive the shell; generate_release_notes appends
+      # the auto commit list below this body.
+      - name: Compose release body
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          cat > RELEASE_BODY.md <<'EOF'
+          ## pso-transaction-fingerprinting @@TAG@@
+
+          A threshold-VOPRF fingerprint committee with consensus-ordered global
+          deduplication: the full node, a storage-less light node, and the client.
+
+          ### Artifacts (attached below)
+          | file | what |
+          | --- | --- |
+          | `fp-node-full-@@VERSION@@-linux-x86_64-v3` | full committee node — p2p peer, DKG participant, consensus + dedup store, gRPC front door |
+          | `fp-node-light-@@VERSION@@-linux-x86_64-v3` | storage-less light node — compute-only gRPC, no DKG/consensus/disk |
+          | `fp-cli-@@VERSION@@-linux-x86_64-v3` | gRPC client for the service |
+          | `SHA256SUMS` | sha256 of each file above — verify with `sha256sum -c SHA256SUMS` |
+
+          Linux, `x86-64-v3` baseline (Haswell+ / Skylake / Zen2+).
+
+          ### Run a committee
+          A committee is `n` identical full nodes (`n >= 3f+1`, so 4 is the
+          smallest); every process derives the whole committee from the shared
+          `seed`/`size`/`base_port`, so only `index` and the gRPC port differ.
+
+          ```bash
+          ./fp-node-full-@@VERSION@@-linux-x86_64-v3 node0.conf   # one process per index 0..size
+          ./fp-cli-@@VERSION@@-linux-x86_64-v3 compute 127.0.0.1:18000 100
+          ```
+
+          See the repository README for the config schema and a copy-pasteable
+          four-node devnet.
+          EOF
+          sed -i \
+            -e "s|@@TAG@@|${RELEASE_TAG}|g" \
+            -e "s|@@VERSION@@|${version}|g" \
+            RELEASE_BODY.md
+          echo "----- RELEASE_BODY.md -----"; cat RELEASE_BODY.md
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          body_path: RELEASE_BODY.md
+          generate_release_notes: true
+          files: artifacts/**/*

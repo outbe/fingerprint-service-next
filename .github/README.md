@@ -39,3 +39,27 @@ JSON
 
 (The context names are the jobs' `name:` values. `strict: true` requires the branch to
 be up to date with `main` before merge.)
+
+## Release — conventional commits → tag → binaries
+
+Versioning is [cocogitto](https://docs.cocogitto.io) driven, configured in
+[`cog.toml`](../cog.toml) (org convention, cf. `psonet/pso-chain-next`). The version lives
+once, in `[workspace.package].version`; every crate and binary inherits it via
+`version.workspace = true`.
+
+| Job | Where | What it does |
+|---|---|---|
+| **`preview-version`** | `ci.yml`, PRs | Checks the PR's commits against conventional commits (from the last release tag) and reports the version a merge would cut. Read-only. |
+| **`tag`** | `ci.yml`, pushes to `main` | After `lint` + `test` + `e2e-gate` pass, runs `cog bump --auto`: rewrites the workspace version, syncs `Cargo.lock`, writes `CHANGELOG.md`, commits `chore(version): vX.Y.Z`, tags, pushes, and dispatches `release.yml`. |
+| **`release.yml`** | `v*` tags | Builds `node-full` / `node-light` / `cli` in release mode (`x86-64-v3` baseline), stages them with a `SHA256SUMS`, and publishes a GitHub release with the artifacts attached. |
+
+Commit messages therefore decide releases: `fix:` cuts a patch, `feat:` a minor, a
+`!`/`BREAKING CHANGE` a major, and anything else (`chore:`, `docs:`, `ci:`, …) rides along
+without bumping. A push to `main` with no bump-worthy commits simply cuts nothing.
+
+Two commits predating cocogitto adoption are not conventional, so the history check runs
+`--from-latest-tag` rather than over the whole history — new commits are gated, the
+imported ones are not. It no-ops until the first `v*` tag exists.
+
+To re-run a release for an existing tag, dispatch `release.yml` from the Actions tab with
+that tag as the input. To cut one by hand, run `cog bump --auto` on `main`.

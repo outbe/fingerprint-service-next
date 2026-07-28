@@ -1,0 +1,37 @@
+tag_prefix = "v"
+branch_whitelist = ["main"]
+ignore_merge_commits = true
+generate_mono_repository_global_tag = false
+
+# Rewrite the workspace's [workspace.package].version line before cog
+# assembles its `chore(version): vX.Y.Z` commit. The `0,/RE/` sed range
+# matches only the FIRST `^version = "..."` line in the file, which by
+# Cargo.toml convention is the workspace one (dependency versions are
+# nested inside `{ version = "..." }` tables or live under
+# `[workspace.dependencies]` with different leading characters and don't
+# anchor at column 0; `rust-version` doesn't anchor at `version` either).
+#
+# Every workspace member inherits via `version.workspace = true`, so a
+# single workspace bump rolls the binaries and every fp-* crate forward
+# coherently.
+pre_bump_hooks = [
+    "sed -i '0,/^version/{s/^version.*/version = \"{{version}}\"/}' Cargo.toml",
+    # Bumping the manifest leaves Cargo.lock's workspace-member entries on
+    # the OLD version, which breaks any `--locked` build (CI runs every
+    # cargo invocation with it) until someone notices. This re-resolves
+    # only the workspace members, so the lock sync lands in the same
+    # `chore(version)` commit as the manifest change.
+    "cargo update --workspace --offline",
+]
+
+# After cog bumps the version + writes the tag, push both back to the
+# remote so the release jobs can pick the tag up. These hooks also let a
+# maintainer running `cog bump --auto` locally reach the same end state.
+post_bump_hooks = [
+    "git push origin HEAD:main",
+    "git push origin v{{version}}",
+]
+
+[changelog]
+path = "CHANGELOG.md"
+authors = []

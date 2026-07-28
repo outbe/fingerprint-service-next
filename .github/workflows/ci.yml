@@ -21,7 +21,8 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write # cog bump commit + tag push on main
+  actions: write # the tag job dispatches release.yml after a bump
 
 env:
   CARGO_TERM_COLOR: always
@@ -101,3 +102,119 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: throughput e2e (--ignored, release)
         run: cargo test -p fp-bin --test throughput --release --locked -- --ignored --nocapture
+
+  # Read-only preview on PRs: validate the commit history against conventional
+  # commits and report the version the merge would cut. Nothing is committed,
+  # tagged, or pushed.
+  preview-version:
+    name: Preview next version (dry-run)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # cog reads the full history + tags
+          persist-credentials: false
+
+      # install-only: the history predating cocogitto adoption is not
+      # conventional (the initial import, and one commit with a bracketed
+      # prefix), so a whole-history `cog check` can never pass here. The step
+      # below checks from the latest release tag instead — i.e. exactly the
+      # commits this PR would add to a release.
+      - uses: cocogitto/cocogitto-action@v4
+        with:
+          install-only: true
+
+      - name: Check commit history since the last release
+        run: |
+          set -euo pipefail
+          if git tag --list 'v*' | grep -q .; then
+            cog check --from-latest-tag --ignore-merge-commits
+          else
+            echo "::notice::no v* tag yet — skipping the history check until the first release is cut"
+          fi
+
+      - name: Preview bump
+        run: |
+          set -euo pipefail
+          # Neutralise cog.toml's branch_whitelist for this read-only preview so
+          # it works from a PR ref (nothing is committed/tagged/pushed).
+          cfg="$(mktemp -d)/cog.toml"
+          sed 's/^branch_whitelist.*/branch_whitelist = []/' cog.toml > "$cfg"
+          if out="$(cog --config "$cfg" bump --auto --dry-run --skip-untracked 2>/dev/null)"; then
+            tag="$(printf '%s\n' "$out" | grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*' | tail -n1 || true)"
+            echo "::notice::next release would be: ${tag:-<no bump warranted>}"
+          else
+            echo "::notice::no bump warranted"
+          fi
+
+  # --------------------------------------------------------------- #
+  # main only: cocogitto bump. Creates the next v* tag and (via
+  # cog.toml post-bump hooks) pushes the bump commit + tag, then
+  # dispatches release.yml for the freshly-cut tag.
+  #
+  # A GITHUB_TOKEN-authored tag push does NOT re-trigger workflows, so —
+  # because release lives in a SEPARATE release.yml — this job triggers it
+  # explicitly via `gh workflow run` (release.yml's workflow_dispatch `tag`
+  # input) instead of relying on the push event.
+  # --------------------------------------------------------------- #
+  tag:
+    name: Bump version & tag
+    runs-on: ubuntu-latest
+    needs: [lint, test, e2e-gate]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !startsWith(github.event.head_commit.message, 'chore(version):')
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # GITHUB_TOKEN has contents:write (workflow permissions above), so
+          # cog's post-bump `git push` works.
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # Install cog onto PATH; the bump runs manually below. Not `command:
+      # check` — see the preview job for why a whole-history check can't pass
+      # on this repo. `cog bump` itself simply skips non-conventional commits
+      # when computing the next version.
+      - uses: cocogitto/cocogitto-action@v4
+        with:
+          install-only: true
+
+      # Run the bump manually rather than via the action's `command: bump`, for
+      # the same reason the preview job runs cog directly: neutralise cog.toml's
+      # `branch_whitelist`. The action invokes `cog bump` against the CI
+      # checkout's ref, which cog doesn't see as the `main` branch — so the
+      # whitelist rejects with "bump is not allowed" before any commit is
+      # scanned. The job-level `if:` already restricts this to a push on main, so
+      # dropping the in-cog branch guard is safe; cog's post_bump_hooks push with
+      # the checkout's GITHUB_TOKEN creds.
+      - name: Cocogitto bump
+        id: bump
+        run: |
+          set -euo pipefail
+          cfg="$(mktemp -d)/cog.toml"
+          sed 's/^branch_whitelist.*/branch_whitelist = []/' cog.toml > "$cfg"
+          cog --config "$cfg" bump --auto
+          tag="$(git tag --points-at HEAD | grep '^v' | head -n1 || true)"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          if [ -n "$tag" ]; then
+            echo "::notice::cut ${tag}"
+          else
+            echo "::notice::no bump warranted on this push"
+          fi
+
+      # A GITHUB_TOKEN-pushed tag can't re-trigger release.yml, so kick it off
+      # explicitly for the new tag.
+      - name: Trigger release (release.yml)
+        if: steps.bump.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh workflow run release.yml --repo "${{ github.repository }}" --ref "$TAG" -f tag="$TAG"
+          echo "::notice::dispatched release.yml for ${TAG}"
