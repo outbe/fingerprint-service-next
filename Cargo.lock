@@ -1896,6 +1896,7 @@ name = "fp-config"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "fp-canonical",
  "hocon",
  "serde",
 ]

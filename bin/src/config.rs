@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 
-pub use fp_config::{DedupConfig, GrpcConfig, LogConfig};
+pub use fp_config::{DedupConfig, FingerprintConfig, GrpcConfig, LogConfig};
 
 /// One validator process's config.
 #[derive(Debug, Clone, Deserialize)]
@@ -17,6 +17,10 @@ pub struct Config {
     /// Dedup / FS-consensus knobs (`dedup { … }`).
     #[serde(default)]
     pub dedup: DedupConfig,
+    /// SRA-facing canonicalization policy (`fingerprint { … }`) — the accepted
+    /// financial-institution identifier schemes.
+    #[serde(default)]
+    pub fingerprint: FingerprintConfig,
     /// The gRPC front door (`grpc { … }`).
     pub grpc: GrpcConfig,
     /// Tracing (`log { … }`).
@@ -123,6 +127,8 @@ impl Config {
         if cfg.node.index >= cfg.node.size {
             anyhow::bail!("node.index {} out of range for size {}", cfg.node.index, cfg.node.size);
         }
+        // Reject a malformed scheme list here rather than at the first request.
+        cfg.fingerprint.scheme_policy()?;
         Ok(cfg)
     }
 }
@@ -151,6 +157,21 @@ mod tests {
         assert_eq!(cfg.dedup.active_generations, 3);
         assert_eq!(cfg.grpc.listen.port(), 53000);
         assert_eq!(cfg.log.level, "warn");
+    }
+
+    /// The `fingerprint { … }` section is optional (defaults to `dbc` + `aba`) and overrides
+    /// the accepted schemes when present.
+    #[test]
+    fn parses_financial_institution_id_schemes() {
+        let base = "node { seed = 7, size = 4, index = 2, epoch = 2907, base_port = 29000 }\n\
+                    grpc { listen = \"127.0.0.1:53000\" }\n";
+        let cfg: Config = fp_config::load_str(base).unwrap();
+        assert_eq!(cfg.fingerprint.financial_institution_id_schemes, ["dbc", "aba"]);
+
+        let src = format!("{base}fingerprint {{ financial_institution_id_schemes = [\"dbc\"] }}\n");
+        let cfg: Config = fp_config::load_str(&src).unwrap();
+        let policy = cfg.fingerprint.scheme_policy().unwrap();
+        assert!(policy.accepts("dbc") && !policy.accepts("aba"));
     }
 
     /// A typo'd key must be a parse error, not a silent fall-through to the serde default —

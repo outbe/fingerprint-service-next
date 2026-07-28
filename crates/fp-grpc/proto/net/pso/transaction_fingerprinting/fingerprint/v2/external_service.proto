@@ -23,7 +23,8 @@ enum Direction {
 }
 
 message TransactionFingerprintData {
-  // Self-describing `{scheme}:{value}` bank identifier; the network mandates `dbc`.
+  // Self-describing `{scheme}:{value}` bank identifier; the network accepts a
+  // configured scheme set (`fingerprint.financial_institution_id_schemes`, default `dbc` + `aba`).
   string bank_identifier = 1;
 
   // Amount of transaction (non signed).

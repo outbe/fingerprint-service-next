@@ -94,6 +94,7 @@ pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
                 "node {{ seed = {}, size = {}, index = {i}, epoch = {}, base_port = {} }}\n\
                  committee {{ combine_timeout_ms = {}, mesh_warmup_secs = 12 }}\n\
                  dedup {{ {dedup} }}\n\
+                 fingerprint {{ financial_institution_id_schemes = [\"dbc\", \"aba\"] }}\n\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
                  log {{ level = \"{}\" }}\n",
                 opts.seed,

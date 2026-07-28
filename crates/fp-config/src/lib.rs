@@ -2,14 +2,17 @@
 //!
 //! Both binaries — `node-full` and `node-light` — share the bin crate's single
 //! top-level `Config` (`node { }` identity, `committee { }` timing, plus the sections
-//! defined here: `dedup { }`, `grpc { }`, `log { }`). Everything reusable (the dedup /
-//! FS-consensus knobs, the gRPC listener, the log level) lives in this crate, and both
-//! binaries load via [`load`] (HOCON, not TOML).
+//! defined here: `dedup { }`, `fingerprint { }`, `grpc { }`, `log { }`). Everything
+//! reusable (the dedup / FS-consensus knobs, the accepted financial-institution identifier schemes, the
+//! gRPC listener, the log level) lives in this crate, and both binaries load via
+//! [`load`] (HOCON, not TOML).
 
 use std::net::SocketAddr;
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+
+use fp_canonical::{SchemePolicy, DEFAULT_SCHEMES};
 
 /// The dedup + FS-consensus plane knobs (shared by both binaries).
 #[derive(Debug, Clone, Deserialize)]
@@ -53,6 +56,37 @@ impl Default for DedupConfig {
     }
 }
 
+/// The SRA-facing canonicalization policy (`fingerprint { … }`), applied by both the
+/// v1 compute and v2 dedup/seal services.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FingerprintConfig {
+    /// Bank-identifier schemes accepted as fingerprintable — the `{scheme}` half of a
+    /// `{scheme}:{value}` identifier (spec-0001 §4.1). Anything else takes the exception
+    /// path. Defaults to [`DEFAULT_SCHEMES`] (`dbc`, `aba`).
+    ///
+    /// **Every node on a network MUST carry the same list**: it gates what enters
+    /// `canonical(tx)`, so a mismatch silently splits one bank across dedup buckets
+    /// rather than failing loudly.
+    #[serde(default = "default_financial_institution_id_schemes")]
+    pub financial_institution_id_schemes: Vec<String>,
+}
+
+impl Default for FingerprintConfig {
+    fn default() -> Self {
+        Self { financial_institution_id_schemes: default_financial_institution_id_schemes() }
+    }
+}
+
+impl FingerprintConfig {
+    /// The validated [`SchemePolicy`] — errors on an empty list or a malformed entry, so
+    /// a mistyped config fails at startup instead of rejecting every transaction.
+    pub fn scheme_policy(&self) -> anyhow::Result<SchemePolicy> {
+        SchemePolicy::new(&self.financial_institution_id_schemes)
+            .map_err(|e| anyhow::anyhow!("fingerprint.financial_institution_id_schemes: {e}"))
+    }
+}
+
 /// The gRPC front-door listener.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +121,10 @@ pub fn default_blocks_per_epoch() -> u64 {
 /// Live reshare generations retained (default `3`).
 pub fn default_active_generations() -> u32 {
     3
+}
+/// Default accepted financial-institution identifier schemes ([`DEFAULT_SCHEMES`] — `dbc`, `aba`).
+pub fn default_financial_institution_id_schemes() -> Vec<String> {
+    DEFAULT_SCHEMES.iter().map(|s| s.to_string()).collect()
 }
 /// Default log level (`info`).
 pub fn default_log_level() -> String {
@@ -129,6 +167,8 @@ mod tests {
     struct Sample {
         #[serde(default)]
         dedup: DedupConfig,
+        #[serde(default)]
+        fingerprint: FingerprintConfig,
         grpc: GrpcConfig,
         #[serde(default)]
         log: LogConfig,
@@ -153,6 +193,38 @@ mod tests {
         assert_eq!(s.dedup.blocks_per_epoch, 1_000_000);
         // Whole [log] section omitted → LogConfig::default().
         assert_eq!(s.log.level, "info");
+    }
+
+    /// `fingerprint.financial_institution_id_schemes` overrides the accepted set; an omitted section (or key)
+    /// keeps the `dbc` + `aba` default.
+    #[test]
+    fn hocon_financial_institution_id_schemes() {
+        let s: Sample = hocon::HoconLoader::new()
+            .load_str(r#"grpc { listen = "0.0.0.0:1" }, fingerprint { financial_institution_id_schemes = ["dbc", "BIC"] }"#)
+            .unwrap()
+            .resolve()
+            .unwrap();
+        let policy = s.fingerprint.scheme_policy().unwrap();
+        assert!(policy.accepts("bic"), "configured schemes are lowercased");
+        assert!(!policy.accepts("aba"), "the default set is replaced, not extended");
+
+        let d: Sample =
+            hocon::HoconLoader::new().load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap().resolve().unwrap();
+        assert_eq!(d.fingerprint.financial_institution_id_schemes, ["dbc", "aba"]);
+        let policy = d.fingerprint.scheme_policy().unwrap();
+        assert!(policy.accepts("dbc") && policy.accepts("aba"));
+    }
+
+    /// An empty or malformed list is a config error, surfaced with the offending key.
+    #[test]
+    fn empty_financial_institution_id_schemes_is_an_error() {
+        let s: Sample = hocon::HoconLoader::new()
+            .load_str(r#"grpc { listen = "0.0.0.0:1" }, fingerprint { financial_institution_id_schemes = [] }"#)
+            .unwrap()
+            .resolve()
+            .unwrap();
+        let err = s.fingerprint.scheme_policy().unwrap_err().to_string();
+        assert!(err.contains("fingerprint.financial_institution_id_schemes"), "error should name the key, got: {err}");
     }
 
     /// An omitted `[dedup]` section falls back to `DedupConfig::default()` (dedup off, R off).

@@ -57,10 +57,10 @@ fn h1_matches_spec0002_p() {
 /// bytes feed the frozen `P`/`F`.)
 #[test]
 fn fp_canonical_preimage_matches_frozen_v1_kat() {
-    use fp_canonical::{canonical_mandated, Direction};
+    use fp_canonical::{canonical, Direction};
     // Exactly the V1 transaction (dbc:GB:NWBK, £12.34 debit, settling 2025-09-23).
     let pre =
-        canonical_mandated("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, 1_758_628_800).unwrap();
+        canonical("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, 1_758_628_800).unwrap();
     assert_eq!(hex::encode(&pre), VECTORS[0].0, "live canonical(V1) != frozen V1 preimage");
     let p = PsoFpV1::h1(&pre);
     assert_eq!(hex::encode(PsoFpV1::compress(&p)), VECTORS[0].1, "H1(canonical(V1)) != frozen P");

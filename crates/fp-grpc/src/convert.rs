@@ -6,7 +6,7 @@
 
 use pilota::{Bytes, FastStr};
 
-use fp_canonical::{canonical_mandated, epoch_of, Direction};
+use fp_canonical::{canonical_with_policy, epoch_of, Direction, SchemePolicy};
 use fp_state::dedup::LoaderContext;
 
 use crate::error::FpError;
@@ -15,8 +15,10 @@ use crate::net::pso::transaction_fingerprinting::common::v1 as common;
 /// Map the shared fingerprint fields to `(key_epoch, canonical(tx))`. The committee
 /// key is selected by the tx's settlement epoch (⌊secs/604800⌋); the settlement
 /// instant (Unix seconds) enters the preimage at full precision. Enforces the
-/// mandated `dbc` bank-identifier scheme (spec-0001 §7 #2).
+/// deployment's accepted financial-institution identifier schemes (spec-0001 §7 #2) — see
+/// `fingerprint.financial_institution_id_schemes`.
 pub(crate) fn preimage_from(
+    schemes: &SchemePolicy,
     bank_identifier: &str,
     amount: Option<&common::Money>,
     settlement_date: u64,
@@ -36,8 +38,9 @@ pub(crate) fn preimage_from(
     if settlement_date == 0 {
         return Err(FpError::InvalidArgument("settlement_date missing (pending)".into()));
     }
-    let preimage = canonical_mandated(bank_identifier, ccy, amount.units, amount.atto, direction, settlement_date)
-        .map_err(|e| FpError::InvalidArgument(format!("not fingerprintable: {e}")))?;
+    let preimage =
+        canonical_with_policy(schemes, bank_identifier, ccy, amount.units, amount.atto, direction, settlement_date)
+            .map_err(|e| FpError::InvalidArgument(format!("not fingerprintable: {e}")))?;
     Ok((epoch_of(settlement_date), preimage))
 }
 

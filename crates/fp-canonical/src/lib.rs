@@ -31,6 +31,9 @@
 //! day). The key epoch is derived separately from the same seconds
 //! (`⌊secs / EPOCH_LEN_SECS⌋`) and is **not** part of the preimage.
 
+use std::collections::BTreeSet;
+use std::fmt;
+
 use thiserror::Error;
 
 /// Domain-separation tag prefixing every preimage (distinct from the `H1`
@@ -45,12 +48,9 @@ pub const EPOCH_LEN_DAYS: u32 = 7;
 pub const EPOCH_LEN_SECS: u64 = EPOCH_LEN_DAYS as u64 * 86_400;
 /// Settlement-lag acceptance window in days (`W`, spec-0001 §5).
 pub const WINDOW_DAYS: u32 = 21;
-/// The single bank-identifier scheme the network mandates (spec-0001 §7 #2,
-/// **decided**): every aggregator MUST report a bank under `dbc` so the same
-/// bank yields one `bank_id_norm`. Identifiers under any other scheme are not
-/// fingerprintable (this is what eliminates the cross-SRA scheme hazard —
-/// normalization alone cannot).
-pub const MANDATED_SCHEME: &str = "dbc";
+/// The financial-institution identifier schemes accepted when a deployment configures none:
+/// `dbc` + `aba` (see [`SchemePolicy`]).
+pub const DEFAULT_SCHEMES: &[&str] = &["dbc", "aba"];
 
 /// The raw debit/credit signal (spec-0001 §4.3), one byte in the preimage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,9 +97,9 @@ pub enum CanonError {
     /// Empty value after normalization (e.g. blank or whitespace-only).
     #[error("bank_identifier value is empty after normalization")]
     EmptyValue,
-    /// Scheme is not the network-mandated [`MANDATED_SCHEME`] (`dbc`).
-    #[error("bank_identifier uses an unsupported scheme (only '{MANDATED_SCHEME}' is accepted)")]
-    UnsupportedScheme,
+    /// Scheme is outside the deployment's accepted set ([`SchemePolicy`]).
+    #[error("bank_identifier uses an unsupported scheme '{0}'")]
+    UnsupportedScheme(String),
     /// Normalized identifier exceeds the `u16` length prefix (cannot happen for
     /// real identifiers; guarded for totality).
     #[error("normalized bank_identifier is too long ({0} bytes)")]
@@ -107,6 +107,89 @@ pub enum CanonError {
     /// Direction byte outside `{0,1,2}`.
     #[error("invalid direction byte {0}")]
     InvalidDirection(u8),
+}
+
+/// Why a configured scheme set cannot be used. A **startup/config** fault (the
+/// operator's list is malformed), distinct from [`CanonError`], which is a
+/// per-transaction "not fingerprintable" verdict.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SchemePolicyError {
+    /// The configured list is empty — no identifier could ever be fingerprinted.
+    #[error("no financial-institution identifier schemes configured (at least one is required)")]
+    Empty,
+    /// A list entry is not a bare scheme token (e.g. `"dbc:"`, `"db c"`, `""`).
+    #[error("invalid financial-institution identifier scheme {0:?} (expected a bare alphanumeric token, e.g. \"dbc\")")]
+    InvalidScheme(String),
+}
+
+/// The set of financial-institution identifier schemes a deployment accepts as **fingerprintable**
+/// (spec-0001 §7 #2). An identifier under any other scheme takes the exception
+/// path — restricting the set, not normalization alone, is what eliminates the
+/// cross-SRA "same bank, different scheme" hazard: the narrower the set, the
+/// fewer ways one bank can be spelled.
+///
+/// > ⚠️ **Network-wide, not per-node.** The accepted set gates what enters
+/// > `canonical(tx)`, so every SRA, aggregator, and attester on a network MUST be
+/// > configured with the **same** set. Two nodes disagreeing does not fail
+/// > loudly — it silently puts the same bank in different dedup buckets.
+///
+/// Schemes are stored trimmed + lowercased, matching [`scheme_of`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemePolicy(BTreeSet<String>);
+
+impl SchemePolicy {
+    /// Build a policy from configured scheme names (trimmed + lowercased,
+    /// duplicates collapsed). Rejects an empty set and any entry that is not a
+    /// bare alphanumeric token, so a mistyped config fails at startup rather
+    /// than silently rejecting every transaction.
+    pub fn new<I, S>(schemes: I) -> Result<Self, SchemePolicyError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut set = BTreeSet::new();
+        for raw in schemes {
+            let scheme = raw.as_ref().trim().to_ascii_lowercase();
+            if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return Err(SchemePolicyError::InvalidScheme(raw.as_ref().to_string()));
+            }
+            set.insert(scheme);
+        }
+        if set.is_empty() {
+            return Err(SchemePolicyError::Empty);
+        }
+        Ok(Self(set))
+    }
+
+    /// Whether `scheme` (already normalized, as [`scheme_of`] returns) is accepted.
+    pub fn accepts(&self, scheme: &str) -> bool {
+        self.0.contains(scheme)
+    }
+
+    /// The accepted schemes in sorted order (for logging / diagnostics).
+    pub fn schemes(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+}
+
+impl Default for SchemePolicy {
+    /// [`DEFAULT_SCHEMES`] — `aba` + `dbc`.
+    fn default() -> Self {
+        Self::new(DEFAULT_SCHEMES).expect("DEFAULT_SCHEMES is a valid policy")
+    }
+}
+
+impl fmt::Display for SchemePolicy {
+    /// Comma-separated accepted schemes, e.g. `aba, dbc`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, scheme) in self.schemes().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(scheme)?;
+        }
+        Ok(())
+    }
 }
 
 /// Normalize a self-describing `{scheme}:{value}` bank identifier (spec-0001
@@ -143,7 +226,7 @@ pub fn normalize_bank_id(raw: &str) -> Result<String, CanonError> {
 }
 
 /// The (lowercased, trimmed) scheme of a `{scheme}:{value}` identifier — the
-/// text before the first colon. Used to enforce the mandated scheme.
+/// text before the first colon. Used to enforce the accepted-scheme set.
 pub fn scheme_of(raw: &str) -> Result<String, CanonError> {
     let (scheme, _) = raw.trim().split_once(':').ok_or(CanonError::MissingScheme)?;
     let scheme = scheme.trim().to_ascii_lowercase();
@@ -183,12 +266,13 @@ pub fn canonical(
     Ok(out)
 }
 
-/// Like [`canonical`] but enforces the network-mandated [`MANDATED_SCHEME`]
-/// (`dbc`): an identifier under any other scheme is rejected as not
-/// fingerprintable (spec-0001 §7 #2). This is what the production service uses;
-/// the unrestricted [`canonical`] remains for conformance against the full
-/// spec-0002 vector set (which exercises every scheme's normalization).
-pub fn canonical_mandated(
+/// Like [`canonical`] but enforces the deployment's [`SchemePolicy`]: an
+/// identifier under any non-accepted scheme is rejected as not fingerprintable
+/// (spec-0001 §7 #2). This is what the production service uses; the unrestricted
+/// [`canonical`] remains for conformance against the full spec-0002 vector set
+/// (which exercises every scheme's normalization).
+pub fn canonical_with_policy(
+    policy: &SchemePolicy,
     bank_identifier: &str,
     currency_iso_num: u16,
     base: u64,
@@ -196,8 +280,9 @@ pub fn canonical_mandated(
     direction: Direction,
     settlement_secs: u64,
 ) -> Result<Vec<u8>, CanonError> {
-    if scheme_of(bank_identifier)? != MANDATED_SCHEME {
-        return Err(CanonError::UnsupportedScheme);
+    let scheme = scheme_of(bank_identifier)?;
+    if !policy.accepts(&scheme) {
+        return Err(CanonError::UnsupportedScheme(scheme));
     }
     canonical(bank_identifier, currency_iso_num, base, atto, direction, settlement_secs)
 }

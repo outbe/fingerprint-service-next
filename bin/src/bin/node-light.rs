@@ -139,8 +139,9 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
     let backend = DirectGateway::new(epoch, pk_e, gateway);
 
     // ----- 5. Serve the gRPC front door (v1 compute-only). -----
-    tracing::info!(listen = %cfg.grpc.listen, "node-light ready — serving FingerprintService v1 (compute-only)");
-    let service = ComputeService::new(backend);
+    let schemes = cfg.fingerprint.scheme_policy()?;
+    tracing::info!(listen = %cfg.grpc.listen, financial_institution_id_schemes = %schemes, "node-light ready — serving FingerprintService v1 (compute-only)");
+    let service = ComputeService::new(backend).with_scheme_policy(schemes);
     let result = fp_grpc::serve_compute(cfg.grpc.listen, service).await;
     drop(net_handles); // keep the p2p peer alive until the server returns
     result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))

@@ -30,7 +30,7 @@ The trailing date is the raw settlement **instant in seconds** — full precisio
 | Item | Role |
 |---|---|
 | `canonical` | Build the full preimage from tx fields (any scheme) |
-| `canonical_mandated` | Same, but rejects non-`dbc` identifiers — the production path |
+| `canonical_with_policy` | Same, but rejects identifiers outside the deployment's accepted schemes — the production path |
 | `normalize_bank_id` | Per-scheme `{scheme}:{value}` normalization |
 | `scheme_of` | Lowercased scheme before the first colon |
 | `epoch_of` | Key epoch `⌊secs / 604800⌋` (not in preimage) |
@@ -38,11 +38,13 @@ The trailing date is the raw settlement **instant in seconds** — full precisio
 | `CanonError` | Why a tx is not fingerprintable (exception path) |
 | `DST` / `SPEC_VERSION` | Preimage prefix constants (`PSO-FP-v1`, `1`) |
 | `EPOCH_LEN_DAYS` / `EPOCH_LEN_SECS` / `WINDOW_DAYS` | Epoch (`L=7`) and settlement-window (`W=21`) parameters |
-| `MANDATED_SCHEME` | The single accepted bank scheme, `dbc` |
+| `SchemePolicy` / `SchemePolicyError` | The accepted financial-institution identifier schemes, built from config; construction faults |
+| `DEFAULT_SCHEMES` | Accepted schemes when a deployment configures none: `dbc`, `aba` |
 
 ## Design notes
 
-- **Mandated `dbc` scheme.** The network mandates one bank-identifier scheme (`dbc`). `canonical_mandated` rejects every other scheme to the exception path — this, not normalization alone, eliminates the cross-SRA "same bank, different scheme" hazard. Unrestricted `canonical` remains for conformance against the full spec-0002 vector set (which exercises every scheme).
+- **Accepted-scheme policy.** A deployment accepts a configured set of financial-institution identifier schemes (`fingerprint.financial_institution_id_schemes`, default `dbc` + `aba`). `canonical_with_policy` rejects every other scheme to the exception path — this, not normalization alone, eliminates the cross-SRA "same bank, different scheme" hazard, since the narrower the set the fewer ways one bank can be spelled. `SchemePolicy::new` rejects an empty or malformed list so a mistyped config fails at node startup rather than at the first transaction. Unrestricted `canonical` remains for conformance against the full spec-0002 vector set (which exercises every scheme).
+- **The set is network-wide.** It gates what enters `canonical(tx)`, so every node MUST be configured with the same set: a mismatch does not fail loudly, it silently splits one bank across dedup buckets.
 - **Bank-id normalization.** Parses on the **first** colon only (so `dbc:GB:NWBK`'s value keeps its colon); lowercases the scheme. Per scheme: `bic` uppercases, strips spaces, and drops the `XXX` branch on 11→8; `dbc`/`infsc` uppercase; numeric schemes (`aba`, `clabe`, …) are kept verbatim (spaces stripped, **leading zeros and case preserved** — they are significant).
 - **Settlement precision.** The preimage carries the settlement instant to the second, so two settlements one second apart on the same day yield different preimages (and different fingerprints).
 - **Epoch derivation.** `epoch_of(secs) = ⌊secs / (L·86400)⌋` (one week per epoch) selects which per-epoch `k_e` evaluates the OPRF. It is derived from the same seconds but is **unlinked from the preimage** — changing key epochs never changes `canonical(tx)`.
@@ -53,10 +55,11 @@ The trailing date is the raw settlement **instant in seconds** — full precisio
 
 - **Depends on:** `thiserror` (typed errors) only. No crypto, no crate deps — this is deliberately the leaf of the dependency graph. `hex` is a dev-dependency for vector tests.
 - **Used by:**
-  - `fp-grpc` — `build_preimage` maps a `TransactionFingerprintData` to `(epoch_of(secs), canonical_mandated(...))` for the OPRF flow.
+  - `fp-grpc` — `preimage_from` maps a `TransactionFingerprintData` to `(epoch_of(secs), canonical_with_policy(...))` for the OPRF flow, under the service's configured `SchemePolicy`.
+  - `fp-config` — parses `fingerprint.financial_institution_id_schemes` into a `SchemePolicy`.
   - `fp-state` — `dedup::window` imports `EPOCH_LEN_DAYS`/`WINDOW_DAYS`; management uses the same epoch/window parameters for the epoch directory.
   - `fp-core` — hashes `canonical(tx)` bytes as the `H1` hash-to-curve input.
 
 ## Testing
 
-Conformance is pinned by `tests/vectors.rs` against the **frozen spec-0002 test vectors** — the cross-SRA interop contract. Each vector asserts the byte-exact `canonical(tx)` hex (a single mismatched byte is a different fingerprint = silent dedup failure), plus its normalized `bank_id` and derived `epoch`. Additional tests cover per-scheme normalization (`bic` XXX-strip, numeric leading-zero preservation, first-colon split), seconds-level preimage sensitivity, `dbc`-only enforcement, direction round-trips, and rejection of unfingerprintable inputs. These vectors must never be relaxed.
+Conformance is pinned by `tests/vectors.rs` against the **frozen spec-0002 test vectors** — the cross-SRA interop contract. Each vector asserts the byte-exact `canonical(tx)` hex (a single mismatched byte is a different fingerprint = silent dedup failure), plus its normalized `bank_id` and derived `epoch`. Additional tests cover per-scheme normalization (`bic` XXX-strip, numeric leading-zero preservation, first-colon split), seconds-level preimage sensitivity, accepted-scheme enforcement (default and configured sets, plus malformed-list rejection), direction round-trips, and rejection of unfingerprintable inputs. These vectors must never be relaxed.
