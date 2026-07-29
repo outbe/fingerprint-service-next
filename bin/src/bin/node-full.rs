@@ -175,10 +175,12 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
     }
 
     // ----- 8. The gRPC front door: v1 compute-only + v2 dedup/seal, one shared backend. -----
-    tracing::info!(listen = %cfg.grpc.listen, dedup = cfg.dedup.enabled, boot_ms = boot_start.elapsed().as_millis() as u64, "node-full ready — serving FingerprintService v1+v2");
-    let compute = ComputeService::new(backend);
+    let schemes = cfg.fingerprint.scheme_policy()?;
+    tracing::info!(listen = %cfg.grpc.listen, dedup = cfg.dedup.enabled, financial_institution_id_schemes = %schemes, boot_ms = boot_start.elapsed().as_millis() as u64, "node-full ready — serving FingerprintService v1+v2");
+    let compute = ComputeService::new(backend).with_scheme_policy(schemes.clone());
     let fingerprint =
-        FingerprintService::from_arc(compute.oprf(), FsBackendAdapter::new(fs_handle.clone(), cfg.dedup.enabled));
+        FingerprintService::from_arc(compute.oprf(), FsBackendAdapter::new(fs_handle.clone(), cfg.dedup.enabled))
+            .with_scheme_policy(schemes);
     let result = fp_grpc::serve(cfg.grpc.listen, compute, fingerprint).await;
     drop(net_handles); // keep the p2p peers alive until the server returns
     drop(fs_engine_handles); // and the always-on FS engine

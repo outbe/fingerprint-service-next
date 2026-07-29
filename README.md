@@ -1,242 +1,176 @@
-# PSO Fingerprint Service (FS)
+# pso-transaction-fingerprinting
 
-A **privacy-preserving, distributed threshold VOPRF** paired with **consensus-ordered global
-deduplication**. The FS turns a transaction into a stable, unlinkable **32-byte fingerprint `F`**
-and enforces that each `F` is claimed at most once — **without any node ever seeing the raw
-transaction**, and with **no single node holding the key**.
+A distributed fingerprint service: a threshold **VOPRF** committee that turns a
+transaction into a stable, unlinkable 32-byte fingerprint `F`, paired with
+consensus-ordered global deduplication that lets each `F` be claimed exactly
+once. No node ever sees the raw transaction, and no node ever holds the key.
 
-- **Blind & threshold** — the fingerprint is computed by a committee of `n` nodes over a *blinded*
-  point; any `t` of them contribute a shard, which are combined into `F`. The service sees only
-  blinded points, never plaintext.
-- **Verifiable** — every result is checked against the consensus-finalized public key `PK_e` (a
-  single pairing), so a compromised aggregator cannot forge a fingerprint.
-- **Globally unique** — claims on `F` are ordered by an always-on Simplex log, so duplicates are
-  resolved deterministically across the whole validator set.
-- **Stable under rotation** — committee shares are proactively **reshared**, refreshing key
-  material while keeping `PK_e` and `F` unchanged.
+> ⚠️ **Alpha / research code.** Unaudited and not production-ready; the APIs,
+> storage formats, and the protocol itself change without notice. Do not use
+> with real value.
 
-This is the second Simplex instance in the PSO stack (L2 is the first) and reuses its validator set.
-For the deep design, see [`docs/unified-plane-architecture.md`](docs/unified-plane-architecture.md).
+## How to build
 
----
+Prerequisites: a recent Rust toolchain — [`mise`](https://mise.jdx.dev) pins the
+version the project builds with. No `protoc` needed; the gRPC stubs are
+generated at build time by `volo-build`.
 
-## Architecture at a glance
-
-```mermaid
-flowchart LR
-  Client([BDP / client])
-  subgraph Node["node-full - N nodes, n greater-eq 3f+1"]
-    Svc["gRPC FingerprintService - front door"]
-    GW["Gateway - Combine, untrusted"]
-    Ev["Evaluate - holds share s_e,i"]
-    Log["Always-on unified FS log - Simplex + marshal"]
-  end
-  Peers([other FS nodes])
-  Client -->|compute / seal gRPC| Svc
-  Svc -->|blinded batch| GW
-  GW -->|fan-out over Eval| Ev
-  Ev -->|shards| GW
-  GW -->|combined sigma| Svc
-  Svc -->|claim / seal| Log
-  Log <-->|p2p consensus| Peers
+```bash
+mise install               # installs the pinned Rust toolchain
+cargo build --workspace    # the three binaries and every crate
+cargo test  --workspace    # unit + deterministic-runtime tests, no real processes
 ```
 
-Every node is symmetric: it serves the client-facing API, runs an Evaluate share, hosts a
-co-located gateway, and participates in the one always-on consensus log that orders both
-**dedup** and **management** (committee/directory/DKG) commands.
+Heavy end-to-end tests spawn real OS processes and are `#[ignore]`d; run them
+with `cargo test -p fp-bin --test multiprocess -- --ignored` on a thermally cool
+host.
 
----
+## How to run
 
-## Components
+A committee is `n` identical `node-full` processes (`n >= 3f+1`, so 4 is the
+smallest). Every process derives the whole committee — identities, ports, share
+indices — from the shared `seed`/`size`/`base_port`, so the only per-node config
+is `index` and the gRPC port. Write one config per node and start them:
+
+```bash
+for i in 0 1 2 3; do
+  cat > node$i.conf <<EOF
+node        { seed = 7, size = 4, index = $i, epoch = 2907, base_port = 18100 }
+committee   { combine_timeout_ms = 8000, mesh_warmup_secs = 12 }
+dedup       { enabled = true, genesis_secs = 1758628800, block_interval_secs = 1 }
+fingerprint { financial_institution_id_schemes = ["dbc", "aba"] }
+grpc        { listen = "127.0.0.1:1800$i" }
+log         { level = "info" }
+EOF
+done
+
+for i in 0 1 2 3; do ./target/debug/node-full node$i.conf & done
+```
+
+A committee serves **one key epoch**, selected by the settlement instant of the
+transactions it fingerprints (`epoch = floor(settlement_secs / 604800)`), and
+`genesis_secs` anchors consensus time inside that epoch's validity window. The
+values above serve epoch 2907, which is what the bundled client's demo
+transaction settles in — change both together to serve a different one.
+
+Each node logs a boot timeline — peer up, mesh warmup, DKG complete, epoch
+finalized, `ready — serving FingerprintService`. Once ready, drive any node's
+gRPC front door with the bundled client:
+
+```bash
+./target/debug/cli compute 127.0.0.1:18000 100    # compute-only fingerprint
+./target/debug/cli batch   127.0.0.1:18000 100 $(openssl rand -hex 32)   # + dedup claim
+```
+
+`compute` returns `F` and nothing else. `batch` additionally records `F` under a
+32-byte `loader_context` through consensus, so a second call with the same
+amount under a *different* context reports `DUPLICATE`.
+
+A container image carrying all three binaries is published to
+`ghcr.io/psonet/fingerprint-service-next` on each release tag; it takes the same
+HOCON config, mounted at run time. See [`deploy/README.md`](deploy/README.md).
+
+## Configuration
+
+HOCON, one file per process, parsed with `deny_unknown_fields` — a mistyped key
+is a startup error, never a silently defaulted one.
+
+| Section | Keys |
+|---|---|
+| `node` | `seed`, `size`, `index`, `epoch`, `base_port`, `light_nodes` — node `i` binds `base_port + i`, its co-located gateway `base_port + n + i`, light slots `base_port + 2n + i` |
+| `committee` | `combine_timeout_ms`, `mesh_warmup_secs`, DKG/reshare phase and agreement deadlines |
+| `dedup` | `enabled`, `genesis_secs`, `block_interval_secs`, `blocks_per_epoch`, `reshare_interval_blocks` (`0` disables proactive resharing), `active_generations` |
+| `fingerprint` | `financial_institution_id_schemes` — the accepted `{scheme}:{value}` identifier schemes, default `["dbc", "aba"]` |
+| `grpc` | `listen` |
+| `log` | `level` (`RUST_LOG` overrides) |
+
+Every node in a committee must agree on `seed`/`size`/`base_port`/`epoch` (they
+derive the identical mesh) and on `financial_institution_id_schemes` (it gates
+what enters the canonical preimage, so a mismatch splits one institution across
+dedup buckets instead of failing loudly).
+
+`node-light` is a storage-less front-end: it joins the mesh, fetches the epoch
+directory from a full node, and gateways to the committee, serving the
+compute-only API with no DKG, consensus, or disk of its own. Reserve slots for
+them with `node.light_nodes >= 1` on every full node, then run `node-light` with
+an `index` selecting a light slot.
+
+The p2p mesh is currently **loopback-addressed**, so a committee's processes
+must share one network namespace. Multi-host deployment needs configurable peer
+addresses and provisioned per-node keys.
+
+## Repository layout
 
 | Crate | Role |
 |---|---|
-| **`fp-core`** | The crypto suite `PsoFpV1`: threshold VOPRF over **BLS12-381** (MinSig — blinded points in G1, keys `PK_e`/`Y_i` in G2, pairing verify); the fingerprint `F` is a **BN254** scalar (`Fr`, 32-byte, EVM/L2-compatible); ed25519 identities; fault model `N3f1` (`n ≥ 3f+1`). |
-| **`fp-canonical`** | Deterministic canonical transaction preimage — the exact bytes that get hashed-to-curve and blinded. Same transaction ⇒ same preimage ⇒ same `F`. |
-| **`fp-node`** | The **Evaluate** role: a committee node holds its share `s_{e,i}` (per epoch **and generation**) and returns shards `[s_{e,i}]·B` for blinded points. |
-| **`fp-state`** | The replicated state machines (the "model" the FS log applies commands into): **`management`** (committee / epoch directory / DKG-agreement), **`dedup`** (disk-resident claim/seal store on a commonware freezer, with a per-bucket negative-cache bloom), **`fs`** (the unified `FsState`/`FsCommand` composing both). |
-| **`fp-consensus`** | The **always-on unified FS engine**: commonware Simplex + `marshal` (with the `Deferred` automaton — fast `verify` + park-on-miss backfill), the `FsHandle` mailbox, the DKG-agreement seam, and the proactive-reshare driver. |
-| **`fp-p2p`** | The distributed transport: `node_serve` (Evaluate), the **gateway** (`Combine`, untrusted), `dkg` (initial DKG + reshare, no-dealer Feldman-Desmedt), `directory` (serve/fetch epoch records), and `LocalGateway`/`DirectGateway`. |
-| **`fp-grpc`** | The client-facing **`FingerprintService`** (volo/pilota gRPC): `ComputeSingle`, `ComputeBatch`, `SealBatch`. |
-| **`fp-config`** | HOCON config types (`DedupConfig` / `GrpcConfig` / `LogConfig`). |
-| **`fp-types`** | Shared wire constants: p2p namespaces + channel IDs + scheme/suite aliases (single source of truth for both binaries). |
-| **`bin/`** | The three binaries — see [Running](#running). |
+| `fp-core` | The crypto suite: threshold VOPRF over BLS12-381 (blinded points in G1, keys in G2, pairing verify), `F` as a BN254 scalar, ed25519 identities, the `n >= 3f+1` fault model |
+| `fp-canonical` | The deterministic canonical preimage — the exact bytes hashed to the curve, plus the accepted-scheme policy |
+| `fp-node` | The `Evaluate` role: holds a per-epoch, per-generation share and returns shards for blinded points |
+| `fp-state` | The replicated state machines the log applies into: committee/directory/DKG management, the disk-resident dedup claim and seal store, and the unified state composing both |
+| `fp-consensus` | The always-on unified log: Simplex plus marshal, the DKG-agreement seam, and the proactive-reshare driver |
+| `fp-p2p` | Authenticated transport: Evaluate serving, the untrusted combining gateway, DKG and reshare, and epoch-directory serve/fetch |
+| `fp-grpc` / `fp-client` | The client-facing service (v1 compute-only, v2 dedup and seal) and a typed client for it |
+| `fp-config` / `fp-types` | HOCON config types; shared p2p namespaces, channel IDs, and suite aliases |
+| `bin/` | The `node-full`, `node-light`, and `cli` binaries plus their boot wiring |
+| `deploy/` | The node container image — build and publishing, config supplied at run time |
 
----
+The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-plane-architecture.md).
 
-## How they communicate
+## Key principles
 
-Two planes: **gRPC** (client ⇄ front door) and **authenticated commonware p2p** (node ⇄ node).
-p2p is multiplexed over fixed channels (`fp-types`):
+- **Blind by construction.** The committee only ever sees blinded points. The
+  raw transaction, its amount, and the blind never leave the caller, so privacy
+  does not depend on nodes behaving well.
+- **No single holder of the key.** `k_e` exists only as a `t`-of-`n` sharing,
+  produced by a dealerless DKG. Compromising fewer than `t` nodes yields nothing.
+- **Untrusted aggregation.** The gateway that fans work out and combines shards
+  is a liveness dependency only — every result is re-verified against the
+  consensus-finalized public key, so a forged or under-threshold result is
+  rejected rather than trusted.
+- **One log orders everything.** Dedup claims, seals, committee changes, and the
+  epoch directory all ride a single always-on Simplex log, so every node applies
+  the same commands in the same order and there is no second consensus to keep
+  in sync.
+- **Determinism over wall-clock.** Everything the committed state depends on is
+  order-derived — sorted maps, height-derived time, no RNG — so replay and
+  cross-node agreement are exact.
+- **Byte-frozen canonical form.** The preimage layout is do-not-mutate: any
+  change to its fields, order, or normalization is a new spec version, never an
+  in-place edit, because determinism across independent implementations rests on
+  those exact bytes.
+- **Actor-first, simulation-compatible.** Stateful components are single-owner
+  actors coordinating by message passing, running on the runtime abstraction, so
+  the real code path also runs deterministically under the simulation runtime.
 
-| Channel | # | Purpose |
-|---|---|---|
-| DKG | 0 | initial distributed key generation (dealing) |
-| Evaluate | 1 | the OPRF hot path — gateway fans blinded points to nodes' shares |
-| Directory | 2 | light nodes fetch the epoch directory (`PK_e`, members, sharing) |
-| FS consensus | 5–9 | the always-on Simplex log: vote / cert / resolver / backfill / block broadcast |
-| DKG reshare | 10 | per-boundary resharing (dealing), off the OPRF hot path |
+## Key features
 
-All ordering — dedup claims/seals **and** management (`Finalize`, `AgreeQualifiedLogs`, evictions) —
-rides the **one** unified FS log, so every node applies the same commands in the same order.
+- **Distributed threshold VOPRF.** Any `t` of `n` nodes produce a fingerprint;
+  the result is independent of the blind and stable across nodes and time.
+- **Batch-at-a-time compute.** A batch of items is one committee fan-out round
+  and one verify, not one round per item.
+- **Consensus-ordered global dedup.** Each `(epoch, F)` is claimed at most once;
+  retries under the same context are idempotent, and cross-node collisions
+  resolve first-wins by consensus order.
+- **Two-step seal.** A batch's attested aggregates are finalized in the
+  replicated store, and a lost response is recoverable by reading finalized
+  state back.
+- **Proactive resharing.** Committee shares refresh on a schedule while the
+  group public key and every fingerprint stay unchanged, with several
+  generations live across the crossover so there is no outage.
+- **Day-derived epoch lifecycle.** An epoch's pending, live, and expired status
+  follows from consensus height, and expired dedup buckets are destroyed.
+- **Configurable accepted schemes.** Which financial-institution identifier
+  schemes are fingerprintable is deployment config, validated at startup.
+- **Light nodes.** Storage-less front-ends scale the client-facing API without
+  joining consensus.
+- **Disk-resident dedup store.** Write-once, bounded-RAM storage with a
+  per-bucket negative cache, so the claim set is not held in memory.
 
----
+## Status
 
-## Sequences
+**Alpha.** Research code under active development — unaudited, with no stability
+guarantees. Not for production or real value.
 
-### Main flow — compute a batch of fingerprints
+## License
 
-The unit of work is a **batch of M items**, not a single value: the client submits M transactions,
-they are blinded to M points, and the committee evaluates the **whole batch in one fan-out round**
-(each node returns one shard per point). Per-item compute is just the `M = 1` case.
-
-```mermaid
-sequenceDiagram
-  participant C as Client
-  participant S as FingerprintService
-  participant G as Gateway
-  participant N as Committee
-  C->>S: ComputeBatch, M transactions
-  S->>S: per item, canonical preimage then a blinded point B_j
-  S->>G: combine one batch of M blinded points
-  G->>N: Evaluate the whole batch in one round on the Eval channel
-  N-->>G: each node returns M shards, one shard per point
-  G->>G: per point, combine t shards by Lagrange into a combined point
-  G-->>S: M combined points, plus their shard sets
-  S->>S: batch-verify against PK_e, then unblind, then finalize each
-  S-->>C: M fingerprints, one per item
-```
-
-Each `F` is independent of its blind `ρ` (blind-agnostic) and stable across nodes and time. The
-gateway is **untrusted** — it only ever sees blinded points, and a forged or under-threshold `σ`
-fails the `PK_e` pairing. Batching means Simplex orders a few large blocks rather than one op per item.
-
-### Dedup — claim & seal
-
-```mermaid
-sequenceDiagram
-  participant C as Client
-  participant S as FingerprintService
-  participant L as FS log
-  C->>S: ComputeBatch, M items, with a loader_context
-  S->>S: compute the M fingerprints, as in the main flow
-  S->>L: ClaimBatch, the M fingerprints under that context, via consensus
-  L-->>S: per item, FIRST or DUPLICATE or IDEMPOTENT
-  S-->>C: the M fingerprints, each with a dedup status
-  C->>S: SealBatch, context, cFold, totalC, count
-  S->>L: Seal the context, recorded idempotently
-  L-->>S: sealed handle
-  S-->>C: sealed handle
-```
-
-Each `(epoch, F)` can be claimed once; a retry with the same context is idempotent; cross-node
-collisions resolve first-wins by consensus order. `loader_context` is an opaque 32-byte discriminator
-— the FS never learns what it means.
-
-### Management — DKG bootstrap (generation 0)
-
-```mermaid
-sequenceDiagram
-  participant Nodes as Committee nodes
-  participant L as FS log
-  Nodes->>Nodes: dkg_run, deal shares by no-dealer Feldman-Desmedt
-  Nodes->>L: AgreeQualifiedLogs round 0, agree the canonical dealer set
-  L-->>Nodes: agreed set
-  Nodes->>Nodes: finalize the share, derive PK_e, derive each Y_i
-  Nodes->>L: Finalize, epoch, generation 0, sharing, members, byte-identical so deduped
-  L-->>Nodes: finalized, install the share, Live once the window opens
-```
-
-### Management — proactive reshare (generation g → g+1)
-
-```mermaid
-sequenceDiagram
-  participant D as Reshare driver
-  participant L as FS log
-  participant R as Node ring plus gateway
-  D->>L: subscribe to applied-height pings
-  Note over D: at a reshare boundary height, start generation g+1
-  D->>D: dkg_run in reshare mode, off the cooperative pool
-  D->>L: AgreeQualifiedLogs, then Finalize with generation g+1
-  L-->>D: finalized, same PK_e, refreshed Y_i
-  D->>R: install the new share into the node ring first, then pin the gateway to g+1
-  Note over R: keep the last N generations live, no OPRF outage during crossover
-```
-
-A reshare refreshes each node's share and `Y_i` but **never** changes `k_e` / `PK_e` / `F`.
-
-### Management — epoch lifecycle
-
-`Finalize` records an epoch's window `[opens_day, expires_day]`; status is **day-derived** from the
-consensus height (`Pending → Live → Expired`), so every node agrees on it with no wall-clock. Expired
-dedup buckets are evicted (`Freezer::destroy`).
-
----
-
-## Building
-
-```bash
-cargo build --workspace          # all crates + the three binaries
-cargo test  --workspace          # deterministic-runtime tests (no real processes)
-cargo clippy --workspace --all-targets
-```
-
-Rust (edition/toolchain pinned in `rust-toolchain.toml`). No `protoc` needed — gRPC stubs are
-generated by `volo-build`. Heavy multi-process end-to-end tests are `#[ignore]`d (run with
-`-- --ignored`) and want a thermally-cool host.
-
-## Running
-
-Three binaries in `bin/`:
-
-| Binary | What it is |
-|---|---|
-| **`node-full`** | A full FS node: real p2p peer, DKG participant, always-on consensus + disk store, Evaluate share + co-located gateway + gRPC. **N such processes form the FS.** |
-| **`node-light`** | A **stateless** front-end: fetches the epoch directory from full nodes and gateways to them (no storage / DKG / consensus). Horizontal scaling of the client-facing API. |
-| **`cli`** | A thin gRPC client: `cli compute <addr> <units>` / `cli batch <addr> <units> [ctx-hex]`. |
-
-```bash
-node-full node0.conf     # one process per node (index 0..size), on distinct ports
-```
-
-Config is **HOCON**:
-
-```hocon
-node      { seed = 7, size = 4, index = 0, epoch = 2907, base_port = 18100 }
-committee { combine_timeout_ms = 8000, mesh_warmup_secs = 12 }
-dedup     { enabled = true, genesis_secs = 1758628800, block_interval_secs = 1,
-            blocks_per_epoch = 604800, reshare_interval_blocks = 0, active_generations = 4 }
-grpc      { listen = "127.0.0.1:18000" }
-log       { level = "info" }
-```
-
-`reshare_interval_blocks = 0` disables proactive resharing; set `> 0` (sized well above one reshare
-round's cost) to enable it. `active_generations` (N ≥ 2) is how many generations stay live across a
-reshare crossover.
-
-## Features
-
-- **Distributed threshold VOPRF** — `t`-of-`n`; no single node ever holds `k_e`.
-- **Blind** — the service computes `F` from a blinded point; it never sees the raw transaction, amount, commitment, or blind.
-- **Verifiable aggregation** — the untrusted gateway does the `t`-way fan-out, but every `σ` is re-checked against `PK_e`.
-- **Consensus-ordered global dedup** — first-wins, idempotent, cross-node, over an always-on Simplex log.
-- **Proactive resharing** — refresh committee shares on a schedule with `PK_e` / `F` unchanged (the generation model).
-- **Light nodes** — stateless gateway-only front-ends for horizontal scale.
-- **Disk-resident dedup store** — commonware `freezer`, bounded RAM, write-once, `destroy`-on-eviction.
-- **HOCON configuration**; single-process multi-node test harness on the deterministic runtime.
-
-## What is guaranteed
-
-- **Privacy (SEC-2)** — the FS sees only blinded points, the fingerprint `F`, and an opaque 32-byte
-  `loader_context`. Never the raw transaction, amount, commitment `C`, or blind `ρ`.
-- **Correctness** — `F` is verified against the consensus-finalized `PK_e` (one pairing). A forged or
-  under-threshold result is rejected; the gateway cannot cheat (it is a liveness-only dependency).
-- **Consistency (S6)** — the same finalized log yields **one** canonical epoch directory and dedup
-  state on every node; split-brain finalizations (a second `PK_e` for an epoch) are rejected.
-- **Stability across rotation** — `PK_e` and `F` are invariant across reshares; only shares/`Y_i` refresh.
-- **Deduplication** — each `(epoch, F)` is claimed at most once; retries are idempotent; conflicts
-  resolve deterministically by consensus order.
-- **Fault tolerance** — BFT with `n ≥ 3f+1`: up to `f` faulty/offline nodes tolerated for both the
-  threshold OPRF (any `t` honest shards suffice) and consensus liveness/safety.
-- **Determinism** — all consensus-fed state is order-only (`BTreeMap`, height-derived time, no
-  wall-clock or RNG into the committed root), so replay and cross-node agreement are exact.
+GPL-3.0-only.

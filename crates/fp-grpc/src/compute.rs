@@ -11,6 +11,7 @@ use pilota::FastStr;
 use tracing::{info, warn};
 use volo_grpc::{Request, Response, Status};
 
+use fp_canonical::SchemePolicy;
 use fp_core::fr_to_be32;
 use fp_p2p::OprfBackend;
 
@@ -19,31 +20,47 @@ use crate::error::{fp_error_to_status, invalid_argument, FpError};
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 
 /// The v1 compute-only service over any [`OprfBackend`]. Cheap to clone (the backend
-/// is behind an `Arc`), so a single backend can serve both v1 and v2.
+/// and the scheme policy are behind `Arc`s), so a single backend can serve both v1
+/// and v2.
 pub struct ComputeService<B> {
     oprf: Arc<B>,
+    schemes: Arc<SchemePolicy>,
 }
 
 impl<B> Clone for ComputeService<B> {
     fn clone(&self) -> Self {
-        Self { oprf: self.oprf.clone() }
+        Self { oprf: self.oprf.clone(), schemes: self.schemes.clone() }
     }
 }
 
 impl<B: OprfBackend> ComputeService<B> {
-    /// Build the service over a committee backend.
+    /// Build the service over a committee backend, accepting the default
+    /// financial-institution identifier schemes ([`SchemePolicy::default`]).
     pub fn new(oprf: B) -> Self {
-        Self { oprf: Arc::new(oprf) }
+        Self::from_arc(Arc::new(oprf))
     }
 
     /// Build over an already-shared backend (so v1 and v2 can share one committee).
     pub fn from_arc(oprf: Arc<B>) -> Self {
-        Self { oprf }
+        Self { oprf, schemes: Arc::new(SchemePolicy::default()) }
+    }
+
+    /// Accept the given financial-institution identifier schemes instead of the default set — the
+    /// configured (`fingerprint.financial_institution_id_schemes`) policy. Must match every other node
+    /// on the network.
+    pub fn with_scheme_policy(mut self, schemes: SchemePolicy) -> Self {
+        self.schemes = Arc::new(schemes);
+        self
     }
 
     /// The shared backend handle (lets the caller build a v2 service over the same one).
     pub fn oprf(&self) -> Arc<B> {
         self.oprf.clone()
+    }
+
+    /// The accepted-scheme policy this service enforces.
+    pub fn scheme_policy(&self) -> &SchemePolicy {
+        &self.schemes
     }
 
     fn to_fingerprint(be: [u8; 32]) -> pb::Fingerprint {
@@ -61,9 +78,14 @@ impl<B: OprfBackend> pb::FingerprintService for ComputeService<B> {
             .into_inner()
             .transaction_data
             .ok_or_else(|| invalid_argument("transaction_data missing"))?;
-        let (epoch, preimage) =
-            preimage_from(data.bank_identifier.as_ref(), data.amount.as_ref(), data.settlement_date, data.direction.inner())
-                .map_err(fp_error_to_status)?;
+        let (epoch, preimage) = preimage_from(
+            &self.schemes,
+            data.bank_identifier.as_ref(),
+            data.amount.as_ref(),
+            data.settlement_date,
+            data.direction.inner(),
+        )
+        .map_err(fp_error_to_status)?;
         info!(epoch, "gRPC v1 ComputeSingleFingerprint");
         let f = self
             .oprf
@@ -98,6 +120,7 @@ impl<B: OprfBackend> pb::FingerprintService for ComputeService<B> {
                 .as_ref()
                 .ok_or_else(|| invalid_argument("transaction_data missing"))?;
             let (epoch, preimage) = preimage_from(
+                &self.schemes,
                 data.bank_identifier.as_ref(),
                 data.amount.as_ref(),
                 data.settlement_date,

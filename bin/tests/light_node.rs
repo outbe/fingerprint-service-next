@@ -27,7 +27,7 @@ use commonware_runtime::{deterministic, Quota, Runner, Spawner, Supervisor};
 use pilota::FastStr;
 use volo_grpc::Request;
 
-use fp_canonical::{canonical_mandated, epoch_of, Direction};
+use fp_canonical::{canonical, epoch_of, Direction};
 use fp_core::{ed25519, fr_to_be32, EpochStatus, FpSuite, PsoFpV1, N3f1};
 use fp_grpc::net::pso::transaction_fingerprinting::common::v1 as common;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
@@ -172,7 +172,7 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
 
         // Reference F: canonical → P → combine `need` real shards → finalize.
         let preimage =
-            canonical_mandated("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, SECS).unwrap();
+            canonical("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, SECS).unwrap();
         let p = Suite::h1(&preimage);
         let parts: Vec<_> = dealt.shares.iter().take(need).map(|s| Suite::node_eval(s, &p)).collect();
         let f_ref = fr_to_be32(&Suite::finalize(&Suite::combine(&dealt.sharing, &parts).unwrap()).unwrap());

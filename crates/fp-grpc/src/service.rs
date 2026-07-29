@@ -14,6 +14,7 @@ use pilota::{Bytes, FastStr};
 use tracing::{info, warn};
 use volo_grpc::{Request, Response, Status};
 
+use fp_canonical::SchemePolicy;
 use fp_core::fr_to_be32;
 use fp_p2p::OprfBackend;
 use fp_state::dedup::{ClaimEntry, ClaimStatus};
@@ -29,23 +30,38 @@ use crate::net::pso::transaction_fingerprinting::fingerprint::v2 as pb;
 pub struct FingerprintService<B, D> {
     oprf: Arc<B>,
     dedup: Arc<D>,
+    schemes: Arc<SchemePolicy>,
 }
 
 impl<B, D> Clone for FingerprintService<B, D> {
     fn clone(&self) -> Self {
-        Self { oprf: self.oprf.clone(), dedup: self.dedup.clone() }
+        Self { oprf: self.oprf.clone(), dedup: self.dedup.clone(), schemes: self.schemes.clone() }
     }
 }
 
 impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
-    /// Build the service over a committee backend + a dedup backend.
+    /// Build the service over a committee backend + a dedup backend, accepting the
+    /// default financial-institution identifier schemes ([`SchemePolicy::default`]).
     pub fn new(oprf: B, dedup: D) -> Self {
-        Self { oprf: Arc::new(oprf), dedup: Arc::new(dedup) }
+        Self::from_arc(Arc::new(oprf), dedup)
     }
 
     /// Build over an already-shared OPRF backend (so v1 and v2 can share one committee).
     pub fn from_arc(oprf: Arc<B>, dedup: D) -> Self {
-        Self { oprf, dedup: Arc::new(dedup) }
+        Self { oprf, dedup: Arc::new(dedup), schemes: Arc::new(SchemePolicy::default()) }
+    }
+
+    /// Accept the given financial-institution identifier schemes instead of the default set — the
+    /// configured (`fingerprint.financial_institution_id_schemes`) policy. Must match every other node
+    /// on the network, and the v1 service sharing this committee.
+    pub fn with_scheme_policy(mut self, schemes: SchemePolicy) -> Self {
+        self.schemes = Arc::new(schemes);
+        self
+    }
+
+    /// The accepted-scheme policy this service enforces.
+    pub fn scheme_policy(&self) -> &SchemePolicy {
+        &self.schemes
     }
 
     fn to_fingerprint(be: [u8; 32]) -> pb::Fingerprint {
@@ -85,6 +101,7 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
                 .as_ref()
                 .ok_or_else(|| invalid_argument("transaction_data missing"))?;
             let (epoch, preimage) = preimage_from(
+                &self.schemes,
                 data.bank_identifier.as_ref(),
                 data.amount.as_ref(),
                 data.settlement_date,

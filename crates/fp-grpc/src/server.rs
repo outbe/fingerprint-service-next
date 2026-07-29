@@ -96,7 +96,7 @@ mod tests {
     use pilota::FastStr;
     use rand::{rngs::StdRng, SeedableRng};
 
-    use fp_canonical::{canonical_mandated, Direction};
+    use fp_canonical::{canonical, Direction, SchemePolicy};
     use fp_core::fr_to_be32;
     use fp_core::{FpSuite, PsoFpV1, N3f1};
     use fp_state::management::dkg::LocalCommittee;
@@ -122,7 +122,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x5e);
         let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7).unwrap().dealt_key();
 
-        let pre = canonical_mandated("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, SECS_V1)
+        let pre = canonical("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, SECS_V1)
             .unwrap();
         let t = dealt.sharing.required::<N3f1>() as usize;
         let parts: Vec<_> =
@@ -182,7 +182,7 @@ mod tests {
         // Reference F for a given unit amount (all in EPOCH_V1).
         let t = dealt.sharing.required::<N3f1>() as usize;
         let f_ref = |units: u64| -> [u8; 32] {
-            let pre = canonical_mandated("dbc:GB:NWBK", 826, units, 0, Direction::Debit, SECS_V1).unwrap();
+            let pre = canonical("dbc:GB:NWBK", 826, units, 0, Direction::Debit, SECS_V1).unwrap();
             let parts: Vec<_> =
                 dealt.shares.iter().take(t).map(|s| PsoFpV1::node_eval(s, &PsoFpV1::h1(&pre))).collect();
             fr_to_be32(&PsoFpV1::finalize(&PsoFpV1::combine(&dealt.sharing, &parts).unwrap()).unwrap())
@@ -235,5 +235,50 @@ mod tests {
         assert_eq!(by_id["a"].as_ref(), &f_ref(11)[..], "item a");
         assert_eq!(by_id["b"].as_ref(), &f_ref(22)[..], "item b");
         assert_eq!(by_id["c"].as_ref(), &f_ref(33)[..], "item c");
+    }
+
+    /// The service enforces its configured scheme set: the default (`dbc` + `aba`)
+    /// serves both and rejects `bic` with `INVALID_ARGUMENT`; a `bic`-only policy
+    /// flips exactly that. Confirms the config actually reaches the request path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn service_enforces_configured_schemes() {
+        use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintService as _;
+        use volo_grpc::{Code, Request};
+
+        let mut rng = StdRng::seed_from_u64(0x5e);
+        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7).unwrap().dealt_key();
+        let backend = std::sync::Arc::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
+
+        let req = |bank: &str| {
+            Request::new(pb::ComputeSingleFingerprintRequest {
+                transaction_data: Some(pb::TransactionFingerprintData {
+                    bank_identifier: FastStr::new(bank),
+                    amount: Some(common::Money {
+                        currency: common::Currency::CURRENCY_GBP,
+                        units: 12,
+                        atto: 0,
+                        _unknown_fields: Default::default(),
+                    }),
+                    settlement_date: SECS_V1,
+                    direction: pb::Direction::DIRECTION_DEBIT,
+                    _unknown_fields: Default::default(),
+                }),
+                _unknown_fields: Default::default(),
+            })
+        };
+
+        let default_policy = ComputeService::from_arc(backend.clone());
+        assert!(default_policy.compute_single_fingerprint(req("dbc:GB:NWBK")).await.is_ok());
+        assert!(default_policy.compute_single_fingerprint(req("aba:021000021")).await.is_ok());
+        let err = default_policy.compute_single_fingerprint(req("bic:NWBKGB2L")).await.unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(err.message().contains("unsupported scheme 'bic'"), "got: {}", err.message());
+
+        let bic_only =
+            ComputeService::from_arc(backend).with_scheme_policy(SchemePolicy::new(["bic"]).unwrap());
+        assert!(bic_only.compute_single_fingerprint(req("bic:NWBKGB2L")).await.is_ok());
+        let err = bic_only.compute_single_fingerprint(req("dbc:GB:NWBK")).await.unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(err.message().contains("unsupported scheme 'dbc'"), "got: {}", err.message());
     }
 }

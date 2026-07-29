@@ -23,9 +23,11 @@ enum Direction {
 }
 
 message TransactionFingerprintData {
-  // Self-describing `{scheme}:{value}` bank identifier (spec-0001 §4.1). The
-  // network mandates the **`dbc`** scheme (e.g. `dbc:GB:NWBK`); any other scheme
-  // is rejected (the exception path) to avoid cross-SRA scheme ambiguity
+  // Self-describing `{scheme}:{value}` bank identifier (spec-0001 §4.1). Each
+  // network accepts a fixed set of schemes — **`dbc`** and **`aba`** by default
+  // (e.g. `dbc:GB:NWBK`), configured per deployment via
+  // `fingerprint.financial_institution_id_schemes`; an identifier under any other scheme is
+  // rejected (the exception path) to avoid cross-SRA scheme ambiguity
   // (spec-0001 §7 #2).
   string bank_identifier = 1;
 

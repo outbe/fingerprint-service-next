@@ -29,8 +29,9 @@ Package `net.pso.transaction_fingerprinting.fingerprint.v1` (`proto/…/external
 
 Message shapes at a glance:
 
-- `TransactionFingerprintData` = `bank_identifier` (self-describing `{scheme}:{value}`, the
-  mandated `dbc` scheme only, e.g. `dbc:GB:NWBK`) · `Money amount` (`Currency` ISO-4217 +
+- `TransactionFingerprintData` = `bank_identifier` (self-describing `{scheme}:{value}`, an
+  accepted scheme only — `dbc` + `aba` by default, see `fingerprint.financial_institution_id_schemes`, e.g.
+  `dbc:GB:NWBK`) · `Money amount` (`Currency` ISO-4217 +
   `units` + `atto` 10⁻¹⁸) · `settlement_date` (UTC **Unix seconds**; `0` ⇒ pending/unset) ·
   `direction` (`DEBIT` / `CREDIT`).
 - `Fingerprint` = `fingerprint` (32-byte BE field element `F`) + `compact_fingerprint`
@@ -54,7 +55,8 @@ The generated wire code lives under `src/net/**` and is not documented here.
 ## Design notes
 
 - **compute → claim pipeline.** `build_preimage` derives the key epoch from the settlement
-  seconds (`epoch_of` = ⌊secs/604800⌋) and builds `canonical_mandated(...)`. The batch
+  seconds (`epoch_of` = ⌊secs/604800⌋) and builds `canonical_with_policy(...)` under the service's
+  configured `SchemePolicy` (`ComputeService`/`FingerprintService::with_scheme_policy`). The batch
   handler groups items into a `BTreeMap<epoch, …>` so each epoch is exactly one committee
   fan-out round; it then claims that epoch's `F`s (if a context is set) and maps each `F`
   back to its item.
@@ -73,7 +75,7 @@ The generated wire code lives under `src/net/**` and is not documented here.
 ## Dependencies & consumers
 
 - **Depends on:** `fp-core` (`PsoFpV1` suite, `fr_to_be32`, group types), `fp-canonical`
-  (`canonical_mandated` / `epoch_of` / `Direction`), `fp-state` (dedup `ClaimEntry` /
+  (`canonical_with_policy` / `SchemePolicy` / `epoch_of` / `Direction`), `fp-state` (dedup `ClaimEntry` /
   `ClaimStatus` / `LoaderContext` / `SealHandle`, and management-plane DKG in tests),
   `fp-p2p` (the `OprfBackend` seam + `GatewayClient`), `fp-node` (`FpNode`, for the in-process
   reference gateway), `volo` / `volo-grpc` / `pilota` (transport), `bs58`, `tokio`,

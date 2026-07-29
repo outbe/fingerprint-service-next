@@ -49,7 +49,7 @@ node-light light0.conf  # storage-less API node (node.index selects a light slot
 cli compute 127.0.0.1:53000 100
 ```
 
-Key config groups: `node { seed, size, index, epoch, base_port, light_nodes }` (node `i` binds `base_port + i`; gateways `base_port + n + i`; light slots `base_port + 2n + i`), `committee { combine_timeout_ms, mesh_warmup_secs }`, `dedup { enabled, genesis_secs, block_interval_secs, … }`, `grpc { listen }`, and `log { level }` (`RUST_LOG` overrides).
+Key config groups: `node { seed, size, index, epoch, base_port, light_nodes }` (node `i` binds `base_port + i`; gateways `base_port + n + i`; light slots `base_port + 2n + i`), `committee { combine_timeout_ms, mesh_warmup_secs }`, `dedup { enabled, genesis_secs, block_interval_secs, … }`, `fingerprint { financial_institution_id_schemes }` (accepted `{scheme}:{value}` financial-institution identifier schemes, default `["dbc", "aba"]` — must match across the network), `grpc { listen }`, and `log { level }` (`RUST_LOG` overrides).
 
 ## Dependencies & consumers
 

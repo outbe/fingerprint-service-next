@@ -15,7 +15,7 @@ use commonware_runtime::{deterministic, Quota, Runner, Spawner, Supervisor};
 use pilota::FastStr;
 use volo_grpc::Request;
 
-use fp_canonical::{canonical_mandated, epoch_of, Direction};
+use fp_canonical::{canonical, epoch_of, Direction};
 use fp_state::management::dkg::LocalCommittee;
 use fp_core::{ed25519, EpochStatus, FpSuite, PsoFpV1, N3f1};
 use fp_node::FpNode;
@@ -126,7 +126,7 @@ fn grpc_front_door_over_p2p_committee() {
 
         // Reference F: canonical → P → combine the committee's shards (rho=1) → finalize.
         let preimage =
-            canonical_mandated("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, SECS).unwrap();
+            canonical("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, SECS).unwrap();
         let p = Suite::h1(&preimage);
         let parts: Vec<_> = dealt.shares.iter().take(need).map(|s| Suite::node_eval(s, &p)).collect();
         let f_ref = fr_to_be32(&Suite::finalize(&Suite::combine(&dealt.sharing, &parts).unwrap()).unwrap());
