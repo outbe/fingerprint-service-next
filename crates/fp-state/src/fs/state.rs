@@ -72,32 +72,61 @@ impl From<ApplyError> for FsApplyError {
     }
 }
 
+/// An [`FsState`] whose store is open but **not yet recovered**, and which therefore cannot
+/// apply a block: `recover` needs the block source's resume height, which is only known once
+/// the block source itself has been initialized (see [`Self::recover`]).
+///
+/// A distinct type rather than a flag, so "opened but unrecovered" is unrepresentable in the
+/// applier: the only way to get an [`FsState`] out of here is to name a resume height. Applying
+/// a block to an unrecovered store would answer `None` for every pre-restart fs-epoch and
+/// silently disable the `ClaimAfterSeal` freeze, the idempotent-`Seal` arm and `SealConflict`.
+pub struct UnrecoveredFsState<S: FpSuite, E: StoreContext> {
+    inner: FsState<S, E>,
+}
+
+impl<S: FpSuite, E: StoreContext> UnrecoveredFsState<S, E> {
+    /// Re-open the dedup half's pre-restart buckets and hand back the usable [`FsState`].
+    ///
+    /// `resume_height` is the first block height this node will be delivered after the boot:
+    /// marshal's durable processed cursor + 1, or `0` if it has never processed one. It is not
+    /// a hint — it is what lets the dedup store tell "bytes from a crash before the first
+    /// checkpoint" (discard: consensus replays them) from "bytes whose checkpoint metadata was
+    /// lost" (halt: consensus will never re-deliver them). Passing a wrong `0` re-arms the
+    /// silent-deletion path this type exists to close.
+    pub async fn recover(mut self, resume_height: u64) -> Result<FsState<S, E>, ApplyError> {
+        self.inner.dedup.recover(resume_height).await?;
+        Ok(self.inner)
+    }
+}
+
 impl<S: FpSuite, E: StoreContext> FsState<S, E> {
-    /// Build the unified state: a fresh [`ManagementState`] (directory keeping the default
+    /// Open the unified state: a fresh [`ManagementState`] (directory keeping the default
     /// number of reshare generations) + a [`DedupState`] over `context`, sharing the one store
-    /// handle. The dedup half is opened against its durable checkpoint set and **recovered**
-    /// (pre-restart buckets re-opened) before it is returned, so no block can be applied
-    /// against an unrecovered store.
-    pub async fn new(context: E, cfg: DedupConfig) -> Result<Self, ApplyError> {
+    /// handle. The dedup half is opened against its durable checkpoint set but NOT yet
+    /// recovered — call [`UnrecoveredFsState::recover`] with the block source's resume height.
+    pub async fn open(context: E, cfg: DedupConfig) -> Result<UnrecoveredFsState<S, E>, ApplyError> {
         Self::build(ManagementState::new(), context, cfg).await
     }
 
-    /// Build the unified state with the directory retaining the last `keep_generations` reshare
+    /// Open the unified state with the directory retaining the last `keep_generations` reshare
     /// generations per epoch (`N = active_generations`). Threads a non-default `N` into the
     /// mgmt directory so all three retention windows — this directory, the node ring, and the
     /// gateway's pinned-generation window — stay aligned end-to-end.
-    pub async fn with_keep_generations(
+    pub async fn open_with_keep_generations(
         context: E,
         cfg: DedupConfig,
         keep_generations: usize,
-    ) -> Result<Self, ApplyError> {
+    ) -> Result<UnrecoveredFsState<S, E>, ApplyError> {
         Self::build(ManagementState::with_keep_generations(keep_generations), context, cfg).await
     }
 
-    async fn build(mgmt: ManagementState<S>, context: E, cfg: DedupConfig) -> Result<Self, ApplyError> {
-        let mut dedup = DedupState::init(context, cfg).await?;
-        dedup.recover().await?;
-        Ok(Self { mgmt, dedup })
+    async fn build(
+        mgmt: ManagementState<S>,
+        context: E,
+        cfg: DedupConfig,
+    ) -> Result<UnrecoveredFsState<S, E>, ApplyError> {
+        let dedup = DedupState::init(context, cfg).await?;
+        Ok(UnrecoveredFsState { inner: Self { mgmt, dedup } })
     }
 
     /// Apply one command at `height`, zooming into the half it belongs to. The dedup half
@@ -182,6 +211,11 @@ mod tests {
     fn ctx(n: u8) -> LoaderContext {
         LoaderContext::new([n; 32])
     }
+    /// Open + recover a state over a fresh store: nothing has ever been acked, so the block
+    /// source resumes at height 0.
+    async fn open(context: deterministic::Context, tag: &'static str) -> St {
+        St::open(context, cfg(tag)).await.unwrap().recover(0).await.unwrap()
+    }
     fn dealt(seed: u64) -> DealtKey<PsoFpV1> {
         let mut rng = StdRng::seed_from_u64(seed);
         LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-state-fs", 5).unwrap().dealt_key()
@@ -214,7 +248,7 @@ mod tests {
     fn mixed_log_touches_both_halves() {
         deterministic::Runner::default().start(|context| async move {
             let d = dealt(0xA1);
-            let mut s = St::new(context.child("a"), cfg("a")).await.unwrap();
+            let mut s = open(context.child("a"), "a").await;
 
             assert!(matches!(s.apply(finalize(&d), 1).await, Ok(FsOutcome::Committee)));
             let agr = FsCommand::AgreeQualifiedLogs {
@@ -239,8 +273,8 @@ mod tests {
     fn same_log_converges() {
         deterministic::Runner::default().start(|context| async move {
             let d = dealt(0xA1);
-            let mut s1 = St::new(context.child("s1"), cfg("s1")).await.unwrap();
-            let mut s2 = St::new(context.child("s2"), cfg("s2")).await.unwrap();
+            let mut s1 = open(context.child("s1"), "s1").await;
+            let mut s2 = open(context.child("s2"), "s2").await;
             for s in [&mut s1, &mut s2] {
                 s.apply(finalize(&d), 1).await.unwrap();
                 s.apply(claim(1), 1).await.unwrap();
@@ -251,7 +285,7 @@ mod tests {
         });
     }
 
-    /// `FsState::with_keep_generations` threads a non-default `N` into the mgmt directory, so a
+    /// `FsState::open_with_keep_generations` threads a non-default `N` into the mgmt directory, so a
     /// reshare chain (successive `Finalize` generations of the SAME `PK_e`) retains exactly `N`
     /// generations in the FS state's directory — the directory half of the three aligned windows.
     #[test]
@@ -259,7 +293,12 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let d = dealt(0xA1);
             // N = 2: keep exactly the last 2 reshare generations of epoch 0.
-            let mut s = St::with_keep_generations(context.child("k2"), cfg("k2"), 2).await.unwrap();
+            let mut s = St::open_with_keep_generations(context.child("k2"), cfg("k2"), 2)
+                .await
+                .unwrap()
+                .recover(0)
+                .await
+                .unwrap();
             for g in 0..4u32 {
                 s.apply(
                     FsCommand::Finalize {
@@ -291,7 +330,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let a = dealt(0xA1);
             let b = dealt(0xB2); // different committee ⇒ different PK_e
-            let mut s = St::new(context.child("c"), cfg("c")).await.unwrap();
+            let mut s = open(context.child("c"), "c").await;
             s.apply(finalize(&a), 1).await.unwrap();
 
             // A block: a good claim, then a split-brain re-finalize of epoch 0, then another claim.

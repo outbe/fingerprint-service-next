@@ -334,7 +334,9 @@ async fn start_fs_engine(
     let active_generations = cfg.dedup.active_generations as usize;
     let scheme_fs = ed_scheme::Scheme::signer(DEDUP_NAMESPACE, node_set.clone(), node_key)
         .ok_or_else(|| anyhow::anyhow!("node {me} is not in the FS participant set"))?;
-    let fs_state = FsState::<Suite, _>::with_keep_generations(
+    // Opened here, RECOVERED inside `FsEngine::new` — recovery needs marshal's durable resume
+    // height, which only exists once marshal has been initialized (see the `(5b)` step there).
+    let fs_state = FsState::<Suite, _>::open_with_keep_generations(
         ctx.child("fs_state"),
         DedupStoreConfig::new(anchor, format!("fs-st-{me}")),
         active_generations,
@@ -352,7 +354,10 @@ async fn start_fs_engine(
         format!("fs-{me}"),
         dedup.backfill, // marshal backfill resolver channel (consumed at assembly)
     )
-    .await;
+    .await
+    // A recovery halt lands here: the store refuses to discard data consensus already acked.
+    // Failing the boot is the point — the alternative is silent, permanent dedup loss.
+    .map_err(|e| anyhow::anyhow!("recover FS dedup store: {e:?}"))?;
     // Canonical alto start ordering (buffer → marshal → application → consensus) is inside
     // `start`; the four runtime channels are the Simplex vote/cert/resolver + block broadcast.
     let (handle, engine_handles) =

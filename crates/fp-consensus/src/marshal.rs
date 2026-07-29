@@ -62,9 +62,10 @@ use rand_core::{CryptoRng, Rng};
 
 use fp_core::{EpochStatus, FpSuite};
 use fp_state::dedup::{
-    ApplyResult, ClaimEntry, ClaimOutcome, DedupValue, LoaderContext, SealHandle, SealRecord, StoreContext,
+    ApplyError, ApplyResult, ClaimEntry, ClaimOutcome, DedupValue, LoaderContext, SealHandle, SealRecord,
+    StoreContext,
 };
-use fp_state::fs::{FsApplyError, FsCommand, FsOutcome, FsRejection, FsState};
+use fp_state::fs::{FsApplyError, FsCommand, FsOutcome, FsRejection, FsState, UnrecoveredFsState};
 use fp_state::management::{EpochDirectory, QualifiedLogs};
 
 use crate::block::FsBlock;
@@ -958,26 +959,29 @@ where
     /// and the Simplex engine) without spawning any of them. The marshal block-backfill
     /// resolver is built here from `backfill` (its `init` yields the receiver + mailbox tuple
     /// at construction), so only the four runtime channels remain for [`FsEngine::start`].
+    ///
+    /// It also **recovers** `state` — the one step that must sit between marshal's `init` and
+    /// the application actor, because it needs marshal's durable cursor (step `(5b)`). The
+    /// `Err` is that recovery's: a local store fault, including the deliberate halt when the
+    /// dedup store finds acked data no checkpoint vouches for. Do not boot past it.
     #[allow(clippy::too_many_arguments)]
     pub async fn new<PS, PR>(
         context: E,
         me: PublicKey,
         scheme: Sch,
-        state: FsState<S, E>,
+        state: UnrecoveredFsState<S, E>,
         peer_provider: NP,
         blocker: BL,
         blocks_per_epoch: NonZeroU64,
         partition_prefix: String,
         backfill: (PS, PR),
-    ) -> Self
+    ) -> Result<Self, ApplyError>
     where
         PS: P2pSender<PublicKey = PublicKey>,
         PR: P2pReceiver<PublicKey = PublicKey>,
     {
         let genesis_block = fs_genesis_block::<S>();
         let genesis_digest = genesis_block.digest();
-
-        let (store_actor, fs_handle) = FsStore::new(context.child("fs_store"), state, genesis_digest);
 
         let page_cache = CacheRef::from_pooler(&context, NonZeroU16::new(1024).unwrap(), NonZeroUsize::new(10).unwrap());
         // Above the Append floor (page_size*2 = 2048): 1024 was under it, so the runtime bumped
@@ -1069,8 +1073,9 @@ where
         .await
         .expect("init blocks archive");
 
-        // (5) marshal actor.
-        let (marshal, marshal_mailbox, _last_height): (_, MarshalMailbox<Sch, FsVariant<S>>, Option<Height>) =
+        // (5) marshal actor. Its third return value is the DURABLE processed cursor — the last
+        // height it acked before this boot, or `None` if it never acked one.
+        let (marshal, marshal_mailbox, last_processed): (_, MarshalMailbox<Sch, FsVariant<S>>, Option<Height>) =
             MarshalActor::init(
                 context.child("marshal"),
                 finalizations,
@@ -1094,6 +1099,17 @@ where
                 },
             )
             .await;
+
+        // (5b) The application store, recovered against marshal's cursor. Marshal resumes at
+        // `cursor + 1` and NEVER re-delivers an acked block, so that height is exactly what the
+        // dedup store needs to tell "un-acked bytes from a crash before the first checkpoint"
+        // (discard — the replay recreates them) from "acked bytes whose checkpoint metadata was
+        // lost" (halt — nothing will ever deliver them again). Hence the ordering: the store is
+        // opened by the caller, recovered HERE (after marshal, before the applier exists), and
+        // only then handed to the actor that applies blocks to it.
+        let resume_height = last_processed.map_or(0, |h| h.get().saturating_add(1));
+        let state = state.recover(resume_height).await?;
+        let (store_actor, fs_handle) = FsStore::new(context.child("fs_store"), state, genesis_digest);
 
         // (6) Deferred (== alto `Marshaled`): provides Automaton/Relay from our Application,
         // defers verify to marshal (park-on-miss backfill), and forwards finalized
@@ -1136,7 +1152,7 @@ where
             },
         );
 
-        Self { fs_handle, store_actor, buffer, buffer_mailbox, marshal, marshaled, consensus, resolver_tuple }
+        Ok(Self { fs_handle, store_actor, buffer, buffer_mailbox, marshal, marshaled, consensus, resolver_tuple })
     }
 
     /// Spawn all components in the canonical alto order — **buffer → marshal → application
@@ -1185,10 +1201,13 @@ mod tests {
     fn store_build_apply_touches_both_halves() {
         deterministic::Runner::default().start(|context| async move {
             let d = dealt(0xC0);
-            let state = FsState::<PsoFpV1, deterministic::Context>::new(
+            let state = FsState::<PsoFpV1, deterministic::Context>::open(
                 context.child("state"),
                 DedupConfig::new(TimeAnchor::new(0, 1), "fsm"),
             )
+            .await
+            .unwrap()
+            .recover(0)
             .await
             .unwrap();
             let genesis = fs_genesis_block::<PsoFpV1>().digest();
@@ -1253,10 +1272,13 @@ mod tests {
     #[test]
     fn build_caps_block_to_p2p_frame_limit() {
         deterministic::Runner::default().start(|context| async move {
-            let state = FsState::<PsoFpV1, deterministic::Context>::new(
+            let state = FsState::<PsoFpV1, deterministic::Context>::open(
                 context.child("state"),
                 DedupConfig::new(TimeAnchor::new(0, 1), "fsm-cap"),
             )
+            .await
+            .unwrap()
+            .recover(0)
             .await
             .unwrap();
             let genesis = fs_genesis_block::<PsoFpV1>().digest();

@@ -29,7 +29,7 @@ use std::path::Path;
 use anyhow::Context as _;
 use commonware_codec::DecodeExt as _;
 use commonware_cryptography::ed25519;
-use commonware_cryptography::Signer;
+use commonware_cryptography::{Hasher as _, Sha256, Signer};
 use commonware_math::algebra::Random as _;
 use commonware_p2p::authenticated::lookup;
 use commonware_p2p::{Address, Ingress};
@@ -199,17 +199,31 @@ pub struct Resolved {
 /// rejects a half-configured *mesh* (a key that is not in this role's peer list, a duplicate peer,
 /// an unparseable address). Nothing downstream can tell the two modes apart, so the share index,
 /// the tracked peer map and the published endpoint text mean exactly the same thing in both.
+///
+/// It also emits the one diagnostic that a peer-table disagreement otherwise never produces:
+/// a fingerprint of the resolved committee table ([`Resolved::committee_fingerprint`]). Nothing
+/// signs that table, so hosts that disagree still boot and then stall in a DKG that never
+/// completes; comparing this one field across two nodes' logs settles whether they agree.
 pub fn resolve(cfg: &Config, role: Role) -> anyhow::Result<Resolved> {
-    match cfg.mode()? {
+    let resolved = match cfg.mode()? {
         // `node.index` is the seed-mode identity selector: this process's position in `0..size`
         // (full) or `0..light_nodes` (light).
         IdentityMode::Seed(s) => {
-            resolve_seed(s.seed, s.size, s.light_nodes, s.base_port, cfg.node.index, role)
+            resolve_seed(s.seed, s.size, s.light_nodes, s.base_port, cfg.node.index, role)?
         }
         // In mesh mode `node.index` is storage identity only — the identity comes from the key
         // file, and the share index from the sorted committee.
-        IdentityMode::Mesh(m) => resolve_mesh(m, role),
-    }
+        IdentityMode::Mesh(m) => resolve_mesh(m, role)?,
+    };
+    tracing::info!(
+        committee_fp = %resolved.committee_fingerprint(),
+        committee_n = resolved.node_set.len(),
+        mesh_fp = %resolved.mesh_fingerprint(),
+        mesh_n = resolved.mesh.len(),
+        "resolved peer table — every host in one cluster MUST print the same committee_fp; a \
+         differing one is a divergent peer list, which presents as a DKG that never completes",
+    );
+    Ok(resolved)
 }
 
 /// Resolve **seed mode**: derive the whole deployment from `(seed, n, light, base_port)` and
@@ -643,6 +657,65 @@ pub fn resolve_mesh(cfg: &MeshConfig, role: Role) -> anyhow::Result<Resolved> {
     })
 }
 
+impl Resolved {
+    /// A stable fingerprint of the **committee** peer table — the one table a stalled DKG is
+    /// usually blamed on. Two hosts print the same value iff they resolved the same committee.
+    ///
+    /// Nothing signs the peer table (each host builds it locally from its own config file and
+    /// none of it is gossiped), so hosts that disagree cannot be *stopped*: an unauthenticated
+    /// link is a `debug!` line, and the visible symptom is a DKG that never completes. This
+    /// makes the disagreement diagnosable in one line — compare the fingerprints of two nodes'
+    /// startup logs and the question "do these hosts agree?" is answered immediately.
+    pub fn committee_fingerprint(&self) -> String {
+        peer_table_fingerprint(
+            self.node_set.iter().filter_map(|pk| self.mesh.get_value(pk).map(|a| (pk, a))),
+        )
+    }
+
+    /// The same fingerprint over the WHOLE tracked mesh (committee ∪ light). A light host that
+    /// is mis-declared authenticates with nobody in exactly the same silent way; it just does
+    /// not stall the DKG, so it is reported separately rather than folded into the committee
+    /// value.
+    pub fn mesh_fingerprint(&self) -> String {
+        peer_table_fingerprint(self.mesh.iter_pairs())
+    }
+}
+
+/// Hash a resolved peer table into a short, comparable hex string.
+///
+/// Over the CANONICAL RESOLVED form, never the config text, so the value answers "will these
+/// hosts behave as one mesh?" rather than "are these files byte-identical?":
+/// * sorted by public key — the declared order is not part of the table;
+/// * one row per host: the key, the dial target, and the expected source IP. Those are the only
+///   two address fields the transport reads (`Address::egress()`'s port is synthesised from the
+///   ingress port and no production path looks at it), so a `Symmetric` peer and an `Asymmetric`
+///   one that dials the same target and expects the same source IP — which behave identically —
+///   fingerprint identically;
+/// * hostnames lowercased, since DNS resolution is case-insensitive.
+///
+/// Both halves of that contract — same table ⇒ same value, different behaviour ⇒ different value
+/// — are pinned by `the_fingerprint_is_stable_and_sensitive`.
+fn peer_table_fingerprint<'a>(peers: impl IntoIterator<Item = (&'a PublicKey, &'a Address)>) -> String {
+    let mut rows: Vec<String> = peers
+        .into_iter()
+        .map(|(pk, address)| {
+            let ingress = match address.ingress() {
+                Ingress::Socket(addr) => format!("socket:{addr}"),
+                Ingress::Dns { host, port } => format!("dns:{}:{port}", host.as_str().to_ascii_lowercase()),
+            };
+            format!("{pk}|{ingress}|{}", address.egress_ip())
+        })
+        .collect();
+    rows.sort();
+    let mut h = Sha256::new();
+    for row in &rows {
+        h.update(row.as_bytes());
+        h.update(b"\n");
+    }
+    // 8 bytes is far more than enough to eyeball two logs apart, and short enough to read.
+    hex::encode(&h.finalize().as_ref()[..8])
+}
+
 /// Whether a dial address is loopback. A hostname is never treated as loopback: it is resolved
 /// per dial and could point anywhere.
 fn is_loopback_ingress(ingress: &Ingress) -> bool {
@@ -1027,6 +1100,107 @@ mod tests {
         // cluster-wide (or `mesh.directory_server` set explicitly).
         assert_ne!(a.directory_server, b.directory_server);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **The peer-table fingerprint contract.** Nothing signs the peer table, so hosts that
+    /// disagree boot happily and then stall in a DKG that never completes; the fingerprint is
+    /// the one line that makes that diagnosable. It is only worth logging if BOTH halves hold:
+    /// every host that resolved the same table prints the same value (whatever its own config
+    /// text, declared order or identity), and any change to what the transport will actually do
+    /// changes it.
+    #[test]
+    fn the_fingerprint_is_stable_and_sensitive() {
+        let m = derive_mesh(42, 4, 2, 30000).expect("derive");
+        let dir_a = scratch("fp-a");
+        let dir_b = scratch("fp-b");
+
+        // Two DIFFERENT hosts of one cluster: different key file, different bind, and one of
+        // them declares the very same peers in the opposite order.
+        let a_cfg = loopback_mesh(&m, key_file(&dir_a, &m.node_keys[1]));
+        let mut b_cfg = loopback_mesh(&m, key_file(&dir_b, &m.node_keys[3]));
+        b_cfg.committee_peers.reverse();
+        b_cfg.light_peers.reverse();
+        b_cfg.listen = m.node_addrs[3].to_string();
+        let a = resolve_mesh(&a_cfg, Role::Full).expect("host a");
+        let b = resolve_mesh(&b_cfg, Role::Full).expect("host b");
+        assert_eq!(
+            a.committee_fingerprint(),
+            b.committee_fingerprint(),
+            "one committee declared in two orders on two hosts is ONE table"
+        );
+        assert_eq!(a.mesh_fingerprint(), b.mesh_fingerprint());
+
+        // A seed-mode process derives that same committee, so it prints the same value: the
+        // fingerprint describes the resolved table, not the file it came from.
+        let seeded = resolve_seed(42, 4, 2, 30000, 0, Role::Full).expect("seed");
+        assert_eq!(seeded.committee_fingerprint(), a.committee_fingerprint());
+
+        // Normalisation, both cases that are the same table written two ways: an explicit
+        // `egress` equal to the peer's own IP is what `Symmetric` already means, and DNS
+        // resolution is case-insensitive.
+        let mut written_differently = a_cfg.clone();
+        written_differently.committee_peers[0].egress = Some("127.0.0.1".into());
+        let r = resolve_mesh(&written_differently, Role::Full).expect("resolve");
+        assert_eq!(
+            r.committee_fingerprint(),
+            a.committee_fingerprint(),
+            "a redundant egress does not change what the transport does"
+        );
+        let mut lower = a_cfg.clone();
+        lower.committee_peers[2] = peer_with_egress(&m.node_pks[2], "fp-node-2:30002", "127.0.0.1");
+        let mut upper = lower.clone();
+        upper.committee_peers[2] = peer_with_egress(&m.node_pks[2], "FP-NODE-2:30002", "127.0.0.1");
+        assert_eq!(
+            resolve_mesh(&lower, Role::Full).expect("lower").committee_fingerprint(),
+            resolve_mesh(&upper, Role::Full).expect("upper").committee_fingerprint(),
+            "hostname case is not a difference DNS can see"
+        );
+        // …and that DNS table is genuinely a different one from the all-IP table.
+        assert_ne!(
+            resolve_mesh(&lower, Role::Full).expect("lower").committee_fingerprint(),
+            a.committee_fingerprint(),
+        );
+
+        // Sensitivity — each of these is a peer list that silently splits a cluster.
+        let mut moved = a_cfg.clone(); // a peer dialed at the wrong address
+        moved.committee_peers[2].address = m.node_addrs[2].to_string().replace(":30002", ":30099");
+        assert_ne!(
+            resolve_mesh(&moved, Role::Full).expect("resolve").committee_fingerprint(),
+            a.committee_fingerprint(),
+        );
+        let mut wrong_key = a_cfg.clone(); // a peer with a stale/other identity
+        wrong_key.committee_peers[2].public_key =
+            hex::encode(derive_mesh(7, 4, 0, 30000).unwrap().node_pks[0].as_ref());
+        assert_ne!(
+            resolve_mesh(&wrong_key, Role::Full).expect("resolve").committee_fingerprint(),
+            a.committee_fingerprint(),
+        );
+        let mut wrong_egress = a_cfg.clone(); // inbound filtered on the wrong source IP
+        wrong_egress.committee_peers[2].egress = Some("127.0.0.2".into());
+        assert_ne!(
+            resolve_mesh(&wrong_egress, Role::Full).expect("resolve").committee_fingerprint(),
+            a.committee_fingerprint(),
+        );
+        let mut short = a_cfg.clone(); // a host missing from one node's list entirely
+        short.committee_peers.remove(2);
+        // (still 4 hosts, so the `3f+1` floor does not reject it first)
+        short.committee_peers.push(peer(&m.light_pks[0], &m.light_addrs[0].to_string()));
+        short.light_peers.remove(0);
+        assert_ne!(
+            resolve_mesh(&short, Role::Full).expect("resolve").committee_fingerprint(),
+            a.committee_fingerprint(),
+        );
+
+        // The light half is tracked separately: it cannot stall a DKG, so it moves `mesh_fp`
+        // without moving `committee_fp`.
+        let mut no_light = a_cfg.clone();
+        no_light.light_peers.clear();
+        let r = resolve_mesh(&no_light, Role::Full).expect("resolve");
+        assert_eq!(r.committee_fingerprint(), a.committee_fingerprint());
+        assert_ne!(r.mesh_fingerprint(), a.mesh_fingerprint());
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     /// All four `Address` cases, and why each is the only representable one.

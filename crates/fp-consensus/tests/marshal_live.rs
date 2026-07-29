@@ -73,7 +73,7 @@ fn live_marshal_fs_converges() {
         let mut engine_handles = Vec::new();
         let mut fs_handles = Vec::new();
         for (idx, v) in participants.iter().enumerate() {
-            let state = FsState::<PsoFpV1, _>::new(
+            let state = FsState::<PsoFpV1, _>::open(
                 context.child("state").with_attribute("node", idx),
                 DedupConfig::new(TimeAnchor::new(0, 1), format!("st{idx}")),
             )
@@ -91,7 +91,8 @@ fn live_marshal_fs_converges() {
                 format!("fs{idx}"),
                 backfill,
             )
-            .await;
+            .await
+            .expect("assemble the FS engine (store recovery included)");
             let (handle, handles) = engine.start(vote, cert, res, broadcast);
             fs_handles.push(handle);
             engine_handles.push(handles);

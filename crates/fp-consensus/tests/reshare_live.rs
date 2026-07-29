@@ -26,7 +26,7 @@
 //!
 //! The scenario is parameterized by `keep = active_generations`, the **single** retention window
 //! threaded through all THREE consumers exactly as `node-full` does: the node share-ring
-//! (`FpNode::with_generations_retained`), the FS directory (`FsState::with_keep_generations`),
+//! (`FpNode::with_generations_retained`), the FS directory (`FsState::open_with_keep_generations`),
 //! and the Evaluate actor's pinned-view window (`eval_spawn`'s `active_generations`). Run at the
 //! default `keep = 3` AND at a non-default `keep = 2` — proving the crossover holds and the
 //! directory retains exactly `keep` generations when `N ≠ 3`, end-to-end.
@@ -191,7 +191,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
     let mut engine_handles = Vec::with_capacity(N);
     for (idx, pk) in node_pks.iter().enumerate() {
         // Directory retention window = `keep` (the FS-directory third of the aligned windows).
-        let state = FsState::<Suite, _>::with_keep_generations(
+        let state = FsState::<Suite, _>::open_with_keep_generations(
             context.child("state").with_attribute("node", idx),
             DedupConfig::new(TimeAnchor::new(0, 1), format!("rs{idx}")),
             keep as usize,
@@ -209,7 +209,8 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
             format!("rs{idx}"),
             backfills[idx].take().unwrap(),
         )
-        .await;
+        .await
+        .expect("assemble the FS engine (store recovery included)");
         let (handle, handles) = engine.start(
             votes[idx].take().unwrap(),
             certs[idx].take().unwrap(),

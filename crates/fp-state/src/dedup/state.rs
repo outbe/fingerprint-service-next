@@ -322,6 +322,16 @@ pub struct DedupState<S: FpSuite, E: StoreContext> {
     /// The durable per-bucket [`BucketMeta`] set — the ONLY thing that makes a bucket
     /// re-openable across a restart. Committed atomically at the end of [`Self::sync`].
     ckpt: Metadata<E, CkptKey, BucketMeta>,
+    /// The first block height the block source will deliver after this boot — marshal's durable
+    /// processed cursor + 1, or `0` when it has never processed a block. Set once by
+    /// [`Self::recover`] and then fixed for the life of the process.
+    ///
+    /// It is the ONLY thing that separates the two otherwise-indistinguishable readings of
+    /// "on-disk bucket bytes that no [`BucketMeta`] vouches for" — see
+    /// [`Self::reset_bucket_partitions`]. `0` (the value an un-recovered store keeps) means
+    /// nothing was ever acked, which is exactly the case in which discarding those bytes is
+    /// safe, so the default is the conservative one for a store that is used without recovery.
+    resume_height: u64,
     applied_height: u64,
     live_entries: u64,
 }
@@ -344,6 +354,7 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
             seal_buckets: BTreeMap::new(),
             seal_epochs: BTreeSet::new(),
             ckpt,
+            resume_height: 0,
             applied_height: 0,
             live_entries: 0,
         })
@@ -353,7 +364,16 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
     /// before the engine can dispatch a block: without it `is_claimed` answers `None`
     /// for every pre-restart fs-epoch, and an empty `seal_buckets` silently disables
     /// the `ClaimAfterSeal` freeze, the idempotent-`Seal` arm and `SealConflict`.
-    pub async fn recover(&mut self) -> Result<(), ApplyError> {
+    ///
+    /// `resume_height` is the first height the block source will deliver after this boot:
+    /// marshal's durable processed cursor + 1, or `0` if it has never processed a block
+    /// (`marshal::core::Actor::init` returns that cursor, and marshal itself resumes at
+    /// `cursor + 1`). It is recorded here and consulted for the rest of the process by
+    /// [`Self::reset_bucket_partitions`], which cannot otherwise tell a crash before the
+    /// first checkpoint (discard the bytes — consensus replays them) from lost checkpoint
+    /// metadata (halt — consensus will never re-deliver those blocks).
+    pub async fn recover(&mut self, resume_height: u64) -> Result<(), ApplyError> {
+        self.resume_height = resume_height;
         let keys: Vec<CkptKey> = self.ckpt.keys().cloned().collect();
         for key in keys {
             let epoch = key.value() as u32;
@@ -398,8 +418,46 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
     /// acks, so anything consensus considers applied always has a [`BucketMeta`], and
     /// anything without one is un-acked and gets replayed. This is exactly what 2026.7's
     /// `Freezer::init` does internally for a `None` checkpoint, so the bump is a no-op here.
+    ///
+    /// That safety argument holds ONLY while the checkpoint metadata is intact, and a lost
+    /// metadata partition is invisible: `Metadata::init` reports a corrupt or missing partition
+    /// as an EMPTY map, not an error, so every bucket looks un-acked and every bucket's bytes
+    /// look discardable — including claims consensus acked long ago and will NEVER re-deliver.
+    /// [`Self::resume_height`] is what separates the two:
+    ///
+    /// * `0` — nothing was ever acked, so bytes with no [`BucketMeta`] are a crash before the
+    ///   first checkpoint. Discard them; replay recreates them (the self-healing behaviour
+    ///   above).
+    /// * `> 0` with bytes on disk — blocks have been acked and will not be delivered again, so
+    ///   these bytes may be acked claims whose metadata was lost. Deleting them would destroy
+    ///   dedup state silently and permanently; halt instead and let an operator decide.
+    ///
+    /// A bucket that is genuinely NEW at a non-zero resume height (an fs-epoch opening mid-run)
+    /// has no partitions at all, so it takes the ordinary path. The one false halt this can
+    /// produce is a crash *while opening a brand-new bucket* — the bucket's first block was
+    /// never acked, but its freezer already wrote bytes — which is why the message tells the
+    /// operator exactly which partitions to clear if that is what happened. A false halt is
+    /// loud and recoverable; the delete it replaces is neither.
     async fn reset_bucket_partitions(&self, kind: &str, epoch: u32) -> Result<(), ApplyError> {
         let b = &self.cfg.base_partition;
+        if self.resume_height > 0 {
+            if let Some(partition) = self.partition_holding_data(kind, epoch).await? {
+                return Err(ApplyError::Storage(format!(
+                    "refusing to discard un-checkpointed dedup data: partition {partition} holds \
+                     bytes, but no checkpoint vouches for the {kind} bucket of epoch {epoch}, and \
+                     the block source resumes at height {resume} — consensus has already \
+                     acknowledged blocks it will never deliver again, so these bytes may be acked \
+                     claims. This is what a lost or corrupted {b}_ckpt metadata partition looks \
+                     like (commonware `Metadata::init` reports it as an EMPTY map, not an error). \
+                     OPERATOR: restore this node's storage directory (at least {b}_ckpt) from a \
+                     backup and restart, or wipe the whole {b}_* dedup store and re-sync this node \
+                     from a peer. Only if you are certain these bytes are debris from a crash \
+                     while opening a brand-new bucket (a block that was never acknowledged) may \
+                     you delete {b}_{kind}_{epoch}_{{key,val,tbl}} by hand and restart.",
+                    resume = self.resume_height,
+                )));
+            }
+        }
         for suffix in ["key", "val", "tbl"] {
             match self.context.remove(&format!("{b}_{kind}_{epoch}_{suffix}"), None).await {
                 Ok(()) | Err(commonware_runtime::Error::PartitionMissing(_)) => {}
@@ -407,6 +465,32 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
             }
         }
         Ok(())
+    }
+
+    /// The first of a bucket's three partitions that holds real bytes (any blob of non-zero
+    /// logical length), or `None` when the bucket has nothing on disk — a partition that is
+    /// missing, empty, or holds only zero-length blobs left by an `init` that never wrote.
+    ///
+    /// Read-only: `scan` lists the partition and `open` reports each blob's logical length
+    /// (the blobs already exist, so opening them creates nothing). Runs at most once per
+    /// bucket, and only on the checkpoint-less open path — never on the per-block hot path.
+    async fn partition_holding_data(&self, kind: &str, epoch: u32) -> Result<Option<String>, ApplyError> {
+        let b = &self.cfg.base_partition;
+        for suffix in ["key", "val", "tbl"] {
+            let partition = format!("{b}_{kind}_{epoch}_{suffix}");
+            let blobs = match self.context.scan(&partition).await {
+                Ok(blobs) => blobs,
+                Err(commonware_runtime::Error::PartitionMissing(_)) => continue,
+                Err(e) => return Err(runtime_err(e)),
+            };
+            for name in blobs {
+                let (_blob, len) = self.context.open(&partition, &name).await.map_err(runtime_err)?;
+                if len > 0 {
+                    return Ok(Some(partition));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Open a claim bucket against its persisted [`BucketMeta`], creating it if there is
@@ -686,7 +770,10 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
             // replayed `Evict` cannot self-heal (`drop_claim_bucket` no-ops on an absent
             // bucket). This ordering makes that state unreachable; the reverse residual —
             // key gone, partitions orphaned — is a bounded disk leak on an already-expired
-            // epoch that `open_claim_bucket`'s reset would clear if it were ever reopened.
+            // epoch, and only a leak: every drop path (`Evict`, `evict_expired`) requires the
+            // epoch to be EXPIRED, and the claim path rejects an expired epoch before it opens
+            // a bucket, so those partitions are never looked at again (in particular they never
+            // reach `reset_bucket_partitions`, whose halt is therefore not reachable from here).
             self.ckpt.remove(&ckpt_key(CKPT_CLAIM, fs_epoch));
             self.ckpt.sync().await.map_err(meta_err)?;
             bucket.freezer.destroy().await.map_err(store_err)?;
@@ -825,10 +912,17 @@ mod tests {
         DedupState::init(context, DedupConfig::new(TimeAnchor::new(0, 1), tag)).await.unwrap()
     }
 
-    /// Re-open a store over the SAME partitions and recover it — a process restart.
+    /// Re-open a store over the SAME partitions and recover it — a process restart of a node
+    /// whose block source has never acked a block (resume height 0).
     async fn reopen(context: deterministic::Context, tag: &'static str) -> St {
+        reopen_at(context, tag, 0).await
+    }
+
+    /// [`reopen`] for a node whose block source resumes at `resume_height` — the restart of a
+    /// node that HAS acked blocks, which will therefore never see them again.
+    async fn reopen_at(context: deterministic::Context, tag: &'static str, resume_height: u64) -> St {
         let mut s = fresh(context, tag).await;
-        s.recover().await.unwrap();
+        s.recover(resume_height).await.unwrap();
         s
     }
 
@@ -1159,6 +1253,87 @@ mod tests {
             );
             assert_eq!(s.live_entries(), 2);
             assert_eq!(s.bloom_sound(0), Some(true), "a genuinely empty bucket keeps its fast path");
+        });
+    }
+
+    // The OTHER reading of "bytes with no checkpoint", and the one the discard above must not be
+    // applied to: the checkpoint METADATA was lost, so acked claims look un-acked. Marshal
+    // resumes at its durable cursor + 1 and never re-delivers an acked block, so discarding here
+    // destroys dedup state permanently and silently. The store must halt instead, naming the
+    // partition. `Metadata::init` reports a missing/corrupt partition as an empty map (no error),
+    // so the resume height is the ONLY signal that separates this from the test above.
+    #[test]
+    fn a_lost_checkpoint_partition_halts_instead_of_discarding_acked_claims() {
+        deterministic::Runner::default().start(|context| async move {
+            // Block 1 is applied AND made durable — checkpoint committed, so marshal acked it.
+            {
+                let mut s = fresh(context.child("ml1"), "ml").await;
+                s.apply(claim(0, &[(1, 7), (2, 7)]), 1).await.unwrap();
+                s.sync().await.unwrap();
+            }
+            // …then the checkpoint metadata partition is lost (a bad disk, a stray `rm`, a
+            // half-restored backup). Every BucketMeta goes with it.
+            context.remove("ml_ckpt", None).await.unwrap();
+
+            // Restart. Marshal acked block 1, so it resumes at 2 and will never deliver 1 again.
+            let mut s = reopen_at(context.child("ml2"), "ml", 2).await;
+            assert!(s.bucket_root(0).is_none(), "the lost metadata leaves recover() with no buckets");
+
+            // The loss surfaces where the damage would be done: the first open of a bucket whose
+            // bytes no checkpoint vouches for.
+            let err = s.open_claim_bucket(0).await.unwrap_err();
+            let ApplyError::Storage(msg) = err else {
+                panic!("a lost checkpoint is a local storage fault (halt), not a rejection: {err:?}")
+            };
+            assert!(msg.contains("ml_claim_0_"), "the message must name the partition: {msg}");
+            assert!(msg.contains("ml_ckpt"), "…and the metadata partition to restore: {msg}");
+            assert!(msg.contains("height 2"), "…and the resume height that proves the ack: {msg}");
+
+            // The bytes are still there: the halt is a refusal to delete, not a delayed delete.
+            let mut on_disk = 0u64;
+            for suffix in ["key", "val", "tbl"] {
+                let partition = format!("ml_claim_0_{suffix}");
+                for name in context.scan(&partition).await.unwrap_or_default() {
+                    on_disk += context.open(&partition, &name).await.unwrap().1;
+                }
+            }
+            assert!(on_disk > 0, "the acked claim bytes must survive the halt");
+
+            // And it stays halted — a restart loop cannot wear the guard down into a delete.
+            let mut s = reopen_at(context.child("ml3"), "ml", 2).await;
+            assert!(matches!(s.open_claim_bucket(0).await, Err(ApplyError::Storage(_))));
+        });
+    }
+
+    // The guard is per-bucket, not a blanket "no new buckets after boot": an fs-epoch that opens
+    // for the first time mid-run (the weekly rollover) has nothing on disk and must proceed
+    // normally at a non-zero resume height. If this halted, no cluster could ever cross an epoch
+    // boundary without a restart.
+    #[test]
+    fn a_brand_new_bucket_at_a_nonzero_resume_height_does_not_halt() {
+        deterministic::Runner::default().start(|context| async move {
+            {
+                let mut s = fresh(context.child("nn1"), "nn").await;
+                s.apply(claim(0, &[(1, 7)]), 1).await.unwrap();
+                s.sync().await.unwrap();
+            }
+
+            // Restart with the checkpoint metadata INTACT and blocks already acked.
+            let mut s = reopen_at(context.child("nn2"), "nn", 2).await;
+            assert!(s.bucket_root(0).is_some(), "the checkpointed bucket recovers");
+            assert!(
+                s.is_claimed(0, &[1; 32]).await.unwrap().is_some(),
+                "and its acked claims are readable"
+            );
+
+            // A fingerprint for an fs-epoch this store has never seen: no partitions, no
+            // BucketMeta, non-zero resume height — the case the guard must let through.
+            let r = s.apply(claim(1, &[(5, 7)]), 2).await.unwrap();
+            assert_eq!(
+                r,
+                ApplyResult::Claims(vec![ClaimOutcome { f: [5; 32], status: ClaimStatus::Claimed }])
+            );
+            assert_eq!(s.bloom_sound(1), Some(true), "a genuinely new bucket keeps its fast path");
         });
     }
 
