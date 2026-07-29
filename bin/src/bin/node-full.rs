@@ -338,7 +338,9 @@ async fn start_fs_engine(
         ctx.child("fs_state"),
         DedupStoreConfig::new(anchor, format!("fs-st-{me}")),
         active_generations,
-    );
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("open FS dedup store: {e:?}"))?;
     let fs_engine = FsEngine::new(
         ctx.child("fs"),
         node_pk,

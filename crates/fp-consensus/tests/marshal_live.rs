@@ -76,7 +76,9 @@ fn live_marshal_fs_converges() {
             let state = FsState::<PsoFpV1, _>::new(
                 context.child("state").with_attribute("node", idx),
                 DedupConfig::new(TimeAnchor::new(0, 1), format!("st{idx}")),
-            );
+            )
+            .await
+            .unwrap();
             let (vote, cert, res, backfill, broadcast) = regs.remove(v).unwrap();
             let engine = FsEngine::new(
                 context.child("node").with_attribute("node", idx),

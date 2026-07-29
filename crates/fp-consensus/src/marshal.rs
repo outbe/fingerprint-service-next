@@ -632,6 +632,12 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
         // The dedup store flush — every finalized block awaits this storage `sync()` before the
         // NEXT block applies; this is the durability point the marshal ack asserts, so a failed
         // sync MUST propagate (acking it would let marshal advance past a non-durable block).
+        //
+        // `DedupState::sync` is NOT a bare fsync: it also commits the freezer checkpoint set that
+        // makes those buckets re-openable at all. Marshal's recovery point is its own durable
+        // cursor and it resumes at cursor+1, so a block acked while its checkpoint is stale is
+        // never re-delivered and its claims are silently, permanently lost. Nothing here may be
+        // made lazy or moved after the ack.
         let sync_t0 = Instant::now();
         self.state.dedup.sync().await.map_err(FsApplyError::from)?;
         let sync_ms = sync_t0.elapsed().as_millis() as u64;
@@ -1182,7 +1188,9 @@ mod tests {
             let state = FsState::<PsoFpV1, deterministic::Context>::new(
                 context.child("state"),
                 DedupConfig::new(TimeAnchor::new(0, 1), "fsm"),
-            );
+            )
+            .await
+            .unwrap();
             let genesis = fs_genesis_block::<PsoFpV1>().digest();
             let (mut store, _handle) = FsStore::new(context.child("store"), state, genesis);
 
@@ -1248,7 +1256,9 @@ mod tests {
             let state = FsState::<PsoFpV1, deterministic::Context>::new(
                 context.child("state"),
                 DedupConfig::new(TimeAnchor::new(0, 1), "fsm-cap"),
-            );
+            )
+            .await
+            .unwrap();
             let genesis = fs_genesis_block::<PsoFpV1>().digest();
             let (mut store, _handle) = FsStore::new(context.child("store"), state, genesis);
 

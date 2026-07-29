@@ -75,20 +75,29 @@ impl From<ApplyError> for FsApplyError {
 impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     /// Build the unified state: a fresh [`ManagementState`] (directory keeping the default
     /// number of reshare generations) + a [`DedupState`] over `context`, sharing the one store
-    /// handle.
-    pub fn new(context: E, cfg: DedupConfig) -> Self {
-        Self { mgmt: ManagementState::new(), dedup: DedupState::new(context, cfg) }
+    /// handle. The dedup half is opened against its durable checkpoint set and **recovered**
+    /// (pre-restart buckets re-opened) before it is returned, so no block can be applied
+    /// against an unrecovered store.
+    pub async fn new(context: E, cfg: DedupConfig) -> Result<Self, ApplyError> {
+        Self::build(ManagementState::new(), context, cfg).await
     }
 
     /// Build the unified state with the directory retaining the last `keep_generations` reshare
     /// generations per epoch (`N = active_generations`). Threads a non-default `N` into the
     /// mgmt directory so all three retention windows — this directory, the node ring, and the
     /// gateway's pinned-generation window — stay aligned end-to-end.
-    pub fn with_keep_generations(context: E, cfg: DedupConfig, keep_generations: usize) -> Self {
-        Self {
-            mgmt: ManagementState::with_keep_generations(keep_generations),
-            dedup: DedupState::new(context, cfg),
-        }
+    pub async fn with_keep_generations(
+        context: E,
+        cfg: DedupConfig,
+        keep_generations: usize,
+    ) -> Result<Self, ApplyError> {
+        Self::build(ManagementState::with_keep_generations(keep_generations), context, cfg).await
+    }
+
+    async fn build(mgmt: ManagementState<S>, context: E, cfg: DedupConfig) -> Result<Self, ApplyError> {
+        let mut dedup = DedupState::init(context, cfg).await?;
+        dedup.recover().await?;
+        Ok(Self { mgmt, dedup })
     }
 
     /// Apply one command at `height`, zooming into the half it belongs to. The dedup half
@@ -205,7 +214,7 @@ mod tests {
     fn mixed_log_touches_both_halves() {
         deterministic::Runner::default().start(|context| async move {
             let d = dealt(0xA1);
-            let mut s = St::new(context.child("a"), cfg("a"));
+            let mut s = St::new(context.child("a"), cfg("a")).await.unwrap();
 
             assert!(matches!(s.apply(finalize(&d), 1).await, Ok(FsOutcome::Committee)));
             let agr = FsCommand::AgreeQualifiedLogs {
@@ -230,8 +239,8 @@ mod tests {
     fn same_log_converges() {
         deterministic::Runner::default().start(|context| async move {
             let d = dealt(0xA1);
-            let mut s1 = St::new(context.child("s1"), cfg("s1"));
-            let mut s2 = St::new(context.child("s2"), cfg("s2"));
+            let mut s1 = St::new(context.child("s1"), cfg("s1")).await.unwrap();
+            let mut s2 = St::new(context.child("s2"), cfg("s2")).await.unwrap();
             for s in [&mut s1, &mut s2] {
                 s.apply(finalize(&d), 1).await.unwrap();
                 s.apply(claim(1), 1).await.unwrap();
@@ -250,7 +259,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let d = dealt(0xA1);
             // N = 2: keep exactly the last 2 reshare generations of epoch 0.
-            let mut s = St::with_keep_generations(context.child("k2"), cfg("k2"), 2);
+            let mut s = St::with_keep_generations(context.child("k2"), cfg("k2"), 2).await.unwrap();
             for g in 0..4u32 {
                 s.apply(
                     FsCommand::Finalize {
@@ -282,7 +291,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let a = dealt(0xA1);
             let b = dealt(0xB2); // different committee ⇒ different PK_e
-            let mut s = St::new(context.child("c"), cfg("c"));
+            let mut s = St::new(context.child("c"), cfg("c")).await.unwrap();
             s.apply(finalize(&a), 1).await.unwrap();
 
             // A block: a good claim, then a split-brain re-finalize of epoch 0, then another claim.

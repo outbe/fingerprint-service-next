@@ -195,7 +195,9 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
             context.child("state").with_attribute("node", idx),
             DedupConfig::new(TimeAnchor::new(0, 1), format!("rs{idx}")),
             keep as usize,
-        );
+        )
+        .await
+        .unwrap();
         let engine = FsEngine::new(
             context.child("node").with_attribute("node", idx),
             pk.clone(),
