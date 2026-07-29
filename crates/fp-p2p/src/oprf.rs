@@ -3,21 +3,26 @@
 use ark_bn254::Fr;
 use commonware_math::algebra::Random as _;
 use commonware_parallel::Strategy;
-use rand::rngs::OsRng;
 
-use fp_core::{FpSuite, Point, Scalar};
+use fp_core::{csprng, FpSuite, Point, Scalar};
 
 use crate::{OprfError, Suite};
 
 /// Parallel per-point client **blind**: preimage → (`B_j = [ρ_j]·h1(preimage_j)`, `ρ_j`),
 /// order-preserving so `B_j`/`ρ_j` stay index-aligned with `preimages[j]`. Each closure
-/// mints a fresh `OsRng` (a stateless ZST — never a shared `&mut` across workers); ρ is
+/// mints a fresh [`csprng`] (owned per call — never a shared `&mut` across workers); ρ is
 /// secret ephemeral randomness, so which core draws which ρ is immaterial. Small batches
 /// stay serial.
+///
+/// ρ is one of the three security-critical draws (see [`fp_core::rng`]): it is what hides
+/// the transaction from the committee, so it MUST come from the OS-seeded CSPRNG — never a
+/// seeded or reused generator. One ρ is drawn per generator here, so the per-point cost stays
+/// a single OS read — the same as the pre-rand-0.10 `OsRng` this replaced — with no
+/// fallible-RNG panic adapter at the call site.
 pub(crate) fn blind_batch(preimages: &[Vec<u8>]) -> (Vec<Point<Suite>>, Vec<Scalar>) {
     let blind_one = |pre: &Vec<u8>| -> (Point<Suite>, Scalar) {
         let p = Suite::h1(pre);
-        let rho = Scalar::random(&mut OsRng);
+        let rho = Scalar::random(csprng());
         (Suite::blind(&p, &rho), rho)
     };
     if preimages.len() < fp_core::OPRF_PARALLEL_THRESHOLD {

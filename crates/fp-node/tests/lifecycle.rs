@@ -15,7 +15,7 @@ use fp_node::{FpNode, NodeError};
 
 /// A deterministic dummy ed25519 p2p key from a seed (the directory just carries it here).
 fn p2p_key(seed: u64) -> ed25519::PublicKey {
-    ed25519::PrivateKey::random(&mut StdRng::seed_from_u64(seed)).public_key()
+    ed25519::PrivateKey::random(StdRng::seed_from_u64(seed)).public_key()
 }
 
 const CANON_V1: &str =

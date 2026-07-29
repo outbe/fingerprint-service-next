@@ -36,9 +36,7 @@ use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{Clock, Spawner};
 use futures::channel::{mpsc, oneshot};
 use futures::{FutureExt, StreamExt};
-use rand::rngs::OsRng;
-
-use fp_core::{EpochStatus, FpSuite, GroupKey, Point, Share, Sharing};
+use fp_core::{csprng, EpochStatus, FpSuite, GroupKey, Point, Share, Sharing};
 use fp_node::{evaluate_wire_with, FpNode};
 
 use crate::frame::{
@@ -531,7 +529,7 @@ where
             .child("combine_verify")
             .shared(true)
             .spawn(move |_| async move {
-                let ok = Suite::verify_combined_batch(&pk_e, &blinded, &combined, &mut OsRng);
+                let ok = Suite::verify_combined_batch(&pk_e, &blinded, &combined, &mut csprng());
                 (ok, combined)
             })
             .await

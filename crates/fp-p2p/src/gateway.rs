@@ -18,9 +18,7 @@ use commonware_runtime::{Clock, Spawner};
 use commonware_utils::Participant;
 use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt};
-use rand::rngs::OsRng;
-
-use fp_core::{FpSuite, GroupKey, PartialSignature, Point, Share, Sharing};
+use fp_core::{csprng, FpSuite, GroupKey, PartialSignature, Point, Share, Sharing};
 
 use crate::frame::{compress_point, decode_points, Frame, PointBytes};
 use crate::{OprfError, Suite, Var};
@@ -249,7 +247,8 @@ where
         // batch and are dropped. This is also the backstop that makes routing mistakes
         // harmless — a stale or mis-delivered shard (e.g. a late "S" for a since-reaped/
         // reused rid) is for different blinded points, so it fails here and never reaches
-        // `good`. Fresh `OsRng` drawn after the shards arrive (the node has committed them).
+        // `good`. A fresh `csprng()` is drawn after the shards arrive (the node has committed
+        // them) — the coefficients' unpredictability IS the batch's soundness argument.
         // Offload the per-shard batch verify (2 MSMs + 1 pairing) to the runtime's blocking
         // pool via `.shared(true)` and await it, so a cooperative worker (which also drives
         // the Simplex timers + gRPC handler) is never parked on the MSM. The verify LOGIC is
@@ -266,7 +265,7 @@ where
             .child("shard_verify")
             .shared(true)
             .spawn(move |_| async move {
-                let ok = Suite::verify_shard_batch(&y_owned, &blinded_c, &shards, &mut OsRng);
+                let ok = Suite::verify_shard_batch(&y_owned, &blinded_c, &shards, &mut csprng());
                 (ok, shards)
             })
             .await

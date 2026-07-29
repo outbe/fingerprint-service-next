@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use commonware_actor::Feedback;
@@ -34,7 +35,10 @@ use commonware_consensus::simplex::types::{Activity as SimplexActivity, Context 
 use commonware_consensus::simplex::{Config as SimplexConfig, Engine as SimplexEngine, Floor, ForwardingPolicy};
 use commonware_consensus::types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta};
 use commonware_consensus::{Application, Heightable as _, Reporter, Reporters};
-use commonware_cryptography::certificate::{ConstantProvider, Scheme as _};
+// 2026.7 split the old `Scheme` trait in two: `Verifier` (the verification surface, which
+// now owns `certificate_codec_config_unbounded`) and `Scheme: Verifier` (the signing
+// surface). We only call the former here.
+use commonware_cryptography::certificate::{ConstantProvider, Verifier as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_cryptography::sha256::Digest;
 use commonware_cryptography::{Digestible, Hasher, Sha256, Signer as _};
@@ -49,7 +53,12 @@ use commonware_utils::channel::fallible::{AsyncFallibleExt, FallibleExt, Oneshot
 use commonware_utils::channel::{mpsc, oneshot};
 use commonware_utils::Acknowledgement;
 use futures::StreamExt as _;
-use rand::Rng;
+// `Rng` is what commonware's `Application<E>` bounds its context on; `CryptoRng` (=
+// `Rng + TryCryptoRng<Error = Infallible>`) is what the marshal/Simplex stack bounds on and
+// what both `commonware_runtime::{deterministic, tokio}::Context` satisfy. Taken from
+// `rand_core` — in rand 0.10 `rand::Rng` is just a re-export of it, but 0.8's `rand::Rng`
+// was the *extension* trait (now `RngExt`), so name the source to keep the meaning pinned.
+use rand_core::{CryptoRng, Rng};
 
 use fp_core::{EpochStatus, FpSuite};
 use fp_state::dedup::{
@@ -414,6 +423,12 @@ impl<S: FpSuite> Reporter for FsHandle<S> {
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         if let Update::Block(block, ack) = activity {
+            // 2026.7 changed `Update::Block` to carry an `Arc<B>` so marshal can fan one block
+            // out to several reporters without cloning it. We are the sole reporter and the
+            // applier needs an owned block, so take it out of the `Arc` when the refcount is 1
+            // (the normal case — no copy, same as the pre-2026.7 owned block) and fall back to
+            // a clone only if marshal really did hand a copy to someone else.
+            let block = Arc::try_unwrap(block).unwrap_or_else(|shared| (*shared).clone());
             self.sender.send_lossy(StoreMessage::Apply { block, ack });
         }
         Feedback::Ok
@@ -912,7 +927,7 @@ pub fn fs_genesis_block<S: FpSuite>() -> FsBlk<S> {
 pub struct FsEngine<S, E, NP, BL>
 where
     S: FpSuite,
-    E: StoreContext + Spawner + Supervisor + Rng + rand_core::CryptoRngCore,
+    E: StoreContext + Spawner + Supervisor + CryptoRng,
     NP: Provider<PublicKey = PublicKey>,
     BL: Blocker<PublicKey = PublicKey>,
 {
@@ -929,7 +944,7 @@ where
 impl<S, E, NP, BL> FsEngine<S, E, NP, BL>
 where
     S: FpSuite,
-    E: StoreContext + Spawner + Supervisor + Rng + rand_core::CryptoRngCore,
+    E: StoreContext + Spawner + Supervisor + CryptoRng,
     NP: Provider<PublicKey = PublicKey>,
     BL: Blocker<PublicKey = PublicKey>,
 {
@@ -1182,7 +1197,7 @@ mod tests {
                     .shares
                     .iter()
                     .map(|s| {
-                        let key = PrivateKey::random(&mut StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                        let key = PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
                         (s.index.get(), format!("n{}:0", s.index.get()), key)
                     })
                     .collect(),

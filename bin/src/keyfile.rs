@@ -138,7 +138,7 @@ mod tests {
     }
 
     fn a_key() -> PrivateKey {
-        PrivateKey::random(&mut StdRng::seed_from_u64(9))
+        PrivateKey::random(StdRng::seed_from_u64(9))
     }
 
     #[test]

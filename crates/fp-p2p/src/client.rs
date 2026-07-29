@@ -9,9 +9,7 @@ use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{Clock, Spawner};
 use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt};
-use rand::rngs::OsRng;
-
-use fp_core::{FpSuite, GroupKey, Point};
+use fp_core::{csprng, FpSuite, GroupKey, Point};
 
 use crate::frame::Frame;
 use crate::oprf::{blind_batch, unblind_finalize};
@@ -140,7 +138,7 @@ where
             Ok(Frame::Combined { rid, sigmas }) if rid == req_id && sigmas.len() == n => {
                 // Trust anchor: σ_j MUST verify e(σ_j,g₂)==e(B_j,PK_e); the untrusted
                 // gateway cannot forge a valid combined point.
-                if !Suite::verify_combined_batch(pk_e, blinded, &sigmas, &mut OsRng) {
+                if !Suite::verify_combined_batch(pk_e, blinded, &sigmas, &mut csprng()) {
                     return Err(OprfError::VerificationFailed);
                 }
                 return Ok(sigmas);

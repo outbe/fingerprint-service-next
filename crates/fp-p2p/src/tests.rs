@@ -11,7 +11,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use commonware_cryptography::bls12381::dkg::feldman_desmedt::{Dealer, Info, Player, SignedDealerLog};
+use commonware_cryptography::bls12381::dkg::feldman_desmedt::{Dealer, Info, Player, SignedDealerLog, Verdict};
 use commonware_cryptography::bls12381::primitives::sharing::Mode;
 use commonware_cryptography::ed25519;
 use commonware_cryptography::Signer;
@@ -25,13 +25,12 @@ use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Superviso
 use commonware_codec::{DecodeExt, Encode};
 use commonware_utils::ordered::Set;
 use bytes::Bytes;
-use rand::rngs::OsRng;
 use futures::FutureExt as _;
 use commonware_utils::{Participant, N3f1};
 
 use fp_state::management::{canonical_window, EpochDirectory};
 use fp_state::management::dkg::{DealtKey, LocalCommittee};
-use fp_core::{EpochStatus, FpSuite, Point, PsoFpV1, Scalar, Share};
+use fp_core::{csprng, EpochStatus, FpSuite, Point, PsoFpV1, Scalar, Share};
 
 use crate::frame::Frame;
 use crate::{
@@ -425,7 +424,7 @@ fn bench_oprf_pipeline_stages() {
             let m = 1000usize;
             let bb = vec![b; m];
             let ss = vec![sigma; m];
-            let mut rng = OsRng;
+            let mut rng = csprng();
             let biters = 50u64;
             let t = Instant::now();
             for _ in 0..biters {
@@ -492,7 +491,7 @@ fn batched_verify_accepts_valid_rejects_tampered() {
         let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
         let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
         let pk_e = *dealt.sharing.public();
-        let mut rng = OsRng;
+        let mut rng = csprng();
 
         let m = 64usize;
         let mut blinded = Vec::new();
@@ -1126,7 +1125,7 @@ async fn run_injection_case(
         Info::new::<N3f1>(&namespace, 0, None, Mode::default(), set.clone(), set.clone()).expect("info");
     let mut frames: Vec<Bytes> = Vec::with_capacity(decoys);
     for _ in 0..decoys {
-        let (d, _, _) = Dealer::<Var, ed25519::PrivateKey>::start::<N3f1>(OsRng, info.clone(), keys[0].clone(), None)
+        let (d, _, _) = Dealer::<Var, ed25519::PrivateKey>::start::<N3f1>(csprng(), info.clone(), keys[0].clone(), None)
             .expect("decoy dealer");
         let log: SignedDealerLog<Var, ed25519::PrivateKey> = d.finalize::<N3f1>();
         let mut b = vec![b'L'];
@@ -1271,13 +1270,14 @@ fn distributed_dkg_fetches_missing_agreed_log() {
         // Build node 0's SELECTABLE log offline: deal, then have every player ack it
         // (0 reveals ⇒ passes `check_dealer_log`, so it enters the finalized key).
         let (mut dealer0, pub0, privs0) =
-            Dealer::<Var, ed25519::PrivateKey>::start::<N3f1>(OsRng, info.clone(), keys[0].clone(), None)
+            Dealer::<Var, ed25519::PrivateKey>::start::<N3f1>(csprng(), info.clone(), keys[0].clone(), None)
                 .expect("node 0 deal");
         for (ppk, priv_p) in &privs0 {
             let key_p = keys.iter().find(|k| k.public_key() == *ppk).expect("player key").clone();
             let mut player_p =
                 Player::<Var, ed25519::PrivateKey>::new(info.clone(), key_p).expect("player new");
-            if let Some(ack) = player_p.dealer_message::<N3f1>(pks[0].clone(), pub0.clone(), priv_p.clone()) {
+            if let Verdict::Valid(ack) = player_p.dealer_message::<N3f1>(pks[0].clone(), pub0.clone(), priv_p.clone())
+            {
                 let _ = dealer0.receive_player_ack(ppk.clone(), ack);
             }
         }

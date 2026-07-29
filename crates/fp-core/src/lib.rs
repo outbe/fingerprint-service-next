@@ -10,6 +10,8 @@
 //!   is commonware's own `Variant`).
 //! - [`suite`] — the [`FpSuite`] trait + default formulas. The production
 //!   [`PsoFpV1`] selection lives at the crate root.
+//! - [`rng`] — [`csprng`], the single source of production randomness for the
+//!   whole workspace (OS-seeded ChaCha20), and the invariant it protects.
 //!
 //! ```text
 //!   client:      P = H1(x);  B = [rho]P
@@ -23,11 +25,13 @@ pub mod epoch;
 pub mod error;
 pub mod field;
 pub mod primitive;
+pub mod rng;
 pub mod suite;
 
 pub use epoch::EpochStatus;
 pub use error::Error;
 pub use field::{fr_from_be32, fr_to_be32};
+pub use rng::{csprng, try_csprng, ChaCha20Rng, CryptoRng};
 pub use suite::{FpSuite, GroupKey, IdentityPublic, Point};
 
 // Re-export the commonware spine types that appear in the public OPRF surface,

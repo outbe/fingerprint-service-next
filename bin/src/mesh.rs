@@ -1271,7 +1271,7 @@ mod tests {
 
         // A key that belongs to no listed host at all.
         let stranger_dir = scratch("identity-stranger");
-        let stranger = ed25519::PrivateKey::random(&mut StdRng::seed_from_u64(99));
+        let stranger = ed25519::PrivateKey::random(StdRng::seed_from_u64(99));
         let mut absent = cfg.clone();
         absent.private_key_file = key_file(&stranger_dir, &stranger);
         let Err(e) = resolve_mesh(&absent, Role::Full) else { panic!("an unlisted key must fail") };

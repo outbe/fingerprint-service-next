@@ -485,7 +485,7 @@ mod frame_tests {
         let mut rng = StdRng::seed_from_u64(0xD11);
         let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"dir-frame", 5).unwrap().dealt_key();
         let keys: Vec<PublicKey> = (0..5)
-            .map(|i| ed25519::PrivateKey::random(&mut StdRng::seed_from_u64(0x1000 + i)).public_key())
+            .map(|i| ed25519::PrivateKey::random(StdRng::seed_from_u64(0x1000 + i)).public_key())
             .collect();
         let members: Vec<(u32, String, PublicKey)> = dealt
             .shares

@@ -9,4 +9,4 @@ license.workspace = true
 # Suite alias (the production OPRF selection) + the Simplex certificate scheme alias,
 # mirroring alto's `types/` crate (NAMESPACE + channel consts + Scheme aliases).
 fp-core = { path = "../fp-core" }
-commonware-consensus = "2026.5.0"
+commonware-consensus = "2026.7.0"

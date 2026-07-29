@@ -208,7 +208,7 @@ fn live_marshal_fs_converges() {
                 .map(|s| {
                     use commonware_cryptography::Signer as _;
                     use commonware_math::algebra::Random as _;
-                    let key = commonware_cryptography::ed25519::PrivateKey::random(&mut StdRng::seed_from_u64(
+                    let key = commonware_cryptography::ed25519::PrivateKey::random(StdRng::seed_from_u64(
                         s.index.get() as u64,
                     ))
                     .public_key();

@@ -168,8 +168,10 @@ fn keygen(out: &Path, address: &str, egress: Option<&str>) -> anyhow::Result<Str
             )
         })?;
     }
-    // `OsRng` — a host identity must not be derivable from anything but the OS entropy pool.
-    let key = PrivateKey::random(&mut rand::rngs::OsRng);
+    // Key generation — a host identity must not be derivable from anything but the OS entropy
+    // pool. `fp_core::csprng()` is a ChaCha20 stream freshly seeded from `SysRng` on this call
+    // (see `fp_core::rng`); never a seeded or reused generator.
+    let key = PrivateKey::random(fp_core::csprng());
     // Written before anything is printed, so a refused overwrite never emits a peer line for a
     // key the operator does not actually hold.
     fp_bin::keyfile::write_private_key(out, &key)?;

@@ -294,7 +294,12 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         }
         let cfg = self.bucket_cfg("claim", fs_epoch);
         let child = self.context.child("dedup_claim").with_attribute("epoch", fs_epoch);
-        let freezer = ClaimFreezer::<E>::init(child, cfg).await.map_err(store_err)?;
+        // `None` checkpoint == the behaviour of commonware 2026.5's 2-arg `Freezer::init`,
+        // which was defined as `init_with_checkpoint(context, config, None)`. 2026.7 merged
+        // the two constructors and made the argument explicit; this is not a change in
+        // behaviour. Threading a real `Checkpoint` is part of the still-unbuilt recovery
+        // story described below, not of this call.
+        let freezer = ClaimFreezer::<E>::init(child, cfg, None).await.map_err(store_err)?;
         // A freshly-opened bucket starts empty (`acc`/`count` empty, freezer new *or* recovered).
         // The bloom is likewise empty and marked sound: from here it grows in lockstep with the
         // freezer, so "absent" is trustworthy. NOTE: when marshal recovery over a *pre-existing*
@@ -323,7 +328,12 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         }
         let cfg = self.bucket_cfg("seal", seal_epoch);
         let child = self.context.child("dedup_seal").with_attribute("epoch", seal_epoch);
-        let freezer = SealFreezer::<E>::init(child, cfg).await.map_err(store_err)?;
+        // `None` checkpoint == the behaviour of commonware 2026.5's 2-arg `Freezer::init`,
+        // which was defined as `init_with_checkpoint(context, config, None)`. 2026.7 merged
+        // the two constructors and made the argument explicit; this is not a change in
+        // behaviour. Threading a real `Checkpoint` is part of the still-unbuilt recovery
+        // story described below, not of this call.
+        let freezer = SealFreezer::<E>::init(child, cfg, None).await.map_err(store_err)?;
         self.seal_buckets.insert(seal_epoch, freezer);
         self.seal_epochs.insert(seal_epoch);
         Ok(())

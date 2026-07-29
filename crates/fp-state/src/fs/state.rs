@@ -181,7 +181,7 @@ mod tests {
         d.shares
             .iter()
             .map(|s| {
-                let key = ed25519::PrivateKey::random(&mut StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                let key = ed25519::PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
                 (s.index.get(), format!("n{}:0", s.index.get()), key)
             })
             .collect()

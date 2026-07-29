@@ -15,7 +15,7 @@ const B: u32 = 2911;
 
 /// A deterministic dummy ed25519 p2p key from a seed (the mgmt log just carries it here).
 fn p2p_key(seed: u64) -> IdentityPublic<PsoFpV1> {
-    ed25519::PrivateKey::random(&mut StdRng::seed_from_u64(seed)).public_key()
+    ed25519::PrivateKey::random(StdRng::seed_from_u64(seed)).public_key()
 }
 
 fn members(dealt: &fp_state::management::dkg::DealtKey<PsoFpV1>) -> Vec<(u32, String, IdentityPublic<PsoFpV1>)> {

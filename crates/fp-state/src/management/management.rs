@@ -333,7 +333,7 @@ mod tests {
     type Suite = PsoFpV1;
 
     fn pk(seed: u64) -> IdentityPublic<Suite> {
-        ed25519::PrivateKey::random(&mut StdRng::seed_from_u64(seed)).public_key()
+        ed25519::PrivateKey::random(StdRng::seed_from_u64(seed)).public_key()
     }
 
     fn dealt() -> DealtKey<Suite> {

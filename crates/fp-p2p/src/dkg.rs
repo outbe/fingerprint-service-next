@@ -72,7 +72,7 @@ use bytes::Bytes;
 use commonware_codec::{Decode, Encode};
 use commonware_cryptography::bls12381::dkg::feldman_desmedt::{
     Dealer, DealerLog, DealerPrivMsg, DealerPubMsg, Info, Logs, Output, Player, PlayerAck,
-    SignedDealerLog,
+    SignedDealerLog, Verdict,
 };
 use commonware_cryptography::bls12381::primitives::{group::Share, sharing::Mode};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
@@ -83,11 +83,10 @@ use commonware_runtime::{Clock, Spawner};
 use commonware_utils::ordered::Set;
 use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt};
-use rand::rngs::OsRng;
 use thiserror::Error;
 
 use fp_state::management::{DkgAgreement, QualifiedLogs};
-use fp_core::{FpSuite, PsoFpV1, Sharing};
+use fp_core::{csprng, FpSuite, PsoFpV1, Sharing};
 
 /// Re-broadcast interval for still-pending fetch-by-digest requests in phase 5a (an agreed
 /// log this node lacks): short enough to beat the phase deadline comfortably, long enough
@@ -309,9 +308,14 @@ fn serve_fetch<S>(
 /// Phase 1 (deal), dealer-only: `Dealer::start` → unicast each player its
 /// `priv_msg` (`"V"`) + broadcast the `pub_msg` (`"P"`). Returns the started
 /// dealer (with our own deal and self-ack already applied) for phase 3.
+///
+/// This is **key generation** — one of the three draws that must stay OS-seeded
+/// (see [`fp_core::rng`]): the secret polynomial `Dealer::start` samples becomes this
+/// node's contribution to the group key, so a predictable RNG here hands the adversary
+/// the epoch key. A fresh [`csprng`] is minted per phase rather than one being held
+/// across the ceremony.
 fn phase_deal<S, E>(
     ctx: &mut RoundCtx<S, E>,
-    rng: &mut OsRng,
     my_key: &PrivateKey,
     prior_share: Option<Share>,
     player: &mut Player<Var, PrivateKey>,
@@ -320,15 +324,19 @@ where
     S: Sender<PublicKey = PublicKey>,
 {
     let (mut dealer, pub_msg, priv_msgs) =
-        Dealer::<Var, PrivateKey>::start::<Faults>(rng, ctx.info.clone(), my_key.clone(), prior_share)
+        Dealer::<Var, PrivateKey>::start::<Faults>(csprng(), ctx.info.clone(), my_key.clone(), prior_share)
             .map_err(|e| DkgError::Protocol(format!("dealer start: {e:?}")))?;
     let pub_bytes = pub_msg.encode();
     let mut others = Vec::with_capacity(ctx.player_set.len());
     for (player_pk, priv_msg) in priv_msgs {
         if player_pk == ctx.my_pk {
             // Feed my own deal to my own player locally (don't rely on p2p
-            // self-delivery); ack it into my own dealer.
-            if let Some(ack) = player.dealer_message::<Faults>(ctx.my_pk.clone(), pub_msg.clone(), priv_msg) {
+            // self-delivery); ack it into my own dealer. `Verdict::Valid` is commonware
+            // 2026.5's `Some` — that API collapsed today's `Skip`/`Fault` into `None`, and
+            // neither is reachable for our own correctly-formed deal.
+            if let Verdict::Valid(ack) =
+                player.dealer_message::<Faults>(ctx.my_pk.clone(), pub_msg.clone(), priv_msg)
+            {
                 let _ = dealer.receive_player_ack(ctx.my_pk.clone(), ack);
             }
         } else {
@@ -384,7 +392,16 @@ where
             bufs.iter().filter(|(_, (p, v))| p.is_some() && v.is_some()).map(|(k, _)| k.clone()).collect();
         for dpk in ready {
             let (p, v) = bufs.remove(&dpk).unwrap();
-            if let Some(ack) = player.dealer_message::<Faults>(dpk.clone(), p.unwrap(), v.unwrap()) {
+            // Ack only a `Valid` deal. commonware 2026.5 returned `Option` here and `None`
+            // covered every case 2026.7 now splits into `Skip` (we already hold this dealer's
+            // view) and `Fault` (dealer not in the set / bad pub_msg / bad priv_msg), so
+            // withholding the ack for both preserves the prior behaviour exactly. `Fault` is
+            // newly *distinguishable*, but acting on it (reporting/blocking the dealer) would
+            // be a protocol change, not part of this migration. Note the existing design
+            // already denies a faulty dealer the thing that matters: `done.insert` below
+            // retires it either way, and with no ack from us its log cannot reach the
+            // ack threshold needed to enter the qualified set.
+            if let Verdict::Valid(ack) = player.dealer_message::<Faults>(dpk.clone(), p.unwrap(), v.unwrap()) {
                 ctx.sender.send(Recipients::One(dpk.clone()), frame(b'A', &ack.encode()), false);
             }
             done.insert(dpk);
@@ -604,8 +621,11 @@ where
 /// agreed `(dealer, digest)`, record our copy of THAT variant (gathered or just
 /// fetched) iff we hold it, so every honest node's `Logs` is identical — then
 /// `player.finalize` → `(output, this node's own share)`.
+///
+/// `Player::finalize` draws the coefficients for its batched ack-signature verification, so
+/// this RNG is security-critical for the same reason `verify_batch`'s is (see [`fp_core::rng`]):
+/// a predictable draw lets a dealer slip a forged ack past the batch. Fresh [`csprng`] per call.
 fn phase_finalize(
-    rng: &mut OsRng,
     info: &Info<Var, PublicKey>,
     player: Player<Var, PrivateKey>,
     canonical: &QualifiedLogs<Suite>,
@@ -620,7 +640,7 @@ fn phase_finalize(
         }
     }
     player
-        .finalize::<Faults, IdBatch>(rng, logs, &Sequential)
+        .finalize::<Faults, IdBatch>(&mut csprng(), logs, &Sequential)
         .map_err(|e| DkgError::Protocol(format!("player finalize: {e:?}")))
 }
 
@@ -687,7 +707,6 @@ where
 {
     let n_players = NonZeroU32::new(player_set.len() as u32).ok_or(DkgError::Config("empty player set"))?;
     let my_pk = my_key.public_key();
-    let mut rng = OsRng;
 
     // Info is deterministic from the public inputs → identical across nodes.
     let info = Info::<Var, PublicKey>::new::<Faults>(
@@ -729,7 +748,7 @@ where
     // ----- Phase 1 (deal): only if I'm a dealer -----
     let mut my_dealer = None;
     if am_dealer {
-        my_dealer = Some(phase_deal(&mut ctx, &mut rng, &my_key, prior_share, &mut player)?);
+        my_dealer = Some(phase_deal(&mut ctx, &my_key, prior_share, &mut player)?);
     }
     tracing::info!(round, am_dealer, phase_ms = mark.elapsed().as_millis() as u64, "dkg phase 1 (deal) done");
     mark = Instant::now();
@@ -772,7 +791,7 @@ where
         .await?;
 
     // ----- Phase 5b (finalize): record exactly the agreed variant per dealer -----
-    let (output, share) = phase_finalize(&mut rng, &ctx.info, player, &canonical, &have)?;
+    let (output, share) = phase_finalize(&ctx.info, player, &canonical, &have)?;
     tracing::info!(
         round,
         phase_ms = mark.elapsed().as_millis() as u64,
