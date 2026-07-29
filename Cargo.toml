@@ -52,7 +52,7 @@ commonware-runtime = "2026.5.0"   # Storage/Clock/Metrics context for the store
 pso-poseidon = { git = "https://github.com/psonet/pso-poseidon", tag = "v0.4.0" }
 ark-bn254 = "0.6"
 ark-ff = "0.6"
-rand = "0.8"
+rand = "0.9"
 rand_core = "0.6.4"
 hex = "0.4"
 sha2 = "0.11"
