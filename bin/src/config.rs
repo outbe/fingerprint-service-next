@@ -1,5 +1,20 @@
 //! Per-process node config: this process's identity (`node { … }`) plus the shared FS knobs
 //! ([`fp_config`]), parsed from HOCON. Used by both `node-full` and `node-light`.
+//!
+//! # Two addressing modes, selected by the PRESENCE of `mesh { }`
+//!
+//! * **Seed mode** (`mesh { }` absent — the default, and what every existing config uses):
+//!   every identity and address in the deployment is derived from `(seed, size, light_nodes,
+//!   base_port)` onto loopback. One box only. See [`crate::mesh::derive_mesh`].
+//! * **Mesh mode** (`mesh { }` present): identities and addresses are declared. Each host holds
+//!   one private key on disk and every host holds the same peer list, so the deployment can
+//!   span hosts.
+//!
+//! Nothing else selects the mode — no precedence, no fallback, no partial override. A config
+//! that half-derives and half-declares its identities is rejected outright by [`Config::mode`],
+//! because there is no cross-node agreement protocol on the mesh at all: each process builds its
+//! own peer map locally, and a divergence surfaces only as a connection that never
+//! authenticates, logged at `debug!`.
 
 use serde::Deserialize;
 
@@ -11,6 +26,10 @@ pub use fp_config::{DedupConfig, FingerprintConfig, GrpcConfig, LogConfig};
 pub struct Config {
     /// This process's node identity (`node { … }`).
     pub node: NodeConfig,
+    /// The explicit peer mesh (`mesh { … }`). **Its presence selects mesh mode**; absent (the
+    /// default) is seed mode, unchanged.
+    #[serde(default)]
+    pub mesh: Option<MeshConfig>,
     /// Committee timing (`committee { … }`; identity lives in `node`).
     #[serde(default)]
     pub committee: CommitteeConfig,
@@ -29,26 +48,148 @@ pub struct Config {
 }
 
 /// This process's identity — per-process, so it carries its own `index`.
+///
+/// `index` and `epoch` are required in BOTH modes. The other four are **seed-mode only**: each
+/// of them is a hard load error when `mesh { }` is present (see [`Config::mode`]).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
-    /// Deterministic seed for the committee's ed25519 identities.
-    pub seed: u64,
-    /// Committee size `n` (`≥ 4`, i.e. `3f+1`).
-    pub size: usize,
-    /// This process's index in `0..size`.
+    /// This process's index.
+    ///
+    /// In **seed mode** it is this process's position in `0..size` (`node-full`) or in
+    /// `0..light_nodes` (`node-light`), and so it also selects the identity.
+    ///
+    /// In **mesh mode** it is **storage identity only**: it names `$FP_STORAGE_DIR/node{index}`
+    /// and the FS partitions `fs-{index}` / `fs-st-{index}`. It is NOT this host's share index —
+    /// the share index is the sorted position of this host's public key in
+    /// `mesh.committee_peers`, derived and never configured. Keep it stable for the life of this
+    /// host's data directory; changing it orphans the existing store.
     pub index: usize,
-    /// The settlement key epoch this deployment serves.
+    /// The settlement key epoch this deployment serves. Required in both modes.
     pub epoch: u32,
-    /// Base p2p port; node `i` binds `base_port + i`.
-    pub base_port: u16,
-    /// How many storage-less **light nodes** (`node-light`) the deployment reserves p2p
-    /// mesh slots for (identities drawn `2n..2n+light_nodes`, ports `base_port + 2n + i`).
-    /// Default `0` — a committee with no light nodes has a mesh identical to before this
-    /// field existed (so it never perturbs the committee's consensus). For `node-light`
-    /// itself, `index` selects which of these light slots this process is.
+    /// **Seed mode only.** Deterministic seed for the committee's ed25519 identities.
     #[serde(default)]
+    pub seed: Option<u64>,
+    /// **Seed mode only.** Committee size `n` (`≥ 4`, i.e. `3f+1`). In mesh mode the committee
+    /// size is `mesh.committee_peers.len()`.
+    #[serde(default)]
+    pub size: Option<usize>,
+    /// **Seed mode only.** Base p2p port; node `i` binds `base_port + i`. In mesh mode each host
+    /// declares its own `mesh.listen`.
+    #[serde(default)]
+    pub base_port: Option<u16>,
+    /// **Seed mode only.** How many storage-less **light nodes** (`node-light`) the deployment
+    /// reserves p2p mesh slots for (identities drawn `n..n+light_nodes`, ports
+    /// `base_port + n + i`). Defaults to `0` — a committee with no light nodes has a mesh
+    /// identical to before this field existed (so it never perturbs the committee's consensus).
+    /// In mesh mode light hosts are declared in `mesh.light_peers`.
+    #[serde(default)]
+    pub light_nodes: Option<usize>,
+}
+
+/// One host in the explicit peer list — the `(public key, address)` pair every other host needs
+/// in order to dial it and to accept its inbound connections.
+///
+/// Deserialized as `String`s and converted in [`crate::mesh`]: neither `commonware_p2p::Address`
+/// nor `commonware_utils::Hostname` nor `ed25519::PublicKey` implements serde (neither crate
+/// even depends on it), so the validation is explicit and its errors name the offending key.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerConfig {
+    /// This host's ed25519 p2p public key: 64 lowercase hex characters, exactly what
+    /// `cli keygen` prints and what `Display for PublicKey` emits.
+    pub public_key: String,
+    /// What we DIAL: `"ip:port"` or `"hostname:port"`. A hostname is resolved fresh on every
+    /// dial attempt, so a peer can DNS-fail-over without anyone restarting.
+    pub address: String,
+    /// The source **IP** (not a socket — the port is never examined) that this peer's INBOUND
+    /// connections are expected to arrive from. It is never dialed; it gates inbound traffic
+    /// only.
+    ///
+    /// Omit it when `address` is an IP and the peer dials out from that same IP (the common
+    /// case). It is REQUIRED when `address` is a hostname (a name carries no IP), and whenever
+    /// the peer's outbound IP differs from its dial IP (NAT, a multi-homed box, an egress proxy).
+    #[serde(default)]
+    pub egress: Option<String>,
+}
+
+/// The explicit peer mesh (`mesh { … }`) — present ⇒ mesh mode.
+///
+/// `listen` and `private_key_file` are per-host; **everything else is cluster-wide and must be
+/// byte-identical on every host, full and light.** Two independent reasons: every full node
+/// stringifies each member's `address` into the generation-0 `Finalize` command and the N
+/// submissions dedup to one only if those bytes agree; and a p2p link forms only if BOTH sides
+/// hold the other's `(public_key, address)` pair.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshConfig {
+    /// **Per-host.** Where this host's p2p listener BINDS — bind-only. `authenticated::lookup`
+    /// has no self-advertisement mechanism: this address is never signed, advertised or
+    /// compared. What peers dial is this host's own entry in `committee_peers` /
+    /// `light_peers`, so `"0.0.0.0:PORT"` is correct and normal here.
+    pub listen: String,
+    /// **Per-host.** Path to the ONE secret this host holds: 64 hex characters (a 32-byte
+    /// ed25519 seed), owner-readable only. Produced by `cli keygen`. Its public half must
+    /// appear exactly once in the peer list for this host's role.
+    pub private_key_file: String,
+    /// **Cluster-wide.** The FS committee: the Simplex participant set, the DKG dealer/player
+    /// set, and the share-index basis (share index = a key's sorted position here). At least 4
+    /// (`3f+1`).
+    pub committee_peers: Vec<PeerConfig>,
+    /// **Cluster-wide.** Storage-less `node-light` hosts. A separate list, not a flag on the
+    /// committee list: a light key inside `committee_peers` would be dealt a share it cannot
+    /// hold. Both lists nevertheless feed ONE tracked p2p map — a light peer must be tracked by
+    /// the committee or it cannot connect in either direction.
+    #[serde(default)]
+    pub light_peers: Vec<PeerConfig>,
+    /// **Cluster-wide.** Which committee member a light node fetches the epoch directory from,
+    /// as a 64-hex public key. Defaults to the first entry of `committee_peers` (deterministic,
+    /// because that list is byte-identical everywhere).
+    #[serde(default)]
+    pub directory_server: Option<String>,
+    /// **Cluster-wide.** The base p2p timing/limits profile: `"recommended"` (the default —
+    /// upstream's production profile) or `"local"` (upstream's demo profile; **dev/test only**).
+    #[serde(default = "default_mesh_profile")]
+    pub profile: String,
+    /// **Cluster-wide.** Whether non-global source/destination IPs are usable. `is_global`
+    /// excludes far more than loopback — RFC1918, CGNAT (Tailscale's range), link-local,
+    /// documentation, benchmarking, reserved — so this is required for ANY VPC-internal, VPN or
+    /// Tailscale deployment, not just for a loopback devnet.
+    #[serde(default)]
+    pub allow_private_ips: bool,
+    /// **Cluster-wide.** Escape hatch for a peer whose source IP genuinely cannot be known up
+    /// front. GLOBAL, not per-peer: it disables the inbound source-IP check for EVERY peer on
+    /// this host. It does NOT weaken key authentication — an unknown, blocked or
+    /// already-connected peer is still refused. Prefer a correct `egress`.
+    #[serde(default)]
+    pub bypass_ip_check: bool,
+}
+
+/// Default mesh profile (`recommended` — upstream's production timings).
+fn default_mesh_profile() -> String {
+    "recommended".to_string()
+}
+
+/// The seed-mode scalars, once [`Config::mode`] has confirmed all of them are present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeedParams {
+    /// `node.seed`.
+    pub seed: u64,
+    /// `node.size` — the committee size `n`.
+    pub size: usize,
+    /// `node.base_port`.
+    pub base_port: u16,
+    /// `node.light_nodes` (absent ⇒ `0`).
     pub light_nodes: usize,
+}
+
+/// Which addressing mode a config selects. Chosen by the PRESENCE of `mesh { }` — nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityMode<'a> {
+    /// `mesh { }` absent: identities and loopback addresses derived from these scalars.
+    Seed(SeedParams),
+    /// `mesh { }` present: identities and addresses declared.
+    Mesh(&'a MeshConfig),
 }
 
 /// Committee timing (identity is in `node`).
@@ -121,15 +262,91 @@ impl Config {
     /// Parse + validate the HOCON config at `path`.
     pub fn load(path: &str) -> anyhow::Result<Self> {
         let cfg: Config = fp_config::load(path)?;
-        if cfg.node.size < 4 {
-            anyhow::bail!("node.size must be >= 4 (3f+1), got {}", cfg.node.size);
-        }
-        if cfg.node.index >= cfg.node.size {
-            anyhow::bail!("node.index {} out of range for size {}", cfg.node.index, cfg.node.size);
-        }
+        // Committee shape: mode-aware, because `size`/`index` mean different things (and are
+        // absent) under an explicit `mesh { }` block.
+        cfg.validate_committee_index()?;
         // Reject a malformed scheme list here rather than at the first request.
         cfg.fingerprint.scheme_policy()?;
         Ok(cfg)
+    }
+
+    /// Which addressing mode this config selects, rejecting every half-configured state.
+    ///
+    /// Serde cannot express this: a document carrying BOTH `mesh { }` and `node.seed` parses
+    /// cleanly. So the mutual exclusion lives here, and it **rejects** rather than ignores —
+    /// silently ignoring a stale `node.seed` next to a `mesh { }` block is exactly how a
+    /// cluster ends up in two mutually-unauthenticated halves with nothing but `debug!` logs to
+    /// show for it.
+    ///
+    /// Cheap and side-effect-free, so both binaries can call it before opening a socket and
+    /// before the `committee.mesh_warmup_secs` sleep.
+    pub fn mode(&self) -> anyhow::Result<IdentityMode<'_>> {
+        match &self.mesh {
+            Some(mesh) => {
+                for (key, present) in [
+                    ("node.seed", self.node.seed.is_some()),
+                    ("node.size", self.node.size.is_some()),
+                    ("node.base_port", self.node.base_port.is_some()),
+                    ("node.light_nodes", self.node.light_nodes.is_some()),
+                ] {
+                    if present {
+                        anyhow::bail!(
+                            "{key} is a seed-mode key and must be removed when `mesh {{ }}` is \
+                             present: identities come from mesh.private_key_file and \
+                             mesh.committee_peers, and a config that half-derives and \
+                             half-declares its identities silently splits the cluster into two \
+                             mutually-unauthenticated halves."
+                        );
+                    }
+                }
+                Ok(IdentityMode::Mesh(mesh))
+            }
+            None => {
+                /// Every seed-mode scalar names itself and both escape routes, because a
+                /// missing one is equally likely to mean "I meant to write a `mesh { }` block".
+                fn missing(key: &str) -> anyhow::Error {
+                    anyhow::anyhow!(
+                        "{key} is required in seed mode (no `mesh {{ }}` section). Add \
+                         `seed`/`size`/`base_port`, or declare an explicit mesh with a \
+                         `mesh {{ }}` section."
+                    )
+                }
+                Ok(IdentityMode::Seed(SeedParams {
+                    seed: self.node.seed.ok_or_else(|| missing("node.seed"))?,
+                    size: self.node.size.ok_or_else(|| missing("node.size"))?,
+                    base_port: self.node.base_port.ok_or_else(|| missing("node.base_port"))?,
+                    light_nodes: self.node.light_nodes.unwrap_or(0),
+                }))
+            }
+        }
+    }
+
+    /// The seed-mode scalars, or an error if this config is in mesh mode.
+    ///
+    /// The single place the seed-mode `Option`s are unwrapped, so a reader can never turn a
+    /// required check into a silently skipped one.
+    pub fn seed_params(&self) -> anyhow::Result<SeedParams> {
+        match self.mode()? {
+            IdentityMode::Seed(params) => Ok(params),
+            IdentityMode::Mesh(_) => {
+                anyhow::bail!("`mesh {{ }}` is present, so there are no seed-mode scalars to read")
+            }
+        }
+    }
+
+    /// Seed mode's committee-shape checks (`size >= 4`, `index < size`), unchanged. In mesh mode
+    /// there is nothing to check here: the committee size is `mesh.committee_peers.len()` (
+    /// checked when the mesh is resolved) and `node.index` is storage identity, not a position
+    /// in the committee.
+    fn validate_committee_index(&self) -> anyhow::Result<()> {
+        let IdentityMode::Seed(seed) = self.mode()? else { return Ok(()) };
+        if seed.size < 4 {
+            anyhow::bail!("node.size must be >= 4 (3f+1), got {}", seed.size);
+        }
+        if self.node.index >= seed.size {
+            anyhow::bail!("node.index {} out of range for size {}", self.node.index, seed.size);
+        }
+        Ok(())
     }
 }
 
@@ -147,9 +364,14 @@ mod tests {
                    grpc { listen = \"127.0.0.1:53000\" }\n\
                    log { level = \"warn\" }\n";
         let cfg: Config = fp_config::load_str(src).unwrap();
-        assert_eq!(cfg.node.size, 4);
+        assert!(cfg.mesh.is_none(), "no `mesh {{ }}` section ⇒ seed mode");
+        assert_eq!(cfg.node.size, Some(4));
         assert_eq!(cfg.node.index, 2);
         assert_eq!(cfg.node.epoch, 2907);
+        assert_eq!(
+            cfg.mode().expect("seed mode"),
+            IdentityMode::Seed(SeedParams { seed: 7, size: 4, base_port: 29000, light_nodes: 0 }),
+        );
         assert_eq!(cfg.committee.combine_timeout_ms, 5000);
         assert!(cfg.dedup.enabled);
         assert_eq!(cfg.dedup.genesis_secs, 1_758_628_800);
@@ -184,5 +406,149 @@ mod tests {
                    grpc { listen = \"127.0.0.1:53000\" }\n";
         let err = fp_config::load_str::<Config>(src).unwrap_err().to_string();
         assert!(err.contains("combine_timeout_m"), "error should name the unknown key, got: {err}");
+    }
+
+    /// The cluster-wide half of a mesh-mode config, shared by the tests below.
+    const MESH_BLOCK: &str = r#"
+        committee_peers = [
+          { public_key = "1f0a3d5c7e9b0246810a3c5e7092b4d6f8103a5c7e91b3d5f7092a4c6e8013f5a",
+            address    = "fp0.example.net:18100",
+            egress     = "203.0.113.10" },
+          { public_key = "6b31c8f20a4e6d8093b5d7f911a3c5e709b2d4f6081a3c5e7092b4d6f80193ea",
+            address    = "fp1.example.net:18100",
+            egress     = "203.0.113.11" },
+          { public_key = "a70d4b8e12c6a0f4e8215d9b3f7c1a5e90d4b8e2c6a0f4e8215d9b3f7c1a5e952",
+            address    = "203.0.113.12:18100" },
+          { public_key = "d914e73b06a5c8f2d1049b3e7c5a2f80d914e73b06a5c8f2d1049b3e7c5a2f807",
+            address    = "203.0.113.13:18100" },
+        ]
+        light_peers = [
+          { public_key = "3c88b1f5079e2d4a6c8e0b3d5f7192a4c6e8003c88b1f5079e2d4a6c8e0b3d5f",
+            address = "203.0.113.90:18100" },
+        ]
+    "#;
+
+    /// A mesh-mode document: `node { }` without any seed scalar, plus a `mesh { }` block.
+    fn mesh_doc(mesh_extra: &str, node_extra: &str) -> String {
+        format!(
+            "node {{ index = 0, epoch = 2907{node_extra} }}\n\
+             mesh {{\n  listen = \"0.0.0.0:18100\"\n  \
+             private_key_file = \"/etc/fp/node.key\"\n{MESH_BLOCK}\n{mesh_extra}\n}}\n\
+             grpc {{ listen = \"0.0.0.0:18000\" }}\n"
+        )
+    }
+
+    /// The worked operator example parses, and its optional knobs default the documented way.
+    #[test]
+    fn the_mesh_worked_example_parses() {
+        let cfg: Config = fp_config::load_str(&mesh_doc("", "")).expect("mesh config");
+        let mesh = cfg.mesh.as_ref().expect("mesh section");
+        assert_eq!(mesh.committee_peers.len(), 4);
+        assert_eq!(mesh.light_peers.len(), 1);
+        assert_eq!(mesh.committee_peers[0].address, "fp0.example.net:18100");
+        assert_eq!(mesh.committee_peers[0].egress.as_deref(), Some("203.0.113.10"));
+        assert_eq!(mesh.committee_peers[2].egress, None, "a plain IP peer omits egress");
+        // The three optional cluster-wide knobs and their documented defaults.
+        assert_eq!(mesh.profile, "recommended", "the production profile is the mesh-mode default");
+        assert!(!mesh.allow_private_ips);
+        assert!(!mesh.bypass_ip_check);
+        assert_eq!(mesh.directory_server, None);
+        assert!(matches!(cfg.mode().expect("mesh mode"), IdentityMode::Mesh(_)));
+        // `node.index` survives as storage identity; the seed scalars are simply absent.
+        assert_eq!(cfg.node.index, 0);
+        assert_eq!(cfg.node.seed, None);
+    }
+
+    /// The mutual exclusion serde cannot express: EVERY seed-mode key is a hard error next to a
+    /// `mesh { }` block, naming itself, rather than being silently ignored. Silently ignoring one
+    /// is how a cluster ends up half-derived and half-declared — two mutually-unauthenticated
+    /// halves whose only symptom is a `debug!` log.
+    #[test]
+    fn a_seed_mode_key_beside_a_mesh_section_is_rejected_by_name() {
+        for (key, text) in [
+            ("node.seed", ", seed = 7"),
+            ("node.size", ", size = 4"),
+            ("node.base_port", ", base_port = 29000"),
+            ("node.light_nodes", ", light_nodes = 1"),
+        ] {
+            let cfg: Config = fp_config::load_str(&mesh_doc("", text)).expect("parses");
+            let Err(e) = cfg.mode() else { panic!("{key} beside `mesh {{ }}` must be rejected") };
+            let msg = e.to_string();
+            assert!(msg.contains(key), "error should name {key}, got: {msg}");
+            assert!(msg.contains("mesh"), "error should name the other half too, got: {msg}");
+        }
+    }
+
+    /// The other direction: seed mode with a scalar missing names the field AND both escape
+    /// routes, so an operator who meant to write `mesh { }` is told so.
+    #[test]
+    fn a_missing_seed_scalar_names_the_field_and_both_modes() {
+        for (key, doc) in [
+            ("node.seed", "node { size = 4, index = 0, epoch = 2907, base_port = 29000 }"),
+            ("node.size", "node { seed = 7, index = 0, epoch = 2907, base_port = 29000 }"),
+            ("node.base_port", "node { seed = 7, size = 4, index = 0, epoch = 2907 }"),
+        ] {
+            let src = format!("{doc}\ngrpc {{ listen = \"127.0.0.1:53000\" }}\n");
+            let cfg: Config = fp_config::load_str(&src).expect("parses");
+            let Err(e) = cfg.mode() else { panic!("a seed config without {key} must be rejected") };
+            let msg = e.to_string();
+            assert!(msg.contains(key), "error should name {key}, got: {msg}");
+            assert!(msg.contains("mesh"), "error should offer mesh mode, got: {msg}");
+        }
+    }
+
+    /// `light_nodes` is the one seed scalar that is genuinely optional (default `0`).
+    #[test]
+    fn seed_mode_light_nodes_defaults_to_zero() {
+        let src = "node { seed = 7, size = 4, index = 0, epoch = 2907, base_port = 29000 }\n\
+                   grpc { listen = \"127.0.0.1:53000\" }\n";
+        let cfg: Config = fp_config::load_str(src).expect("parses");
+        assert_eq!(cfg.seed_params().expect("seed mode").light_nodes, 0);
+    }
+
+    /// A typo inside a peer entry must be a path-qualified parse error, not a silent default —
+    /// a silently-dropped `egress` is a peer that cannot connect inbound, with `debug!` logs as
+    /// the only symptom.
+    #[test]
+    fn a_typo_inside_a_peer_entry_is_path_qualified() {
+        let src = mesh_doc("", "").replace("egress     = \"203.0.113.10\"", "egres = \"203.0.113.10\"");
+        let err = fp_config::load_str::<Config>(&src).unwrap_err().to_string();
+        assert!(err.contains("egres"), "error should name the unknown key, got: {err}");
+        assert!(
+            err.contains("committee_peers"),
+            "error should be path-qualified to the peer list, got: {err}"
+        );
+    }
+
+    /// A typo'd `mesh { }` key is likewise rejected rather than defaulted.
+    #[test]
+    fn a_typoed_mesh_key_is_rejected() {
+        let src = mesh_doc("", "").replace("private_key_file", "privatekeyfile");
+        let err = fp_config::load_str::<Config>(&src).unwrap_err().to_string();
+        assert!(err.contains("privatekeyfile"), "error should name the unknown key, got: {err}");
+    }
+
+    /// Seed mode's committee-shape checks are unchanged, and they must NOT fire in mesh mode
+    /// (where `node.index` is storage identity, not a committee position, and the committee size
+    /// is the length of `mesh.committee_peers`).
+    #[test]
+    fn committee_shape_checks_are_seed_mode_only() {
+        let too_small = "node { seed = 7, size = 3, index = 0, epoch = 2907, base_port = 29000 }\n\
+                         grpc { listen = \"127.0.0.1:53000\" }\n";
+        let cfg: Config = fp_config::load_str(too_small).expect("parses");
+        let Err(e) = cfg.validate_committee_index() else { panic!("size 3 is not 3f+1") };
+        assert!(e.to_string().contains("node.size"), "got: {e}");
+
+        let out_of_range = "node { seed = 7, size = 4, index = 4, epoch = 2907, base_port = 29000 }\n\
+                            grpc { listen = \"127.0.0.1:53000\" }\n";
+        let cfg: Config = fp_config::load_str(out_of_range).expect("parses");
+        let Err(e) = cfg.validate_committee_index() else { panic!("index 4 is out of range") };
+        assert!(e.to_string().contains("node.index"), "got: {e}");
+
+        // Mesh mode: `index = 9` with a 4-host committee is legal — it names node9's store.
+        let cfg: Config = fp_config::load_str(&mesh_doc("", "")).expect("parses");
+        let mut cfg = cfg;
+        cfg.node.index = 9;
+        cfg.validate_committee_index().expect("mesh mode does not range-check node.index");
     }
 }

@@ -47,7 +47,7 @@ use fp_state::management::canonical_window;
 use fp_bin::config::Config;
 use fp_bin::fs_adapter::FsBackendAdapter;
 use fp_bin::init_tracing;
-use fp_bin::mesh::{derive_mesh, Mesh};
+use fp_bin::mesh::{resolve, P2pPolicy, Resolved, Role};
 
 // Shared p2p namespaces + multiplexed channel ids + framing consts + the OPRF `Suite` alias
 // now live in `fp-types` (single source of truth). The "must match `node-light`" invariant
@@ -106,28 +106,35 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
     // log → epoch Live → serving. This localizes the boot breakdown even when the run never
     // reaches steady-state throughput (the guaranteed deliverable on a thermally-saturated box).
     let boot_start = Instant::now();
-    let n = cfg.node.size;
     let me = cfg.node.index;
     let epoch = cfg.node.epoch;
     let quotas = ChannelQuotas::new();
 
-    // ----- 1. Deterministic identities + mesh — the ONE shared derivation (`fp_bin::mesh`),
-    // so this binary and `node-light` can never diverge on it. -----
-    let Mesh { node_keys, node_pks, node_addrs, mesh, node_set, .. } =
-        derive_mesh(cfg.node.seed, n, cfg.node.light_nodes, cfg.node.base_port)?;
+    // ----- 1. Resolve this host's identity, listen address and the tracked mesh — the ONE
+    // shared resolver (`fp_bin::mesh::resolve`), so this binary and `node-light` can never
+    // diverge on it. It dispatches on the presence of `mesh { }`: seed mode re-projects the
+    // deterministic loopback derivation, mesh mode reads this host's key file and the declared
+    // peer list. Everything below is one code path. -----
+    let Resolved { my_key, my_pk, listen, mesh, node_set, endpoint_of, p2p, .. } =
+        resolve(&cfg, Role::Full)?;
+    // The committee size is the participant set in BOTH modes (in seed mode that is `node.size`),
+    // so nothing downstream reads a seed-mode scalar.
+    let n = node_set.len();
 
     // ----- 2. This node's ONE p2p peer (DKG 0 / Evaluate 1 / management 2-4 / dedup 5-9). -----
     let NodePeer { oracle, dkg, reshare, eval, directory, dedup, handle: node_net_handle } =
-        start_node_peer(&ctx, node_keys[me].clone(), node_addrs[me], mesh, &quotas);
+        start_node_peer(&ctx, my_key.clone(), listen, p2p, mesh, &quotas);
     let net_handles: Vec<Handle<()>> = vec![node_net_handle];
-    tracing::info!(node = me, n, addr = %node_addrs[me], boot_ms = boot_start.elapsed().as_millis() as u64, "node-full peer up");
+    // `pk` is what identifies this process in mesh mode: `node` is only its storage index there,
+    // so the public key is the field an operator matches against a `mesh.committee_peers` entry.
+    tracing::info!(node = me, pk = %my_pk, n, addr = %listen, boot_ms = boot_start.elapsed().as_millis() as u64, "node-full peer up");
 
     // ----- 3. Wait for the mesh, then run the distributed DKG (agreed through the
     // management Simplex, then stopped). -----
     ctx.sleep(Duration::from_secs(cfg.committee.mesh_warmup_secs)).await;
     let FsRuntime { handle: fs_handle, engine_handles: fs_engine_handles } =
-        start_fs_engine(&ctx, &cfg, node_keys[me].clone(), node_pks[me].clone(), &node_set, oracle, dedup).await?;
-    let my_share = run_boot_dkg(&ctx, &cfg, node_keys[me].clone(), &node_set, &fs_handle, dkg).await?;
+        start_fs_engine(&ctx, &cfg, my_key.clone(), my_pk.clone(), &node_set, oracle, dedup).await?;
+    let my_share = run_boot_dkg(&ctx, &cfg, my_key.clone(), &node_set, &fs_handle, dkg).await?;
 
     let sharing = my_share.sharing.clone();
     let pk_e = *sharing.public();
@@ -135,7 +142,7 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
     tracing::info!(n, t = need, epoch, boot_ms = boot_start.elapsed().as_millis() as u64, "DKG complete — PK_e agreed; no party held k_e (time-to-DKG-complete)");
 
     // ----- 3b. Record the epoch directory THROUGH consensus (a generation-0 Finalize). -----
-    let gen0 = submit_gen0_finalize(&fs_handle, epoch, &node_set, &node_pks, &node_addrs, sharing.clone());
+    let gen0 = submit_gen0_finalize(&fs_handle, epoch, &node_set, &endpoint_of, sharing.clone());
 
     // ----- 3c. Serve the GetEpoch directory for light nodes (reshare-aware). -----
     spawn_directory_server(&ctx, fs_handle.clone(), epoch, gen0.opens_day, boot_start, directory);
@@ -144,7 +151,7 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
     // DKG share, and gathers this host's own rounds — contributing its own shard in-process),
     // the keyring lifecycle bridge, and the gRPC OPRF backend over it. -----
     let EvalPlane { backend, mailbox } = spawn_eval_plane(
-        &ctx, &cfg, boot_start, node_pks[me].clone(), my_share.share.clone(), &node_set, sharing,
+        &ctx, &cfg, boot_start, my_pk.clone(), my_share.share.clone(), &node_set, sharing,
         pk_e, need, eval, &fs_handle,
     );
 
@@ -158,7 +165,7 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
     // pool (inside the driver). -----
     {
         let params = ReshareParams {
-            my_key: node_keys[me].clone(),
+            my_key: my_key.clone(),
             node_set: node_set.clone(),
             namespace: P2P_NAMESPACE.to_vec(),
             phase_timeout: Duration::from_secs(cfg.committee.dkg_phase_timeout_secs),
@@ -271,11 +278,12 @@ struct NodePeer {
 fn start_node_peer(
     ctx: &Ctx,
     key: PrivateKey,
-    addr: SocketAddr,
+    listen: SocketAddr,
+    p2p: P2pPolicy,
     mesh: Map<PublicKey, Address>,
     quotas: &ChannelQuotas,
 ) -> NodePeer {
-    let node_cfg = lookup::Config::local(key, P2P_NAMESPACE, addr, MAX_MSG);
+    let node_cfg = p2p.lookup_config(key, P2P_NAMESPACE, listen, MAX_MSG);
     let (mut node_net, mut node_oracle) = Network::new(ctx.child("node_net"), node_cfg);
     let _ = node_oracle.track(0, mesh);
     let dkg = node_net.register(DKG_CHANNEL, quotas.dkg, BACKLOG);
@@ -360,7 +368,8 @@ async fn run_boot_dkg(
     fs_handle: &FsHandle<Suite>,
     dkg: P2pChannel,
 ) -> anyhow::Result<DkgShare> {
-    let n = cfg.node.size;
+    // The committee size is the participant set — the same number in both addressing modes.
+    let n = node_set.len();
     let agreement =
         FsConsensusAgreement::new(
         fs_handle.clone(),
@@ -409,25 +418,23 @@ fn submit_gen0_finalize(
     fs_handle: &FsHandle<Suite>,
     epoch: u32,
     node_set: &Set<PublicKey>,
-    node_pks: &[PublicKey],
-    node_addrs: &[SocketAddr],
+    endpoint_of: &HashMap<PublicKey, String>,
     sharing: Sharing<Var>,
 ) -> Gen0Directory {
     let (opens_day, expires_day) = canonical_window(epoch);
     // Share index i is the sorted position of the node's pubkey in `node_set`, so build the
-    // directory members from `node_set` (not `node_addrs`, which is unsorted) paired with each
-    // node's address + ed25519 p2p key. Deterministic on every process (same set + addresses),
-    // so the N identical submissions are command-id-deduped to one. The p2p key + endpoint are
-    // what let a light node route to and authenticate committee member i.
-    let addr_of: HashMap<PublicKey, SocketAddr> =
-        node_pks.iter().cloned().zip(node_addrs.iter().cloned()).collect();
+    // directory members from `node_set` (the sorted committee) paired with each node's
+    // published endpoint text + ed25519 p2p key. Deterministic on every process (same set +
+    // same endpoint text), so the N identical submissions are command-id-deduped to one. The
+    // p2p key + endpoint are what let a light node route to and authenticate committee member i.
     let finalize_members: Vec<(u32, String, PublicKey)> = node_set
         .iter()
         .cloned()
         .enumerate()
         .map(|(i, pk)| {
-            let addr = addr_of.get(&pk).copied().expect("every node pubkey has an address");
-            (i as u32, addr.to_string(), pk)
+            let endpoint =
+                endpoint_of.get(&pk).cloned().expect("every committee pubkey has an endpoint");
+            (i as u32, endpoint, pk)
         })
         .collect();
     fs_handle.submit(FsCommand::Finalize {

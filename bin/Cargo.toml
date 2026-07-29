@@ -37,6 +37,7 @@ commonware-runtime = "2026.5.0"
 commonware-p2p = "2026.5.0"
 commonware-consensus = "2026.5.0"
 commonware-cryptography.workspace = true
+commonware-codec.workspace = true # the ONLY public path between a `PrivateKey` and its 32 raw bytes
 commonware-math.workspace = true
 commonware-utils.workspace = true
 # Binary glue.
@@ -46,7 +47,8 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand.workspace = true
-hex.workspace = true # cli: hex-encode the fingerprint / decode the ctx cursor
+hex.workspace = true # cli: hex-encode the fingerprint / decode the ctx cursor; keyfile: the on-disk format
+zeroize = "1" # scrub the decoded private-key bytes on the way in and out of a key file
 
 [dev-dependencies]
 # Multi-process e2e: spawn N node-full processes, drive them with the volo client.

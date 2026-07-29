@@ -27,9 +27,9 @@
 use std::time::Duration;
 
 use anyhow::Context as _;
-use commonware_p2p::authenticated::lookup::{self, Network};
-use commonware_p2p::AddressableManager;
-use commonware_runtime::{Clock, Handle, Quota, Supervisor};
+use commonware_p2p::authenticated::lookup::Network;
+use commonware_p2p::{AddressableManager, Receiver as _};
+use commonware_runtime::{Clock, Handle, Quota, Spawner, Supervisor};
 
 use fp_core::{ed25519::PublicKey, N3f1};
 use fp_grpc::ComputeService;
@@ -38,28 +38,48 @@ use fp_p2p::{eval_spawn, DirectGateway, DirectoryClient};
 use fp_state::management::canonical_window;
 use fp_types::Suite;
 
-use fp_bin::config::Config;
+use fp_bin::config::{Config, IdentityMode};
 use fp_bin::init_tracing;
-use fp_bin::mesh::{derive_mesh, Mesh};
+use fp_bin::mesh::{resolve, Resolved, Role};
 
 // Shared p2p namespace + channel ids + framing consts now live in `fp-types` (single source
 // of truth; the "MUST match `node-full`" invariant is a compile-time fact).
-use fp_types::{BACKLOG, DIRECTORY_CHANNEL, EVAL_CHANNEL, MAX_MSG, P2P_NAMESPACE};
+use fp_types::{
+    BACKLOG, DEDUP_BACKFILL_CHANNEL, DEDUP_BROADCAST_CHANNEL, DEDUP_CERT_CHANNEL,
+    DEDUP_RESOLVER_CHANNEL, DEDUP_VOTE_CHANNEL, DIRECTORY_CHANNEL, EVAL_CHANNEL, MAX_MSG,
+    P2P_NAMESPACE,
+};
 
 
 fn main() -> anyhow::Result<()> {
     let path = std::env::args().nth(1).context("usage: node-light <config.toml>")?;
-    // Bypass `Config::load`'s committee-index validation (a light node's `index` is a
-    // light-slot index, not a committee index); validate the light-node invariants here.
+    // Bypass `Config::load`'s committee-index validation (in SEED mode a light node's `index` is
+    // a light-slot index, not a committee index); validate the light-node invariants here.
+    // `Config::mode` still runs, on both arms, so a half-configured document is rejected here
+    // exactly as it is for `node-full`.
     let cfg: Config = fp_config::load(&path)?;
-    if cfg.node.size < 4 {
-        anyhow::bail!("node.size must be >= 4 (3f+1), got {}", cfg.node.size);
-    }
-    if cfg.node.light_nodes == 0 {
-        anyhow::bail!("node.light_nodes must be >= 1 for a light node (reserves its mesh slot)");
-    }
-    if cfg.node.index >= cfg.node.light_nodes {
-        anyhow::bail!("node.index {} out of range for light_nodes {}", cfg.node.index, cfg.node.light_nodes);
+    match cfg.mode()? {
+        IdentityMode::Seed(seed) => {
+            if seed.size < 4 {
+                anyhow::bail!("node.size must be >= 4 (3f+1), got {}", seed.size);
+            }
+            if seed.light_nodes == 0 {
+                anyhow::bail!(
+                    "node.light_nodes must be >= 1 for a light node (reserves its mesh slot)"
+                );
+            }
+            if cfg.node.index >= seed.light_nodes {
+                anyhow::bail!(
+                    "node.index {} out of range for light_nodes {}",
+                    cfg.node.index,
+                    seed.light_nodes
+                );
+            }
+        }
+        // Mesh mode: this host is identified by `mesh.private_key_file`, whose public half must
+        // be in `mesh.light_peers` — `resolve_mesh` checks that (and the whole peer list) below.
+        // `node.index` is a log label only here, so there is no range to check.
+        IdentityMode::Mesh(_) => {}
     }
     init_tracing(&cfg.log.level);
 
@@ -70,9 +90,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Result<()> {
-    let n = cfg.node.size;
-    let light = cfg.node.light_nodes;
-    let me = cfg.node.index; // this process's light-slot index
+    let me = cfg.node.index; // seed mode: this process's light-slot index; mesh mode: a log label
     let epoch = cfg.node.epoch;
     // Per-channel quotas — the shared `fp_types::*_QUOTA_PER_S` values (single source of truth
     // with `node-full`): the hot OPRF Evaluate fan-out stays high; the occasional GetEpoch
@@ -80,26 +98,53 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
     let eval_quota = Quota::per_second(fp_types::EVAL_QUOTA_PER_S);
     let dir_quota = Quota::per_second(fp_types::DIRECTORY_QUOTA_PER_S);
 
-    // ----- 1. The SAME identities + mesh as node-full — the ONE shared derivation
-    // (`fp_bin::mesh`), so the two binaries can never diverge on it. This light node is
-    // `light_keys[me]`. -----
-    let Mesh { light_keys, light_pks, node_pks, light_addrs, mesh, .. } =
-        derive_mesh(cfg.node.seed, n, light, cfg.node.base_port)?;
+    // ----- 1. The SAME identities + mesh as node-full — the ONE shared resolver
+    // (`fp_bin::mesh::resolve`), so the two binaries can never diverge on it. In seed mode this
+    // host is the light slot `me`; in mesh mode it is whichever `mesh.light_peers` entry matches
+    // `mesh.private_key_file`. -----
+    let Resolved { my_key, my_pk, listen, mesh, node_set, directory_server, p2p, .. } =
+        resolve(&cfg, Role::Light)?;
+    let n = node_set.len();
 
     // ----- 2. This light node's p2p peer: Evaluate (fan-out to nodes) + directory (fetch). -----
-    let my_key = light_keys[me].clone();
-    let node_cfg = lookup::Config::local(my_key, P2P_NAMESPACE, light_addrs[me], MAX_MSG);
+    let node_cfg = p2p.lookup_config(my_key, P2P_NAMESPACE, listen, MAX_MSG);
     let (mut net, mut oracle) = Network::new(ctx.child("light_net"), node_cfg);
-    let _ = oracle.track(0, mesh.clone());
+    let _ = oracle.track(0, mesh);
     let (ev_tx, ev_rx) = net.register(EVAL_CHANNEL, eval_quota, BACKLOG);
     let (dir_tx, dir_rx) = net.register(DIRECTORY_CHANNEL, dir_quota, BACKLOG);
+    // A light node is a full member of the committee's ONE tracked mesh — that is the only way
+    // it can dial or be dialed — so every full node's always-on FS plane reaches it: Simplex
+    // emits votes (5) and certificates (6) and the marshal proposes blocks (9) with
+    // `Recipients::All`, which the router fans out to every *connected* peer with no
+    // primary/secondary filter, and the marshal's resolver (7) / backfill (8) address peers
+    // drawn from the same `Provider` (the p2p oracle), which knows the light node too.
+    // A receiving peer builds its rate-limiter map ONLY from the channels it registered, so an
+    // unregistered channel is `Error::InvalidChannel` and tears down the WHOLE connection —
+    // taking the Evaluate link with it, at the Simplex vote rate, forever. Registering the five
+    // dedup-plane channels as no-op DRAIN sinks lets a stray frame be discarded instead. The
+    // quotas mirror `node-full`'s so a burst is throttled identically rather than dropped.
+    // (DKG 0 / reshare 10 / directory 2 are addressed with `Recipients::One`/`Some` to committee
+    // members only, so they never reach a light node and need no drain.)
+    for (label, channel, quota) in [
+        ("drain_vote", DEDUP_VOTE_CHANNEL, Quota::per_second(fp_types::VOTE_QUOTA_PER_S)),
+        ("drain_cert", DEDUP_CERT_CHANNEL, Quota::per_second(fp_types::CERT_QUOTA_PER_S)),
+        ("drain_resolver", DEDUP_RESOLVER_CHANNEL, Quota::per_second(fp_types::RESOLVER_QUOTA_PER_S)),
+        ("drain_backfill", DEDUP_BACKFILL_CHANNEL, Quota::per_second(fp_types::BACKFILL_QUOTA_PER_S)),
+        ("drain_broadcast", DEDUP_BROADCAST_CHANNEL, Quota::per_second(fp_types::BROADCAST_QUOTA_PER_S)),
+    ] {
+        let (_drain_tx, mut drain_rx) = net.register(channel, quota, BACKLOG);
+        ctx.child(label).spawn(move |_| async move {
+            while drain_rx.recv().await.is_ok() {}
+        });
+    }
     let net_handles: Vec<Handle<()>> = vec![net.start()];
-    tracing::info!(light = me, n, addr = %light_addrs[me], "node-light peer up");
+    // `pk` is what identifies this process in mesh mode: `light` is only a log label there, so
+    // the public key is the field an operator matches against a `mesh.light_peers` entry.
+    tracing::info!(light = me, pk = %my_pk, n, addr = %listen, "node-light peer up");
 
     // ----- 3. Warm up the mesh, then fetch the epoch directory from a full node (node 0). -----
     ctx.sleep(Duration::from_secs(cfg.committee.mesh_warmup_secs)).await;
 
-    let directory_server = node_pks[0].clone();
     let client =
         DirectoryClient::start(
         ctx.child("dir_client"),
@@ -144,7 +189,7 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
         ctx.child("eval"),
         ev_tx,
         ev_rx,
-        light_pks[me].clone(),
+        my_pk,
         FpNode::<Suite>::new(),
         fetched.sharing.clone(),
         members,

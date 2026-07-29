@@ -11,11 +11,12 @@
 //!
 //! The boot flow lives inline in each binary; this library exposes what the binaries and
 //! the e2e tests build against: [`config`] (per-process HOCON config), [`fs_adapter`]
-//! (the FS-handle → gRPC `DedupBackend` seam), [`mesh`] (deterministic identity/address
-//! derivation), and [`init_tracing`].
+//! (the FS-handle → gRPC `DedupBackend` seam), [`keyfile`] (an ed25519 private key on disk),
+//! [`mesh`] (identity/address derivation and resolution), and [`init_tracing`].
 
 pub mod config;
 pub mod fs_adapter;
+pub mod keyfile;
 pub mod mesh;
 
 /// Install the tracing subscriber both binaries boot with. `RUST_LOG` wins when set (so a

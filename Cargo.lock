@@ -1846,6 +1846,7 @@ name = "fp-bin"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-math",
@@ -1870,6 +1871,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber 0.3.23",
  "volo-grpc",
+ "zeroize",
 ]
 
 [[package]]

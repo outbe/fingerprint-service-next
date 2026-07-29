@@ -53,6 +53,7 @@ const TARGET_TX_PER_S: u64 = 100_000; // the goal: 100 batches/s × 1000 tx
 
 const OPTS: ClusterOpts = ClusterOpts {
     n: N,
+    light_nodes: 0,
     seed: SEED,
     epoch: EPOCH,
     genesis_secs: SECS,
@@ -63,6 +64,7 @@ const OPTS: ClusterOpts = ClusterOpts {
     reshare_interval_blocks: None,
     active_generations: None,
     log_to_files: true, // node logs land in the temp dir for post-mortems
+    rust_log: None,
     client_name: "fp-tp",
 };
 
