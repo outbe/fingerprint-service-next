@@ -2,15 +2,21 @@
 //!
 //! Runs a **single** node: a real authenticated-p2p peer that participates in the
 //! distributed DKG, serves `Evaluate`, runs the always-on dedup Simplex, and exposes
-//! the gRPC `FingerprintService` (backed by a co-located gateway). N such processes
-//! (indices `0..size`) form the FS — one dedup engine per process, so the always-on
-//! dedup path carries **no all-in-one runtime contention**.
+//! the gRPC `FingerprintService`. N such processes (indices `0..size`) form the FS —
+//! one dedup engine per process, so the always-on dedup path carries **no all-in-one
+//! runtime contention**.
 //!
-//! Identities are derived deterministically from the shared `seed` (draws `0..n` are
-//! the node keys, `n..2n` the co-located-gateway keys); each process selects its own
-//! by `index`. Share indices are the sorted position of a node's pubkey in the
-//! participant set, so every process builds the gateway's committee `members` list
-//! identically with no cross-node exchange.
+//! **One host, one identity.** This process runs exactly ONE p2p peer. Its single
+//! `Evaluate` channel is owned by the merged actor ([`eval_spawn`]), which answers
+//! peers' `"Q"`, routes `"S"` for its own rounds, and gathers the rounds its gRPC front
+//! door opens — contributing this host's own shard **in-process**, because a p2p send
+//! addressed to oneself is silently discarded.
+//!
+//! Identities are derived deterministically from the shared `seed` (draws `0..n` are the
+//! node keys, `n..n+light` the light-node slots); each process selects its own by
+//! `index`. Share indices are the sorted position of a node's pubkey in the participant
+//! set, so every process builds the committee `members` list identically with no
+//! cross-node exchange.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -20,7 +26,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
 use commonware_p2p::authenticated::lookup::{self, Network};
-use commonware_p2p::{Address, AddressableManager, Receiver as _};
+use commonware_p2p::{Address, AddressableManager};
 use commonware_runtime::{Clock, Handle, Quota, Spawner, Supervisor};
 use commonware_utils::ordered::{Map, Set};
 
@@ -32,8 +38,7 @@ use fp_core::{EpochStatus, FpSuite, GroupKey, N3f1, Share, Sharing};
 use fp_grpc::{ComputeService, FingerprintService};
 use fp_node::FpNode;
 use fp_p2p::{
-    directory_refresh_channel, directory_serve_refreshing, dkg_run, node_control_channel, node_serve,
-    DirectGateway, DkgShare, GatewayInstaller, LocalGateway, NodeMailbox,
+    directory_refresh_channel, directory_serve_refreshing, dkg_run, eval_spawn, DirectGateway, DkgShare, EvalMailbox,
 };
 use fp_state::dedup::{DedupConfig as DedupStoreConfig, TimeAnchor};
 use fp_state::fs::{FsCommand, FsState};
@@ -74,9 +79,11 @@ fn main() -> anyhow::Result<()> {
     //      async loops must not starve the latency-sensitive OPRF gather + gRPC handler that
     //      share this pool. NOT `available_parallelism` — that would oversubscribe against the
     //      rayon OPRF pool + the blocking pool.
-    //   2. the tokio blocking pool: the gateway/front-door BLS *verifies* (`gather` +
-    //      `DirectGateway`, now `.shared(true)`), `node_serve`'s decode+eval, and storage I/O —
-    //      CPU-bound work kept OFF the cooperative workers so it can't stall the Simplex timers.
+    //   2. the tokio blocking pool: the BLS *verifies* (`gather`'s per-shard batch verify +
+    //      `DirectGateway`'s combined-σ verify), the Evaluate actor's per-`"Q"` decode+eval, and
+    //      storage I/O — CPU-bound work kept OFF the cooperative workers so it can't stall the
+    //      Simplex timers. The Evaluate actor's LOOP itself stays cooperative and offloads each
+    //      of those individually, so routing never waits on crypto.
     //   3. the process-wide rayon `fp_core::oprf_pool` (sized to the machine): the batch OPRF
     //      math (blind / eval / combine / unblind). A single dedicated `create_strategy`
     //      executor isn't cleanly threadable through the suite's internal `&Sequential`, so we
@@ -106,20 +113,16 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
 
     // ----- 1. Deterministic identities + mesh — the ONE shared derivation (`fp_bin::mesh`),
     // so this binary and `node-light` can never diverge on it. -----
-    let Mesh { node_keys, gw_keys, node_pks, node_addrs, gw_addrs, mesh, node_set, .. } =
+    let Mesh { node_keys, node_pks, node_addrs, mesh, node_set, .. } =
         derive_mesh(cfg.node.seed, n, cfg.node.light_nodes, cfg.node.base_port)?;
 
-    // ----- 2. This node's p2p peer (DKG 0 / Evaluate 1 / management 2-4 / dedup 5-9). -----
+    // ----- 2. This node's ONE p2p peer (DKG 0 / Evaluate 1 / management 2-4 / dedup 5-9). -----
     let NodePeer { oracle, dkg, reshare, eval, directory, dedup, handle: node_net_handle } =
-        start_node_peer(&ctx, node_keys[me].clone(), node_addrs[me], mesh.clone(), &quotas);
+        start_node_peer(&ctx, node_keys[me].clone(), node_addrs[me], mesh, &quotas);
+    let net_handles: Vec<Handle<()>> = vec![node_net_handle];
+    tracing::info!(node = me, n, addr = %node_addrs[me], boot_ms = boot_start.elapsed().as_millis() as u64, "node-full peer up");
 
-    // ----- 3. This node's co-located gateway peer (Evaluate 1) — its own identity/address. -----
-    let GatewayPeer { eval: gw_eval, handle: gw_net_handle } =
-        start_gateway_peer(&ctx, gw_keys[me].clone(), gw_addrs[me], mesh, &quotas);
-    let net_handles: Vec<Handle<()>> = vec![node_net_handle, gw_net_handle];
-    tracing::info!(node = me, n, addr = %node_addrs[me], gateway = %gw_addrs[me], boot_ms = boot_start.elapsed().as_millis() as u64, "node-full peer up");
-
-    // ----- 4. Wait for the mesh, then run the distributed DKG (agreed through the
+    // ----- 3. Wait for the mesh, then run the distributed DKG (agreed through the
     // management Simplex, then stopped). -----
     ctx.sleep(Duration::from_secs(cfg.committee.mesh_warmup_secs)).await;
     let FsRuntime { handle: fs_handle, engine_handles: fs_engine_handles } =
@@ -131,28 +134,28 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
     let need = sharing.required::<N3f1>() as usize;
     tracing::info!(n, t = need, epoch, boot_ms = boot_start.elapsed().as_millis() as u64, "DKG complete — PK_e agreed; no party held k_e (time-to-DKG-complete)");
 
-    // ----- 4b. Record the epoch directory THROUGH consensus (a generation-0 Finalize). -----
+    // ----- 3b. Record the epoch directory THROUGH consensus (a generation-0 Finalize). -----
     let gen0 = submit_gen0_finalize(&fs_handle, epoch, &node_set, &node_pks, &node_addrs, sharing.clone());
 
-    // ----- 4c. Serve the GetEpoch directory for light nodes (reshare-aware). -----
+    // ----- 3c. Serve the GetEpoch directory for light nodes (reshare-aware). -----
     spawn_directory_server(&ctx, fs_handle.clone(), epoch, gen0.opens_day, boot_start, directory);
 
-    // ----- 5. Serve Evaluate with THIS node's own DKG share + the keyring lifecycle bridge. -----
-    let reshare_control_tx =
-        spawn_node_and_lifecycle(&ctx, &cfg, boot_start, my_share.share.clone(), eval, &fs_handle);
+    // ----- 4. The ONE Evaluate plane: the merged actor (answers peers' `"Q"` with THIS node's
+    // DKG share, and gathers this host's own rounds — contributing its own shard in-process),
+    // the keyring lifecycle bridge, and the gRPC OPRF backend over it. -----
+    let EvalPlane { backend, mailbox } = spawn_eval_plane(
+        &ctx, &cfg, boot_start, node_pks[me].clone(), my_share.share.clone(), &node_set, sharing,
+        pk_e, need, eval, &fs_handle,
+    );
 
-    // ----- 6. (The dedup plane is now the unified FS engine, already started above.) -----
-
-    // ----- 7. This node's co-located gateway (the gRPC OPRF backend). -----
-    let GatewayFrontend { backend, installer: gateway_installer, members } =
-        build_gateway(&ctx, &cfg, &node_set, sharing, pk_e, need, gw_eval);
-
-    // ----- 7b. The proactive-reshare driver (Stage 5). With `R = reshare_interval_blocks > 0`
+    // ----- 5. The proactive-reshare driver (Stage 5). With `R = reshare_interval_blocks > 0`
     // it drives generation `g+1` at each `R`-block boundary — same `k_e`/`PK_e`/`F`, refreshed
     // shares — over the ONE always-on FS engine (never a per-epoch engine). Inert when `R = 0`.
-    // The crossover grace lets peers install their `g+1` rings before this node rolls its
-    // gateway, so the pinned-generation gather always finds ≥ t answerers (N ≥ 2 keeps `g`
-    // serving throughout). Its DKG crypto runs on the blocking pool (inside the driver). -----
+    // It installs `g+1` into this host's ring first, then — after the crossover grace, by which
+    // point its peers have installed theirs — rolls the generation this host's gathers PIN, so
+    // a pinned-generation gather always finds ≥ t answerers (N ≥ 2 keeps `g` serving
+    // throughout). Both steps go to the one `EvalMailbox`. Its DKG crypto runs on the blocking
+    // pool (inside the driver). -----
     {
         let params = ReshareParams {
             my_key: node_keys[me].clone(),
@@ -164,17 +167,16 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
             epoch,
             reshare_interval_blocks: cfg.dedup.reshare_interval_blocks,
             finalize_members: gen0.members,
-            gateway_members: members,
             window: (gen0.opens_day, gen0.expires_day),
         };
         let handle = fs_handle.clone();
         let (reshare_tx, reshare_rx) = reshare;
         ctx.child("reshare").spawn(move |c| {
-            run_reshare_driver(c, handle, reshare_tx, reshare_rx, reshare_control_tx, gateway_installer, params, my_share)
+            run_reshare_driver(c, handle, reshare_tx, reshare_rx, mailbox, params, my_share)
         });
     }
 
-    // ----- 8. The gRPC front door: v1 compute-only + v2 dedup/seal, one shared backend. -----
+    // ----- 6. The gRPC front door: v1 compute-only + v2 dedup/seal, one shared backend. -----
     let schemes = cfg.fingerprint.scheme_policy()?;
     tracing::info!(listen = %cfg.grpc.listen, dedup = cfg.dedup.enabled, financial_institution_id_schemes = %schemes, boot_ms = boot_start.elapsed().as_millis() as u64, "node-full ready — serving FingerprintService v1+v2");
     let compute = ComputeService::new(backend).with_scheme_policy(schemes.clone());
@@ -182,7 +184,7 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
         FingerprintService::from_arc(compute.oprf(), FsBackendAdapter::new(fs_handle.clone(), cfg.dedup.enabled))
             .with_scheme_policy(schemes);
     let result = fp_grpc::serve(cfg.grpc.listen, compute, fingerprint).await;
-    drop(net_handles); // keep the p2p peers alive until the server returns
+    drop(net_handles); // keep the p2p peer alive until the server returns
     drop(fs_engine_handles); // and the always-on FS engine
     result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))
 }
@@ -248,7 +250,7 @@ struct NodePeer {
     dkg: P2pChannel,
     /// Persistent proactive-reshare channel — owned by the reshare driver for the process lifetime.
     reshare: P2pChannel,
-    /// OPRF Evaluate channel — this node's `node_serve` side.
+    /// OPRF Evaluate channel — the merged actor's ONE channel (`"Q"`, `"S"` and `"C"`).
     eval: P2pChannel,
     /// GetEpoch directory channel.
     directory: P2pChannel,
@@ -258,8 +260,14 @@ struct NodePeer {
     handle: Handle<()>,
 }
 
-/// Phase 2: bring up this node's p2p peer (DKG 0 / Evaluate 1 / management 2-4 / dedup 5-9)
-/// and register every channel it owns, then start the network.
+/// Phase 2: bring up this host's ONE p2p peer (DKG 0 / Evaluate 1 / management 2-4 / dedup
+/// 5-9) and register every channel it owns, then start the network.
+///
+/// Every channel this identity can receive on is registered here and really consumed —
+/// including the three the always-on Simplex emits with `Recipients::All` (votes 5, certs 6,
+/// buffered blocks 9), which the FS engine drains. That is what makes one identity per host
+/// safe: an unregistered channel would make commonware reject the frame as `InvalidChannel`
+/// and tear down the whole connection, taking the `Evaluate` link down with it.
 fn start_node_peer(
     ctx: &Ctx,
     key: PrivateKey,
@@ -287,55 +295,7 @@ fn start_node_peer(
     NodePeer { oracle: node_oracle, dkg, reshare, eval, directory, dedup, handle }
 }
 
-/// The running co-located gateway peer (phase 3 output).
-struct GatewayPeer {
-    /// OPRF Evaluate channel — the gateway's fan-out side.
-    eval: P2pChannel,
-    /// The running network task (keep alive until shutdown).
-    handle: Handle<()>,
-}
-
-/// Phase 3: bring up this node's co-located gateway peer (Evaluate 1) — its own
-/// identity/address — plus the consensus-broadcast drains, then start the network.
-fn start_gateway_peer(
-    ctx: &Ctx,
-    key: PrivateKey,
-    addr: SocketAddr,
-    mesh: Map<PublicKey, Address>,
-    quotas: &ChannelQuotas,
-) -> GatewayPeer {
-    let gw_cfg = lookup::Config::local(key, P2P_NAMESPACE, addr, MAX_MSG);
-    let (mut gw_net, mut gw_oracle) = Network::new(ctx.child("gw_net"), gw_cfg);
-    let _ = gw_oracle.track(0, mesh);
-    let eval = gw_net.register(EVAL_CHANNEL, quotas.eval, BACKLOG);
-    // The co-located gateway identity shares the ONE authenticated mesh with the node
-    // identities (`gw_oracle.track(0, mesh)` above tracks all 2n peers), so `node_net`'s
-    // always-on Simplex consensus BROADCASTS — votes (ch 5), certs (ch 6) and buffered blocks
-    // (ch 9), each emitted with `Recipients::All` (→ every *connected* peer, gateways included)
-    // — are also delivered to this gateway peer. `gw_net` otherwise registers only EVAL (ch 1),
-    // so commonware rejects each stray consensus frame as `InvalidChannel` and TEARS DOWN the
-    // whole connection — including the EVAL link the gateway needs to fan `Q` out to that node.
-    // That teardown/re-dial churn is exactly the observed "gateway reaches only 1-2 of 5 nodes
-    // per round → 0 tx/s". Registering those three `Recipients::All` channels as no-op DRAIN
-    // sinks lets the stray frame be discarded instead of killing the link, so the EVAL
-    // connection stays up. (Resolver/backfill/DKG/directory traffic is addressed to specific
-    // NODE pubkeys via `Recipients::One`/`Some`, never the gateway identity, so it never reaches
-    // `gw_net` and needs no drain.) The drains are actors owning their own receiver — no shared
-    // state — and exit when the network stops (`recv` errors).
-    for (label, channel, quota) in [
-        ("gw_drain_vote", DEDUP_VOTE_CHANNEL, quotas.vote),
-        ("gw_drain_cert", DEDUP_CERT_CHANNEL, quotas.cert),
-        ("gw_drain_bcast", DEDUP_BROADCAST_CHANNEL, quotas.broadcast),
-    ] {
-        let (_drain_tx, mut drain_rx) = gw_net.register(channel, quota, BACKLOG);
-        ctx.child(label).spawn(move |_| async move {
-            while drain_rx.recv().await.is_ok() {}
-        });
-    }
-    GatewayPeer { eval, handle: gw_net.start() }
-}
-
-/// The always-on unified FS runtime (phase 4 output).
+/// The always-on unified FS runtime (phase 3 output).
 struct FsRuntime {
     /// Mailbox to the running engine (submit / subscribe / epoch_status / directory).
     handle: FsHandle<Suite>,
@@ -361,8 +321,8 @@ async fn start_fs_engine(
         NonZeroU64::new(cfg.dedup.blocks_per_epoch).context("dedup.blocks_per_epoch must be > 0")?;
     // `N = active_generations` — the single retention window driven end-to-end through ALL THREE
     // consumers so a non-default N is consistent: the FS directory (`keep_generations`, below),
-    // the node share-ring (`FpNode::with_generations_retained`, §5), and the gateway's pinned-
-    // generation window (`LocalGateway::new`, §7). Kept aligned so the reshare crossover holds.
+    // the node share-ring (`FpNode::with_generations_retained`, §4), and the Evaluate actor's
+    // pinned-view window (`eval_spawn`, §4). Kept aligned so the reshare crossover holds.
     let active_generations = cfg.dedup.active_generations as usize;
     let scheme_fs = ed_scheme::Scheme::signer(DEDUP_NAMESPACE, node_set.clone(), node_key)
         .ok_or_else(|| anyhow::anyhow!("node {me} is not in the FS participant set"))?;
@@ -390,7 +350,7 @@ async fn start_fs_engine(
     Ok(FsRuntime { handle, engine_handles })
 }
 
-/// Phase 4: run the distributed generation-0 DKG over p2p, agreed through the always-on FS
+/// Phase 3: run the distributed generation-0 DKG over p2p, agreed through the always-on FS
 /// consensus (the boot agreement seam), and return this node's share.
 async fn run_boot_dkg(
     ctx: &Ctx,
@@ -428,7 +388,7 @@ async fn run_boot_dkg(
     .map_err(|e| anyhow::anyhow!("distributed DKG failed: {e}"))
 }
 
-/// The recorded generation-0 directory picture (phase 4b output).
+/// The recorded generation-0 directory picture (phase 3b output).
 struct Gen0Directory {
     /// Canonical window-open day for the epoch.
     opens_day: u64,
@@ -439,7 +399,7 @@ struct Gen0Directory {
     members: Vec<(u32, String, PublicKey)>,
 }
 
-/// Phase 4b: record the epoch directory THROUGH consensus: submit a generation-0 Finalize.
+/// Phase 3b: record the epoch directory THROUGH consensus: submit a generation-0 Finalize.
 /// It is byte-identical on every node (PK_e + Y_i from the DKG, sorted members, pure window),
 /// so the N submissions are command-id-deduped to one; the leader's copy lands, every node
 /// applies it, and the finalized (PK_e, committee, window) becomes readable via
@@ -482,7 +442,7 @@ fn submit_gen0_finalize(
     Gen0Directory { opens_day, expires_day, members: finalize_members }
 }
 
-/// Phase 4c: serve the GetEpoch directory (spec-0004 §6) so a storage-less light node can
+/// Phase 3c: serve the GetEpoch directory (spec-0004 §6) so a storage-less light node can
 /// fetch this epoch's (PK_e, committee incl. ed25519 keys, window, sharing) and gateway to
 /// the committee. The served directory REFRESHES as generations advance: after a reshare
 /// finalizes generation g+1, a re-snapshot is pushed to the serving actor, so a light node
@@ -530,40 +490,75 @@ fn spawn_directory_server(
     });
 }
 
-/// Phase 5: serve Evaluate with THIS node's own DKG share. The epoch is installed
-/// `Pending`; the lifecycle bridge spawned here promotes it Pending→Live→Expired from the
-/// consensus directory (`epoch_status`), replacing the old hardcoded `Live`. The secret
-/// share stays local — only the STATUS is gated on consensus. Returns the second control
-/// sender, for the reshare driver.
-fn spawn_node_and_lifecycle(
+/// The ONE Evaluate plane (phase 4 output).
+struct EvalPlane {
+    /// The gRPC OPRF backend: front door → in-process gather → p2p `"Q"`/`"S"` to the rest of
+    /// the committee, with this host's own shard produced in-process.
+    backend: DirectGateway<lookup::Sender<PublicKey, Ctx>, Ctx>,
+    /// The actor's single lifecycle control surface — keyring status verdicts (from the bridge
+    /// spawned below) and the reshare driver's `install_generation` / `install_view`. One
+    /// identity, one mailbox.
+    mailbox: EvalMailbox,
+}
+
+/// Phase 4: start this host's ONE Evaluate actor over its ONE `Evaluate` channel, and build
+/// the gRPC OPRF backend on top of it.
+///
+/// The actor holds THIS node's own DKG share, so it both answers peers' `"Q"` and contributes
+/// its own shard in-process to the rounds it gathers — the two roles that used to need two p2p
+/// identities and a loopback self-dial. The epoch is installed `Pending`; the lifecycle bridge
+/// spawned here promotes it Pending→Live→Expired from the consensus directory (`epoch_status`).
+/// The secret share stays local — only the STATUS is gated on consensus.
+///
+/// `members` is deterministic: each node's share index is the sorted position of its pubkey in
+/// the participant set, so this is identical on every process with no cross-node exchange. The
+/// actor retains it, so a reshare's `install_view` need only carry the new `Sharing`.
+#[allow(clippy::too_many_arguments)]
+fn spawn_eval_plane(
     ctx: &Ctx,
     cfg: &Config,
     boot_start: Instant,
+    me: PublicKey,
     share: Share,
+    node_set: &Set<PublicKey>,
+    sharing: Sharing<Var>,
+    pk_e: GroupKey<Suite>,
+    need: usize,
     eval: P2pChannel,
     fs_handle: &FsHandle<Suite>,
-) -> NodeMailbox {
+) -> EvalPlane {
     let epoch = cfg.node.epoch;
     let active_generations = cfg.dedup.active_generations as usize;
     let mut node = FpNode::<Suite>::with_generations_retained(active_generations);
     node.install_epoch(epoch, 0, share, EpochStatus::Pending);
-    let (mut control_tx, control_rx) = node_control_channel();
-    // A second sender for the reshare driver: it installs each reshared `g+1` share RELIABLY
-    // (awaiting capacity), unlike the idempotent, lossy status verdicts the lifecycle bridge sends.
-    let reshare_control_tx = control_tx.clone();
-    // `.shared(true)`: node_serve does CPU-bound blocking work per request (the parallel
-    // decode+eval), so run it on the runtime's blocking pool rather than a cooperative
-    // worker — it must not park a worker that also drives consensus/gRPC. The node ACTOR
-    // owns its keys and applies status verdicts from its own loop (no shared lock).
+    let members: Vec<(PublicKey, u32)> =
+        node_set.iter().cloned().enumerate().map(|(i, pk)| (pk, i as u32)).collect();
     let (ev_tx, ev_rx) = eval;
-    ctx.child("node").shared(true).spawn(move |_| node_serve(ev_tx, ev_rx, node, control_rx));
+    // The actor owns the receiver, the share ring, the generation views and the round table —
+    // no lock, no `Arc<Mutex>`. It runs on a cooperative worker and offloads every CPU-bound
+    // step (`"Q"` decode+eval, shard verifies, the combined-σ verify) to the blocking pool, so
+    // it stays free to route the `"S"` frames its own in-flight rounds are waiting on.
+    let (mailbox, combine) = eval_spawn(
+        ctx.child("eval"),
+        ev_tx,
+        ev_rx,
+        me,
+        node,
+        sharing,
+        members,
+        need,
+        Duration::from_millis(cfg.committee.combine_timeout_ms),
+        active_generations, // the SAME N as the FS directory + node ring (all three aligned)
+    );
+    let backend = DirectGateway::new(epoch, pk_e, combine);
     // The keyring lifecycle bridge: on each finalized-height ping, read the epoch's consensus
-    // directory status as of that height's day and feed the verdict to the node actor
-    // (Pending→Live at window open; Expired erases the share — S4). Until the DKG Finalize
-    // lands (`epoch_status` is `None`), no verdict is sent and the node stays Pending.
+    // directory status as of that height's day and feed the verdict to the actor (Pending→Live
+    // at window open; Expired erases the share — S4). Until the DKG Finalize lands
+    // (`epoch_status` is `None`), no verdict is sent and the host stays Pending.
     {
         let handle = fs_handle.clone();
         let anchor = TimeAnchor::new(cfg.dedup.genesis_secs, cfg.dedup.block_interval_secs);
+        let status_mailbox = mailbox.clone();
         ctx.child("lifecycle").spawn(move |_| async move {
             let Some(mut pings) = handle.subscribe().await else { return };
             let mut logged_live = false;
@@ -574,54 +569,10 @@ fn spawn_node_and_lifecycle(
                         tracing::info!(epoch, boot_ms = boot_start.elapsed().as_millis() as u64, "epoch went Live (time-to-Live — node now serves Evaluate)");
                         logged_live = true;
                     }
-                    control_tx.apply_status(epoch, status);
+                    status_mailbox.apply_status(epoch, status);
                 }
             }
         });
     }
-    reshare_control_tx
-}
-
-/// The co-located gateway front end (phase 7 output).
-struct GatewayFrontend {
-    /// The gRPC OPRF backend: front door → in-process gateway → p2p to the nodes.
-    backend: DirectGateway<lookup::Sender<PublicKey, Ctx>, Ctx>,
-    /// Handle to roll the gateway's pinned generation to `g+1` after a reshare (the gateway
-    /// itself is moved into the gRPC backend).
-    installer: GatewayInstaller,
-    /// `(node PK, share index)` — deterministic on every process; reused by the reshare
-    /// driver to roll the gateway's pinned generation.
-    members: Vec<(PublicKey, u32)>,
-}
-
-/// Phase 7: this node's co-located gateway. `members` is deterministic: each node's
-/// share index is the sorted position of its pubkey in the participant set, so this
-/// is identical on every process with no cross-node exchange.
-fn build_gateway(
-    ctx: &Ctx,
-    cfg: &Config,
-    node_set: &Set<PublicKey>,
-    sharing: Sharing<Var>,
-    pk_e: GroupKey<Suite>,
-    need: usize,
-    gw_eval: P2pChannel,
-) -> GatewayFrontend {
-    let epoch = cfg.node.epoch;
-    let active_generations = cfg.dedup.active_generations as usize;
-    let members: Vec<(PublicKey, u32)> =
-        node_set.iter().cloned().enumerate().map(|(i, pk)| (pk, i as u32)).collect();
-    let (gw_tx, gw_rx) = gw_eval;
-    let gateway = LocalGateway::new(
-        ctx.child("gateway"),
-        gw_tx,
-        gw_rx,
-        sharing,
-        members.clone(), // reused by the reshare driver to roll the gateway's pinned generation
-        need,
-        Duration::from_millis(cfg.committee.combine_timeout_ms),
-        active_generations, // the SAME N as the FS directory + node ring (all three aligned)
-    );
-    let installer = gateway.installer();
-    let backend = DirectGateway::new(epoch, pk_e, gateway);
-    GatewayFrontend { backend, installer, members }
+    EvalPlane { backend, mailbox }
 }

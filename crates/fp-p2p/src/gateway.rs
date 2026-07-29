@@ -1,13 +1,18 @@
-//! Gateway tier (Combine, untrusted aggregator — spec-0004 §6/§7, O3).
+//! The aggregation half of `Combine` (untrusted aggregator — spec-0004 §6/§7, O3): one
+//! committee view ([`Membership`]) and one gather round ([`gather`]).
+//!
+//! There is no gateway *tier* any more — every host runs the merged Evaluate actor
+//! ([`crate::eval_spawn`]), which calls [`gather`] both for its own in-process rounds and for a
+//! peer's remote `"C"`. The aggregator holds no key material beyond its own committee share,
+//! and every combined `σ` is re-verified against `PK_e` by whoever asked for it.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::ed25519::PublicKey;
-use commonware_p2p::{Receiver, Recipients, Sender};
+use commonware_p2p::{Recipients, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Spawner};
 use commonware_utils::Participant;
@@ -15,12 +20,12 @@ use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt};
 use rand::rngs::OsRng;
 
-use fp_core::{FpSuite, GroupKey, PartialSignature, Point, Sharing};
+use fp_core::{FpSuite, GroupKey, PartialSignature, Point, Share, Sharing};
 
-use crate::frame::{compress_point, decode_points, peek_tag_rid, Frame, TAG_COMBINE, TAG_SHARDS};
+use crate::frame::{compress_point, decode_points, Frame, PointBytes};
 use crate::{OprfError, Suite, Var};
 
-/// The gateway's authenticated view of the committee for an epoch: each node's
+/// The aggregator's authenticated view of the committee for an epoch: each node's
 /// share index (keyed by its p2p PK, so a node can't claim another's) and its
 /// per-shard verification key `Y_{e,i}`, derived from the public `sharing`.
 pub(crate) struct Membership {
@@ -40,6 +45,13 @@ impl Membership {
                 .collect(),
         }
     }
+
+    /// Whether `pk` is a committee member of this view — i.e. whether a shard signed by it
+    /// would be admitted. The merged Evaluate actor asks this about **itself** to decide
+    /// whether it owes the round an in-process shard.
+    pub(crate) fn contains(&self, pk: &PublicKey) -> bool {
+        self.index_of.contains_key(pk)
+    }
 }
 
 /// Fan `blinded` out to the committee nodes and gather `need` **verified** shards
@@ -56,6 +68,9 @@ impl Membership {
 pub(crate) async fn gather<S, E>(
     sender: &mut S,
     inbox: &mut mpsc::UnboundedReceiver<(PublicKey, Bytes)>,
+    inbox_tx: &mpsc::UnboundedSender<(PublicKey, Bytes)>,
+    me: &PublicKey,
+    local: Option<Share>,
     m: &Membership,
     sharing: &Sharing<Var>,
     need: usize,
@@ -88,42 +103,96 @@ where
     // node still on another generation (its shard is on a different polynomial — mixing in
     // Lagrange = garbage). The per-shard verify vs this generation's `Y_i` is the backstop.
     //
-    // --- fan-out SEND instrumentation (gw_net → node connectivity probe) ---
+    // Compressed once, reused for BOTH the wire fan-out and (below) the in-process local
+    // eval, so the local shard traverses the identical decode(S2)→multiply→compress path a
+    // remote node runs.
+    let points: Vec<PointBytes> = blinded.iter().map(compress_point).collect();
+    // --- SELF-EXCLUSION ---
+    // A p2p send addressed to ourselves is SILENTLY DISCARDED: this host is never in the
+    // router's `connections` map (it records itself as `Address::Myself`/`Status::Inert`),
+    // and the router has no `else` branch for an absent recipient. So if we are ourselves a
+    // committee member, our own shard can NEVER arrive over the wire — it must be produced
+    // in-process (below) and injected into this round's inbox. Excluding `me` from the
+    // fan-out is also true when we hold no share for the pinned generation (`local` is
+    // `None`): the frame would be dropped either way, and excluding it keeps the `dropped`
+    // debug set from logging a phantom every round.
+    // `me` is this host's identity, known independently of whether we hold a live share for
+    // the pinned generation — so the exclusion holds in BOTH cases the comment above
+    // describes. Deriving it from `local` instead would put our own PK back in the fan-out
+    // exactly when we have no share (boot before the epoch goes Live, or a crossover where
+    // the pinned generation is not yet in our ring), re-adding a recipient whose frame is
+    // silently discarded and defeating the `sent.is_empty() && local.is_none()` fast-fail.
+    let self_member = m.index_of.contains_key(me);
+    let remote: Vec<PublicKey> =
+        if self_member { m.endpoints.iter().filter(|e| *e != me).cloned().collect() } else { m.endpoints.clone() };
+    // --- fan-out SEND instrumentation ---
     // Log, per round, WHICH committee node (by share index) the Q ("Evaluate") frame is
-    // fanned out to and whether the gw_net p2p send layer ACCEPTED it. `Sender::send`
-    // returns the recipients it will ATTEMPT to deliver to — those passing the p2p
-    // rate-limit / connection `check()`; a requested node ABSENT from that returned set was
-    // filtered by the p2p layer (rate-limited, or NOT CONNECTED / no channel to that peer,
-    // or local backpressure) and gets NO request this round. That absence is the direct
-    // send-layer connectivity signal: if only 1-2 of 5 are "accepted" each round, the
-    // gateway is not even attempting to reach the rest. Timing the call surfaces a
-    // blocking/slow send. Additive only — the send args and the `is_empty` guard below are
-    // unchanged.
+    // fanned out to and whether the p2p send layer ACCEPTED it. NOTE what `Sender::send`'s
+    // returned set does and does NOT mean: it is the RATE-LIMIT-checked set only — `check()`
+    // consults the per-peer quota and nothing else, so a peer we are NOT CONNECTED to is
+    // still reported as accepted and is then dropped silently by the router. `n_dropped`
+    // therefore measures local rate-limiting/backpressure, and is NOT a connectivity signal;
+    // an absent shard with `n_dropped = 0` is the normal shape of a connectivity failure.
+    // Timing the call surfaces a blocking/slow send.
     let send_t0 = Instant::now();
     let sent = sender.send(
-        Recipients::Some(m.endpoints.clone()),
-        Frame::Evaluate { rid, epoch, generation, points: blinded.iter().map(compress_point).collect() }
-            .encode(),
+        Recipients::Some(remote.clone()),
+        Frame::Evaluate { rid, epoch, generation, points: points.clone() }.encode(),
         false,
     );
     let send_ms = send_t0.elapsed().as_millis() as u64;
     // The per-index breakdown Vecs (incl. the O(n²) `dropped` set-difference) are built only
     // when `debug` is actually enabled — this runs on every hot-path round.
     if tracing::enabled!(tracing::Level::DEBUG) {
-        let requested: Vec<u32> = m.endpoints.iter().filter_map(|pk| m.index_of.get(pk).copied()).collect();
+        let requested: Vec<u32> = remote.iter().filter_map(|pk| m.index_of.get(pk).copied()).collect();
         let accepted: Vec<u32> = sent.iter().filter_map(|pk| m.index_of.get(pk).copied()).collect();
         let dropped: Vec<u32> = requested.iter().copied().filter(|i| !accepted.contains(i)).collect();
         tracing::debug!(
-            rid, epoch, generation,
+            rid, epoch, generation, local = self_member,
             n_committee = m.endpoints.len(), n_accepted = accepted.len(), n_dropped = dropped.len(),
             requested = ?requested, accepted = ?accepted, dropped = ?dropped, send_ms,
-            "gather fan-out Q: send-layer connectivity (accepted = gw_net will attempt delivery; dropped = filtered by rate-limit/not-connected/backpressure)"
+            "gather fan-out Q: rate-limit admission (dropped = refused by the local rate limiter/backpressure; NOT a connectivity signal)"
         );
     }
-    if sent.is_empty() {
+    if sent.is_empty() && local.is_none() {
         return Err(OprfError::Transport("no nodes accepted the evaluate request".into()));
     }
     let fanout_at = Instant::now();
+    // --- IN-PROCESS SELF-SHARD ---
+    // Our own shard, computed here and pushed into this round's inbox, replacing the
+    // loopback dial the split node/gateway identities used to do. It re-enters the collect
+    // loop through the identical path — authenticated by `from == me`, indexed via
+    // `m.index_of`, deduped, decoded, batch-verified against `Y_{e,me}` — so the collect
+    // loop below has ZERO special cases and the "every shard is verified" invariant stays
+    // literal. Offloaded to the blocking pool (`.shared(true)`): the scalar-mult batch is
+    // CPU-bound and must not park the cooperative worker driving this round. Detached (no
+    // `await`) so the remote shards keep arriving while it computes; a failure to compute
+    // simply means one fewer answerer, handled by the deadline like any silent node.
+    if let Some(share) = local {
+        let inbox_tx = inbox_tx.clone();
+        let me = me.clone();
+        drop(clock.child("local_eval").shared(true).spawn(move |_| async move {
+            let eval_t0 = Instant::now();
+            let evaluated = fp_node::evaluate_wire_with::<Suite, _>(&share, &points);
+            let eval_ms = eval_t0.elapsed().as_millis() as u64;
+            match evaluated {
+                Ok(shards) => {
+                    tracing::debug!(rid, epoch, generation, points = points.len(), eval_ms, "local Evaluate: computed own shard batch in-process");
+                    let frame = Frame::Shards {
+                        rid,
+                        node_id: shards.node_id,
+                        generation,
+                        shards: shards.shards.iter().map(compress_point).collect(),
+                    }
+                    .encode();
+                    let _ = inbox_tx.unbounded_send((me, frame));
+                }
+                Err(e) => {
+                    tracing::debug!(rid, epoch, generation, err = ?e, "local Evaluate: own shard batch rejected");
+                }
+            }
+        }));
+    }
 
     let mut good: Vec<(u32, Vec<Point<Suite>>)> = Vec::with_capacity(need);
     // Blinded points shared read-only into each offloaded verify (below): the per-shard BLS
@@ -239,120 +308,3 @@ where
     combined
 }
 
-/// One in-flight `Combine` round, run as its own task: fan out (`gather`) and
-/// reply to the client with the combined `[k_e]B_j` (or an error frame). Running
-/// per-request is what lets the gateway serve many clients concurrently without
-/// their rounds interfering. It owns `inbox` (the round's receiver); when this
-/// future ends — return, error, *or cancellation* — `inbox` drops, which closes
-/// the reader's matching sender, and the reader reaps the round. No explicit
-/// deregistration, so cleanup can't be skipped on any exit path.
-#[allow(clippy::too_many_arguments)]
-async fn handle_combine<S, E>(
-    mut sender: S,
-    mut inbox: mpsc::UnboundedReceiver<(PublicKey, Bytes)>,
-    clock: E,
-    m: Arc<Membership>,
-    sharing: Arc<Sharing<Var>>,
-    need: usize,
-    timeout: Duration,
-    rid: u64,
-    epoch: u32,
-    blinded: Vec<Point<Suite>>,
-    client: PublicKey,
-    client_req_id: u64,
-) where
-    S: Sender<PublicKey = PublicKey>,
-    E: Clock + Spawner,
-{
-    // The standalone `gateway_serve` topology serves a single generation (it holds no
-    // per-generation install hook — the co-located `LocalGateway` is the reshare target).
-    let reply = match gather(&mut sender, &mut inbox, &m, &sharing, need, &clock, timeout, rid, epoch, 0, &blinded)
-        .await
-    {
-        Ok(sigmas) => Frame::Combined { rid: client_req_id, sigmas }.encode(),
-        // Signal failure promptly so the client doesn't wait out its own deadline — but leave
-        // a server-side breadcrumb first (the `Failed` frame carries no reason).
-        Err(e) => {
-            tracing::debug!(rid, client_rid = client_req_id, err = %e, "combine round failed");
-            Frame::Failed { rid: client_req_id }.encode()
-        }
-    };
-    sender.send(Recipients::One(client), reply, false);
-    // `inbox` drops here (or on cancellation) → the reader's sender closes → the
-    // reader reaps this round. No shared map to clean up.
-}
-
-/// Run the **Combine** gateway service for one epoch's committee. A single reader
-/// loop owns the gateway's p2p channel and **demultiplexes** by frame: each
-/// client `Combine` (`"C"`) spawns an independent [`handle_combine`] round
-/// (assigned a fresh internal `rid`), and each node shard (`"S"`) is routed to the
-/// matching round's inbox by that `rid`. So the gateway serves **many clients
-/// concurrently** — a slow or stuck round never blocks the others. The routing
-/// table (`rid → inbox`) is owned by the reader alone — no shared lock at all
-/// (lock-free): a finished/aborted round drops its receiver, closing the reader's
-/// sender, and the reader reaps it. Untrusted: it holds no key material and every
-/// `σ` is re-checked by the client against `PK_e`. Runs until the channel closes.
-/// `context` must be a [`Spawner`] (to launch per-request rounds) + [`Clock`]
-/// (per-round deadlines). (spec-0004 §12 HA.)
-pub async fn gateway_serve<S, R, E>(
-    sender: S,
-    mut receiver: R,
-    context: E,
-    sharing: Sharing<Var>,
-    members: Vec<(PublicKey, u32)>,
-    need: usize,
-    timeout: Duration,
-) where
-    S: Sender<PublicKey = PublicKey>,
-    R: Receiver<PublicKey = PublicKey>,
-    E: Spawner + Clock,
-{
-    let membership = Arc::new(Membership::new(&sharing, &members));
-    let sharing = Arc::new(sharing);
-    // Pending rounds: `rid → that round's inbox`. Owned solely by this reader loop
-    // — no lock, no `Arc`: handlers never touch it, so routing is lock-free. A
-    // handler that finishes or is aborted drops its receiver, which closes the
-    // sender held here; we reap closed entries on a failed forward and sweep them
-    // when the next round opens, so the map only ever holds live in-flight rounds.
-    let mut pending_rounds: HashMap<u64, mpsc::UnboundedSender<(PublicKey, Bytes)>> = HashMap::new();
-    // Monotonic per-round id (a 2^64 wrap is unreachable — and only live rounds are
-    // ever in the map, so a wrapped id could not collide with one anyway).
-    let mut inner_rid: u64 = 1;
-    while let Ok((from, buf)) = receiver.recv().await {
-        let bytes = Bytes::copy_from_slice(buf.as_ref());
-        match peek_tag_rid(bytes.as_ref()) {
-            Some((TAG_COMBINE, _)) => {
-                // Client Combine: decode the blinded batch + spawn an independent round.
-                let Ok(Frame::Combine { rid: client_req_id, epoch, points: blinded }) = Frame::decode(bytes.as_ref())
-                else {
-                    continue;
-                };
-                // Reap rounds whose handler has finished (its receiver was dropped).
-                pending_rounds.retain(|_, tx| !tx.is_closed());
-                let rid = inner_rid;
-                inner_rid += 1;
-                // Unbounded on purpose: a bounded inbox would let one flooding node fill
-                // it and evict honest shards, so the round can't reach `need` → a liveness
-                // DoS. Growth is instead bounded by the round `timeout` (the handler drains
-                // then drops the inbox) and by p2p per-peer quotas; junk that does arrive is
-                // dropped by per-shard verify, never combined.
-                let (tx, rx) = mpsc::unbounded();
-                pending_rounds.insert(rid, tx);
-                let (sender_c, m, sh) = (sender.clone(), membership.clone(), sharing.clone());
-                context.child("combine").spawn(move |ctx| {
-                    handle_combine(sender_c, rx, ctx, m, sh, need, timeout, rid, epoch, blinded, from, client_req_id)
-                });
-            }
-            Some((TAG_SHARDS, rid)) => {
-                // Node shard: route to the matching round's inbox by rid (no point decode);
-                // if the round's handler is already gone, the forward fails — reap it.
-                if let Some(tx) = pending_rounds.get(&rid) {
-                    if tx.unbounded_send((from, bytes.clone())).is_err() {
-                        pending_rounds.remove(&rid);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}

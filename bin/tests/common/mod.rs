@@ -41,7 +41,8 @@ pub struct ClusterOpts {
     pub epoch: u32,
     /// Dedup-plane genesis instant (`dedup.genesis_secs`).
     pub genesis_secs: u64,
-    /// P2p base port: node `i` listens on `+i`, its co-located gateway on `+n+i`.
+    /// P2p base port. ONE identity per host: node `i` listens on `+i`, and light slot `i` (if
+    /// any) on `+n+i`. Port budget `n + light`, contiguous.
     pub base_port: u16,
     /// gRPC base port: node `i` serves on `+i`.
     pub grpc_base: u16,

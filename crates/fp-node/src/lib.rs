@@ -16,4 +16,4 @@ mod node;
 
 pub use error::NodeError;
 pub use fp_core::EpochStatus;
-pub use node::{FpNode, Shards, DEFAULT_GENERATIONS_RETAINED};
+pub use node::{evaluate_wire_with, FpNode, Shards, DEFAULT_GENERATIONS_RETAINED};

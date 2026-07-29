@@ -1,35 +1,37 @@
 //! # fp-p2p — the OPRF data plane over commonware-p2p (spec-0004 §6)
 //!
-//! The distributed `Evaluate`/`Combine` transport — **three tiers**, matching the
-//! spec-0004 topology `front door → gateway → nodes`:
+//! The distributed `Evaluate`/`Combine` transport. A host has **one p2p identity**: one key,
+//! one address, one `Evaluate` channel, one actor serving every role on it.
 //!
-//! - [`node_serve`] — a committee **node** actor (`Evaluate`): receives blinded
-//!   points over p2p, computes its shards (S2-validating via
-//!   [`FpNode::evaluate_wire`](fp_node::FpNode::evaluate_wire)), and replies to the gateway.
-//! - [`gateway_serve`] — the **gateway** (`Combine`, untrusted aggregator, O3):
-//!   receives a client's blinded batch, fans out to the nodes, gathers `t`
-//!   **verified** shards (authenticating each by its p2p sender + per-shard
-//!   verifying against `Y_{e,i}`, so a Byzantine node can't poison the round),
-//!   Lagrange-combines, and replies with `[k_e]B` (or an error frame). It holds
-//!   no key material and its `σ` is re-checked by the client.
-//! - [`GatewayClient`] — the **front door**'s backend (the OPRF client): blinds,
-//!   calls one gateway's `Combine`, **verifies `σ` against `PK_e`** (the trust
-//!   anchor), unblinds, and finalizes. Implements [`OprfBackend`].
-//! - [`directory_serve`] / [`DirectoryClient`] — the `GetEpoch` directory surface
-//!   over p2p: peers read the canonical `(epoch → PK_e, committee, window)` record
-//!   that bootstraps the gateway (node endpoints) and the front door (`PK_e`).
-//! - [`LocalGateway`] / [`DirectGateway`] — the **co-located** variant: the gateway
-//!   is invoked by a direct in-process call (no `"C"`/`"R"` frames) but still reaches
-//!   the committee nodes over p2p. This is the all-in-one process's backend, where
-//!   the gRPC front door and gateway live together but the nodes are real p2p peers.
+//! - [`eval_spawn`] / [`EvalMailbox`] / [`CombineHandle`] — the host's **one** Evaluate actor.
+//!   On its single channel it answers a peer's `"Q"` (computing its shard, S2-validating via
+//!   [`FpNode::evaluate_wire`](fp_node::FpNode::evaluate_wire)), routes inbound `"S"` shards to
+//!   the round that asked for them, serves a peer's remote `"C"`, and gathers this host's own
+//!   rounds — contributing its own shard **in-process**, since a self-addressed p2p send is
+//!   silently discarded. [`EvalMailbox`] is its lifecycle surface (status verdicts, reshared
+//!   shares, generation rolls); [`CombineHandle`] is the front door's gather seam.
+//! - [`DirectGateway`] — the front door's **in-process** OPRF backend over a
+//!   [`CombineHandle`]: blind → gather+combine → **verify `σ` against `PK_e`** (the trust
+//!   anchor; the aggregator stays untrusted even though it is co-resident with a share holder)
+//!   → unblind → finalize. Implements [`OprfBackend`].
+//! - [`GatewayClient`] — the **remote** OPRF backend for a host that gathers nothing itself:
+//!   blinds, sends `"C"` to one serving host, verifies the returned `σ` against `PK_e`,
+//!   unblinds, finalizes. Also implements [`OprfBackend`], so the gRPC front door is identical
+//!   either way.
+//! - [`directory_serve`] / [`DirectoryClient`] — the `GetEpoch` directory surface over p2p:
+//!   peers read the canonical `(epoch → PK_e, committee, window)` record that bootstraps the
+//!   committee endpoints and the front door's `PK_e`.
+//! - [`dkg_run`] — the initial DKG and each proactive reshare (no-dealer Feldman–Desmedt),
+//!   over the same identity.
 //!
-//! [`OprfBackend`] is the async seam the gRPC front door drives; the in-process
-//! committee and this distributed `GatewayClient` both implement it, so the front
-//! door is identical either way. The OPRF math (`combine`/`verify`/`unblind`/
-//! `finalize`) is unchanged; only the fan-out becomes real network I/O.
+//! Aggregation is untrusted (O3): every shard is authenticated by its p2p **sender** (never the
+//! self-reported id) and per-shard verified against `Y_{e,i}`, so one Byzantine member can
+//! neither impersonate another index nor poison a round; and every combined `σ` is re-checked
+//! against `PK_e` by whoever asked for it. The OPRF math (`combine`/`verify`/`unblind`/
+//! `finalize`) is unchanged; only the fan-out is network I/O.
 //!
-//! The tiers live in the named submodules (`frame`, `node`, `gateway`, `client`,
-//! `local`, `oprf`); everything above is re-exported here at the crate root.
+//! The pieces live in the named submodules (`frame`, `eval`, `gateway`, `client`, `oprf`);
+//! everything above is re-exported here at the crate root.
 
 use std::future::Future;
 
@@ -39,10 +41,9 @@ use thiserror::Error;
 use fp_core::{FpSuite, PsoFpV1};
 
 mod client;
+mod eval;
 mod frame;
 mod gateway;
-mod local;
-mod node;
 mod oprf;
 
 pub mod directory;
@@ -58,10 +59,8 @@ pub use dkg::{dkg_run, DkgError, DkgOutput, DkgShare};
 pub use fp_state::management::{DkgAgreement, LocalAgreement};
 
 pub use client::GatewayClient;
+pub use eval::{eval_spawn, CombineHandle, DirectGateway, EvalMailbox};
 pub use frame::POINT_LEN;
-pub use gateway::gateway_serve;
-pub use local::{DirectGateway, GatewayInstaller, LocalGateway};
-pub use node::{node_control_channel, node_serve, NodeControl, NodeMailbox};
 
 #[cfg(test)]
 mod tests;

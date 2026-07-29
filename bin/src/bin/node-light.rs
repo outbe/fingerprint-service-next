@@ -4,19 +4,25 @@
 //! of its own. It (1) joins the committee's p2p mesh as an authenticated peer, (2) fetches
 //! the canonical epoch directory (`GetEpoch`) from a full node — learning `PK_e`, the
 //! committee (`node_id`, endpoint, **ed25519 p2p key**, `Y_{e,i}`), and the finalized public
-//! `Sharing` — and (3) builds a co-located gateway that fans blinded points out to the
-//! **remote** committee nodes over p2p and Lagrange-combines their shards. The result is the
-//! same `F` a full node computes, but this process holds no key material and no dedup store.
+//! `Sharing` — and (3) runs the same merged Evaluate actor a full node runs, fanning blinded
+//! points out to the **remote** committee nodes over p2p and Lagrange-combining their shards.
+//! The result is the same `F` a full node computes, but this process holds no key material and
+//! no dedup store.
+//!
+//! **Share-less by construction.** The actor is built with an empty [`FpNode`], so this host is
+//! not a committee member: it is never in the round's membership, contributes no in-process
+//! shard, and an inbound `"Q"` finds no live share and is answered with **nothing** — not an
+//! error frame, not a malformed shard — so a light node can never be counted toward another
+//! host's threshold. Only the gather half of the actor does any work here.
 //!
 //! Compute-only: it serves with [`NoDedup`]. Claim-forwarding (a light node that participates
 //! in cross-SRA dedup by relaying claims to a full node's consensus) is a documented
 //! follow-up — not required for the compute path.
 //!
-//! Identities are derived from the shared `seed` **exactly** as `node-full` does (node
-//! keys `0..n`, co-located-gateway keys `n..2n`, light-node keys `2n..2n+light_nodes`), so a
-//! light node with the same seed is already an authenticated peer in the committee's mesh
-//! (the committee reserves those slots via `node.light_nodes`). This process selects its own
-//! light slot by `index`.
+//! Identities are derived from the shared `seed` **exactly** as `node-full` does — one per
+//! host: node keys `0..n`, light-node keys `n..n+light_nodes` — so a light node with the same
+//! seed is already an authenticated peer in the committee's mesh (the committee reserves those
+//! slots via `node.light_nodes`). This process selects its own light slot by `index`.
 
 use std::time::Duration;
 
@@ -27,8 +33,10 @@ use commonware_runtime::{Clock, Handle, Quota, Supervisor};
 
 use fp_core::{ed25519::PublicKey, N3f1};
 use fp_grpc::ComputeService;
-use fp_p2p::{DirectGateway, DirectoryClient, LocalGateway};
+use fp_node::FpNode;
+use fp_p2p::{eval_spawn, DirectGateway, DirectoryClient};
 use fp_state::management::canonical_window;
+use fp_types::Suite;
 
 use fp_bin::config::Config;
 use fp_bin::init_tracing;
@@ -75,7 +83,7 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
     // ----- 1. The SAME identities + mesh as node-full — the ONE shared derivation
     // (`fp_bin::mesh`), so the two binaries can never diverge on it. This light node is
     // `light_keys[me]`. -----
-    let Mesh { light_keys, node_pks, light_addrs, mesh, .. } =
+    let Mesh { light_keys, light_pks, node_pks, light_addrs, mesh, .. } =
         derive_mesh(cfg.node.seed, n, light, cfg.node.base_port)?;
 
     // ----- 2. This light node's p2p peer: Evaluate (fan-out to nodes) + directory (fetch). -----
@@ -118,25 +126,33 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
         epoch,
         members = fetched.members.len(),
         t = need,
-        "fetched epoch directory — building gateway to the remote committee"
+        "fetched epoch directory — starting the Evaluate actor over the remote committee"
     );
 
-    // ----- 4. Build a co-located gateway over the fetched committee: each member's ed25519
-    // p2p key addresses/authenticates it over the mesh (share index = node_id), and the
-    // fetched public `Sharing` drives the Lagrange combine + per-shard verify. -----
+    // ----- 4. Start this host's ONE Evaluate actor over the fetched committee: each member's
+    // ed25519 p2p key addresses/authenticates it over the mesh (share index = node_id), and the
+    // fetched public `Sharing` drives the Lagrange combine + per-shard verify. `FpNode::new()`
+    // is the empty ring — this host holds no share, so it answers no `"Q"` and contributes no
+    // in-process shard; only the gather half is exercised. -----
     let pk_e = fetched.pk_e;
     let members: Vec<(PublicKey, u32)> = fetched.members.iter().map(|m| (m.p2p_key.clone(), m.node_id)).collect();
-    let gateway = LocalGateway::new(
-        ctx.child("gateway"),
+    // `_mailbox` (not `_`) binds, so the actor's control channel stays open for the process
+    // lifetime. The actor deliberately keeps serving even on a closed control channel, but
+    // holding the handle makes that independence explicit rather than incidental. A light node
+    // has no reshare driver and no keyring lifecycle, so nothing ever sends on it.
+    let (_mailbox, combine) = eval_spawn(
+        ctx.child("eval"),
         ev_tx,
         ev_rx,
+        light_pks[me].clone(),
+        FpNode::<Suite>::new(),
         fetched.sharing.clone(),
         members,
         need,
         Duration::from_millis(cfg.committee.combine_timeout_ms),
         cfg.dedup.active_generations as usize,
     );
-    let backend = DirectGateway::new(epoch, pk_e, gateway);
+    let backend = DirectGateway::new(epoch, pk_e, combine);
 
     // ----- 5. Serve the gRPC front door (v1 compute-only). -----
     let schemes = cfg.fingerprint.scheme_policy()?;

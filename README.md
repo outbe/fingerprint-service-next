@@ -108,7 +108,7 @@ addresses and provisioned per-node keys.
 | `fp-node` | The `Evaluate` role: holds a per-epoch, per-generation share and returns shards for blinded points |
 | `fp-state` | The replicated state machines the log applies into: committee/directory/DKG management, the disk-resident dedup claim and seal store, and the unified state composing both |
 | `fp-consensus` | The always-on unified log: Simplex plus marshal, the DKG-agreement seam, and the proactive-reshare driver |
-| `fp-p2p` | Authenticated transport: Evaluate serving, the untrusted combining gateway, DKG and reshare, and epoch-directory serve/fetch |
+| `fp-p2p` | Authenticated transport, one p2p identity per host: the merged Evaluate actor (answers peers' shard requests, routes replies, serves a remote combine, and gathers its own rounds — contributing its own shard in-process), DKG and reshare, and epoch-directory serve/fetch |
 | `fp-grpc` / `fp-client` | The client-facing service (v1 compute-only, v2 dedup and seal) and a typed client for it |
 | `fp-config` / `fp-types` | HOCON config types; shared p2p namespaces, channel IDs, and suite aliases |
 | `bin/` | The `node-full`, `node-light`, and `cli` binaries plus their boot wiring |

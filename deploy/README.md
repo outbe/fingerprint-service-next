@@ -33,7 +33,7 @@ docker run -d --name fp-node0 \
   ghcr.io/psonet/fingerprint-service-next:latest \
   /etc/fp/node.conf
 
-# The client-facing gateway (compute-only):
+# A client-facing light node (compute-only):
 docker run -d --name fp-light0 --entrypoint node-light \
   -v /etc/fp/light0.conf:/etc/fp/node.conf:ro \
   ghcr.io/psonet/fingerprint-service-next:latest \
@@ -72,13 +72,19 @@ what enters `canonical(tx)`, so a mismatch silently splits one institution acros
 buckets); only `index` and the gRPC port differ. `node-light`
 needs `light_nodes >= 1` and its `index` selects a light slot.
 
+**One p2p identity per host.** `derive_mesh` draws `size` node keys (`0..n`) then
+`light_nodes` light keys (`n..n+light_nodes`), and binds node `i` at `base_port + i` and
+light slot `i` at `base_port + n + i`. The p2p port budget is therefore `size + light_nodes`
+contiguous ports from `base_port` — reserve that range, and nothing beyond it.
+
 ## ⚠️ Single-host committee (current)
 
 The p2p mesh is **loopback-addressed** — `bin/src/mesh.rs::derive_mesh` binds every peer at
-`127.0.0.1:base_port+i`. So a committee's processes must share one network namespace (one
-host; e.g. containers with `network_mode: host` on Linux). This fits a genesis phase-0
-(single operator). **Multi-host is a follow-up**: the mesh needs configurable per-node peer
-addresses, and per-node signing keys must be provisioned rather than derived from `seed`.
+`127.0.0.1:base_port + i` (node `i`) / `127.0.0.1:base_port + n + i` (light slot `i`). So a
+committee's processes must share one network namespace (one host; e.g. containers with
+`network_mode: host` on Linux). This fits a genesis phase-0 (single operator). **Multi-host
+is a follow-up**: the mesh needs configurable per-node peer addresses, and per-node signing
+keys must be provisioned rather than derived from `seed`.
 
 ## Not in this repo (operator-supplied / follow-ups)
 

@@ -14,14 +14,14 @@ pub const POINT_LEN: usize = 48;
 /// A blinded point as raw compressed bytes — carried undecoded in the `Evaluate`
 /// frame (a point *is* 48 bytes on the wire either way) so the node can decode +
 /// S2-subgroup-check it in parallel, instead of serially inside the codec.
-type PointBytes = [u8; POINT_LEN];
+pub(crate) type PointBytes = [u8; POINT_LEN];
 
 /// DoS bound on the number of points (blinded inputs / shards) in one frame — the
 /// codec enforces it on read, replacing the old hand-rolled `n·48` length check.
 const MAX_POINTS: usize = 1 << 20;
 
 // Frame tags (the first wire byte).
-const TAG_EVALUATE: u8 = b'Q';
+pub(crate) const TAG_EVALUATE: u8 = b'Q';
 pub(crate) const TAG_SHARDS: u8 = b'S';
 pub(crate) const TAG_COMBINE: u8 = b'C';
 const TAG_COMBINED: u8 = b'R';
@@ -137,6 +137,31 @@ pub(crate) fn peek_tag_rid(bytes: &[u8]) -> Option<(u8, u64)> {
     let tag = *bytes.first()?;
     let rid = u64::from_be_bytes(bytes.get(1..9)?.try_into().ok()?);
     Some((tag, rid))
+}
+
+/// Cheaply read an `"Q"` (`Evaluate`) frame's `(epoch, generation)` without decoding its
+/// points — so the merged Evaluate actor can look the share up **on its loop** and hand the
+/// still-encoded frame to an offloaded task, never allocating the point vector on the actor.
+/// Both fields are fixed-width BE `u32` right after `tag(1) ‖ rid(8)` (commonware's numeric
+/// codec is fixed-width big-endian), matching [`Frame::write`]'s `Evaluate` layout. Returns
+/// `None` if the buffer is too short; the caller must have already confirmed the tag is
+/// [`TAG_EVALUATE`] — the offsets are variant-specific.
+pub(crate) fn peek_eval_header(bytes: &[u8]) -> Option<(u32, u32)> {
+    let epoch = u32::from_be_bytes(bytes.get(9..13)?.try_into().ok()?);
+    let generation = u32::from_be_bytes(bytes.get(13..17)?.try_into().ok()?);
+    Some((epoch, generation))
+}
+
+/// Cheaply read a `"C"` (`Combine`) frame's `epoch` without decoding its points. Unlike the
+/// `Evaluate`/`Shards` frames — whose points ride as raw `PointBytes` and are decoded in
+/// parallel off the loop — `Combine.points` is a `Vec<Point<Suite>>`, so **decoding it
+/// subgroup-checks every point serially**. A peer controls that vector's length, so the merged
+/// actor must not decode on its routing loop; it peeks the epoch here, does its O(1) round
+/// bookkeeping, and hands the still-encoded frame to the spawned round task. `epoch` sits at the
+/// same fixed offset as [`peek_eval_header`]'s (`tag(1) ‖ rid(8)`), per [`Frame::write`]'s
+/// `Combine` layout. The caller must have already confirmed the tag is [`TAG_COMBINE`].
+pub(crate) fn peek_combine_epoch(bytes: &[u8]) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(9..13)?.try_into().ok()?))
 }
 
 /// Compress a blinded point to its raw wire bytes (for the `Evaluate` frame).

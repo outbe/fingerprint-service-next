@@ -1,8 +1,8 @@
 //! # GetEpoch directory service over commonware-p2p (spec-0004 §6)
 //!
-//! The third tier of the data plane, alongside [`node_serve`](crate::node_serve)
-//! and [`gateway_serve`](crate::gateway_serve): the `FingerprintDirectory`'s
-//! `GetEpoch` surface served over p2p. A client (the gateway, to find node
+//! The bootstrap surface of the data plane, alongside the Evaluate actor
+//! ([`eval_spawn`](crate::eval_spawn)): the `FingerprintDirectory`'s
+//! `GetEpoch` surface served over p2p. A client (a gathering host, to find committee
 //! endpoints + the sharing to combine against; or the front door, for `PK_e` and
 //! each `Y_{e,i}`) asks for `(epoch, day)` and receives the canonical
 //! `EpochInfo` — `PK_e`, the committee (`node_id`, endpoint, `Y_{e,i}`), the
@@ -121,8 +121,8 @@ pub struct FetchedEpoch {
     /// Last valid day.
     pub expires_day: u64,
     /// The finalized public sharing (`PK_e` + commitment polynomial) — a light node feeds
-    /// this to a [`LocalGateway`](crate::LocalGateway) to Lagrange-combine the committee's
-    /// shards. Public data (no secret share).
+    /// this to its own Evaluate actor ([`eval_spawn`](crate::eval_spawn)) to Lagrange-combine
+    /// the committee's shards. Public data (no secret share).
     pub sharing: Sharing<Var>,
 }
 
@@ -261,7 +261,7 @@ const REFRESH_CAPACITY: usize = 4;
 
 /// A typed handle feeding a [`directory_serve_refreshing`] server — push a freshly
 /// re-snapshotted [`EpochDirectory`] each time a new generation is finalized. Mirrors
-/// [`NodeMailbox`](crate::NodeMailbox): callers use the method; the channel stays an
+/// [`EvalMailbox`](crate::EvalMailbox): callers use the method; the channel stays an
 /// implementation detail of the handle + server.
 #[derive(Clone)]
 pub struct DirectoryRefresher {

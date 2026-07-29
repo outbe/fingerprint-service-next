@@ -10,8 +10,8 @@ This crate (package `fp-bin`, lib `fp_bin`) holds the FS's runnable entry points
 
 | Binary | Role |
 |---|---|
-| `node-full` | One full FS committee node per OS process (the deployment target): authenticated p2p peer, distributed-DKG participant, always-on unified FS consensus + disk-resident dedup store, `Evaluate` share, co-located gateway, and the gRPC `FingerprintService` front door. `N` such processes form the FS. |
-| `node-light` | A storage-less light node: joins the mesh, fetches the epoch directory (`GetEpoch`) from full nodes, and gateways to them — serving the compute-only gRPC API (`NoDedup`), with no DKG / consensus / storage of its own. Horizontal scaling of the client API. |
+| `node-full` | One full FS committee node per OS process (the deployment target), on **ONE p2p identity**: authenticated p2p peer, distributed-DKG participant, always-on unified FS consensus + disk-resident dedup store, and the merged `Evaluate` actor (its own share + the aggregation for this host's rounds) behind the gRPC `FingerprintService` front door. `N` such processes form the FS. |
+| `node-light` | A storage-less light node: joins the mesh, fetches the epoch directory (`GetEpoch`) from full nodes, and runs the SAME merged `Evaluate` actor with an empty share ring — so it aggregates the committee's shards without holding one, answering no `"Q"` at all. Serves the compute-only gRPC API (`NoDedup`), with no DKG / consensus / storage of its own. Horizontal scaling of the client API. |
 | `cli` | A thin gRPC client for the `FingerprintService`: `cli compute <addr> <units>` (one compute-only fingerprint) / `cli batch <addr> <units> [ctx-hex]` (a one-item claim; with a 32-byte context cursor it records/deduplicates `F`). |
 
 ## Boot flow (node-full)
@@ -19,17 +19,16 @@ This crate (package `fp-bin`, lib `fp_bin`) holds the FS's runnable entry points
 Everything below happens inline in `run()` in `src/bin/node-full.rs`, measured against a boot stopwatch so the log reads as a boot timeline:
 
 1. **Load config + runtime.** Parse the HOCON config, init tracing, start the commonware tokio runtime with 4 cooperative workers (consensus loops must not starve the OPRF gather + gRPC handler) plus the blocking pool and the process-wide rayon OPRF pool.
-2. **Derive identities from the shared seed.** Deterministically draw `n` node keys (`0..n`), `n` co-located-gateway keys (`n..2n`), then any reserved light-node keys (`2n..2n+light_nodes`). Every process derives the identical set and selects its own by `index`. Build the full static mesh (all `2n` + light slots).
-3. **Bring up this node's p2p peer** and register the multiplexed channels: DKG `0`, Evaluate `1`, Directory `2`, the FS-consensus quintet `5–9` (vote/cert/resolver/backfill/broadcast), and reshare `10`.
-4. **Bring up the co-located gateway peer** (Evaluate `1`) on its own identity, plus no-op drain sinks for the `Recipients::All` consensus broadcast channels so stray consensus frames don't tear down the gateway's Evaluate link.
-5. **Mesh warmup** (`committee.mesh_warmup_secs`).
-6. **Start the always-on unified FS engine BEFORE the DKG** — `FsState` + freezer-backed dedup store + `FsEngine` on channels `5–9` — because the DKG's agreement seam blocks on it. This one Simplex log is never aborted and orders both dedup and management commands.
-7. **Run the distributed DKG over p2p**, agreed through the FS consensus (`FsConsensusAgreement`). No party ever holds `k_e`; the result is the agreed `PK_e` + this node's secret share.
-8. **Record the epoch directory through consensus:** submit a generation-0 `Finalize` (`PK_e`, sorted committee members with endpoints + ed25519 p2p keys, window, `Sharing`); the `N` byte-identical submissions dedup to one.
-9. **Serve the `GetEpoch` directory** (reshare-aware) so light nodes can fetch the epoch and gateway to the committee.
-10. **Install the share + serve `Evaluate`** (`node_serve` on the blocking pool). A lifecycle bridge reads the consensus directory status each finalized height and promotes the epoch Pending→Live→Expired.
-11. **Build the co-located gateway** (`LocalGateway` + `DirectGateway` backend) with the deterministic `members` list, and start the proactive-reshare driver (inert when `dedup.reshare_interval_blocks == 0`).
-12. **Serve the gRPC `FingerprintService`** — compute via the gateway backend, dedup via the `FsBackendAdapter` over the FS handle.
+2. **Derive identities from the shared seed.** Deterministically draw `n` node keys (`0..n`), then any reserved light-node keys (`n..n+light_nodes`) — **one identity per host**. Every process derives the identical set and selects its own by `index`. Build the full static mesh (`n` + light slots).
+3. **Bring up this host's ONE p2p peer** and register the multiplexed channels: DKG `0`, Evaluate `1`, Directory `2`, the FS-consensus quintet `5–9` (vote/cert/resolver/backfill/broadcast), and reshare `10`. Because there is only one identity, every `Recipients::All` consensus frame lands on a channel this peer has actually registered — no drain sinks are needed.
+4. **Mesh warmup** (`committee.mesh_warmup_secs`).
+5. **Start the always-on unified FS engine BEFORE the DKG** — `FsState` + freezer-backed dedup store + `FsEngine` on channels `5–9` — because the DKG's agreement seam blocks on it. This one Simplex log is never aborted and orders both dedup and management commands.
+6. **Run the distributed DKG over p2p**, agreed through the FS consensus (`FsConsensusAgreement`). No party ever holds `k_e`; the result is the agreed `PK_e` + this node's secret share.
+7. **Record the epoch directory through consensus:** submit a generation-0 `Finalize` (`PK_e`, sorted committee members with endpoints + ed25519 p2p keys, window, `Sharing`); the `N` byte-identical submissions dedup to one.
+8. **Serve the `GetEpoch` directory** (reshare-aware) so light nodes can fetch the epoch and aggregate over the committee.
+9. **Start the ONE Evaluate plane** (`eval_spawn`): the merged actor answers peers' `"Q"` with this node's DKG share, routes `"S"`, serves a peer's remote `"C"`, and gathers this host's own rounds — contributing its own shard **in-process**, since a self-addressed p2p send is silently discarded. A lifecycle bridge feeds its `EvalMailbox` the consensus directory status each finalized height, promoting the epoch Pending→Live→Expired. The gRPC OPRF backend (`DirectGateway`) is built over the same actor's `CombineHandle`.
+10. **Start the proactive-reshare driver** (inert when `dedup.reshare_interval_blocks == 0`); it installs generation `g+1` into the ring and, after the crossover grace, rolls the pinned generation — both through the one `EvalMailbox`.
+11. **Serve the gRPC `FingerprintService`** — compute via the `DirectGateway` backend, dedup via the `FsBackendAdapter` over the FS handle.
 
 ## Library glue
 
@@ -49,7 +48,7 @@ node-light light0.conf  # storage-less API node (node.index selects a light slot
 cli compute 127.0.0.1:53000 100
 ```
 
-Key config groups: `node { seed, size, index, epoch, base_port, light_nodes }` (node `i` binds `base_port + i`; gateways `base_port + n + i`; light slots `base_port + 2n + i`), `committee { combine_timeout_ms, mesh_warmup_secs }`, `dedup { enabled, genesis_secs, block_interval_secs, … }`, `fingerprint { financial_institution_id_schemes }` (accepted `{scheme}:{value}` financial-institution identifier schemes, default `["dbc", "aba"]` — must match across the network), `grpc { listen }`, and `log { level }` (`RUST_LOG` overrides).
+Key config groups: `node { seed, size, index, epoch, base_port, light_nodes }` (one identity per host: node `i` binds `base_port + i`, light slot `i` binds `base_port + n + i`; port budget `n + light_nodes`), `committee { combine_timeout_ms, mesh_warmup_secs }`, `dedup { enabled, genesis_secs, block_interval_secs, … }`, `fingerprint { financial_institution_id_schemes }` (accepted `{scheme}:{value}` financial-institution identifier schemes, default `["dbc", "aba"]` — must match across the network), `grpc { listen }`, and `log { level }` (`RUST_LOG` overrides).
 
 ## Dependencies & consumers
 

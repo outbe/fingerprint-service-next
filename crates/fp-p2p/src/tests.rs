@@ -1,8 +1,10 @@
-//! Distributed `Evaluate`/`Combine` across the three tiers (client → gateway →
-//! nodes) over the simulated network. Covers the happy path (F matches a direct
-//! reference), Byzantine robustness (a node returning bad shards is dropped by
-//! the gateway, not poisoning the round), and liveness (a sub-quorum of node
-//! responders makes the gateway report failure rather than wedging).
+//! Distributed `Evaluate`/`Combine` over the simulated network, on the merged topology:
+//! **ONE p2p identity per host**, each running the single Evaluate actor that answers `"Q"`,
+//! routes `"S"`, serves a remote `"C"` and gathers its own rounds — contributing its own shard
+//! **in-process**, because a self-addressed p2p send is silently discarded. Covers the happy
+//! path (F matches a direct reference), Byzantine robustness (a host returning bad shards is
+//! dropped by the gatherer's per-shard verify, not poisoning the round), and liveness (a
+//! sub-quorum of answerers makes the round report failure rather than wedging).
 #![cfg(test)]
 
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -24,17 +26,17 @@ use commonware_codec::{DecodeExt, Encode};
 use commonware_utils::ordered::Set;
 use bytes::Bytes;
 use rand::rngs::OsRng;
+use futures::FutureExt as _;
 use commonware_utils::{Participant, N3f1};
 
 use fp_state::management::{canonical_window, EpochDirectory};
 use fp_state::management::dkg::{DealtKey, LocalCommittee};
-use fp_core::{EpochStatus, FpSuite, Point, PsoFpV1, Scalar};
+use fp_core::{EpochStatus, FpSuite, Point, PsoFpV1, Scalar, Share};
 
 use crate::frame::Frame;
 use crate::{
-    directory_refresh_channel, directory_serve, directory_serve_refreshing, dkg_run, gateway_serve,
-    node_control_channel, node_serve, DirectGateway, DirectoryClient, DkgAgreement, DkgShare,
-    GatewayClient, LocalAgreement, LocalGateway, OprfBackend,
+    directory_refresh_channel, directory_serve, directory_serve_refreshing, dkg_run, DirectGateway,
+    DirectoryClient, DkgAgreement, DkgShare, GatewayClient, LocalAgreement, OprfBackend,
 };
 use fp_state::management::QualifiedLogs;
 
@@ -62,15 +64,79 @@ where
     }
 }
 
-/// Build the network + three tiers (client, gateway, n nodes) and run `body`
-/// with the front-door `GatewayClient`, the dealt key, and `need`. `byzantine`
-/// indexes a node returning bad shards; `live` is how many node handlers to spawn
-/// (the rest stay silent); `gw_timeout` bounds the gateway's gather round.
+/// The simulated network's sender type, as seen by a merged actor's `CombineHandle`.
+type SimSender = commonware_p2p::simulated::Sender<ed25519::PublicKey, deterministic::Context>;
+type SimOracle = commonware_p2p::simulated::Oracle<ed25519::PublicKey, deterministic::Context>;
+type Handle = crate::CombineHandle<SimSender, deterministic::Context>;
+
+/// Start the simulated network over `peers` (links are added separately, after every peer
+/// has registered its channel).
+async fn sim_network(context: &mut deterministic::Context, peers: &[ed25519::PublicKey]) -> SimOracle {
+    let (network, oracle) = Network::new_with_peers(
+        context.child("net"),
+        NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+        peers.to_vec(),
+    )
+    .await;
+    network.start();
+    oracle
+}
+
+/// Fully connect every pair of `peers`.
+async fn link_all(oracle: &SimOracle, peers: &[ed25519::PublicKey]) {
+    let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+    for a in peers {
+        for b in peers {
+            if a != b {
+                oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+            }
+        }
+    }
+}
+
+/// Register `me`'s ONE Evaluate channel and start its merged actor on it. `node` carries the
+/// host's share ring — `FpNode::new()` for a share-less (light) host, which then answers no
+/// `"Q"` at all but still gathers normally.
+#[allow(clippy::too_many_arguments)]
+async fn start_merged(
+    context: &mut deterministic::Context,
+    oracle: &SimOracle,
+    me: ed25519::PublicKey,
+    node: fp_node::FpNode<Suite>,
+    sharing: fp_core::Sharing<Var>,
+    members: Vec<(ed25519::PublicKey, u32)>,
+    need: usize,
+    timeout: Duration,
+) -> (crate::EvalMailbox, Handle) {
+    let quota = Quota::per_second(NonZeroU32::MAX);
+    let (tx, rx) = oracle.control(me.clone()).register(0, quota).await.unwrap();
+    crate::eval_spawn(context.child("host"), tx, rx, me, node, sharing, members, need, timeout, 3)
+}
+
+/// A share ring holding exactly one `(epoch, generation)` share, installed `Live`.
+fn share_ring(epoch: u32, generation: u32, share: Share) -> fp_node::FpNode<Suite> {
+    let mut node = fp_node::FpNode::<Suite>::new();
+    node.install_epoch(epoch, generation, share, EpochStatus::Live);
+    node
+}
+
+/// Build the network + the merged committee (`n` hosts, ONE p2p identity each) + a client, and
+/// run `body` with the front-door [`GatewayClient`], the dealt key, and `need`.
+///
+/// Host 0 is the host the client talks to: it serves the remote `"C"`, gathers the round —
+/// contributing its OWN shard in-process, since a self-addressed `"Q"` is silently discarded —
+/// and replies `"R"`/`"E"`. `byzantine` indexes a host that returns bad shards instead of
+/// running the merged actor; it must not be host 0, which is the **aggregator** (a lying
+/// aggregator is a different property, caught by the client's `PK_e` check rather than by the
+/// per-shard verify under test here). `live` is how many hosts run at all — the rest stay
+/// silent — and must include host 0. `gw_timeout` bounds host 0's gather round.
 fn harness<F, Fut>(n: usize, byzantine: Option<usize>, live: usize, gw_timeout: Duration, body: F)
 where
     F: FnOnce(Client, DealtKey<Suite>, usize) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
 {
+    assert!(live >= 1, "host 0 serves the client's \"C\" round");
+    assert_ne!(byzantine, Some(0), "host 0 is the aggregator, not a committee liar");
     let executor = deterministic::Runner::timed(Duration::from_secs(300));
     executor.start(move |mut context| async move {
         let epoch = 1u32;
@@ -78,65 +144,51 @@ where
         let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
         let pk_e = *dealt.sharing.public();
 
+        // No gateway identity: the aggregator IS host 0. One key, one address per host.
         let node_pks: Vec<ed25519::PublicKey> =
             (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
-        let gateway_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let client_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let mut peers = node_pks.clone();
-        peers.push(gateway_pk.clone());
         peers.push(client_pk.clone());
 
-        let (network, oracle) = Network::new_with_peers(
-            context.child("net"),
-            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
-            peers.clone(),
-        )
-        .await;
-        network.start();
-
+        let oracle = sim_network(&mut context, &peers).await;
         let quota = Quota::per_second(NonZeroU32::MAX);
         let (client_tx, client_rx) = oracle.control(client_pk.clone()).register(0, quota).await.unwrap();
-        let (gw_tx, gw_rx) = oracle.control(gateway_pk.clone()).register(0, quota).await.unwrap();
 
-        // The gateway (Combine).
-        let g_sharing = dealt.sharing.clone();
-        let g_members = members(&node_pks, &dealt);
-        let g_clock = context.child("gw");
-        context.child("gateway").spawn(move |_| async move {
-            gateway_serve(gw_tx, gw_rx, g_clock, g_sharing, g_members, need, gw_timeout).await
-        });
-
-        // The committee nodes (Evaluate).
+        // The committee: one merged Evaluate actor per host.
+        let mem = members(&node_pks, &dealt);
         for (i, pk) in node_pks.iter().enumerate().take(live) {
-            let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
             if Some(i) == byzantine {
+                let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
                 context.child("byz").spawn(move |_| byzantine_serve(tx, rx));
             } else {
-                let mut node = fp_node::FpNode::<Suite>::new();
-                node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
-                context.child("node").spawn(move |_| {
-                    // OPRF-only test: epoch installed Live; the lifecycle control channel is idle.
-                    let (_control, control_rx) = node_control_channel();
-                    node_serve(tx, rx, node, control_rx)
-                });
+                // Both handles are dropped for EVERY host, host 0 included: nothing here drives
+                // the keyring lifecycle, and the front door reaches host 0 by `"C"` over the
+                // wire rather than in-process. Each actor must keep serving with its control
+                // channel closed (`None => {}`, not `break`).
+                drop(
+                    start_merged(
+                        &mut context,
+                        &oracle,
+                        pk.clone(),
+                        share_ring(epoch, 0, dealt.shares[i].clone()),
+                        dealt.sharing.clone(),
+                        mem.clone(),
+                        need,
+                        gw_timeout,
+                    )
+                    .await,
+                );
             }
         }
+        link_all(&oracle, &peers).await;
 
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
-        for a in &peers {
-            for b in &peers {
-                if a != b {
-                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
-                }
-            }
-        }
-
-        // The front door's client backend → talks only to the gateway.
+        // The front door's client backend → talks only to host 0.
         let client = GatewayClient::start(
             context.child("client"),
             epoch,
             pk_e,
-            gateway_pk,
+            node_pks[0].clone(),
             Duration::from_secs(10),
             client_tx,
             client_rx,
@@ -148,7 +200,7 @@ where
 /// Per-node OPRF batch-throughput benchmark (single-threaded, NO network/consensus).
 /// Isolates where a node's time actually goes per point: the raw shard `evaluate`
 /// (one G1 scalar-mult) vs the wire `decode` (decompress + S2 subgroup check per
-/// point) vs `encode` (compress each shard) vs the full node_serve path
+/// point) vs `encode` (compress each shard) vs the full `"Q"`-serving path
 /// (decode→evaluate→encode). Also measures parallel eval across all cores, to show the
 /// multi-core headroom the serial per-batch `evaluate` leaves on the table (the likely
 /// reason a batched run underperforms an unbatched one that spread ops across cores).
@@ -513,11 +565,12 @@ fn parallel_frontdoor_gateway_matches_reference() {
     });
 }
 
-/// A fast Byzantine node returning bad shards is dropped by the gateway
-/// (per-shard verify); the round still succeeds from the t honest nodes.
+/// A fast Byzantine host returning bad shards is dropped by the gathering host
+/// (per-shard verify); the round still succeeds from the `t` honest answerers —
+/// host 0's own in-process shard plus hosts 2 and 3.
 #[test]
 fn byzantine_node_is_dropped() {
-    harness(4, Some(0), 4, Duration::from_secs(5), |client, dealt, need| async move {
+    harness(4, Some(1), 4, Duration::from_secs(5), |client, dealt, need| async move {
         // A multi-point batch: the liar's whole shard vector must fail the BATCHED
         // per-node verify (one pairing over all points) so the node is dropped.
         let pre: Vec<Vec<u8>> =
@@ -1307,10 +1360,11 @@ fn distributed_dkg_fetches_missing_agreed_log() {
     });
 }
 
-/// The co-located topology: the front-door backend ([`DirectGateway`]) calls the
-/// gateway via a **direct in-process call** ([`LocalGateway::combine`]), and the
-/// gateway reaches the committee **nodes over p2p**. `F` must match the reference
-/// (and a wrong epoch is rejected).
+/// The in-process front-door path: the backend ([`DirectGateway`]) calls host 0's
+/// [`CombineHandle`](crate::CombineHandle) by a **direct in-process call** (no `"C"`/`"R"`
+/// frames), and that host gathers the committee **over p2p** — contributing its own shard
+/// in-process, since it is itself a member. `F` must match the reference (and a wrong epoch is
+/// rejected).
 #[test]
 fn direct_gateway_matches_reference() {
     let executor = deterministic::Runner::timed(Duration::from_secs(60));
@@ -1321,53 +1375,32 @@ fn direct_gateway_matches_reference() {
         let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
         let pk_e = *dealt.sharing.public();
 
+        // No separate gateway identity — the gatherer IS host 0. One key, one address.
         let node_pks: Vec<ed25519::PublicKey> =
             (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
-        let gw_pk = ed25519::PrivateKey::random(&mut context).public_key();
-        let mut peers = node_pks.clone();
-        peers.push(gw_pk.clone());
+        let oracle = sim_network(&mut context, &node_pks).await;
+        let mem = members(&node_pks, &dealt);
 
-        let (network, oracle) = Network::new_with_peers(
-            context.child("net"),
-            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
-            peers.clone(),
-        )
-        .await;
-        network.start();
-
-        let quota = Quota::per_second(NonZeroU32::MAX);
-        // The gateway's node-facing channel (clients reach it by direct call, not p2p).
-        let (gw_tx, gw_rx) = oracle.control(gw_pk.clone()).register(0, quota).await.unwrap();
+        let mut gatherer = None;
         for (i, pk) in node_pks.iter().enumerate() {
-            let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
-            let mut node = fp_node::FpNode::<Suite>::new();
-            node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
-            context.child("node").spawn(move |_| {
-                    // OPRF-only test: epoch installed Live; the lifecycle control channel is idle.
-                    let (_control, control_rx) = node_control_channel();
-                    node_serve(tx, rx, node, control_rx)
-                });
-        }
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
-        for a in &peers {
-            for b in &peers {
-                if a != b {
-                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
-                }
+            let (_mailbox, handle) = start_merged(
+                &mut context,
+                &oracle,
+                pk.clone(),
+                share_ring(epoch, 0, dealt.shares[i].clone()),
+                dealt.sharing.clone(),
+                mem.clone(),
+                need,
+                Duration::from_secs(5),
+            )
+            .await;
+            if i == 0 {
+                gatherer = Some(handle);
             }
         }
+        link_all(&oracle, &node_pks).await;
 
-        let gw = LocalGateway::new(
-            context.child("gw"),
-            gw_tx,
-            gw_rx,
-            dealt.sharing.clone(),
-            members(&node_pks, &dealt),
-            need,
-            Duration::from_secs(5),
-            1, // single-generation test committee
-        );
-        let backend = DirectGateway::new(epoch, pk_e, gw);
+        let backend = DirectGateway::new(epoch, pk_e, gatherer.expect("host 0 handle"));
 
         let pre = vec![b"PSO-FP-v1 direct A".to_vec(), b"PSO-FP-v1 direct B".to_vec()];
         let got = backend.fingerprint_batch(epoch, pre.clone()).await.expect("direct gateway OPRF");
@@ -1379,11 +1412,13 @@ fn direct_gateway_matches_reference() {
     });
 }
 
-/// Slice 3 (gather-of-one-generation): after a reshare, the gateway pins the LATEST
-/// generation. The nodes hold ONLY generation 1; the gateway (which still knows generation
-/// 0) must pin generation 1, gather its shards, and combine to the SAME `F` (`PK_e`/`k_e`
-/// stable across the reshare). Had it pinned generation 0, no node would answer and the
-/// round would time out — so success proves both the latest-generation pin and PK_e stability.
+/// Slice 3 (gather-of-one-generation): after a reshare, the gathering host pins the LATEST
+/// generation. Every host holds ONLY generation 1; host 0 (the gatherer) is seeded with
+/// generation 0 and then told `install_view(1, ..)`, so it must pin generation 1, gather its
+/// shards — including its OWN, in-process — and combine to the SAME `F` (`PK_e`/`k_e` stable
+/// across the reshare). Had it pinned generation 0, nobody (not even itself) would answer and
+/// the round would time out — so success proves both the latest-generation pin and PK_e
+/// stability.
 #[test]
 fn gateway_pins_latest_generation_after_reshare() {
     let executor = deterministic::Runner::timed(Duration::from_secs(60));
@@ -1401,52 +1436,37 @@ fn gateway_pins_latest_generation_after_reshare() {
 
         let node_pks: Vec<ed25519::PublicKey> =
             (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
-        let gw_pk = ed25519::PrivateKey::random(&mut context).public_key();
-        let mut peers = node_pks.clone();
-        peers.push(gw_pk.clone());
+        let oracle = sim_network(&mut context, &node_pks).await;
+        let mem0 = members(&node_pks, &gen0);
+        // A `Continuing` reshare keeps every member's share INDEX — which is exactly what lets
+        // `install_view` rebuild the membership from the actor's own stored `members` list
+        // while carrying only the new public `sharing`.
+        assert_eq!(mem0, members(&node_pks, &gen1), "reshare must preserve the share indices");
 
-        let (network, oracle) = Network::new_with_peers(
-            context.child("net"),
-            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
-            peers.clone(),
-        )
-        .await;
-        network.start();
-
-        let quota = Quota::per_second(NonZeroU32::MAX);
-        let (gw_tx, gw_rx) = oracle.control(gw_pk.clone()).register(0, quota).await.unwrap();
+        let mut gatherer = None;
         for (i, pk) in node_pks.iter().enumerate() {
-            let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
-            let mut node = fp_node::FpNode::<Suite>::new();
-            // Nodes hold ONLY generation 1 — a generation-0 request would go unanswered.
-            node.install_epoch(epoch, 1, gen1.shares[i].clone(), EpochStatus::Live);
-            context.child("node").spawn(move |_| {
-                let (_control, control_rx) = node_control_channel();
-                node_serve(tx, rx, node, control_rx)
-            });
-        }
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
-        for a in &peers {
-            for b in &peers {
-                if a != b {
-                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
-                }
+            // Hosts hold ONLY generation 1 — a generation-0 request would go unanswered.
+            let (mailbox, handle) = start_merged(
+                &mut context,
+                &oracle,
+                pk.clone(),
+                share_ring(epoch, 1, gen1.shares[i].clone()),
+                gen0.sharing.clone(),
+                mem0.clone(),
+                need,
+                Duration::from_secs(5),
+            )
+            .await;
+            if i == 0 {
+                // The gatherer is seeded with generation 0; the reshare publishes generation 1.
+                mailbox.install_view(1, gen1.sharing.clone());
+                gatherer = Some((mailbox, handle));
             }
         }
+        link_all(&oracle, &node_pks).await;
 
-        // The gateway is seeded with generation 0, then the reshare publishes generation 1.
-        let gw = LocalGateway::new(
-            context.child("gw"),
-            gw_tx,
-            gw_rx,
-            gen0.sharing.clone(),
-            members(&node_pks, &gen0),
-            need,
-            Duration::from_secs(5),
-            3,
-        );
-        gw.install_generation(1, gen1.sharing.clone(), members(&node_pks, &gen1));
-        let backend = DirectGateway::new(epoch, pk_e, gw);
+        let (_mailbox, handle) = gatherer.expect("host 0 handles");
+        let backend = DirectGateway::new(epoch, pk_e, handle);
 
         let pre = vec![b"PSO-FP-v1 reshare probe".to_vec()];
         let got = backend.fingerprint_batch(epoch, pre.clone()).await.expect("gen-1 gather + combine");
@@ -1456,13 +1476,13 @@ fn gateway_pins_latest_generation_after_reshare() {
     });
 }
 
-/// The co-located gateway must keep **concurrent direct-call rounds** separate too:
-/// several `fingerprint_batch` calls fired at once on ONE shared [`DirectGateway`]
-/// run as overlapping [`LocalGateway::combine`] rounds over the single node channel.
-/// The background reader routes each node's shards to the right round by `rid`; a
-/// demux bug would starve or corrupt a round (a wrong `F` or a timeout). This is the
-/// co-located analogue of `concurrent_requests_do_not_cross_contaminate` — and it is
-/// exactly what the old `Mutex<(S,R)>` (one round at a time) precluded.
+/// The merged actor must keep **concurrent in-process rounds** separate: several
+/// `fingerprint_batch` calls fired at once on ONE shared [`DirectGateway`] run as overlapping
+/// [`CombineHandle::combine`](crate::CombineHandle) rounds over the host's single p2p channel.
+/// The actor routes each peer's shards to the right round by `rid`; a demux bug would starve
+/// or corrupt a round (a wrong `F` or a timeout). This is the in-process analogue of
+/// `concurrent_requests_do_not_cross_contaminate` — and it is exactly what a one-round-at-a-time
+/// channel `Mutex` would preclude.
 #[test]
 fn concurrent_direct_gateway_rounds_dont_cross_talk() {
     let executor = deterministic::Runner::timed(Duration::from_secs(60));
@@ -1475,50 +1495,29 @@ fn concurrent_direct_gateway_rounds_dont_cross_talk() {
 
         let node_pks: Vec<ed25519::PublicKey> =
             (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
-        let gw_pk = ed25519::PrivateKey::random(&mut context).public_key();
-        let mut peers = node_pks.clone();
-        peers.push(gw_pk.clone());
+        let oracle = sim_network(&mut context, &node_pks).await;
+        let mem = members(&node_pks, &dealt);
 
-        let (network, oracle) = Network::new_with_peers(
-            context.child("net"),
-            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
-            peers.clone(),
-        )
-        .await;
-        network.start();
-
-        let quota = Quota::per_second(NonZeroU32::MAX);
-        let (gw_tx, gw_rx) = oracle.control(gw_pk.clone()).register(0, quota).await.unwrap();
+        let mut gatherer = None;
         for (i, pk) in node_pks.iter().enumerate() {
-            let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
-            let mut node = fp_node::FpNode::<Suite>::new();
-            node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
-            context.child("node").spawn(move |_| {
-                    // OPRF-only test: epoch installed Live; the lifecycle control channel is idle.
-                    let (_control, control_rx) = node_control_channel();
-                    node_serve(tx, rx, node, control_rx)
-                });
-        }
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
-        for a in &peers {
-            for b in &peers {
-                if a != b {
-                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
-                }
+            let (_mailbox, handle) = start_merged(
+                &mut context,
+                &oracle,
+                pk.clone(),
+                share_ring(epoch, 0, dealt.shares[i].clone()),
+                dealt.sharing.clone(),
+                mem.clone(),
+                need,
+                Duration::from_secs(5),
+            )
+            .await;
+            if i == 0 {
+                gatherer = Some(handle);
             }
         }
+        link_all(&oracle, &node_pks).await;
 
-        let gw = LocalGateway::new(
-            context.child("gw"),
-            gw_tx,
-            gw_rx,
-            dealt.sharing.clone(),
-            members(&node_pks, &dealt),
-            need,
-            Duration::from_secs(5),
-            1, // single-generation test committee
-        );
-        let backend = DirectGateway::new(epoch, pk_e, gw);
+        let backend = DirectGateway::new(epoch, pk_e, gatherer.expect("host 0 handle"));
 
         // Fire many rounds at once on the ONE shared gateway (all borrow `&backend`),
         // so their combine rounds overlap. Each must return exactly its own `F`.
@@ -1536,12 +1535,12 @@ fn concurrent_direct_gateway_rounds_dont_cross_talk() {
     });
 }
 
-/// Concurrency (spec-0004 §12 HA): two clients fire **different** batches at the
-/// gateway at the same instant. The gateway runs each `Combine` as an independent
-/// task and routes every node's shards to the right round by its internal `rid`,
-/// so neither client's result is corrupted by the other. A demux bug would route
-/// a shard to the wrong round — per-shard verify drops it (wrong blinded point),
-/// surfacing as a verify failure or timeout, not a silently-wrong `F`.
+/// Concurrency (spec-0004 §12 HA): two clients fire **different** batches at the SAME serving
+/// host at the same instant. Its merged actor runs each remote `"C"` as an independent task and
+/// routes every peer's shards to the right round by its internal `rid`, so neither client's
+/// result is corrupted by the other. A demux bug would route a shard to the wrong round —
+/// per-shard verify drops it (wrong blinded point), surfacing as a verify failure or timeout,
+/// not a silently-wrong `F`.
 #[test]
 fn concurrent_requests_do_not_cross_contaminate() {
     let executor = deterministic::Runner::timed(Duration::from_secs(60));
@@ -1554,58 +1553,58 @@ fn concurrent_requests_do_not_cross_contaminate() {
 
         let node_pks: Vec<ed25519::PublicKey> =
             (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
-        let gateway_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let a_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let b_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let mut peers = node_pks.clone();
-        peers.extend([gateway_pk.clone(), a_pk.clone(), b_pk.clone()]);
+        peers.extend([a_pk.clone(), b_pk.clone()]);
 
-        let (network, oracle) = Network::new_with_peers(
-            context.child("net"),
-            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
-            peers.clone(),
-        )
-        .await;
-        network.start();
-
+        let oracle = sim_network(&mut context, &peers).await;
         let quota = Quota::per_second(NonZeroU32::MAX);
         let (a_tx, a_rx) = oracle.control(a_pk.clone()).register(0, quota).await.unwrap();
         let (b_tx, b_rx) = oracle.control(b_pk.clone()).register(0, quota).await.unwrap();
-        let (gw_tx, gw_rx) = oracle.control(gateway_pk.clone()).register(0, quota).await.unwrap();
 
-        let g_sharing = dealt.sharing.clone();
-        let g_members = members(&node_pks, &dealt);
-        let g_clock = context.child("gw");
-        context.child("gateway").spawn(move |_| async move {
-            gateway_serve(gw_tx, gw_rx, g_clock, g_sharing, g_members, need, Duration::from_secs(5)).await
-        });
+        let mem = members(&node_pks, &dealt);
         for (i, pk) in node_pks.iter().enumerate() {
-            let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
-            let mut node = fp_node::FpNode::<Suite>::new();
-            node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
-            context.child("node").spawn(move |_| {
-                    // OPRF-only test: epoch installed Live; the lifecycle control channel is idle.
-                    let (_control, control_rx) = node_control_channel();
-                    node_serve(tx, rx, node, control_rx)
-                });
+            drop(
+                start_merged(
+                    &mut context,
+                    &oracle,
+                    pk.clone(),
+                    share_ring(epoch, 0, dealt.shares[i].clone()),
+                    dealt.sharing.clone(),
+                    mem.clone(),
+                    need,
+                    Duration::from_secs(5),
+                )
+                .await,
+            );
         }
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
-        for x in &peers {
-            for y in &peers {
-                if x != y {
-                    oracle.add_link(x.clone(), y.clone(), link.clone()).await.unwrap();
-                }
-            }
-        }
+        link_all(&oracle, &peers).await;
 
-        let client_a =
-            GatewayClient::start(context.child("ca"), epoch, pk_e, gateway_pk.clone(), Duration::from_secs(10), a_tx, a_rx);
-        let client_b =
-            GatewayClient::start(context.child("cb"), epoch, pk_e, gateway_pk, Duration::from_secs(10), b_tx, b_rx);
+        // Both clients aim at the SAME host (host 0), so its one actor must keep the two
+        // rounds apart.
+        let client_a = GatewayClient::start(
+            context.child("ca"),
+            epoch,
+            pk_e,
+            node_pks[0].clone(),
+            Duration::from_secs(10),
+            a_tx,
+            a_rx,
+        );
+        let client_b = GatewayClient::start(
+            context.child("cb"),
+            epoch,
+            pk_e,
+            node_pks[0].clone(),
+            Duration::from_secs(10),
+            b_tx,
+            b_rx,
+        );
 
         let pre_a = vec![b"PSO-FP-v1 client A tx".to_vec()];
         let pre_b = vec![b"PSO-FP-v1 client B tx".to_vec()];
-        // Both rounds in flight at once — the gateway must keep them separate.
+        // Both rounds in flight at once — the serving host must keep them separate.
         let (ra, rb) = futures::future::join(
             client_a.fingerprint_batch(epoch, pre_a.clone()),
             client_b.fingerprint_batch(epoch, pre_b.clone()),
@@ -1629,5 +1628,451 @@ fn insufficient_responders_time_out() {
             .await
             .expect_err("must fail without quorum");
         assert!(matches!(err, crate::OprfError::Transport(_)), "expected transport error, got: {err}");
+    });
+}
+
+/// The `"Q"` header peek must agree with a full decode: the merged Evaluate actor routes on
+/// `peek_tag_rid` + [`peek_eval_header`](crate::frame::peek_eval_header) alone — it resolves
+/// the share for `(epoch, generation)` on its loop and hands the still-encoded frame to an
+/// offloaded task, never allocating the point vector. Both peeks read fixed-width BE fields
+/// at variant-specific offsets, so a codec layout change must fail HERE, loudly, rather than
+/// silently mis-routing every request.
+#[test]
+fn peek_eval_header_agrees_with_decode() {
+    let pts: Vec<_> = (0..3usize).map(|k| Suite::h1(format!("PSO-FP peek {k}").as_bytes())).collect();
+    let frame = Frame::Evaluate {
+        rid: 0x0102_0304_0506_0708,
+        epoch: 0xDEAD_BEEF,
+        generation: 0x0000_002A,
+        points: pts.iter().map(crate::frame::compress_point).collect(),
+    };
+    let bytes = frame.encode();
+    assert_eq!(crate::frame::peek_tag_rid(bytes.as_ref()), Some((b'Q', 0x0102_0304_0506_0708)));
+    assert_eq!(crate::frame::peek_eval_header(bytes.as_ref()), Some((0xDEAD_BEEF, 0x0000_002A)));
+    let Ok(Frame::Evaluate { rid, epoch, generation, points }) = Frame::decode(bytes.as_ref()) else {
+        panic!("Evaluate must round-trip");
+    };
+    assert_eq!((b'Q', rid), crate::frame::peek_tag_rid(bytes.as_ref()).unwrap(), "peeked rid vs decoded");
+    assert_eq!((epoch, generation), crate::frame::peek_eval_header(bytes.as_ref()).unwrap(), "peeked header vs decoded");
+    assert_eq!(points.len(), 3);
+    // Too-short buffers must be `None`, never a panic or garbage offsets.
+    assert_eq!(crate::frame::peek_eval_header(&bytes[..16]), None, "truncated header");
+    assert_eq!(crate::frame::peek_eval_header(&[]), None, "empty buffer");
+}
+
+/// **The self-shard test.** After the two p2p identities per host collapse into one, the
+/// host that gathers a round is itself a committee member — and a p2p send addressed to
+/// oneself is SILENTLY DISCARDED (the simulated network drops it explicitly; the real
+/// transport never has itself in the router's `connections` map, yet `Sender::send` still
+/// reports it accepted). So the gatherer's own shard MUST be produced in-process.
+///
+/// The setup makes that load-bearing: the gatherer's p2p identity IS `node_pks[0]`, `need`
+/// is `n` (not `t` — EVERY member must answer), and only the OTHER `n-1` node loops are
+/// spawned. The round can therefore only reach `need` if index 0's shard came from the
+/// in-process path. Passing `local = None` here (i.e. the pre-merge behaviour, where the
+/// self-addressed `"Q"` is simply dropped) times out instead.
+///
+/// Asserted on the VALUE of `F`, not merely on success: the local shard goes through the
+/// identical inbox path as a remote one — authenticated by `from`, indexed via `index_of`,
+/// deduped, decoded, batch-verified against `Y_{e,0}` — so a wrong-share or misaligned
+/// local shard would be dropped (timeout) or, worse, silently change `F`.
+#[test]
+fn gather_uses_in_process_self_shard() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(60));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 1u32;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let pk_e = *dealt.sharing.public();
+        // need = n, NOT t: with one answerer missing the round cannot complete.
+        let need = n;
+
+        let node_pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        // No separate gateway identity — the gatherer IS node 0. One key, one address.
+        let peers = node_pks.clone();
+
+        let oracle = sim_network(&mut context, &peers).await;
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let (mut me_tx, mut me_rx) = oracle.control(node_pks[0].clone()).register(0, quota).await.unwrap();
+        // Only the OTHER n-1 members answer `"Q"` over the wire. Node 0 runs no Evaluate actor
+        // at all — this `gather` call IS its round, so its shard has exactly one possible source.
+        let mem = members(&node_pks, &dealt);
+        for (i, pk) in node_pks.iter().enumerate().skip(1) {
+            drop(
+                start_merged(
+                    &mut context,
+                    &oracle,
+                    pk.clone(),
+                    share_ring(epoch, 0, dealt.shares[i].clone()),
+                    dealt.sharing.clone(),
+                    mem.clone(),
+                    need,
+                    Duration::from_secs(5),
+                )
+                .await,
+            );
+        }
+        link_all(&oracle, &peers).await;
+
+        // This round's inbox, plus the demux the merged actor performs in production: every
+        // inbound frame on the host's ONE p2p receiver is forwarded into the round.
+        let (tx, mut inbox) = futures::channel::mpsc::unbounded();
+        let reader_tx = tx.clone();
+        context.child("reader").spawn(move |_| async move {
+            while let Ok((from, buf)) = me_rx.recv().await {
+                if reader_tx.unbounded_send((from, Bytes::copy_from_slice(buf.as_ref()))).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let membership = crate::gateway::Membership::new(&dealt.sharing, &mem);
+        let probe = b"PSO-FP-v1 in-process self shard";
+        let blinded = vec![Suite::h1(probe)];
+        let gclock = context.child("gather");
+        let sigmas = crate::gateway::gather(
+            &mut me_tx,
+            &mut inbox,
+            &tx,
+            // This host's identity — it is excluded from the fan-out on membership alone,
+            // whether or not a live share follows.
+            &node_pks[0],
+            // The in-process half: this host's live share for the pinned generation.
+            Some(dealt.shares[0].clone()),
+            &membership,
+            &dealt.sharing,
+            need,
+            &gclock,
+            Duration::from_secs(5),
+            1,
+            epoch,
+            0,
+            &blinded,
+        )
+        .await
+        .expect("need = n is only reachable with the in-process self-shard");
+
+        assert_eq!(sigmas.len(), 1);
+        // Untrusted-aggregator anchor: the combined σ still verifies against PK_e.
+        assert!(Suite::verify_combined(&pk_e, &blinded[0], &sigmas[0]), "combined σ fails PK_e");
+        assert_eq!(
+            Suite::finalize(&sigmas[0]).unwrap(),
+            reference_f(&dealt, need, probe),
+            "F wrong — the in-process shard is on the wrong share or misaligned"
+        );
+    });
+}
+
+/// **THE test for the identity merge.** `n` merged actors, one p2p identity each. The
+/// gatherer is host 0 — itself a committee member — and `need = n`, so EVERY member must
+/// answer. Only the other `n-1` can answer over the wire: a self-addressed p2p frame is
+/// dropped (the simulated network drops it explicitly; the real transport never has itself
+/// in the router's connections map, while `Sender::send` still reports it accepted). So the
+/// round completes only if host 0's shard came from the in-process path.
+///
+/// Also, implicitly, the `None => {}` control-close invariant: every other host's
+/// `EvalMailbox` and `CombineHandle` are dropped right after `eval_spawn`, closing their
+/// control channels. A `None => break` in the actor loop would kill those hosts' Evaluate
+/// service and this round would time out at 1/4 shards.
+///
+/// Asserted on the VALUE of `F` through the full front door (`DirectGateway`: blind →
+/// gather+combine → PK_e verify → unblind → finalize), not merely on success.
+#[test]
+fn merged_actor_self_shard_at_need_n() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(60));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 1u32;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let pk_e = *dealt.sharing.public();
+        let need = n; // NOT t — every member, including this host, must answer.
+
+        let pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let oracle = sim_network(&mut context, &pks).await;
+        let mem = members(&pks, &dealt);
+
+        let mut gatherer = None;
+        for (i, pk) in pks.iter().enumerate() {
+            let node = share_ring(epoch, 0, dealt.shares[i].clone());
+            let started = start_merged(
+                &mut context, &oracle, pk.clone(), node, dealt.sharing.clone(), mem.clone(), need,
+                Duration::from_secs(5),
+            )
+            .await;
+            if i == 0 {
+                gatherer = Some(started.1);
+                // The gatherer's own mailbox is dropped too — nothing here drives the
+                // keyring lifecycle, and the actor must survive that.
+                drop(started.0);
+            }
+            // Every other host: both handles dropped ⇒ control channel closed. The actor
+            // must keep serving `"Q"` regardless.
+        }
+        link_all(&oracle, &pks).await;
+
+        let backend = crate::DirectGateway::new(epoch, pk_e, gatherer.expect("host 0 handle"));
+        let pre = vec![b"PSO-FP-v1 merged A".to_vec(), b"PSO-FP-v1 merged B".to_vec()];
+        let got = backend.fingerprint_batch(epoch, pre.clone()).await.expect("need = n needs the self-shard");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], reference_f(&dealt, need, &pre[0]), "F mismatch (A)");
+        assert_eq!(got[1], reference_f(&dealt, need, &pre[1]), "F mismatch (B)");
+        assert_ne!(got[0], got[1]);
+        assert!(backend.fingerprint_batch(2, pre).await.is_err(), "wrong epoch rejected");
+    });
+}
+
+/// Head-of-line / self-deadlock: two merged actors gather at the same time, so each must keep
+/// answering the other's `"Q"` *while awaiting its own `"S"`*. If `gather` ran on the actor's
+/// task, or the shard eval ran inline on the loop, this deadlocks or times out.
+///
+/// It also forces the rid namespaces to overlap: every actor's rid counter starts at 1, so
+/// both rounds are rid 1 simultaneously and each host echoes the other's rid 1 in its `"S"`
+/// replies. `F` is asserted per round — a mis-routed shard would be caught by the per-shard
+/// verify and otherwise surface only as a timeout.
+///
+/// Third round: host 0 also runs a DOOMED round (an epoch nobody holds, so no host answers
+/// and it must ride out its deadline). Host 1's round must still complete throughout — proof
+/// that a stalled round on a host does not stop that host serving `"Q"`.
+#[test]
+fn merged_actors_serve_q_while_their_own_rounds_are_in_flight() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(60));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 1u32;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let need = n;
+
+        let pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let oracle = sim_network(&mut context, &pks).await;
+        let mem = members(&pks, &dealt);
+
+        let mut handles = Vec::new();
+        for (i, pk) in pks.iter().enumerate() {
+            let node = share_ring(epoch, 0, dealt.shares[i].clone());
+            let (_mailbox, handle) = start_merged(
+                &mut context, &oracle, pk.clone(), node, dealt.sharing.clone(), mem.clone(), need,
+                Duration::from_millis(500),
+            )
+            .await;
+            handles.push(handle);
+        }
+        link_all(&oracle, &pks).await;
+
+        let probe_a = Suite::h1(b"PSO-FP-v1 concurrent host 0");
+        let probe_b = Suite::h1(b"PSO-FP-v1 concurrent host 1");
+        let doomed = Suite::h1(b"PSO-FP-v1 doomed round");
+        let (a, b, d) = futures::future::join3(
+            handles[0].combine(epoch, std::slice::from_ref(&probe_a)),
+            handles[1].combine(epoch, std::slice::from_ref(&probe_b)),
+            // No host holds epoch 7, so every `"Q"` is answered with silence.
+            handles[0].combine(7, std::slice::from_ref(&doomed)),
+        )
+        .await;
+        let a = a.expect("host 0's round");
+        let b = b.expect("host 1's round (must survive host 0's stalled round)");
+        assert!(matches!(d, Err(crate::OprfError::Transport(_))), "doomed round must time out, got {d:?}");
+
+        let expect = |p: &Point<Suite>| {
+            let parts: Vec<_> = dealt.shares.iter().take(need).map(|s| Suite::node_eval(s, p)).collect();
+            Suite::combine(&dealt.sharing, &parts).unwrap()
+        };
+        assert_eq!(a[0], expect(&probe_a), "host 0's σ wrong (cross-talk between overlapping rid 1s?)");
+        assert_eq!(b[0], expect(&probe_b), "host 1's σ wrong (cross-talk between overlapping rid 1s?)");
+    });
+}
+
+/// A share-less (light) host runs the SAME merged actor with an empty `FpNode`. It must
+/// (a) gather and combine correctly — it is not a committee member, so it owes no shard —
+/// and (b) answer an inbound `"Q"` with NOTHING: not an error frame, not a malformed shard.
+/// A reply of any kind would risk a share-less peer being counted toward another host's
+/// threshold.
+#[test]
+fn share_less_merged_actor_gathers_but_answers_no_evaluate() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(60));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 1u32;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let pk_e = *dealt.sharing.public();
+        let need = n; // all four share holders answer over the wire
+
+        let pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let light_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let probe_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let mut peers = pks.clone();
+        peers.push(light_pk.clone());
+        peers.push(probe_pk.clone());
+        let oracle = sim_network(&mut context, &peers).await;
+        let mem = members(&pks, &dealt);
+
+        for (i, pk) in pks.iter().enumerate() {
+            let node = share_ring(epoch, 0, dealt.shares[i].clone());
+            start_merged(
+                &mut context, &oracle, pk.clone(), node, dealt.sharing.clone(), mem.clone(), need,
+                Duration::from_secs(5),
+            )
+            .await;
+        }
+        // The light host: no epoch installed at all, and not a committee member.
+        let (_lm, light) = start_merged(
+            &mut context, &oracle, light_pk.clone(), fp_node::FpNode::<Suite>::new(), dealt.sharing.clone(),
+            mem.clone(), need, Duration::from_secs(5),
+        )
+        .await;
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let (mut probe_tx, mut probe_rx) = oracle.control(probe_pk.clone()).register(0, quota).await.unwrap();
+        link_all(&oracle, &peers).await;
+
+        // (a) it gathers.
+        let backend = crate::DirectGateway::new(epoch, pk_e, light);
+        let pre = vec![b"PSO-FP-v1 light host".to_vec()];
+        let got = backend.fingerprint_batch(epoch, pre.clone()).await.expect("light host gathers");
+        assert_eq!(got[0], reference_f(&dealt, need, &pre[0]), "light-host F wrong");
+
+        // (b) it answers no `"Q"`. Ask a share holder first, to prove the probe's own
+        // send/receive path works, then ask the light host and assert silence.
+        let point = crate::frame::compress_point(&Suite::h1(b"PSO-FP-v1 light probe"));
+        let ask = |rid: u64| {
+            Frame::Evaluate { rid, epoch, generation: 0, points: vec![point] }.encode()
+        };
+        probe_tx.send(Recipients::One(pks[0].clone()), ask(1), false);
+        let control = probe_rx.recv().await.expect("a share holder DOES answer");
+        assert!(matches!(Frame::decode(control.1.as_ref()), Ok(Frame::Shards { rid: 1, .. })), "expected shards");
+
+        probe_tx.send(Recipients::One(light_pk.clone()), ask(2), false);
+        let silence = futures::select_biased! {
+            got = probe_rx.recv().fuse() => Some(got),
+            _ = context.sleep(Duration::from_secs(2)).fuse() => None,
+        };
+        assert!(silence.is_none(), "a share-less host must answer nothing, got a frame back");
+    });
+}
+
+/// The merged actor's remote `"C"` path is NEW behaviour: the old standalone `handle_combine`
+/// hardcoded `generation: 0` and so would time out on any host that had resharded. Here the
+/// committee holds ONLY generation 1; the serving host is seeded at generation 0 and then told
+/// `install_view(1, ..)`. A `GatewayClient` sends `"C"` and must get a correct `"R"` back —
+/// which only happens if the `"C"` path pinned the LATEST generation.
+#[test]
+fn merged_actor_remote_combine_pins_latest_generation() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(60));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 1u32;
+        let comm = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap();
+        let gen0 = comm.dealt_key();
+        let need = gen0.sharing.required::<N3f1>() as usize;
+        let pk_e = *gen0.sharing.public();
+        let spec: Vec<_> = (0..n).map(fp_state::management::dkg::MemberSpec::Continuing).collect();
+        let gen1 = comm.reshare(&mut context, b"dkg", 1, &spec).unwrap().dealt_key();
+        assert_eq!(gen1.sharing.public(), &pk_e, "PK_e stable across reshare");
+
+        let pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let client_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let mut peers = pks.clone();
+        peers.push(client_pk.clone());
+        let oracle = sim_network(&mut context, &peers).await;
+        let mem0 = members(&pks, &gen0);
+        // A `Continuing` reshare keeps every member's share INDEX, which is what lets
+        // `install_view` rebuild the membership from the actor's own stored `members` list.
+        assert_eq!(mem0, members(&pks, &gen1), "reshare must preserve the share indices");
+
+        let mut serving = None;
+        for (i, pk) in pks.iter().enumerate() {
+            // Every host holds ONLY generation 1 — a generation-0 `"Q"` goes unanswered.
+            let node = share_ring(epoch, 1, gen1.shares[i].clone());
+            let (mailbox, _handle) = start_merged(
+                &mut context, &oracle, pk.clone(), node, gen0.sharing.clone(), mem0.clone(), need,
+                Duration::from_secs(5),
+            )
+            .await;
+            // Roll every host's pinned view to generation 1 (what the reshare driver does).
+            mailbox.install_view(1, gen1.sharing.clone());
+            if i == 0 {
+                serving = Some(mailbox); // keep host 0's mailbox alive; it serves the "C"
+            }
+        }
+        let _serving = serving.expect("host 0 mailbox");
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let (client_tx, client_rx) = oracle.control(client_pk.clone()).register(0, quota).await.unwrap();
+        link_all(&oracle, &peers).await;
+
+        let client = GatewayClient::start(
+            context.child("client"),
+            epoch,
+            pk_e,
+            pks[0].clone(),
+            Duration::from_secs(10),
+            client_tx,
+            client_rx,
+        );
+        let pre = vec![b"PSO-FP-v1 remote C after reshare".to_vec()];
+        let got = client.fingerprint_batch(epoch, pre.clone()).await.expect("remote C must pin generation 1");
+        // Same F as EITHER generation would compute — k_e is unchanged by the reshare.
+        assert_eq!(got[0], reference_f(&gen1, need, &pre[0]), "gen-1 combine wrong");
+        assert_eq!(got[0], reference_f(&gen0, need, &pre[0]), "F drifted across reshare");
+    });
+}
+
+/// A sub-quorum remote `"C"` must come back as `"E"` PROMPTLY — the serving host's own round
+/// deadline, not the client's — so the client is not left waiting out its (much longer)
+/// timeout. Only 2 of 4 hosts hold a share, and `t = 3`.
+#[test]
+fn merged_actor_remote_combine_reports_failure_promptly() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(60));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 1u32;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let need = dealt.sharing.required::<N3f1>() as usize;
+        let pk_e = *dealt.sharing.public();
+
+        let pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let client_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let mut peers = pks.clone();
+        peers.push(client_pk.clone());
+        let oracle = sim_network(&mut context, &peers).await;
+        let mem = members(&pks, &dealt);
+
+        for (i, pk) in pks.iter().enumerate() {
+            // Hosts 2 and 3 hold nothing: 2 of 4 answerers vs t = 3.
+            let node = if i < 2 {
+                share_ring(epoch, 0, dealt.shares[i].clone())
+            } else {
+                fp_node::FpNode::<Suite>::new()
+            };
+            start_merged(
+                &mut context, &oracle, pk.clone(), node, dealt.sharing.clone(), mem.clone(), need,
+                Duration::from_millis(500), // the SERVER's round deadline
+            )
+            .await;
+        }
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let (client_tx, client_rx) = oracle.control(client_pk.clone()).register(0, quota).await.unwrap();
+        link_all(&oracle, &peers).await;
+
+        let client = GatewayClient::start(
+            context.child("client"),
+            epoch,
+            pk_e,
+            pks[0].clone(),
+            Duration::from_secs(30), // the CLIENT's deadline — must not be what fires
+            client_tx,
+            client_rx,
+        );
+        let t0 = context.current();
+        let err = client
+            .fingerprint_batch(epoch, vec![b"PSO-FP-v1 sub-quorum via C".to_vec()])
+            .await
+            .expect_err("sub-quorum must fail");
+        let elapsed = context.current().duration_since(t0).unwrap();
+        assert!(matches!(err, crate::OprfError::Transport(_)), "expected transport error, got: {err}");
+        assert!(elapsed < Duration::from_secs(5), "an \"E\" frame must come back promptly, took {elapsed:?}");
     });
 }

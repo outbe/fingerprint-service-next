@@ -1,21 +1,26 @@
 //! In-process wiring test for the **light node** (`node-light`): a storage-less node that
-//! fetches the epoch directory from a directory server and gateways to the **remote**
+//! fetches the epoch directory from a directory server and aggregates over the **remote**
 //! committee, exactly as the binary does — but on one deterministic runtime + a simulated p2p
 //! network, so it is fast and reproducible (no OS processes).
 //!
 //! Topology (all over commonware-p2p, matching the binary's channels — Evaluate `1`, GetEpoch
-//! directory `2`):
+//! directory `2`). Every host — the light node included — runs the SAME merged Evaluate actor
+//! over its ONE identity:
 //!
 //! ```text
-//!   gRPC FingerprintService  ──direct──▶  DirectGateway/LocalGateway  ──"Q"/"S" (ch1)──▶  N committee nodes (node_serve)
+//!   gRPC FingerprintService  ──direct──▶  DirectGateway/CombineHandle  ──"Q"/"S" (ch1)──▶  N committee nodes (eval_spawn)
 //!                                                     ▲
 //!                                                     └── the light node also does DirectoryClient.fetch("G"/"F", ch2) ──▶ directory_serve
 //! ```
 //!
-//! The light node builds its gateway ENTIRELY from the fetched directory record (PK_e, the
+//! The light node builds its half ENTIRELY from the fetched directory record (PK_e, the
 //! committee's ed25519 p2p keys + share indices, and the finalized public `Sharing`) — it runs
 //! no DKG/consensus/storage. The `F` it returns must equal a direct reference OPRF, proving the
 //! new directory fields (ed25519 keys + sharing) are exactly what a light node needs.
+//!
+//! It is also the cheapest end-to-end proof of the **share-less** mode of the merged actor: the
+//! light node's actor is built with an empty [`FpNode`], so it is not a committee member,
+//! contributes no in-process shard, and needs all `t` shards to arrive over the wire.
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
@@ -35,7 +40,7 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintService as _;
 use fp_grpc::ComputeService;
 use fp_node::FpNode;
-use fp_p2p::{directory_serve, node_control_channel, node_serve, DirectGateway, DirectoryClient, LocalGateway};
+use fp_p2p::{directory_serve, eval_spawn, DirectGateway, DirectoryClient};
 use fp_state::management::dkg::LocalCommittee;
 use fp_state::management::{canonical_window, EpochDirectory};
 
@@ -45,7 +50,7 @@ type Suite = PsoFpV1;
 const EVAL_CH: u64 = 1;
 const DIR_CH: u64 = 2;
 
-/// The light node fetches the directory, builds a gateway to the remote committee, and answers
+/// The light node fetches the directory, builds its Evaluate actor from it, and answers
 /// a `compute_single_fingerprint` whose `F` matches a direct reference OPRF.
 #[test]
 fn light_node_fetches_directory_and_serves_fingerprint() {
@@ -97,13 +102,29 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
         let (dir_tx, dir_rx) = oracle.control(dir_pk.clone()).register(DIR_CH, quota).await.unwrap();
         context.child("dir").spawn(move |_| directory_serve(dir_tx, dir_rx, dir));
 
-        // ----- the committee nodes (Evaluate, ch1), each holding its own share, installed Live. -----
+        // ----- the committee nodes (Evaluate, ch1), each holding its own share, installed Live.
+        // Each runs the merged actor over its ONE identity, exactly as `node-full` does; here
+        // only its `"Q"`-answering half is exercised. -----
+        let committee: Vec<(ed25519::PublicKey, u32)> =
+            node_pks.iter().cloned().zip(dealt.shares.iter()).map(|(pk, s)| (pk, s.index.get())).collect();
+        let mut node_mailboxes = Vec::with_capacity(n);
         for (i, pk) in node_pks.iter().enumerate() {
             let (tx, rx) = oracle.control(pk.clone()).register(EVAL_CH, quota).await.unwrap();
             let mut node = FpNode::<Suite>::new();
             node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
-            let (_control_tx, control_rx) = node_control_channel();
-            context.child("node").spawn(move |_| node_serve(tx, rx, node, control_rx));
+            let (mailbox, _combine) = eval_spawn(
+                context.child("node"),
+                tx,
+                rx,
+                pk.clone(),
+                node,
+                dealt.sharing.clone(),
+                committee.clone(),
+                need,
+                Duration::from_secs(5),
+                1, // active generations
+            );
+            node_mailboxes.push(mailbox); // held for the test's lifetime
         }
 
         // ----- the light node's two channels: Evaluate (to the nodes) + directory (to the server). -----
@@ -119,7 +140,7 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
             }
         }
 
-        // ===== the light node: fetch the directory, then build the gateway from it =====
+        // ===== the light node: fetch the directory, then build its Evaluate actor from it =====
         let client = DirectoryClient::start(
             context.child("dir_client"),
             dir_pk.clone(),
@@ -140,20 +161,24 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
         let fetched_need = fetched.sharing.required::<N3f1>() as usize;
         assert_eq!(fetched_need, need);
 
-        // Build a gateway to the REMOTE committee from the fetched record — no local key material.
+        // Start the light node's actor over the REMOTE committee from the fetched record — no
+        // local key material at all (`FpNode::new()` is the empty ring), so every one of the
+        // `fetched_need` shards must arrive over the wire.
         let members: Vec<(ed25519::PublicKey, u32)> =
             fetched.members.iter().map(|m| (m.p2p_key.clone(), m.node_id)).collect();
-        let gateway = LocalGateway::new(
-            context.child("gateway"),
+        let (_light_mailbox, combine) = eval_spawn(
+            context.child("light_eval"),
             light_ev_tx,
             light_ev_rx,
+            light_pk.clone(),
+            FpNode::<Suite>::new(),
             fetched.sharing.clone(),
             members,
             fetched_need,
             Duration::from_secs(5),
             1, // active generations
         );
-        let backend = DirectGateway::new(epoch, fetched.pk_e, gateway);
+        let backend = DirectGateway::new(epoch, fetched.pk_e, combine);
         let service = ComputeService::new(backend);
 
         // ----- a `dbc` transaction settling in epoch 1 -----
@@ -177,7 +202,7 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
         let parts: Vec<_> = dealt.shares.iter().take(need).map(|s| Suite::node_eval(s, &p)).collect();
         let f_ref = fr_to_be32(&Suite::finalize(&Suite::combine(&dealt.sharing, &parts).unwrap()).unwrap());
 
-        // ----- gRPC call → light node → directory-derived gateway → p2p committee → F -----
+        // ----- gRPC call → light node → directory-derived Evaluate actor → p2p committee → F -----
         let resp = service
             .compute_single_fingerprint(Request::new(pb::ComputeSingleFingerprintRequest {
                 transaction_data: Some(data),
