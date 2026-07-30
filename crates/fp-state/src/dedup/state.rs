@@ -638,7 +638,16 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
     /// bucket, and only on the checkpoint-less open path — never on the per-block hot path.
     async fn partition_holding_data(&self, kind: &str, epoch: u32) -> Result<Option<String>, ApplyError> {
         let b = &self.cfg.base_partition;
-        for suffix in ["key", "val", "tbl"] {
+        // `tbl` is DELIBERATELY not consulted. `Freezer::init` writes the hash-table skeleton the
+        // moment a bucket is created, before any claim exists, so a crash during the very block
+        // that first opens a bucket (a weekly fs-epoch rollover) would leave a non-empty `tbl`
+        // with no `BucketMeta` — and treating that as "acked claims" would halt a node whose
+        // correct behaviour is to delete the debris and let the replay recreate it. Records only
+        // ever land in the oversized journals, so `key`/`val` are what distinguish a bucket that
+        // holds claims from one that was merely opened. Erring the other way costs an operator
+        // intervention on an ordinary crash; erring this way costs nothing, because a bucket with
+        // no journal bytes has no claims to lose.
+        for suffix in ["key", "val"] {
             let partition = format!("{b}_{kind}_{epoch}_{suffix}");
             let blobs = match self.context.scan(&partition).await {
                 Ok(blobs) => blobs,
@@ -1550,6 +1559,40 @@ mod tests {
                 ApplyResult::Claims(vec![ClaimOutcome { f: [5; 32], status: ClaimStatus::Claimed }])
             );
             assert_eq!(s.bloom_sound(1), Some(true), "a genuinely new bucket keeps its fast path");
+        });
+    }
+
+    /// The window the guard must NOT fire in: a crash during the very block that first opens a
+    /// bucket. `Freezer::init` writes the hash-table skeleton immediately, so the bucket has
+    /// on-disk bytes and no `BucketMeta` — indistinguishable from lost metadata if `tbl` counted.
+    /// It must self-heal (the block was never acked, so the replay recreates it), because halting
+    /// here would turn an ordinary crash at a weekly epoch rollover into an operator call-out.
+    #[test]
+    fn a_bucket_opened_but_never_synced_still_self_heals_at_a_nonzero_resume_height() {
+        deterministic::Runner::default().start(|context| async move {
+            {
+                let mut s = fresh(context.child("op1"), "op").await;
+                // Epoch 0 gets a checkpoint; epoch 1 is OPENED and then abandoned — the crash.
+                s.apply(claim(0, &[(1, 7)]), 1).await.unwrap();
+                s.sync().await.unwrap();
+                s.open_claim_bucket(1).await.unwrap();
+            }
+
+            // Epoch 1's `tbl` now holds the skeleton with no `BucketMeta` behind it.
+            let mut s = reopen_at(context.child("op2"), "op", 2).await;
+            let r = s.apply(claim(1, &[(9, 7)]), 2).await;
+            assert!(
+                r.is_ok(),
+                "an opened-but-never-synced bucket is crash debris, not lost metadata: {:?}",
+                r.err()
+            );
+            assert_eq!(
+                r.unwrap(),
+                ApplyResult::Claims(vec![ClaimOutcome { f: [9; 32], status: ClaimStatus::Claimed }]),
+                "the replayed block re-claims from empty"
+            );
+            // And epoch 0's real claims were not touched by that self-heal.
+            assert!(s.is_claimed(0, &[1; 32]).await.unwrap().is_some(), "epoch 0 survives intact");
         });
     }
 

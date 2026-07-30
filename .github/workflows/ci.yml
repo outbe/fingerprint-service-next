@@ -81,6 +81,47 @@ jobs:
       - name: multiprocess e2e (--ignored, release)
         run: cargo test -p fp-bin --test multiprocess --release --locked -- --ignored --nocapture
 
+  # The mesh-mode cluster gates. `mesh_mode` (IP-declared) and `mesh_dns` (name-declared) are
+  # both ~30s and run on every PR: without them the declared-mesh path — key files, the peer
+  # table, DNS resolution and the egress filter — has no regression guard at all, only the
+  # one-off measurement that introduced it.
+  mesh-gate:
+    name: mesh gates (declared committee, IP + DNS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+        with:
+          install: true
+          cache: true
+      - run: rustup component add rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: mesh_mode + mesh_dns (--ignored, release)
+        run: |
+          cargo test -p fp-bin --test mesh_mode --release --locked -- --ignored --nocapture
+          cargo test -p fp-bin --test mesh_dns --release --locked -- --ignored --nocapture
+
+  # The PRODUCTION handshake profile. Deliberately manual: `recommended` admits one inbound
+  # handshake per source IP per 5s, and four loopback nodes share one IP, so committee formation
+  # takes ~80s behind a 300s warmup — ~5 minutes of mostly sleeping. It is the only coverage of
+  # the profile real deployments use, so it must exist; it just has no business on every PR.
+  recommended-profile:
+    name: production handshake profile (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+        with:
+          install: true
+          cache: true
+      - run: rustup component add rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: mesh_recommended (--ignored, release)
+        run: cargo test -p fp-bin --test mesh_recommended --release --locked -- --ignored --nocapture
+
   # Load / fault-tolerance measurement — NOT a merge gate (thermally sensitive; it reports
   # sustained throughput and proves liveness under a 1-node fault). Run on demand from the
   # Actions tab.

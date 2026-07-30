@@ -225,7 +225,16 @@ survivable; a mistake in the shared block is not.
   and light hosts — the mesh is all-to-all, not a hub.
 - **Warmup.** Under `profile = "recommended"` a cold full-mesh sweep costs roughly `n × 1 s`,
   and one bad address puts that peer on a 60 s retry loop. Raise `committee.mesh_warmup_secs`
-  accordingly (30 is a reasonable floor; the loopback devnet's 12 is not).
+  accordingly (30 is a reasonable floor; the loopback devnet's 12 is not). The boot DKG is
+  one-shot — a node whose mesh is still incomplete when the warmup ends exits with
+  `distributed DKG failed`, so the warmup is a hard requirement, not a hint.
+- **One source IP per host.** `recommended` admits ONE inbound handshake per source IP per 5 s,
+  and a turned-away dial waits out the 60 s `peer_connection_cooldown` before retrying. So hosts
+  that share an egress IP (co-located, or behind one NAT/egress proxy) form the mesh in
+  **rounds**, not seconds: measured on four `node-full` processes sharing `127.0.0.1`, the clique
+  completed in 78–118 s (13 runs) and needed `mesh_warmup_secs = 300` to boot reliably (150 lost a run).
+  With one source IP per host the quota never binds and `n × 1 s` holds. See
+  `bin/tests/mesh_recommended.rs`.
 - **Same `epoch` and `genesis_secs`** on every host, exactly as in seed mode.
 
 ### How it fails (by design, at startup)

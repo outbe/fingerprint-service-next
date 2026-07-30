@@ -36,6 +36,48 @@ impl Drop for KillAll {
     }
 }
 
+impl KillAll {
+    /// Panic if any child has already exited, naming it and its status.
+    ///
+    /// A `node-full` that cannot complete its boot DKG does not degrade — it prints
+    /// `Error: distributed DKG failed` and exits. Checking that turns a boot failure into an
+    /// immediate, named panic instead of an N-second poll that ends in "never served a
+    /// fingerprint" and says nothing about why.
+    pub fn assert_all_running(&mut self, label: &str) {
+        for (i, c) in self.0.iter_mut().enumerate() {
+            if let Some(status) = c.try_wait().expect("try_wait") {
+                panic!("{label}: node {i} exited with {status} — see the node log for the reason");
+            }
+        }
+    }
+}
+
+/// A spawned node's log file with ANSI escapes stripped (`tracing` colourises when writing to a
+/// file too, and the codes sit between the fields an assertion wants to match).
+///
+/// Requires `ClusterOpts::log_to_files`.
+pub fn read_log(dir: &Path, name: &str) -> String {
+    let raw = std::fs::read_to_string(dir.join(format!("{name}.log")))
+        .unwrap_or_else(|e| panic!("reading {name}.log (is log_to_files set?): {e}"));
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        // A CSI sequence is `ESC [ <params> <final>`, with `<final>` in `@`..=`~`. Anything else
+        // after an ESC is left alone rather than guessed at.
+        if c != '\u{1b}' || chars.peek() != Some(&'[') {
+            out.push(c);
+            continue;
+        }
+        chars.next(); // the '['
+        for c in chars.by_ref() {
+            if ('@'..='~').contains(&c) {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// The cluster shape one e2e test asks for — [`spawn_cluster`] turns it into `n` per-node
 /// HOCON configs + `node-full` processes.
 ///
@@ -207,12 +249,21 @@ pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
 /// documented flow was broken. The printed line is pasted verbatim into the peer list below,
 /// exactly as the runbook tells an operator to do.
 pub fn keygen(key_path: &Path, address: &str) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .args(["keygen", "--out"])
-        .arg(key_path)
-        .args(["--address", address])
-        .output()
-        .unwrap_or_else(|e| panic!("running cli keygen: {e}"));
+    keygen_with_egress(key_path, address, None)
+}
+
+/// [`keygen`] with an explicit `--egress <ip>` — the peer's expected inbound source IP.
+///
+/// Mandatory for a DNS-addressed peer (a name carries no IP, and the listener filters inbound
+/// connections by source IP before the handshake), so this is the flow a hostname-addressed
+/// cluster is provisioned through.
+pub fn keygen_with_egress(key_path: &Path, address: &str, egress: Option<&str>) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cli"));
+    cmd.args(["keygen", "--out"]).arg(key_path).args(["--address", address]);
+    if let Some(ip) = egress {
+        cmd.args(["--egress", ip]);
+    }
+    let out = cmd.output().unwrap_or_else(|e| panic!("running cli keygen: {e}"));
     assert!(
         out.status.success(),
         "cli keygen failed for {address}: {}",
@@ -220,7 +271,48 @@ pub fn keygen(key_path: &Path, address: &str) -> String {
     );
     let line = String::from_utf8(out.stdout).expect("keygen printed non-UTF8").trim().to_owned();
     assert!(line.starts_with("{ public_key = \""), "unexpected keygen output: {line}");
+    if egress.is_some() {
+        assert!(line.contains("egress = \""), "--egress must reach the peer line: {line}");
+    }
     line
+}
+
+/// The cluster-wide `mesh { }` knobs a mesh-mode e2e test varies. Everything else about a mesh
+/// cluster (one `cli keygen` identity per host, a byte-identical peer list, per-host `listen`)
+/// is fixed by [`spawn_mesh_cluster_with`].
+pub struct MeshOpts {
+    /// The HOST PART written into every peer's `address`. `"127.0.0.1"` produces an
+    /// `Ingress::Socket`; a NAME (`"localhost"`) produces an `Ingress::Dns` that the dialer
+    /// resolves fresh on every dial attempt.
+    pub peer_host: &'static str,
+    /// Every peer's `egress` — its expected inbound source IP. `None` is only legal for an
+    /// IP-addressed peer; a DNS-addressed one is rejected at startup without it, because a name
+    /// carries no IP and the listener filters inbound connections by source IP BEFORE the
+    /// handshake.
+    pub egress: Option<&'static str>,
+    /// `mesh.profile`: `"local"` (upstream's demo timings) or `"recommended"` (production).
+    pub profile: &'static str,
+    /// `committee.mesh_warmup_secs` — how long the p2p mesh is given to form before the
+    /// **one-shot** boot DKG runs. The DKG is not retried: a node whose mesh is still
+    /// incomplete when it fires dies with `distributed DKG failed`, so this is the knob that
+    /// absorbs a slow profile.
+    pub warmup_secs: u64,
+}
+
+impl MeshOpts {
+    /// The shape every mesh test used before any of them varied it: IP-addressed loopback peers,
+    /// upstream's demo profile, 12 s of warmup.
+    pub const LOOPBACK: Self = Self {
+        peer_host: "127.0.0.1",
+        egress: None,
+        profile: "local",
+        warmup_secs: 12,
+    };
+}
+
+/// [`spawn_mesh_cluster_with`] on [`MeshOpts::LOOPBACK`].
+pub fn spawn_mesh_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
+    spawn_mesh_cluster_with(dir, opts, &MeshOpts::LOOPBACK)
 }
 
 /// Spawn `opts.n` `node-full` processes in **explicit mesh mode** on loopback: one `cli keygen`
@@ -228,27 +320,36 @@ pub fn keygen(key_path: &Path, address: &str) -> String {
 /// per-host `listen` / `private_key_file`. No `node.seed` / `size` / `base_port` anywhere — the
 /// committee is the declared peer list.
 ///
-/// `profile = "local"` and `allow_private_ips = true` are both REQUIRED on loopback and are not
-/// incidental: `recommended()` admits one inbound handshake per source IP per 5 s, which would
-/// serialise four hosts that all share `127.0.0.1`, and `is_global` excludes loopback, so under
-/// the default every peer would be undialable.
+/// `allow_private_ips = true` is REQUIRED on loopback and is not incidental: `is_global` excludes
+/// loopback, so under the default every peer would be undialable. `mesh.profile` is the caller's
+/// (`MeshOpts::profile`) because it is the one thing a loopback box makes expensive:
+/// `recommended()` admits ONE inbound handshake per source IP per 5 s and then holds a failed
+/// peer down for a 60 s cooldown, which serialises four hosts that all share `127.0.0.1` — see
+/// `mesh_recommended.rs`.
 ///
 /// Writes `dir/node{i}.conf` and `dir/node{i}.key`; the configs are readable back through
 /// `fp_bin::config::Config` so a test can assert what each host resolved.
-pub fn spawn_mesh_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
-    // One identity per host, minted by the operator-facing binary.
+pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) -> KillAll {
+    // One identity per host, minted by the operator-facing binary. The peer line is pasted
+    // verbatim into every host's list, exactly as the runbook says — so if `peer_host` is a name,
+    // a NAME is what the whole cluster tracks.
     let peers: Vec<String> = (0..opts.n)
         .map(|i| {
-            keygen(&dir.join(format!("node{i}.key")), &format!("127.0.0.1:{}", opts.base_port + i as u16))
+            keygen_with_egress(
+                &dir.join(format!("node{i}.key")),
+                &format!("{}:{}", mesh.peer_host, opts.base_port + i as u16),
+                mesh.egress,
+            )
         })
         .collect();
     // The cluster-wide half: byte-identical in every host's config, which is the property the
     // gen-0 `Finalize` members bytes depend on.
     let cluster_block = format!(
         "  committee_peers = [\n    {}\n  ]\n  \
-         profile           = \"local\"\n  \
+         profile           = \"{}\"\n  \
          allow_private_ips = true\n",
         peers.join("\n    "),
+        mesh.profile,
     );
 
     let mut kids = Vec::with_capacity(opts.n);
@@ -272,7 +373,7 @@ pub fn spawn_mesh_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
                    listen           = \"127.0.0.1:{}\"\n  \
                    private_key_file = \"{}\"\n\
                  {cluster_block}}}\n\
-                 committee {{ combine_timeout_ms = {}, mesh_warmup_secs = 12 }}\n\
+                 committee {{ combine_timeout_ms = {}, mesh_warmup_secs = {} }}\n\
                  dedup {{ {dedup} }}\n\
                  fingerprint {{ financial_institution_id_schemes = [\"dbc\", \"aba\"] }}\n\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
@@ -281,6 +382,7 @@ pub fn spawn_mesh_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
                 opts.base_port + i as u16,
                 dir.join(format!("node{i}.key")).display(),
                 opts.combine_timeout_ms,
+                mesh.warmup_secs,
                 opts.grpc_base + i as u16,
                 opts.log_level,
             ),
