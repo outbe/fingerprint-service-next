@@ -93,9 +93,10 @@ fn split_brain_finalize_is_rejected() {
     let (o, x) = canonical_window(A);
 
     let mut state = ManagementState::<PsoFpV1>::new();
-    state
+    assert!(state
         .apply(Command::Finalize { epoch: A, generation: 0, opens_day: o, expires_day: x, sharing: a.sharing.clone(), members: members(&a) })
-        .unwrap();
+        .unwrap()
+        .is_yes());
 
     // Different PK_e, same epoch ⇒ rejected; state unchanged.
     let err = state.apply(Command::Finalize { epoch: A, generation: 0, opens_day: o, expires_day: x, sharing: b.sharing.clone(), members: members(&b) });
@@ -111,19 +112,198 @@ fn destruction_acks_need_threshold() {
     let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"dkg", 7).unwrap().dealt_key();
     let (o, x) = canonical_window(A);
     let mut state = ManagementState::<PsoFpV1>::new();
-    state
+    assert!(state
         .apply(Command::Finalize { epoch: A, generation: 0, opens_day: o, expires_day: x, sharing: dealt.sharing.clone(), members: members(&dealt) })
-        .unwrap();
+        .unwrap()
+        .is_yes());
 
     // 4 distinct acks (< t=5), plus a duplicate — not destroyed.
     for s in dealt.shares.iter().take(4) {
-        state.apply(Command::DestructionAck { epoch: A, node_id: s.index.get() }).unwrap();
+        assert!(state.apply(Command::DestructionAck { epoch: A, node_id: s.index.get() }).unwrap().is_yes());
     }
-    state.apply(Command::DestructionAck { epoch: A, node_id: dealt.shares[0].index.get() }).unwrap();
+    assert!(
+        !state
+            .apply(Command::DestructionAck { epoch: A, node_id: dealt.shares[0].index.get() })
+            .unwrap()
+            .is_yes(),
+        "a duplicate ack mutates nothing, so it owes no durable snapshot"
+    );
     assert_eq!(state.ack_count(A), 4, "duplicate ack ignored");
     assert!(!state.is_destroyed(A));
 
     // The 5th distinct ack tips it over t.
-    state.apply(Command::DestructionAck { epoch: A, node_id: dealt.shares[4].index.get() }).unwrap();
+    assert!(state
+        .apply(Command::DestructionAck { epoch: A, node_id: dealt.shares[4].index.get() })
+        .unwrap()
+        .is_yes());
     assert!(state.is_destroyed(A));
+}
+
+/// Restoring from a snapshot replays the directory in ASCENDING `(epoch, generation)` order, so
+/// the retention prune drops the OLDEST generation — a descending replay would silently discard
+/// the NEWEST records, the one bug this ordering exists to prevent. It also shows retention is
+/// live config, not snapshot data: restoring under a smaller `N` keeps the newest `N`, which is
+/// what a running node would converge to on its next `Finalize`.
+#[test]
+fn restore_replays_ascending_so_retention_drops_the_oldest_generation() {
+    let mut rng = StdRng::seed_from_u64(0x51);
+    let comm = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"dkg", 7).unwrap();
+    let dealt = comm.dealt_key();
+    let (o, x) = canonical_window(A);
+
+    // Four generations retained (same PK_e each time — a reshare chain).
+    let mut state = ManagementState::<PsoFpV1>::with_keep_generations(4);
+    for g in 0..4u32 {
+        assert!(state
+            .apply(Command::Finalize {
+                epoch: A,
+                generation: g,
+                opens_day: o,
+                expires_day: x,
+                sharing: dealt.sharing.clone(),
+                members: members(&dealt),
+            })
+            .unwrap()
+            .is_yes());
+    }
+    assert_eq!(state.directory().list_generations(A), vec![0, 1, 2, 3]);
+    let snapshot = state.snapshot();
+
+    // Restored under N = 3: the NEWEST three survive.
+    let restored = ManagementState::<PsoFpV1>::restore(snapshot, 3).expect("restore");
+    assert_eq!(
+        restored.directory().list_generations(A),
+        vec![1, 2, 3],
+        "ascending replay + prune keeps the newest N, never the oldest"
+    );
+    assert_eq!(restored.directory().latest_generation(A), Some(3));
+    assert_eq!(
+        restored.directory().get(A, o).unwrap().pk_e,
+        *dealt.sharing.public(),
+        "the restored record still serves PK_e"
+    );
+
+    // Restored under a LARGER N: nothing extra appears, nothing is lost.
+    let restored_wide = ManagementState::<PsoFpV1>::restore(state.snapshot(), 9).expect("restore");
+    assert_eq!(restored_wide.directory().list_generations(A), vec![0, 1, 2, 3]);
+}
+
+/// `destroyed` is PATH-DEPENDENT and therefore snapshotted verbatim, never recomputed: acks that
+/// reach quorum BEFORE the epoch is finalized leave it undestroyed forever (the tally is only
+/// tested when an ack applies). A restore that replayed the acks against the restored directory
+/// would destroy the epoch the original run had not — so this asserts the restored bookkeeping
+/// matches the RUN, not what a replay would conclude.
+#[test]
+fn restore_keeps_destruction_bookkeeping_verbatim() {
+    let mut rng = StdRng::seed_from_u64(0x52);
+    let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"dkg", 7).unwrap().dealt_key();
+    let (o, x) = canonical_window(A);
+    let mut state = ManagementState::<PsoFpV1>::new();
+
+    // Every node acks BEFORE the Finalize: the tally is complete, but no committee size was
+    // known when each ack applied, so the epoch is not destroyed.
+    for s in &dealt.shares {
+        assert!(state.apply(Command::DestructionAck { epoch: A, node_id: s.index.get() }).unwrap().is_yes());
+    }
+    assert!(state
+        .apply(Command::Finalize {
+            epoch: A,
+            generation: 0,
+            opens_day: o,
+            expires_day: x,
+            sharing: dealt.sharing.clone(),
+            members: members(&dealt),
+        })
+        .unwrap()
+        .is_yes());
+    assert_eq!(state.ack_count(A), 7);
+    assert!(!state.is_destroyed(A), "a Finalize after the acks never re-tests the tally");
+
+    let restored = ManagementState::<PsoFpV1>::restore(state.snapshot(), 3).expect("restore");
+    assert_eq!(restored.ack_count(A), 7, "the ack tally is restored verbatim");
+    assert!(
+        !restored.is_destroyed(A),
+        "destroyed must be restored verbatim, not recomputed from acks + directory"
+    );
+}
+
+/// A snapshot cannot smuggle in a wrong `Y_i`: the verification keys are NOT stored, they are
+/// re-derived from the stored sharing on restore. A member outside the sharing therefore fails
+/// loudly as `UnknownMember` instead of yielding a plausible-but-wrong key the node would serve.
+#[test]
+fn a_member_outside_the_sharing_fails_the_restore_loudly() {
+    use fp_state::management::{MgmtSnapshot, SnapshotEpoch, SnapshotGeneration};
+
+    let mut rng = StdRng::seed_from_u64(0x53);
+    let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"dkg", 5).unwrap().dealt_key();
+    let (o, x) = canonical_window(A);
+    let mut tampered = members(&dealt);
+    tampered.push((999, "ghost:0".into(), p2p_key(999))); // no share in this sharing
+
+    let snapshot = MgmtSnapshot::<PsoFpV1> {
+        epochs: vec![SnapshotEpoch {
+            epoch: A,
+            generations: vec![SnapshotGeneration {
+                generation: 0,
+                opens_day: o,
+                expires_day: x,
+                sharing: dealt.sharing.clone(),
+                members: tampered,
+            }],
+        }],
+        acks: Default::default(),
+        destroyed: Default::default(),
+        dkg_agreements: Default::default(),
+    };
+    let err = ManagementState::<PsoFpV1>::restore(snapshot, 3).map(|_| ()).unwrap_err();
+    assert!(
+        matches!(err, CommitteeError::UnknownMember { epoch: A, node_id: 999 }),
+        "a corrupt member must fail the restore, not produce a served record: {err:?}"
+    );
+}
+
+/// The whole management half round-trips through a snapshot: directory records (PK_e, members,
+/// each re-derived Y_i, window, sharing), the ack tally, the destroyed set and the DKG
+/// agreements. This is the serving contract a restarted node must meet.
+#[test]
+fn snapshot_restore_preserves_everything_served() {
+    let mut rng = StdRng::seed_from_u64(0x54);
+    let (log, pk_e) = sample_log(&mut rng);
+    let mut state = ManagementState::<PsoFpV1>::new();
+    assert!(state.apply_log(log).is_empty(), "the sample log applies cleanly");
+    // …plus a DKG agreement, so the round-trip covers all three command families.
+    let agreed: Vec<(IdentityPublic<PsoFpV1>, [u8; 32])> =
+        (1..=3u64).map(|i| (p2p_key(i), [i as u8; 32])).collect();
+    assert!(state
+        .apply(Command::AgreeQualifiedLogs { round: A as u64, qualified: agreed })
+        .unwrap()
+        .is_yes());
+    let qualified = state.dkg_qualified(A as u64).cloned();
+    assert!(qualified.is_some(), "the agreement is in the pre-snapshot state");
+    assert!(state.is_destroyed(B), "B reached its destruction quorum pre-snapshot");
+
+    let restored = ManagementState::<PsoFpV1>::restore(state.snapshot(), 3).expect("restore");
+    let (ao, _) = canonical_window(A);
+    for epoch in [A, B] {
+        let before = state.directory().get(epoch, ao).expect("served before");
+        let after = restored.directory().get(epoch, ao).expect("served after");
+        assert_eq!(before.pk_e, after.pk_e);
+        assert_eq!(before.generation, after.generation);
+        assert_eq!(before.status, after.status);
+        assert_eq!(before.opens_day, after.opens_day);
+        assert_eq!(before.expires_day, after.expires_day);
+        assert_eq!(before.sharing.public(), after.sharing.public());
+        assert_eq!(before.members.len(), after.members.len());
+        for (b, a) in before.members.iter().zip(&after.members) {
+            assert_eq!(b.node_id, a.node_id);
+            assert_eq!(b.endpoint, a.endpoint);
+            assert_eq!(b.p2p_key, a.p2p_key);
+            assert_eq!(b.verification_key, a.verification_key, "Y_i re-derived identically");
+        }
+        assert_eq!(state.directory().list_generations(epoch), restored.directory().list_generations(epoch));
+        assert_eq!(state.ack_count(epoch), restored.ack_count(epoch));
+        assert_eq!(state.is_destroyed(epoch), restored.is_destroyed(epoch));
+    }
+    assert_eq!(restored.directory().get(A, ao).unwrap().pk_e, pk_e);
+    assert_eq!(restored.dkg_qualified(A as u64).cloned(), qualified);
 }

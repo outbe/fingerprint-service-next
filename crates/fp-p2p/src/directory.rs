@@ -496,7 +496,7 @@ mod frame_tests {
 
         let (opens, expires) = canonical_window(2907);
         let mut dir = EpochDirectory::<Suite>::new();
-        dir.finalize_epoch(2907, 0, &dealt.sharing, &members, opens, expires).unwrap();
+        assert!(dir.finalize_epoch(2907, 0, &dealt.sharing, &members, opens, expires).unwrap().is_yes());
         let info = dir.get(2907, opens + 1).expect("finalized");
 
         // Round-trip through the commonware-codec wire frame.

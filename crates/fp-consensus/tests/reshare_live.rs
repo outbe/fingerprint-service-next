@@ -49,7 +49,7 @@ use fp_p2p::{
     dkg_run, eval_spawn, DirectGateway, DkgShare, LocalAgreement, OprfBackend,
 };
 use fp_state::dedup::{DedupConfig, TimeAnchor};
-use fp_state::fs::{FsCommand, FsState};
+use fp_state::fs::{FsCommand, FsState, MgmtRestore};
 use fp_state::management::canonical_window;
 use fp_node::FpNode;
 
@@ -203,6 +203,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
             pk.clone(),
             schemes[idx].clone(),
             state,
+        MgmtRestore::Restore,
             oracle.manager(),
             oracle.control(pk.clone()),
             NonZeroU64::new(1_000_000).unwrap(),

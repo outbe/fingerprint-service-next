@@ -40,7 +40,7 @@ fn node_follows_directory_through_expiry() {
     let members: Vec<(u32, String, ed25519::PublicKey)> =
         dealt.shares.iter().map(|s| (s.index.get(), format!("node-{}:0", s.index.get()), p2p_key(s.index.get() as u64))).collect();
     let mut dir = EpochDirectory::<PsoFpV1>::new();
-    dir.finalize_epoch(EPOCH, 0, &dealt.sharing, &members, opens, expires).unwrap();
+    assert!(dir.finalize_epoch(EPOCH, 0, &dealt.sharing, &members, opens, expires).unwrap().is_yes());
 
     // One committee node installs its share (initially Pending, pre-open).
     let mut node = FpNode::<PsoFpV1>::new();
@@ -101,7 +101,7 @@ fn sync_erases_only_expired_epochs() {
     // Two epochs the node holds; reuse the same sharing for the test.
     for e in [EPOCH, EPOCH + 4] {
         let (o, x) = canonical_window(e);
-        dir.finalize_epoch(e, 0, &dealt.sharing, &members, o, x).unwrap();
+        assert!(dir.finalize_epoch(e, 0, &dealt.sharing, &members, o, x).unwrap().is_yes());
         node.install_epoch(e, 0, dealt.shares[0].clone(), EpochStatus::Pending);
     }
 

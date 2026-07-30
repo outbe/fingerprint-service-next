@@ -11,6 +11,11 @@
 //! - [`ManagementState`] — the replicated state machine consensus drives: a
 //!   totally-ordered log of [`Command`]s deterministically `apply`ed to produce
 //!   that directory (same log ⇒ same state = S6), plus destruction-ack tallying.
+//! - [`MgmtSnapshot`] — that state as durable bytes. Marshal never re-delivers an acked block,
+//!   so without a snapshot a restarted node's directory comes back EMPTY and it cannot serve
+//!   `GetEpoch`, promote its epoch, or gather with its own `PK_e`. Written only when the half
+//!   actually moved ([`Changed`]), and committed by `FsState::sync` in the same atomic metadata
+//!   commit as the dedup half's checkpoints.
 //!
 //! These commands ride the unified always-on FS Simplex log alongside dedup (as
 //! `FsCommand` variants): fp-consensus' `FsEngine` produces the order and feeds
@@ -22,10 +27,14 @@ mod directory;
 mod error;
 #[allow(clippy::module_inception)] // `management::management` holds ManagementState; the outer is the plane
 mod management;
+mod snapshot;
 
 pub use agreement::{AgreementError, DkgAgreement, LocalAgreement};
 pub use directory::{
-    canonical_window, EpochDirectory, EpochInfo, Member, EPOCH_LEN_DAYS, WINDOW_DAYS,
+    canonical_window, Changed, EpochDirectory, EpochInfo, Member, EPOCH_LEN_DAYS, WINDOW_DAYS,
 };
 pub use error::CommitteeError;
 pub use management::{Command, ManagementState, QualifiedLogs};
+pub use snapshot::{
+    MgmtSnapshot, SnapshotEpoch, SnapshotError, SnapshotGeneration, SNAPSHOT_FORMAT,
+};

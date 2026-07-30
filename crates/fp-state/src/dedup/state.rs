@@ -14,7 +14,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU16, NonZeroUsize};
 
-use commonware_codec::{Error as CodecError, FixedSize, Read, ReadExt, Write};
+use commonware_codec::varint::UInt;
+use commonware_codec::{EncodeSize, Error as CodecError, FixedSize, Read, ReadExt, Write};
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_runtime::{BufferPooler, Clock, Metrics, Storage};
 use commonware_storage::freezer::{Checkpoint, Config as FreezerConfig, Freezer, Identifier};
@@ -70,9 +71,150 @@ type CkptKey = PrefixedU64;
 const CKPT_CLAIM: u8 = 0;
 /// [`CkptKey`] prefix for a seal bucket.
 const CKPT_SEAL: u8 = 1;
+/// [`CkptKey`] prefix for an application [`SidecarRecord`] — NOT a bucket, so
+/// [`DedupState::recover`] must not try to open one (its dispatch ignores unknown prefixes).
+const CKPT_SIDECAR: u8 = 2;
 
 fn ckpt_key(kind: u8, epoch: u32) -> CkptKey {
     PrefixedU64::new(kind, epoch as u64)
+}
+
+fn sidecar_key(id: u64) -> CkptKey {
+    PrefixedU64::new(CKPT_SIDECAR, id)
+}
+
+/// An application record committed in the **same atomic metadata commit** as the per-bucket
+/// `BucketMeta`s, so a caller with state of its own (the FS management half) is durable at
+/// exactly the height the dedup half is, with no window in which the two disagree.
+///
+/// Opaque here on purpose: the dedup half neither reads nor validates the body, it only makes it
+/// durable atomically. `version` lets the owner refuse a body a newer build wrote.
+///
+/// The [`Read`] impl is TOTAL over `version` — the body is length-delimited, so ANY version byte
+/// decodes structurally. That is load-bearing, not stylistic: `Metadata::load` does
+/// `V::read_cfg(..).expect("unable to read value from blob")`, so a codec that rejected an unknown
+/// version would PANIC inside `Metadata::init` — before the owner knows the resume height and
+/// before it could print anything an operator can act on. Judging the version is the owner's job,
+/// on the recovery path.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SidecarRecord {
+    /// The body's format version, interpreted only by the record's owner.
+    pub version: u8,
+    /// The opaque body bytes.
+    pub body: bytes::Bytes,
+}
+
+impl Write for SidecarRecord {
+    fn write(&self, buf: &mut impl bytes::BufMut) {
+        self.version.write(buf);
+        UInt(self.body.len() as u64).write(buf);
+        buf.put_slice(&self.body);
+    }
+}
+
+impl EncodeSize for SidecarRecord {
+    fn encode_size(&self) -> usize {
+        self.version.encode_size() + UInt(self.body.len() as u64).encode_size() + self.body.len()
+    }
+}
+
+impl Read for SidecarRecord {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
+        let version = u8::read(buf)?;
+        let len: u64 = UInt::<u64>::read(buf)?.into();
+        let len = usize::try_from(len).map_err(|_| CodecError::Invalid("SidecarRecord", "len"))?;
+        if buf.remaining() < len {
+            return Err(CodecError::Invalid("SidecarRecord", "body truncated"));
+        }
+        Ok(Self { version, body: buf.copy_to_bytes(len) })
+    }
+}
+
+/// The one value type of the checkpoint metadata store, tagged so a value is self-describing
+/// (commonware's `Metadata` decodes values positionally, with no access to the key).
+///
+/// Two shapes share the store so that a bucket checkpoint and an application
+/// [`SidecarRecord`] land in ONE atomic commit. The [`CkptValue::Bucket`] arm stays
+/// CONSTANT-WIDTH (`1 + BucketMeta::SIZE`), which is what keeps the per-block commit on
+/// `Metadata`'s cheap in-place-overwrite branch; only a sidecar write (rare, by design) can
+/// change a value's length and trigger a full-blob rewrite.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum CkptValue {
+    /// A bucket's durable recovery record.
+    Bucket(BucketMeta),
+    /// An application record made durable in the same commit.
+    Sidecar(SidecarRecord),
+}
+
+/// [`CkptValue`] wire tags — fixed (never renumber, or an existing store mis-decodes). Note
+/// that the untagged, `BucketMeta`-only value shape that predates this enum is NOT readable:
+/// both shapes only ever existed inside this unreleased change set, and a store written by one
+/// of its intermediate commits must be wiped rather than migrated.
+const CKPT_VALUE_BUCKET: u8 = 1;
+const CKPT_VALUE_SIDECAR: u8 = 2;
+
+impl CkptValue {
+    /// The bucket record, or `None` for a sidecar value.
+    fn bucket(&self) -> Option<BucketMeta> {
+        match self {
+            CkptValue::Bucket(m) => Some(*m),
+            CkptValue::Sidecar(_) => None,
+        }
+    }
+
+    /// The sidecar record, or `None` for a bucket value.
+    fn sidecar(&self) -> Option<&SidecarRecord> {
+        match self {
+            CkptValue::Sidecar(r) => Some(r),
+            CkptValue::Bucket(_) => None,
+        }
+    }
+}
+
+impl Write for CkptValue {
+    fn write(&self, buf: &mut impl bytes::BufMut) {
+        match self {
+            CkptValue::Bucket(m) => {
+                CKPT_VALUE_BUCKET.write(buf);
+                m.write(buf);
+            }
+            CkptValue::Sidecar(r) => {
+                CKPT_VALUE_SIDECAR.write(buf);
+                r.write(buf);
+            }
+        }
+    }
+}
+
+impl EncodeSize for CkptValue {
+    fn encode_size(&self) -> usize {
+        1 + match self {
+            CkptValue::Bucket(m) => m.encode_size(),
+            CkptValue::Sidecar(r) => r.encode_size(),
+        }
+    }
+}
+
+impl Read for CkptValue {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
+        match u8::read(buf)? {
+            CKPT_VALUE_BUCKET => Ok(CkptValue::Bucket(BucketMeta::read(buf)?)),
+            CKPT_VALUE_SIDECAR => Ok(CkptValue::Sidecar(SidecarRecord::read(buf)?)),
+            // Deliberately NOT total, and not an oversight. `Metadata::load` does
+            // `V::read_cfg(..).expect(..)`, so this `Err` becomes a panic inside
+            // `Metadata::init` — a loud abort at boot. That is the SAFE failure: values are a
+            // flat stream, and an unknown tag belongs to a variable-length value whose length
+            // this build cannot know, so there is no way to skip it and find the next key
+            // boundary. Decoding it to an inert variant and continuing would mis-parse every
+            // record after it into fabricated keys and checkpoints from a CRC-valid blob —
+            // silent corruption in place of a crash. A store written by a newer build must stop
+            // this one; the fix for that is a store-level version handshake, not a lenient
+            // value codec.
+            _ => Err(CodecError::Invalid("CkptValue", "unknown value tag (store written by a newer build)")),
+        }
+    }
 }
 
 /// The durable per-bucket recovery record.
@@ -321,7 +463,7 @@ pub struct DedupState<S: FpSuite, E: StoreContext> {
     seal_epochs: BTreeSet<u32>,
     /// The durable per-bucket [`BucketMeta`] set — the ONLY thing that makes a bucket
     /// re-openable across a restart. Committed atomically at the end of [`Self::sync`].
-    ckpt: Metadata<E, CkptKey, BucketMeta>,
+    ckpt: Metadata<E, CkptKey, CkptValue>,
     /// The first block height the block source will deliver after this boot — marshal's durable
     /// processed cursor + 1, or `0` when it has never processed a block. Set once by
     /// [`Self::recover`] and then fixed for the life of the process.
@@ -380,10 +522,30 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
             match key.prefix() {
                 CKPT_CLAIM => self.open_claim_bucket(epoch).await?,
                 CKPT_SEAL => self.open_seal_bucket(epoch).await?,
+                // Not a bucket (a `CKPT_SIDECAR` record, or a key a newer build wrote):
+                // structurally inert here — its owner reads it by key.
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// Stage an application [`SidecarRecord`] under `id`, to be committed by the NEXT
+    /// [`Self::sync`] — in the same atomic metadata commit as every bucket's `BucketMeta`.
+    ///
+    /// Pure memory (no I/O) and idempotent by key. Call it ONLY when the owner's state actually
+    /// changed: a sidecar whose encoded length differs from the stored one takes `Metadata`'s
+    /// full-blob-rewrite branch, and doing that per block would put it on the hot path that the
+    /// fixed-width `BucketMeta` exists to keep cheap.
+    pub fn stage_sidecar(&mut self, id: u64, record: SidecarRecord) {
+        self.ckpt.put(sidecar_key(id), CkptValue::Sidecar(record));
+    }
+
+    /// The durable [`SidecarRecord`] stored under `id`, if any. Available as soon as the store is
+    /// opened (`Metadata::init` loads the whole partition), so a caller can restore its own half
+    /// before the first block applies.
+    pub fn sidecar(&self, id: u64) -> Option<&SidecarRecord> {
+        self.ckpt.get(&sidecar_key(id)).and_then(CkptValue::sidecar)
     }
 
     fn bucket_cfg(&self, kind: &str, epoch: u32) -> FreezerConfig<()> {
@@ -509,7 +671,7 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         if self.claim_buckets.contains_key(&fs_epoch) {
             return Ok(());
         }
-        let stored = self.ckpt.get(&ckpt_key(CKPT_CLAIM, fs_epoch)).copied();
+        let stored = self.ckpt.get(&ckpt_key(CKPT_CLAIM, fs_epoch)).and_then(CkptValue::bucket);
         if stored.is_none() {
             self.reset_bucket_partitions("claim", fs_epoch).await?;
         }
@@ -545,7 +707,7 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         if self.seal_buckets.contains_key(&seal_epoch) {
             return Ok(());
         }
-        let stored = self.ckpt.get(&ckpt_key(CKPT_SEAL, seal_epoch)).copied();
+        let stored = self.ckpt.get(&ckpt_key(CKPT_SEAL, seal_epoch)).and_then(CkptValue::bucket);
         if stored.is_none() {
             self.reset_bucket_partitions("seal", seal_epoch).await?;
         }
@@ -815,6 +977,12 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         self.seal_lookup(ctx).await
     }
 
+    /// The partition-name prefix every partition of this store shares — what an operator message
+    /// must name so the instruction ("restore `{base}_ckpt`", "wipe `{base}_*`") is actionable.
+    pub fn base_partition(&self) -> &str {
+        &self.cfg.base_partition
+    }
+
     /// The highest finalized height applied so far.
     pub fn applied_height(&self) -> u64 {
         self.applied_height
@@ -864,6 +1032,10 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
     /// checkpoint is stale: marshal resumes at cursor+1 and NEVER re-delivers that block,
     /// the next open truncates its writes away while returning `Ok`, and every claim in it
     /// is silently and permanently lost. No test of behaviour would notice.
+    ///
+    /// Any [`SidecarRecord`] staged since the last call ([`Self::stage_sidecar`]) is committed by
+    /// the SAME `ckpt.sync()`, so an application half that rides along is durable at exactly the
+    /// height this half is.
     pub async fn sync(&mut self) -> Result<(), ApplyError> {
         // Split the borrow: `Metadata::put` needs `&mut ckpt` while the loops hold the
         // bucket maps.
@@ -874,14 +1046,18 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
             // `BucketMeta`.
             ckpt.put(
                 ckpt_key(CKPT_CLAIM, *epoch),
-                BucketMeta { checkpoint, acc_root: bucket.acc.root_bytes(), count: bucket.count },
+                CkptValue::Bucket(BucketMeta {
+                    checkpoint,
+                    acc_root: bucket.acc.root_bytes(),
+                    count: bucket.count,
+                }),
             );
         }
         for (epoch, fz) in seal_buckets.iter_mut() {
             let checkpoint = fz.sync().await.map_err(store_err)?;
             ckpt.put(
                 ckpt_key(CKPT_SEAL, *epoch),
-                BucketMeta { checkpoint, acc_root: [0u8; 32], count: 0 },
+                CkptValue::Bucket(BucketMeta { checkpoint, acc_root: [0u8; 32], count: 0 }),
             );
         }
         ckpt.sync().await.map_err(meta_err)?;
@@ -979,7 +1155,8 @@ mod tests {
 
     // `BucketMeta` is FIXED width — what keeps the per-block metadata commit on its cheap
     // in-place-overwrite branch. A variable-length field here would silently turn every
-    // finalized block into a full-blob rewrite.
+    // finalized block into a full-blob rewrite. The `CkptValue::Bucket` wrapper must preserve
+    // that: constant width for every bucket value, whatever else shares the store.
     #[test]
     fn bucket_meta_is_fixed_size_and_round_trips() {
         use commonware_codec::{DecodeExt, Encode, EncodeSize};
@@ -988,11 +1165,50 @@ mod tests {
             let mut s = fresh(context.child("bm"), "bm").await;
             s.apply(claim(0, &[(1, 10)]), 1).await.unwrap();
             s.sync().await.unwrap();
-            let live = *s.ckpt.get(&ckpt_key(CKPT_CLAIM, 0)).expect("committed");
+            let live = s.ckpt.get(&ckpt_key(CKPT_CLAIM, 0)).and_then(CkptValue::bucket).expect("committed");
             for m in [live, BucketMeta { checkpoint: live.checkpoint, acc_root: [0; 32], count: 0 }] {
                 assert_eq!(m.encode_size(), BucketMeta::SIZE, "encoded width must not vary");
                 assert_eq!(BucketMeta::decode(m.encode()).unwrap(), m);
+                let wrapped = CkptValue::Bucket(m);
+                assert_eq!(
+                    wrapped.encode_size(),
+                    1 + BucketMeta::SIZE,
+                    "a tagged bucket value must stay constant width"
+                );
+                assert_eq!(CkptValue::decode(wrapped.encode()).unwrap(), wrapped);
             }
+        });
+    }
+
+    // A sidecar shares the checkpoint store so an application half commits ATOMICALLY with the
+    // bucket checkpoints, and its record decodes for ANY version byte. The latter is not
+    // cosmetic: `Metadata::load` `expect`s the value codec, so a version-rejecting codec would
+    // panic inside `Metadata::init` — before the owner could name the version in a message.
+    #[test]
+    fn a_sidecar_rides_the_checkpoint_commit_and_decodes_at_any_version() {
+        use commonware_codec::{DecodeExt, Encode};
+        deterministic::Runner::default().start(|context| async move {
+            {
+                let mut s = fresh(context.child("sc1"), "sc").await;
+                s.apply(claim(0, &[(1, 10)]), 1).await.unwrap();
+                s.stage_sidecar(7, SidecarRecord { version: 1, body: bytes::Bytes::from_static(b"hello") });
+                s.sync().await.unwrap();
+            }
+            let s = fresh(context.child("sc2"), "sc").await;
+            let record = s.sidecar(7).expect("the sidecar survived the restart");
+            assert_eq!(record.version, 1);
+            assert_eq!(record.body.as_ref(), b"hello");
+            assert!(s.sidecar(8).is_none(), "an unwritten sidecar id is absent, not defaulted");
+            // A bucket key and a sidecar key cannot alias, and neither is served as the other.
+            assert!(s.ckpt.get(&ckpt_key(CKPT_CLAIM, 7)).is_none());
+            assert!(s.sidecar(0).is_none());
+
+            // Any version byte decodes structurally (the owner judges the version, not the codec).
+            let future = CkptValue::Sidecar(SidecarRecord {
+                version: 0xFF,
+                body: bytes::Bytes::from_static(b"from a newer build"),
+            });
+            assert_eq!(CkptValue::decode(future.encode()).unwrap(), future);
         });
     }
 
@@ -1011,7 +1227,7 @@ mod tests {
                 .unwrap();
             s.sync().await.unwrap();
 
-            let side: Metadata<_, CkptKey, BucketMeta> = Metadata::init(
+            let side: Metadata<_, CkptKey, CkptValue> = Metadata::init(
                 context.child("side"),
                 MetadataConfig { partition: "ck_ckpt".into(), codec_config: () },
             )

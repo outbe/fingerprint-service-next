@@ -18,6 +18,41 @@ use commonware_utils::Participant;
 use fp_core::{EpochStatus, FpSuite, GroupKey, IdentityPublic, Sharing};
 
 use super::error::CommitteeError;
+use super::snapshot::{SnapshotEpoch, SnapshotGeneration};
+
+/// Whether an accepted (`Ok`) management transition actually **mutated** the management half.
+///
+/// All three management commands have an accept-but-unchanged arm (an identical re-`Finalize`, a
+/// duplicate `DestructionAck`, a re-agreement of the same qualified set), so `Ok(())` alone
+/// cannot tell "the half moved" from "the half is exactly as it was". The durable snapshot is
+/// written only when the half moved — that is the whole reason the management half costs nothing
+/// per block — so the distinction is part of the type, not a comment. `#[must_use]`: dropping it
+/// silently is how a snapshot goes stale.
+#[must_use]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Changed {
+    /// The transition mutated the management half — the snapshot is now stale.
+    Yes,
+    /// The transition was accepted and mutated nothing (an idempotent arm).
+    No,
+}
+
+impl Changed {
+    /// Whether this is [`Changed::Yes`].
+    pub fn is_yes(self) -> bool {
+        matches!(self, Changed::Yes)
+    }
+}
+
+impl From<bool> for Changed {
+    fn from(changed: bool) -> Self {
+        if changed {
+            Changed::Yes
+        } else {
+            Changed::No
+        }
+    }
+}
 
 /// Canonical epoch length in days (`L`, spec-0001 §5). `e = ⌊day / L⌋`.
 pub const EPOCH_LEN_DAYS: u64 = 7;
@@ -155,6 +190,10 @@ impl<S: FpSuite> EpochDirectory<S> {
     /// `(epoch, generation)` is idempotent for an identical `Y_i` set, else
     /// [`GenerationConflict`](CommitteeError::GenerationConflict). The `sharing` carries
     /// no secrets — only public keys.
+    ///
+    /// Returns [`Changed::No`] for that idempotent arm (nothing was mutated, so a durable
+    /// snapshot of this directory is still accurate) and [`Changed::Yes`] when a record was
+    /// inserted.
     pub fn finalize_epoch(
         &mut self,
         epoch: u32,
@@ -163,7 +202,7 @@ impl<S: FpSuite> EpochDirectory<S> {
         members: &[(u32, String, IdentityPublic<S>)],
         opens_day: u64,
         expires_day: u64,
-    ) -> Result<(), CommitteeError> {
+    ) -> Result<Changed, CommitteeError> {
         let pk_e = *sharing.public();
 
         // Per-EPOCH split-brain: PK_e is stable across generations, so compare against
@@ -196,6 +235,8 @@ impl<S: FpSuite> EpochDirectory<S> {
             if !Self::members_match(&existing.members, &members) {
                 return Err(CommitteeError::GenerationConflict { epoch, generation });
             }
+            // Accepted and mutated NOTHING — no snapshot write is owed.
+            Ok(Changed::No)
         } else {
             gens.insert(
                 generation,
@@ -206,8 +247,8 @@ impl<S: FpSuite> EpochDirectory<S> {
                 let oldest = *gens.keys().next().expect("non-empty after insert");
                 gens.remove(&oldest);
             }
+            Ok(Changed::Yes)
         }
-        Ok(())
     }
 
     /// Whether two committee member lists are byte-identical (`node_id` + encoded
@@ -255,6 +296,46 @@ impl<S: FpSuite> EpochDirectory<S> {
     /// unknown) — the `n` from which the threshold `t` is derived.
     pub fn committee_size(&self, epoch: u32) -> Option<usize> {
         self.epochs.get(&epoch)?.values().next_back().map(|r| r.members.len())
+    }
+
+    /// How many reshare generations per epoch this directory retains (`N`). Comes from live
+    /// config, so it is deliberately NOT part of a snapshot: a restored directory replays under
+    /// the CONFIGURED `N`, which is what a live node would converge to on the next `Finalize`.
+    pub fn keep_generations(&self) -> usize {
+        self.keep_generations
+    }
+
+    /// The directory as snapshot input, in ASCENDING `(epoch, generation)` order.
+    ///
+    /// Carries the `finalize_epoch` INPUTS (window, sharing, and the `(node_id, endpoint,
+    /// p2p_key)` triples), never the derived `Y_i`: a restore replays `finalize_epoch`, so
+    /// `Y_i = f(sharing)` holds by construction and a member outside the sharing fails loudly as
+    /// [`CommitteeError::UnknownMember`] instead of yielding a plausible-but-wrong key.
+    ///
+    /// Ascending order is load-bearing: the retention prune drops the LOWEST generation, so a
+    /// descending replay would discard the newest records. `BTreeMap` iteration gives it for
+    /// free, and the snapshot codec re-checks it on decode.
+    pub(super) fn snapshot_epochs(&self) -> Vec<SnapshotEpoch<S>> {
+        self.epochs
+            .iter()
+            .map(|(epoch, gens)| SnapshotEpoch {
+                epoch: *epoch,
+                generations: gens
+                    .iter()
+                    .map(|(generation, rec)| SnapshotGeneration {
+                        generation: *generation,
+                        opens_day: rec.opens_day,
+                        expires_day: rec.expires_day,
+                        sharing: rec.sharing.clone(),
+                        members: rec
+                            .members
+                            .iter()
+                            .map(|m| (m.node_id, m.endpoint.clone(), m.p2p_key.clone()))
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect()
     }
 
     fn info(epoch: u32, generation: u32, rec: &EpochRecord<S>, current_day: u64) -> EpochInfo<S> {
@@ -316,7 +397,7 @@ mod tests {
         // keep = 2 → finalizing generations 0..4 (same PK_e each time) retains only the last 2.
         let mut dir = EpochDirectory::<Suite>::new().with_keep_generations(2);
         for g in 0..5 {
-            dir.finalize_epoch(0, g, &dealt.sharing, &members, opens, expires).unwrap();
+            assert!(dir.finalize_epoch(0, g, &dealt.sharing, &members, opens, expires).unwrap().is_yes());
         }
         assert_eq!(dir.list_generations(0), vec![3, 4], "keep=2 retains exactly the last 2");
         assert_eq!(dir.latest_generation(0), Some(4));
@@ -324,7 +405,7 @@ mod tests {
         // The default keeps 3.
         let mut d3 = EpochDirectory::<Suite>::new();
         for g in 0..5 {
-            d3.finalize_epoch(0, g, &dealt.sharing, &members, opens, expires).unwrap();
+            assert!(d3.finalize_epoch(0, g, &dealt.sharing, &members, opens, expires).unwrap().is_yes());
         }
         assert_eq!(d3.list_generations(0), vec![2, 3, 4], "default keeps the last 3");
     }

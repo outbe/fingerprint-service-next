@@ -19,7 +19,10 @@
 //! - [`window`] — height-deterministic time & retention arithmetic.
 //! - [`state`] — [`DedupState`], the deterministic [`DedupCommand`]-driven state
 //!   machine composing the disk-resident `freezer` store directly (generic over the
-//!   runtime context `E`; no store-abstraction layer).
+//!   runtime context `E`; no store-abstraction layer). Its per-block durability commit also
+//!   carries an application [`SidecarRecord`] (the FS management half's snapshot) in the SAME
+//!   atomic metadata commit, so the two halves of `FsState` are never durable at different
+//!   heights.
 //!
 //! ## What is NOT here
 //! The FS sees **only `F`** (a 32-byte BN254 `Fr`) and opaque `loader_context`s —
@@ -40,7 +43,8 @@ pub use command::{ClaimEntry, DedupCommand, MAX_CLAIMS_PER_BATCH};
 pub use context::LoaderContext;
 pub use error::DedupError;
 pub use state::{
-    ApplyError, ApplyResult, ClaimOutcome, ClaimStatus, DedupConfig, DedupState, SealHandle, StoreContext,
+    ApplyError, ApplyResult, ClaimOutcome, ClaimStatus, DedupConfig, DedupState, SealHandle,
+    SidecarRecord, StoreContext,
 };
 pub use value::{DedupValue, SealRecord};
 pub use window::TimeAnchor;

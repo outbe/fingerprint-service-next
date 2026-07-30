@@ -7,6 +7,11 @@
 //! cross-talk. This step unifies only the entry point ([`apply`](FsState::apply)); a later
 //! step folds the fields and adds the `(epoch, generation)` directory axis.
 //!
+//! Durability is one operation for both halves: [`FsState::sync`] commits the management half's
+//! snapshot (only when that half moved) and the dedup half's freezer checkpoints in ONE atomic
+//! metadata commit, strictly before marshal acks the block, and
+//! [`UnrecoveredFsState::recover`] is the ONE entry point that brings both back.
+//!
 //! The State-monad shape is explicit: `apply` is a state transition
 //! (`FsCommand → State FsState FsOutcome`), `apply_block` is the monadic fold over an
 //! ordered block, and the error channel is split — a [`FsApplyError::Rejected`] is a
@@ -15,11 +20,16 @@
 
 use fp_core::FpSuite;
 use crate::dedup::{
-    ApplyError, ApplyResult, DedupCommand, DedupConfig, DedupError, DedupState, StoreContext,
+    ApplyError, ApplyResult, DedupCommand, DedupConfig, DedupError, DedupState, SidecarRecord,
+    StoreContext,
 };
-use crate::management::{Command, CommitteeError, ManagementState};
+use crate::management::{Changed, Command, CommitteeError, ManagementState, MgmtSnapshot, SNAPSHOT_FORMAT};
 
 use super::command::FsCommand;
+
+/// Sidecar id of the management-half snapshot inside the dedup half's checkpoint metadata store
+/// (`DedupState::stage_sidecar`). **Never renumber** — it names durable bytes.
+const MGMT_SNAPSHOT_SIDECAR: u64 = 0;
 
 /// The unified FS state: the committee/key half + the dedup half, each a lawful
 /// deterministic State machine. The fields are the two "lenses" a command zooms into.
@@ -28,6 +38,21 @@ pub struct FsState<S: FpSuite, E: StoreContext> {
     pub mgmt: ManagementState<S>,
     /// Dedup set (freezer buckets, accumulators, committed root).
     pub dedup: DedupState<S, E>,
+    /// Whether an applied command MUTATED the management half since the last commit — the whole
+    /// cost argument for snapshotting this half. Set only on an `Ok` apply that actually changed
+    /// something (`Changed::Yes`), so an idempotent re-`Finalize`, a duplicate `DestructionAck`, a
+    /// re-agreement of the same set and every rejection all leave the per-block commit untouched.
+    mgmt_dirty: bool,
+    /// Whether a management snapshot has ever been committed to this store. The FIRST
+    /// [`Self::sync`] writes one even for an empty half, so that "no snapshot at a non-zero
+    /// resume height" is unambiguous evidence of a LOST partition rather than a fresh store —
+    /// commonware's `Metadata` reports a corrupt or missing partition as an empty map, not an
+    /// error.
+    mgmt_written: bool,
+    /// How many management snapshots this state has committed (test guard: the per-block cost of
+    /// the management half must stay ZERO while the half does not move).
+    #[cfg(test)]
+    mgmt_writes: u64,
 }
 
 /// A successful `apply`, tagged by which half handled it.
@@ -85,18 +110,62 @@ pub struct UnrecoveredFsState<S: FpSuite, E: StoreContext> {
 }
 
 impl<S: FpSuite, E: StoreContext> UnrecoveredFsState<S, E> {
-    /// Re-open the dedup half's pre-restart buckets and hand back the usable [`FsState`].
+    /// Recover **both** halves and hand back the usable [`FsState`]: the management half from its
+    /// durable snapshot, then the dedup half's pre-restart buckets.
+    ///
+    /// This is the ONE recovery entry point on purpose — a caller cannot restore one half and
+    /// forget the other, because there is no other way to obtain an [`FsState`].
     ///
     /// `resume_height` is the first block height this node will be delivered after the boot:
     /// marshal's durable processed cursor + 1, or `0` if it has never processed one. It is not
     /// a hint — it is what lets the dedup store tell "bytes from a crash before the first
     /// checkpoint" (discard: consensus replays them) from "bytes whose checkpoint metadata was
     /// lost" (halt: consensus will never re-deliver them). Passing a wrong `0` re-arms the
-    /// silent-deletion path this type exists to close.
-    pub async fn recover(mut self, resume_height: u64) -> Result<FsState<S, E>, ApplyError> {
+    /// silent-deletion path this type exists to close. The management half reads it the same way:
+    /// at `0` an absent snapshot is a fresh store, above `0` it is a lost one.
+    pub async fn recover(self, resume_height: u64) -> Result<FsState<S, E>, ApplyError> {
+        self.recover_with(resume_height, MgmtRestore::Restore).await
+    }
+
+    /// [`Self::recover`], but with an explicit choice about the management half.
+    ///
+    /// The snapshot is always WRITTEN. Whether it is READ is a deployment question, because the
+    /// management half is only half of what a restarted node needs: `node-full` re-runs the
+    /// generation-0 DKG unconditionally and never persists its share, so a restored directory
+    /// holds the PREVIOUS run's `(pk_e, members, sharing)` while the fresh DKG produces different
+    /// ones — and the resulting `Finalize` is rejected as a split brain. Restoring the directory
+    /// there does not make the node able to serve; it converts a node that came up empty into one
+    /// that comes up stuck.
+    ///
+    /// So the binaries pass [`MgmtRestore::Skip`] until the share is durable and the boot DKG is
+    /// conditional on it, while the state-machine tests pass [`MgmtRestore::Restore`] and hold the
+    /// restore path honest in the meantime. Flipping the binaries over is the *last* step of the
+    /// share-persistence work, not a separate decision.
+    pub async fn recover_with(
+        mut self,
+        resume_height: u64,
+        mgmt: MgmtRestore,
+    ) -> Result<FsState<S, E>, ApplyError> {
+        if mgmt == MgmtRestore::Restore {
+            self.inner.restore_mgmt(resume_height)?;
+        }
         self.inner.dedup.recover(resume_height).await?;
         Ok(self.inner)
     }
+}
+
+/// Whether [`UnrecoveredFsState::recover_with`] reads the durable management snapshot back.
+///
+/// Not a tuning knob: see [`UnrecoveredFsState::recover_with`] for why restoring the directory
+/// without a durable DKG share leaves a node stuck rather than served.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MgmtRestore {
+    /// Read the snapshot — the state machine's own behaviour, and the end state once the share
+    /// is durable.
+    Restore,
+    /// Leave the management half empty, exactly as it was before the snapshot existed. The
+    /// snapshot is still written, so flipping to [`Self::Restore`] needs no migration.
+    Skip,
 }
 
 impl<S: FpSuite, E: StoreContext> FsState<S, E> {
@@ -126,7 +195,117 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
         cfg: DedupConfig,
     ) -> Result<UnrecoveredFsState<S, E>, ApplyError> {
         let dedup = DedupState::init(context, cfg).await?;
-        Ok(UnrecoveredFsState { inner: Self { mgmt, dedup } })
+        // `Metadata::init` has already loaded the whole checkpoint partition, so whether this
+        // store has ever committed a management snapshot is known here — no I/O.
+        let mgmt_written = dedup.sidecar(MGMT_SNAPSHOT_SIDECAR).is_some();
+        Ok(UnrecoveredFsState {
+            inner: Self {
+                mgmt,
+                dedup,
+                mgmt_dirty: false,
+                mgmt_written,
+                #[cfg(test)]
+                mgmt_writes: 0,
+            },
+        })
+    }
+
+    /// Rebuild the management half from its durable snapshot (the management side of
+    /// [`UnrecoveredFsState::recover`]).
+    ///
+    /// * **Present** — refuse any format version this build does not implement, refuse a body that
+    ///   does not decode, and otherwise replay it through [`ManagementState::restore`] under the
+    ///   directory's CONFIGURED retention. Either way the directory is never left partial: it is
+    ///   replaced only by a fully decoded snapshot.
+    /// * **Absent at `resume_height == 0`** — the legitimate fresh-store case: keep the empty half
+    ///   this state was opened with (exactly the pre-snapshot behaviour).
+    /// * **Absent above `resume_height == 0`** — blocks were acked whose management commands will
+    ///   NEVER be re-delivered, and the first commit always writes a snapshot (even an empty one),
+    ///   so absence here is evidence of a lost or CRC-truncated partition. Halt with an operator
+    ///   message rather than come up serving nothing, which is silent and indistinguishable from
+    ///   "this network has not finalized an epoch yet".
+    fn restore_mgmt(&mut self, resume_height: u64) -> Result<(), ApplyError> {
+        let keep_generations = self.mgmt.directory().keep_generations();
+        let Some(record) = self.dedup.sidecar(MGMT_SNAPSHOT_SIDECAR) else {
+            if resume_height == 0 {
+                return Ok(());
+            }
+            let base = self.dedup.base_partition();
+            return Err(ApplyError::Storage(format!(
+                "no management snapshot in the FS state store, but the block source resumes at \
+                 height {resume_height} — consensus has already acknowledged blocks whose \
+                 management commands (Finalize / DestructionAck / AgreeQualifiedLogs) it will \
+                 never deliver again, and the FIRST durable commit always writes a snapshot, so \
+                 this is a lost or CRC-truncated {base}_ckpt metadata partition (commonware \
+                 `Metadata::init` reports that as an EMPTY map, not an error). Coming up with an \
+                 empty epoch directory would silently leave this node unable to serve GetEpoch, \
+                 promote its epoch to Live, or gather with its own PK_e. OPERATOR: restore this \
+                 node's storage directory (at least {base}_ckpt) from a backup and restart, or \
+                 wipe the whole {base}_* FS store and re-sync this node from a peer."
+            )));
+        };
+        let snapshot = MgmtSnapshot::<S>::from_body(record.version, &record.body).map_err(|e| {
+            ApplyError::Storage(format!(
+                "cannot restore the FS management half (supported snapshot format version \
+                 {SNAPSHOT_FORMAT}): {e}"
+            ))
+        })?;
+        self.mgmt = ManagementState::restore(snapshot, keep_generations).map_err(|e| {
+            ApplyError::Storage(format!(
+                "the durable management snapshot does not replay into a valid directory ({e}); \
+                 refusing to serve a partially restored epoch directory"
+            ))
+        })?;
+        self.mgmt_written = true;
+        Ok(())
+    }
+
+    /// Make this height durable: the management snapshot (only if the half MOVED) and the dedup
+    /// half's freezer checkpoints, in ONE atomic metadata commit — the commit that
+    /// [`DedupState::sync`] ends with.
+    ///
+    /// Called by the applier strictly BEFORE marshal acks the block, which is what makes the
+    /// durable state describe a height at or ahead of marshal's cursor, never behind. Nothing here
+    /// may be made lazy or moved after the ack.
+    ///
+    /// The staging is skipped entirely when the management half did not change, so a
+    /// claim-only or heartbeat block pays NOTHING for this half: the commit's modified key set is
+    /// then bucket keys alone, all constant-width, which is `Metadata`'s cheap in-place-overwrite
+    /// branch. That is the whole reason this design snapshots on change instead of replaying a log.
+    ///
+    /// This — not `self.dedup.sync()` — is what a block applier must call: the dedup half's `sync`
+    /// makes only the dedup half durable, and a block whose `Finalize` was acked without its
+    /// snapshot is a block whose directory record is gone for good.
+    pub async fn sync(&mut self) -> Result<(), ApplyError> {
+        let staging = self.mgmt_dirty || !self.mgmt_written;
+        if staging {
+            let snapshot = self.mgmt.snapshot();
+            // Never commit a snapshot this build could not decode at the next restart: the write
+            // path is bound-free and the read path is not, so the asymmetry would surface as a
+            // node that cannot recover its own state, long after the commit that caused it.
+            snapshot.validate().map_err(|e| ApplyError::Storage(e.to_string()))?;
+            let body = snapshot.to_body();
+            self.dedup
+                .stage_sidecar(MGMT_SNAPSHOT_SIDECAR, SidecarRecord { version: SNAPSHOT_FORMAT, body });
+        }
+        // The flags describe DURABLE state, so they only move once the commit has landed: a failed
+        // commit leaves the half dirty, and the next attempt stages it again.
+        self.dedup.sync().await?;
+        if staging {
+            self.mgmt_dirty = false;
+            self.mgmt_written = true;
+            #[cfg(test)]
+            {
+                self.mgmt_writes += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// How many management snapshots have been committed (test guard on the per-block cost).
+    #[cfg(test)]
+    fn mgmt_writes(&self) -> u64 {
+        self.mgmt_writes
     }
 
     /// Apply one command at `height`, zooming into the half it belongs to. The dedup half
@@ -154,20 +333,28 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
             FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => self
-                .mgmt
-                .apply(Command::Finalize { epoch, generation, opens_day, expires_day, sharing, members })
-                .map(|()| FsOutcome::Committee)
-                .map_err(|e| FsApplyError::Rejected(FsRejection::Committee(e))),
-            FsCommand::DestructionAck { epoch, node_id } => self
-                .mgmt
-                .apply(Command::DestructionAck { epoch, node_id })
-                .map(|()| FsOutcome::Committee)
-                .map_err(|e| FsApplyError::Rejected(FsRejection::Committee(e))),
-            FsCommand::AgreeQualifiedLogs { round, qualified } => self
-                .mgmt
-                .apply(Command::AgreeQualifiedLogs { round, qualified })
-                .map(|()| FsOutcome::Committee)
-                .map_err(|e| FsApplyError::Rejected(FsRejection::Committee(e))),
+                .apply_mgmt(Command::Finalize { epoch, generation, opens_day, expires_day, sharing, members }),
+            FsCommand::DestructionAck { epoch, node_id } => {
+                self.apply_mgmt(Command::DestructionAck { epoch, node_id })
+            }
+            FsCommand::AgreeQualifiedLogs { round, qualified } => {
+                self.apply_mgmt(Command::AgreeQualifiedLogs { round, qualified })
+            }
+        }
+    }
+
+    /// The management half's transition, recording whether it actually MOVED so the next
+    /// [`Self::sync`] knows whether a snapshot is owed. The three commands share this so a new
+    /// management command cannot be added that mutates the half without marking it dirty.
+    fn apply_mgmt(&mut self, cmd: Command<S>) -> Result<FsOutcome, FsApplyError> {
+        match self.mgmt.apply(cmd) {
+            Ok(changed) => {
+                // Only an accepted-AND-changing transition owes a snapshot; a rejection never
+                // mutates (every management reducer returns before its first write).
+                self.mgmt_dirty |= changed == Changed::Yes;
+                Ok(FsOutcome::Committee)
+            }
+            Err(e) => Err(FsApplyError::Rejected(FsRejection::Committee(e))),
         }
     }
 
@@ -195,9 +382,10 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_codec::Encode as _;
     use commonware_cryptography::Signer;
     use commonware_math::algebra::Random as _;
-    use commonware_runtime::{deterministic, Runner, Supervisor};
+    use commonware_runtime::{deterministic, Metrics as _, Runner, Storage as _, Supervisor};
     use fp_core::{ed25519, IdentityPublic, PsoFpV1};
     use crate::dedup::{ClaimEntry, LoaderContext, TimeAnchor};
     use crate::management::dkg::{DealtKey, LocalCommittee};
@@ -320,6 +508,326 @@ mod tests {
                 "FsState directory retains exactly N=2 generations"
             );
             assert_eq!(s.mgmt.directory().latest_generation(0), Some(3));
+        });
+    }
+
+    /// **The bar for the management half's durability: after a restart the node must still
+    /// SERVE what it served before.** Not "restore returned Ok" — the same directory record
+    /// (`PK_e`, members with their re-derived `Y_i`, endpoints, p2p keys, window, sharing), the
+    /// same derived status (so the Pending→Live promotion the lifecycle bridge polls still
+    /// resolves), the same DKG agreement and the same destruction bookkeeping.
+    ///
+    /// The management half is NOT in the consensus digest (`marshal`'s root is
+    /// `dedup.committed_root()`), so a lost directory does not fork — it silently stops the node
+    /// from answering `GetEpoch` / promoting the epoch / gathering with its own `PK_e`. Only a
+    /// content assertion catches that.
+    #[test]
+    fn restart_serves_the_same_directory() {
+        deterministic::Runner::default().start(|context| async move {
+            let d = dealt(0xA1);
+            let quorum = 4; // N3f1 quorum of n=5
+            let (pk_e, members, status, qualified, gens) = {
+                let mut s = open(context.child("d1"), "dur").await;
+                s.apply(finalize(&d), 1).await.unwrap();
+                s.apply(
+                    FsCommand::AgreeQualifiedLogs {
+                        round: 3,
+                        qualified: d.members.iter().map(|id| (id.clone(), [7u8; 32])).collect(),
+                    },
+                    1,
+                )
+                .await
+                .unwrap();
+                for share in d.shares.iter().take(quorum) {
+                    s.apply(FsCommand::DestructionAck { epoch: 0, node_id: share.index.get() }, 1)
+                        .await
+                        .unwrap();
+                }
+                s.apply(claim(1), 1).await.unwrap();
+                s.sync().await.unwrap();
+
+                let info = s.mgmt.directory().get(0, 0).expect("served before the restart");
+                assert!(s.mgmt.is_destroyed(0), "quorum acks destroyed epoch 0 pre-restart");
+                assert_eq!(s.mgmt.ack_count(0), quorum);
+                (
+                    info.pk_e,
+                    info.members.clone(),
+                    info.status,
+                    s.mgmt.dkg_qualified(3).cloned().expect("agreed pre-restart"),
+                    s.mgmt.directory().list_generations(0),
+                )
+            }; // drop: the "crash"
+
+            // Restart at a NON-ZERO resume height: marshal acked the block above and will never
+            // re-deliver it, so nothing but the snapshot can bring the directory back.
+            let s = St::open(context.child("d2"), cfg("dur")).await.unwrap().recover(2).await.unwrap();
+
+            let info = s.mgmt.directory().get(0, 0).expect("the directory must still serve epoch 0");
+            assert_eq!(info.pk_e, pk_e, "same PK_e");
+            assert_eq!(info.status, status, "same derived status (Pending→Live still resolvable)");
+            assert_eq!(info.opens_day, 0);
+            assert_eq!(info.expires_day, 27);
+            assert_eq!(*info.sharing.public(), pk_e, "the served sharing is the finalized one");
+            assert_eq!(info.members.len(), members.len());
+            for (before, after) in members.iter().zip(&info.members) {
+                assert_eq!(before.node_id, after.node_id);
+                assert_eq!(before.endpoint, after.endpoint);
+                assert_eq!(before.p2p_key, after.p2p_key);
+                assert_eq!(
+                    before.verification_key.encode(),
+                    after.verification_key.encode(),
+                    "Y_i must come back identical (re-derived from the restored sharing)"
+                );
+            }
+            assert_eq!(s.mgmt.directory().list_generations(0), gens);
+            assert_eq!(s.mgmt.dkg_qualified(3), Some(&qualified), "the DKG agreement survives");
+            assert_eq!(s.mgmt.ack_count(0), quorum, "the ack tally survives");
+            assert!(s.mgmt.is_destroyed(0), "the destroyed marker survives");
+            // The dedup half is unchanged by all this.
+            assert!(s.dedup.is_claimed(0, &[1; 32]).await.unwrap().is_some());
+        });
+    }
+
+    /// The cost argument this whole design rests on: a block that does not move the management
+    /// half must not write its snapshot. Asserted on the WRITE COUNT (not on timing), plus the
+    /// metadata store's own rewrite counter — a snapshot write is a variable-length value, so it
+    /// leaves `Metadata`'s cheap in-place branch, and doing that per block is exactly the
+    /// regression the fixed-width `BucketMeta` exists to avoid.
+    #[test]
+    fn the_management_half_costs_nothing_per_block_when_it_does_not_move() {
+        deterministic::Runner::default().start(|context| async move {
+            fn metric(dump: &str, name: &str) -> u64 {
+                dump.lines()
+                    .find(|l| l.starts_with(name) && !l.starts_with("# "))
+                    .and_then(|l| l.rsplit(' ').next())
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| panic!("metric {name} missing from:\n{dump}"))
+            }
+            let d = dealt(0xA1);
+            let metrics = &context;
+            let mut s = open(context.child("pb"), "pb").await;
+
+            // The first commit always writes a snapshot (even an empty one), so that a later
+            // "absent" is unambiguous evidence of loss rather than of a fresh store.
+            s.sync().await.unwrap();
+            assert_eq!(s.mgmt_writes(), 1, "the first commit writes a snapshot unconditionally");
+
+            // A mgmt command that MOVES the half → exactly one more snapshot.
+            s.apply(finalize(&d), 1).await.unwrap();
+            s.sync().await.unwrap();
+            assert_eq!(s.mgmt_writes(), 2);
+
+            // The three idempotent arms + a rejection: accepted (or refused) with no mutation, so
+            // no snapshot is owed by any of them.
+            s.apply(finalize(&d), 2).await.unwrap(); // identical re-Finalize
+            let agr = FsCommand::AgreeQualifiedLogs {
+                round: 0,
+                qualified: d.members.iter().map(|id| (id.clone(), [7u8; 32])).collect(),
+            };
+            s.apply(agr.clone(), 2).await.unwrap();
+            s.sync().await.unwrap(); // the agreement DID move the half
+            let after_agreement = s.mgmt_writes();
+            assert_eq!(after_agreement, 3);
+            s.apply(agr, 3).await.unwrap(); // re-agreement of the same set
+            s.apply(FsCommand::DestructionAck { epoch: 0, node_id: 1 }, 3).await.unwrap();
+            s.sync().await.unwrap(); // the first ack DID move the half
+            let after_ack = s.mgmt_writes();
+            assert_eq!(after_ack, 4);
+            s.apply(FsCommand::DestructionAck { epoch: 0, node_id: 1 }, 4).await.unwrap(); // duplicate
+            let split_brain = finalize(&dealt(0xB2)); // rejected: never mutates
+            assert!(s.apply(split_brain, 4).await.is_err());
+            s.sync().await.unwrap();
+            assert_eq!(
+                s.mgmt_writes(),
+                after_ack,
+                "an idempotent re-Finalize / re-agreement / duplicate ack and a rejection must \
+                 each write NOTHING"
+            );
+
+            // Steady state: claim-only and heartbeat blocks. Zero snapshot writes, and the
+            // checkpoint commit stays on the in-place-overwrite branch throughout. The baseline is
+            // taken once the epoch-0 bucket key exists in BOTH metadata blobs — introducing a key
+            // reorders the keyspace and legitimately rewrites, twice (as the dedup half's own
+            // in-place test documents).
+            s.apply(claim(5), 5).await.unwrap();
+            s.sync().await.unwrap();
+            s.sync().await.unwrap();
+            let rewrites = metric(&metrics.encode(), "pb_dedup_ckpt_sync_rewrites_total");
+            let before = s.mgmt_writes();
+            for h in 6..=12u64 {
+                if h % 2 == 0 {
+                    s.apply(claim(h as u8), h).await.unwrap();
+                }
+                s.sync().await.unwrap();
+            }
+            assert_eq!(s.mgmt_writes(), before, "claim-only and empty blocks write no snapshot");
+            assert_eq!(
+                metric(&metrics.encode(), "pb_dedup_ckpt_sync_rewrites_total"),
+                rewrites,
+                "a stable key set must keep the per-block commit on its in-place branch"
+            );
+        });
+    }
+
+    /// ONE atomic commit means the two halves can never disagree about which height they hold.
+    /// A crash after the freezer fsyncs but BEFORE the metadata commit must rewind BOTH halves to
+    /// the last committed height — not the dedup half only — and the replay of that un-acked block
+    /// (which consensus performs, since it was never acked) must land in exactly the same place as
+    /// an uncrashed run.
+    #[test]
+    fn a_crash_before_the_commit_rewinds_both_halves_together() {
+        deterministic::Runner::default().start(|context| async move {
+            let d = dealt(0xA1);
+            let gen1 = |g: u32| FsCommand::Finalize {
+                epoch: 0,
+                generation: g,
+                opens_day: 0,
+                expires_day: 27,
+                sharing: d.sharing.clone(), // same PK_e ⇒ a legitimate new generation
+                members: members_of(&d),
+            };
+
+            // Uncrashed reference: two committed heights.
+            let reference_root = {
+                let mut a = open(context.child("at1"), "at_ref").await;
+                a.apply(gen1(0), 1).await.unwrap();
+                a.apply(claim(1), 1).await.unwrap();
+                a.sync().await.unwrap();
+                a.apply(gen1(1), 2).await.unwrap();
+                a.apply(claim(2), 2).await.unwrap();
+                a.sync().await.unwrap();
+                assert_eq!(a.mgmt.directory().list_generations(0), vec![0, 1]);
+                a.dedup.committed_root()
+            };
+
+            // Crashed run: height 2's freezer writes are fsynced, nothing is committed.
+            {
+                let mut b = open(context.child("at2"), "at").await;
+                b.apply(gen1(0), 1).await.unwrap();
+                b.apply(claim(1), 1).await.unwrap();
+                b.sync().await.unwrap(); // marshal acks height 1
+                b.apply(gen1(1), 2).await.unwrap();
+                b.apply(claim(2), 2).await.unwrap();
+                b.dedup.sync_freezers_only().await.unwrap(); // crash before the metadata commit
+            }
+
+            let mut b = St::open(context.child("at3"), cfg("at")).await.unwrap().recover(2).await.unwrap();
+            assert_eq!(
+                b.mgmt.directory().list_generations(0),
+                vec![0],
+                "the management half must rewind to the last COMMITTED height, not to the last applied one"
+            );
+            assert!(
+                b.dedup.is_claimed(0, &[2; 32]).await.unwrap().is_none(),
+                "…and the dedup half must rewind to the same height"
+            );
+
+            // Consensus never acked height 2, so it is re-delivered — and both halves land where
+            // the uncrashed run did.
+            b.apply(gen1(1), 2).await.unwrap();
+            b.apply(claim(2), 2).await.unwrap();
+            b.sync().await.unwrap();
+            assert_eq!(b.mgmt.directory().list_generations(0), vec![0, 1]);
+            assert_eq!(b.dedup.committed_root(), reference_root, "the replay converges");
+        });
+    }
+
+    /// An unknown snapshot format version HALTS with a message naming both versions — it never
+    /// yields a partial or wrong directory. And it halts from `recover`, which means the
+    /// envelope decoded structurally: a version-rejecting value codec would instead PANIC inside
+    /// commonware's `Metadata::init`, before this code could say anything.
+    #[test]
+    fn an_unknown_snapshot_version_halts_with_both_versions_named() {
+        deterministic::Runner::default().start(|context| async move {
+            let d = dealt(0xA1);
+            {
+                let mut s = open(context.child("v1"), "ver").await;
+                s.apply(finalize(&d), 1).await.unwrap();
+                s.sync().await.unwrap();
+                // A body a NEWER build wrote: same container, a format this build cannot read.
+                s.dedup.stage_sidecar(
+                    MGMT_SNAPSHOT_SIDECAR,
+                    SidecarRecord { version: 0xFF, body: s.mgmt.snapshot().to_body() },
+                );
+                s.dedup.sync().await.unwrap();
+            }
+            let err = St::open(context.child("v2"), cfg("ver")).await.unwrap().recover(2).await;
+            let Err(ApplyError::Storage(msg)) = err.map(|_| ()) else {
+                panic!("an unreadable snapshot format must be a local storage fault (halt)")
+            };
+            assert!(msg.contains("255"), "the message must name the version found: {msg}");
+            assert!(msg.contains("version 1"), "…and the version supported: {msg}");
+            assert!(msg.contains("Do not downgrade"), "…and what to do: {msg}");
+        });
+    }
+
+    /// A corrupt body halts too, and the directory is left EMPTY rather than partially populated:
+    /// the state is replaced only by a snapshot that decoded in full.
+    #[test]
+    fn a_corrupt_snapshot_body_halts_without_a_partial_directory() {
+        deterministic::Runner::default().start(|context| async move {
+            let d = dealt(0xA1);
+            {
+                let mut s = open(context.child("c1"), "cor").await;
+                s.apply(finalize(&d), 1).await.unwrap();
+                s.sync().await.unwrap();
+                // Keep a valid container and a valid version; truncate the body.
+                let good = s.mgmt.snapshot().to_body();
+                let truncated = good.slice(0..good.len() / 2);
+                s.dedup.stage_sidecar(
+                    MGMT_SNAPSHOT_SIDECAR,
+                    SidecarRecord { version: SNAPSHOT_FORMAT, body: truncated },
+                );
+                s.dedup.sync().await.unwrap();
+            }
+            let err = St::open(context.child("c2"), cfg("cor")).await.unwrap().recover(2).await;
+            let Err(ApplyError::Storage(msg)) = err.map(|_| ()) else {
+                panic!("a corrupt snapshot body must be a local storage fault (halt)")
+            };
+            assert!(msg.contains("did not decode"), "the message must say what failed: {msg}");
+
+            // A PRESENT-but-corrupt body is unambiguous at ANY resume height (unlike an absent
+            // one, which at height 0 is just a fresh store), so it halts there too rather than
+            // quietly starting empty over bytes it could not read.
+            let at_zero = St::open(context.child("c3"), cfg("cor")).await.unwrap().recover(0).await;
+            assert!(
+                matches!(at_zero.map(|_| ()), Err(ApplyError::Storage(_))),
+                "a corrupt snapshot must halt even at resume height 0"
+            );
+            // A partially populated directory is unrepresentable rather than merely untested:
+            // `restore` yields `Result<ManagementState, _>`, so the live `mgmt` is replaced only
+            // by a snapshot that decoded IN FULL and replayed IN FULL.
+        });
+    }
+
+    /// The other reading of "no snapshot": at a NON-ZERO resume height the blocks that carried
+    /// the management commands were acked and will never be re-delivered, and the first commit
+    /// always writes a snapshot — so absence is a LOST partition, not a fresh store. Halt with an
+    /// operator message instead of silently coming up unable to serve.
+    #[test]
+    fn a_lost_snapshot_halts_at_a_nonzero_resume_height_and_starts_fresh_at_zero() {
+        deterministic::Runner::default().start(|context| async move {
+            let d = dealt(0xA1);
+            {
+                let mut s = open(context.child("l1"), "lost").await;
+                s.apply(finalize(&d), 1).await.unwrap();
+                s.sync().await.unwrap();
+            }
+            // The metadata partition is lost (a bad disk, a stray `rm`, a half-restored backup).
+            context.remove("lost_ckpt", None).await.unwrap();
+
+            let err = St::open(context.child("l2"), cfg("lost")).await.unwrap().recover(2).await;
+            let Err(ApplyError::Storage(msg)) = err.map(|_| ()) else {
+                panic!("a lost snapshot must be a local storage fault (halt)")
+            };
+            assert!(msg.contains("height 2"), "the message must name the resume height: {msg}");
+            assert!(msg.contains("lost_ckpt"), "…and the partition to restore: {msg}");
+            assert!(msg.contains("re-sync"), "…and the operator's options: {msg}");
+
+            // At resume height 0 nothing was ever acked, so an absent snapshot is the ordinary
+            // fresh-store case — exactly the pre-snapshot behaviour.
+            let s = St::open(context.child("l3"), cfg("lost2")).await.unwrap().recover(0).await;
+            assert!(s.is_ok(), "a fresh store must still open at resume height 0");
         });
     }
 

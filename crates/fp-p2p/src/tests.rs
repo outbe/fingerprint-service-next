@@ -604,7 +604,7 @@ fn directory_get_epoch_over_p2p() {
             .map(|(i, s)| (s.index.get(), format!("node-{i}.fp.internal:9000"), member_pks[i].clone()))
             .collect();
         let (opens, expires) = canonical_window(epoch);
-        dir.finalize_epoch(epoch, 0, &dealt.sharing, &dir_members, opens, expires).unwrap();
+        assert!(dir.finalize_epoch(epoch, 0, &dealt.sharing, &dir_members, opens, expires).unwrap().is_yes());
 
         // Two peers: the directory server and a querying client.
         let dir_pk = ed25519::PrivateKey::random(&mut context).public_key();
@@ -687,10 +687,10 @@ fn directory_serve_refresh_advances_generation() {
 
         // Initial served directory: gen-0 only.
         let mut dir0 = EpochDirectory::<Suite>::new();
-        dir0.finalize_epoch(epoch, 0, &gen0.sharing, &dir_members, opens, expires).unwrap();
+        assert!(dir0.finalize_epoch(epoch, 0, &gen0.sharing, &dir_members, opens, expires).unwrap().is_yes());
         // Refreshed directory: gen-0 + gen-1 (so `get` returns the latest — gen-1).
         let mut dir1 = dir0.clone();
-        dir1.finalize_epoch(epoch, 1, &gen1.sharing, &dir_members, opens, expires).unwrap();
+        assert!(dir1.finalize_epoch(epoch, 1, &gen1.sharing, &dir_members, opens, expires).unwrap().is_yes());
 
         // Two peers: the directory server and a querying client.
         let dir_pk = ed25519::PrivateKey::random(&mut context).public_key();

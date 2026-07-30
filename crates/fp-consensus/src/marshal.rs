@@ -65,7 +65,7 @@ use fp_state::dedup::{
     ApplyError, ApplyResult, ClaimEntry, ClaimOutcome, DedupValue, LoaderContext, SealHandle, SealRecord,
     StoreContext,
 };
-use fp_state::fs::{FsApplyError, FsCommand, FsOutcome, FsRejection, FsState, UnrecoveredFsState};
+use fp_state::fs::{FsApplyError, FsCommand, FsOutcome, FsRejection, FsState, MgmtRestore, UnrecoveredFsState};
 use fp_state::management::{EpochDirectory, QualifiedLogs};
 
 use crate::block::FsBlock;
@@ -634,13 +634,17 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
         // NEXT block applies; this is the durability point the marshal ack asserts, so a failed
         // sync MUST propagate (acking it would let marshal advance past a non-durable block).
         //
-        // `DedupState::sync` is NOT a bare fsync: it also commits the freezer checkpoint set that
-        // makes those buckets re-openable at all. Marshal's recovery point is its own durable
-        // cursor and it resumes at cursor+1, so a block acked while its checkpoint is stale is
-        // never re-delivered and its claims are silently, permanently lost. Nothing here may be
-        // made lazy or moved after the ack.
+        // `FsState::sync` is NOT a bare fsync: it commits the freezer checkpoint set that makes
+        // those buckets re-openable at all, plus — in the SAME atomic metadata commit — the
+        // management half's snapshot when that half moved in this block. Marshal's recovery point
+        // is its own durable cursor and it resumes at cursor+1, so a block acked while its
+        // checkpoint is stale is never re-delivered: its claims would be silently, permanently
+        // lost, and its `Finalize` / `AgreeQualifiedLogs` / ack would leave the restarted node
+        // unable to serve the epoch it had already committed to. Nothing here may be made lazy or
+        // moved after the ack. (A block that changed neither half still costs only the bucket
+        // commit — the management snapshot is written on change, never per block.)
         let sync_t0 = Instant::now();
-        self.state.dedup.sync().await.map_err(FsApplyError::from)?;
+        self.state.sync().await.map_err(FsApplyError::from)?;
         let sync_ms = sync_t0.elapsed().as_millis() as u64;
         let total_ms = apply_start.elapsed().as_millis() as u64;
         // Empty heartbeat blocks (the idle plane's ~1/interval pace) are common — `debug`; only
@@ -970,6 +974,11 @@ where
         me: PublicKey,
         scheme: Sch,
         state: UnrecoveredFsState<S, E>,
+        // Whether to read the management half's durable snapshot back. Not a tuning knob — see
+        // `UnrecoveredFsState::recover_with`: restoring the directory while the DKG share is
+        // still non-durable leaves a node stuck rather than served, so the binaries pass `Skip`
+        // until that lands, and the state tests pass `Restore` to keep the path honest.
+        mgmt: MgmtRestore,
         peer_provider: NP,
         blocker: BL,
         blocks_per_epoch: NonZeroU64,
@@ -1108,7 +1117,10 @@ where
         // opened by the caller, recovered HERE (after marshal, before the applier exists), and
         // only then handed to the actor that applies blocks to it.
         let resume_height = last_processed.map_or(0, |h| h.get().saturating_add(1));
-        let state = state.recover(resume_height).await?;
+        // Whether the management snapshot is read back is the CALLER's call (see the `mgmt`
+        // parameter): it is always written, but restoring it while the DKG share is
+        // non-durable makes a restarted node stuck rather than served.
+        let state = state.recover_with(resume_height, mgmt).await?;
         let (store_actor, fs_handle) = FsStore::new(context.child("fs_store"), state, genesis_digest);
 
         // (6) Deferred (== alto `Marshaled`): provides Automaton/Relay from our Application,

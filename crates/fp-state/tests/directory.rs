@@ -36,8 +36,12 @@ fn finalize_and_serve_with_day_status() {
     let dealt = committee(0xD1);
     let (opens, expires) = canonical_window(EPOCH);
     let mut dir = EpochDirectory::<PsoFpV1>::new();
-    dir.finalize_epoch(EPOCH, 0, &dealt.sharing, &members_of(&dealt), opens, expires)
-        .expect("finalize");
+    assert!(
+        dir.finalize_epoch(EPOCH, 0, &dealt.sharing, &members_of(&dealt), opens, expires)
+            .expect("finalize")
+            .is_yes(),
+        "a first finalize inserts a record"
+    );
 
     // Status lifecycle.
     assert_eq!(dir.status(EPOCH, opens - 1), Some(EpochStatus::Pending));
@@ -71,7 +75,7 @@ fn rejects_split_brain_pk_e() {
     let (opens, expires) = canonical_window(EPOCH);
     let mut dir = EpochDirectory::<PsoFpV1>::new();
 
-    dir.finalize_epoch(EPOCH, 0, &a.sharing, &members_of(&a), opens, expires).unwrap();
+    assert!(dir.finalize_epoch(EPOCH, 0, &a.sharing, &members_of(&a), opens, expires).unwrap().is_yes());
 
     // Same epoch, different key ⇒ rejected.
     assert!(matches!(
@@ -80,8 +84,12 @@ fn rejects_split_brain_pk_e() {
     ));
 
     // Same epoch, same key ⇒ idempotent.
-    dir.finalize_epoch(EPOCH, 0, &a.sharing, &members_of(&a), opens, expires)
-        .expect("idempotent re-finalize");
+    assert!(
+        !dir.finalize_epoch(EPOCH, 0, &a.sharing, &members_of(&a), opens, expires)
+            .expect("idempotent re-finalize")
+            .is_yes(),
+        "an identical re-finalize mutates nothing, so it owes no durable snapshot"
+    );
 
     // Original key still served.
     assert_eq!(&dir.get(EPOCH, opens).unwrap().pk_e, a.sharing.public());
@@ -104,13 +112,13 @@ fn reshare_generations_coexist_and_bound() {
 
     let mut dir = EpochDirectory::<PsoFpV1>::new().with_keep_generations(2);
     let m0 = members_of(&gen0);
-    dir.finalize_epoch(EPOCH, 0, &gen0.sharing, &m0, opens, expires).unwrap();
+    assert!(dir.finalize_epoch(EPOCH, 0, &gen0.sharing, &m0, opens, expires).unwrap().is_yes());
 
     // Reshare to generation 1 — same PK_e, refreshed Y_i (a different polynomial).
     let resh1 = comm.reshare(&mut rng, b"PSO-FP-v1-dkg", 1, &spec).unwrap();
     let gen1 = resh1.dealt_key();
     assert_eq!(gen1.sharing.public(), &pk_e, "PK_e stable across reshare");
-    dir.finalize_epoch(EPOCH, 1, &gen1.sharing, &members_of(&gen1), opens, expires).unwrap();
+    assert!(dir.finalize_epoch(EPOCH, 1, &gen1.sharing, &members_of(&gen1), opens, expires).unwrap().is_yes());
 
     // Both coexist; latest wins the default query; each retrievable by generation.
     assert_eq!(dir.latest_generation(EPOCH), Some(1));
@@ -131,7 +139,7 @@ fn reshare_generations_coexist_and_bound() {
     // keep-last-2: reshare to gen 2 → gen 0 ages out.
     let resh2 = resh1.reshare(&mut rng, b"PSO-FP-v1-dkg", 2, &spec).unwrap();
     let gen2 = resh2.dealt_key();
-    dir.finalize_epoch(EPOCH, 2, &gen2.sharing, &members_of(&gen2), opens, expires).unwrap();
+    assert!(dir.finalize_epoch(EPOCH, 2, &gen2.sharing, &members_of(&gen2), opens, expires).unwrap().is_yes());
     assert_eq!(dir.list_generations(EPOCH), vec![1, 2], "keep-last-2 evicts gen 0");
     assert!(dir.get_generation(EPOCH, 0, opens).is_none(), "gen 0 aged out");
 }

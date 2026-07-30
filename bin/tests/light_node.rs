@@ -98,7 +98,7 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
             .zip(dealt.shares.iter())
             .map(|(pk, s)| (s.index.get(), format!("node-{}.fp:9000", s.index.get()), pk))
             .collect();
-        dir.finalize_epoch(epoch, 0, &dealt.sharing, &dir_members, opens, expires).unwrap();
+        assert!(dir.finalize_epoch(epoch, 0, &dealt.sharing, &dir_members, opens, expires).unwrap().is_yes());
         let (dir_tx, dir_rx) = oracle.control(dir_pk.clone()).register(DIR_CH, quota).await.unwrap();
         context.child("dir").spawn(move |_| directory_serve(dir_tx, dir_rx, dir));
 

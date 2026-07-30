@@ -41,7 +41,7 @@ use fp_p2p::{
     directory_refresh_channel, directory_serve_refreshing, dkg_run, eval_spawn, DirectGateway, DkgShare, EvalMailbox,
 };
 use fp_state::dedup::{DedupConfig as DedupStoreConfig, TimeAnchor};
-use fp_state::fs::{FsCommand, FsState};
+use fp_state::fs::{FsCommand, FsState, MgmtRestore};
 use fp_state::management::canonical_window;
 
 use fp_bin::config::Config;
@@ -343,11 +343,18 @@ async fn start_fs_engine(
     )
     .await
     .map_err(|e| anyhow::anyhow!("open FS dedup store: {e:?}"))?;
+    // `MgmtRestore::Skip`: the management snapshot is written every commit, but this binary does
+    // not read it back yet. It re-runs the gen-0 DKG unconditionally and never persists its share,
+    // so a restored directory would hold the previous run's sharing while the fresh DKG produces a
+    // different one — the `Finalize` is rejected as a split brain and the node comes up stuck
+    // instead of merely empty. Flipping this to `Restore` is the last step of making the share
+    // durable, not a separate decision.
     let fs_engine = FsEngine::new(
         ctx.child("fs"),
         node_pk,
         scheme_fs,
         fs_state,
+        MgmtRestore::Skip, // see the note above: written, not yet read back
         oracle.clone(), // Provider — marshal peer discovery / broadcast recipients
         oracle,         // Blocker — resolver
         blocks_per_epoch,
