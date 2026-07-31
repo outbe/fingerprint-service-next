@@ -23,7 +23,15 @@
 //! host: node keys `0..n`, light-node keys `n..n+light_nodes` — so a light node with the same
 //! seed is already an authenticated peer in the committee's mesh (the committee reserves those
 //! slots via `node.light_nodes`). This process selects its own light slot by `index`.
+//!
+//! **Multi-epoch serving.** After the required config-epoch fetch, it probes the rest of the
+//! D5 in-window set (`epoch-3..epoch`) and installs whatever the committee already serves for
+//! them (best-effort — a light node has no consensus height, so it cannot derive the boot set
+//! itself the way `node-full` does; it only knows what the directory tells it). A
+//! directory-sync actor (`fp_bin::light_sync::run_directory_sync`) then keeps that set current
+//! as the committee reshares and rolls over — see that module for the rules.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -40,6 +48,7 @@ use fp_types::Suite;
 
 use fp_bin::config::{Config, IdentityMode};
 use fp_bin::init_tracing;
+use fp_bin::light_sync;
 use fp_bin::mesh::{resolve, Resolved, Role};
 
 // Shared p2p namespace + channel ids + framing consts now live in `fp-types` (single source
@@ -178,26 +187,56 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
     // ed25519 p2p key addresses/authenticates it over the mesh (share index = node_id), and the
     // fetched public `Sharing` drives the Lagrange combine + per-shard verify. `FpNode::new()`
     // is the empty ring — this host holds no share, so it answers no `"Q"` and contributes no
-    // in-process shard; only the gather half is exercised. -----
-    let pk_e = fetched.pk_e;
+    // in-process shard; only the gather half is exercised. The config epoch seeds the actor's
+    // view; every other fetched epoch rides `install_view` below. -----
     let members: Vec<(PublicKey, u32)> = fetched.members.iter().map(|m| (m.p2p_key.clone(), m.node_id)).collect();
-    // `_mailbox` (not `_`) binds, so the actor's control channel stays open for the process
-    // lifetime. The actor deliberately keeps serving even on a closed control channel, but
-    // holding the handle makes that independence explicit rather than incidental. A light node
-    // has no reshare driver and no keyring lifecycle, so nothing ever sends on it.
-    let (_mailbox, combine) = eval_spawn(
+    // The erased-share feed is unused (this host holds no shares to erase) — receiver dropped.
+    let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
+    let (mailbox, combine) = eval_spawn(
         ctx.child("eval"),
         ev_tx,
         ev_rx,
         my_pk,
         FpNode::<Suite>::new(),
+        epoch,
         fetched.sharing.clone(),
         members,
         need,
         Duration::from_millis(cfg.committee.combine_timeout_ms),
         cfg.dedup.active_generations as usize,
+        erased_tx,
     );
-    let backend = DirectGateway::new(epoch, pk_e, combine);
+    // Epoch-agnostic backend (D3): each round verifies against the PK_e its pinned view
+    // returns (`combine` re-derives it from the installed sharing).
+    let backend = DirectGateway::new(combine);
+
+    // ----- 4b. Best-effort boot probe of the rest of the D5 in-window set (epoch-3..epoch):
+    // install whatever the committee already serves for them. The config epoch is required
+    // (already fetched above); the rest are opportunistic — a light node has no consensus
+    // height, so it cannot derive the true boot set itself the way `node-full` does. -----
+    let mut held: BTreeMap<u32, u32> = BTreeMap::from([(epoch, fetched.generation)]);
+    for e in epoch.saturating_sub(3)..epoch {
+        if let Ok(Some(f)) = client.fetch(e, canonical_window(e).0).await {
+            mailbox.install_view(e, f.generation, f.sharing);
+            held.insert(e, f.generation);
+        }
+    }
+    tracing::info!(epochs = ?held.keys().collect::<Vec<_>>(), "light node serving the fetched in-window epochs");
+
+    // ----- 4c. The directory-sync actor: every `committee.directory_refresh_secs`, re-probe
+    // held-epochs ∪ {max_held + 1} — a reshare bumps a generation (fixing the old
+    // no-refresh-after-reshare gap), a rollover appears as exactly the next epoch (epochs are
+    // dense) — and retire `e` once `e + 4` is held (clock-free: `expires_day(e) = 7e+27 <
+    // 7(e+4) = opens_day(e+4)`). Decision rules + the actor body live in `fp_bin::light_sync`,
+    // so the deterministic-runtime test drives the SAME code this binary runs. -----
+    {
+        let sync_client = client.clone();
+        let sync_mailbox = mailbox.clone();
+        let period = Duration::from_secs(cfg.committee.directory_refresh_secs.max(1));
+        ctx.child("dir_sync").spawn(move |c| {
+            light_sync::run_directory_sync(c, sync_client, sync_mailbox, held, period)
+        });
+    }
 
     // ----- 5. Serve the gRPC front door (v1 compute-only). -----
     let schemes = cfg.fingerprint.scheme_policy()?;
