@@ -16,6 +16,7 @@
 
 pub mod config;
 pub mod fs_adapter;
+pub mod light_sync;
 pub mod mesh;
 
 /// Install the tracing subscriber both binaries boot with. `RUST_LOG` wins when set (so a

@@ -83,6 +83,10 @@ pub struct CommitteeConfig {
     /// Per-lookup deadline of a light node's directory fetch. Full nodes ignore this.
     #[serde(default = "default_directory_fetch_timeout_secs")]
     pub directory_fetch_timeout_secs: u64,
+    /// How often a light node's directory-sync actor re-probes the committee for reshares
+    /// (newer generations) and rollovers (new epochs). Full nodes ignore this.
+    #[serde(default = "default_directory_refresh_secs")]
+    pub directory_refresh_secs: u64,
 }
 
 /// Default DKG/reshare per-phase deadline (`5`s).
@@ -105,6 +109,10 @@ fn default_directory_fetch_attempts() -> usize {
 fn default_directory_fetch_timeout_secs() -> u64 {
     10
 }
+/// Default light-node directory-sync period (`30`s).
+fn default_directory_refresh_secs() -> u64 {
+    30
+}
 
 impl Default for CommitteeConfig {
     fn default() -> Self {
@@ -116,6 +124,7 @@ impl Default for CommitteeConfig {
             reshare_agreement_timeout_secs: default_reshare_agreement_timeout_secs(),
             directory_fetch_attempts: default_directory_fetch_attempts(),
             directory_fetch_timeout_secs: default_directory_fetch_timeout_secs(),
+            directory_refresh_secs: default_directory_refresh_secs(),
         }
     }
 }

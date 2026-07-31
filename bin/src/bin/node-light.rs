@@ -23,7 +23,9 @@ use std::time::Duration;
 use anyhow::Context as _;
 use commonware_p2p::authenticated::lookup::{self, Network};
 use commonware_p2p::AddressableManager;
-use commonware_runtime::{Clock, Handle, Quota, Supervisor};
+use commonware_runtime::{Clock, Handle, Quota, Spawner, Supervisor};
+
+use std::collections::BTreeMap;
 
 use fp_core::{ed25519::PublicKey, N3f1};
 use fp_grpc::ComputeService;
@@ -32,6 +34,7 @@ use fp_state::management::canonical_window;
 
 use fp_bin::config::Config;
 use fp_bin::init_tracing;
+use fp_bin::light_sync;
 use fp_bin::mesh::{derive_mesh, Mesh};
 
 // Shared p2p namespace + channel ids + framing consts now live in `fp-types` (single source
@@ -88,7 +91,9 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
     let net_handles: Vec<Handle<()>> = vec![net.start()];
     tracing::info!(light = me, n, addr = %light_addrs[me], "node-light peer up");
 
-    // ----- 3. Warm up the mesh, then fetch the epoch directory from a full node (node 0). -----
+    // ----- 3. Warm up the mesh, then fetch the epoch directory from a full node (node 0):
+    // the CONFIG epoch (required — the committee serves it by construction) plus a probe of
+    // the rest of its D5 in-window set (epoch−3..epoch; best-effort — install what exists). -----
     ctx.sleep(Duration::from_secs(cfg.committee.mesh_warmup_secs)).await;
 
     let directory_server = node_pks[0].clone();
@@ -123,7 +128,8 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
 
     // ----- 4. Build a co-located gateway over the fetched committee: each member's ed25519
     // p2p key addresses/authenticates it over the mesh (share index = node_id), and the
-    // fetched public `Sharing` drives the Lagrange combine + per-shard verify. -----
+    // fetched public `Sharing` drives the Lagrange combine + per-shard verify. The config
+    // epoch seeds it; every other fetched epoch rides the installer. -----
     let members: Vec<(PublicKey, u32)> = fetched.members.iter().map(|m| (m.p2p_key.clone(), m.node_id)).collect();
     let gateway = LocalGateway::new(
         ctx.child("gateway"),
@@ -136,9 +142,56 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
         Duration::from_millis(cfg.committee.combine_timeout_ms),
         cfg.dedup.active_generations as usize,
     );
+    let installer = gateway.installer();
     // Epoch-agnostic backend (D3): each round verifies against the PK_e its pinned view
     // returns (`combine` re-derives it from the installed sharing).
     let backend = DirectGateway::new(gateway);
+
+    // The held map (epoch → latest installed generation) seeds with the config epoch, then
+    // the boot probe fills in whatever else of the in-window set the committee serves.
+    let mut held: BTreeMap<u32, u32> = BTreeMap::from([(epoch, fetched.generation)]);
+    for e in epoch.saturating_sub(3)..epoch {
+        if let Ok(Some(f)) = client.fetch(e, canonical_window(e).0).await {
+            let ms: Vec<(PublicKey, u32)> = f.members.iter().map(|m| (m.p2p_key.clone(), m.node_id)).collect();
+            installer.install_generation(e, f.generation, f.sharing, ms);
+            held.insert(e, f.generation);
+        }
+    }
+    tracing::info!(epochs = ?held.keys().collect::<Vec<_>>(), "light node serving the fetched in-window epochs");
+
+    // ----- 4b. The directory-sync actor: every `directory_refresh_secs`, probe every held
+    // epoch (a reshare bumps its generation — fixes the old no-refresh-after-reshare gap)
+    // plus `max_held + 1` (a rollover appears as exactly the next epoch; epochs are dense),
+    // install the news, and retire `e` once `e + 4` is held — the CLOCK-FREE expiry rule
+    // (`expires_day(e) = 7e + 27 < 7(e + 4) = opens_day(e + 4)`); a light node has no
+    // consensus height to derive a day from. Decision rules live in `fp_bin::light_sync`. -----
+    {
+        let sync_client = client.clone();
+        let sync_installer = installer.clone();
+        let period = Duration::from_secs(cfg.committee.directory_refresh_secs.max(1));
+        ctx.child("dir_sync").spawn(move |c| async move {
+            loop {
+                c.sleep(period).await;
+                for e in light_sync::sync_targets(&held) {
+                    let Ok(Some(f)) = sync_client.fetch(e, canonical_window(e).0).await else {
+                        continue; // unknown epoch / transport hiccup — probe again next round
+                    };
+                    if light_sync::should_install(&held, e, f.generation) {
+                        tracing::info!(epoch = e, generation = f.generation, "directory sync: installing");
+                        let ms: Vec<(PublicKey, u32)> =
+                            f.members.iter().map(|m| (m.p2p_key.clone(), m.node_id)).collect();
+                        sync_installer.install_generation(e, f.generation, f.sharing, ms);
+                        held.insert(e, f.generation);
+                    }
+                }
+                for e in light_sync::retirees(&held) {
+                    tracing::info!(epoch = e, "directory sync: retiring expired epoch");
+                    sync_installer.retire_epoch(e);
+                    held.remove(&e);
+                }
+            }
+        });
+    }
 
     // ----- 5. Serve the gRPC front door (v1 compute-only). -----
     let schemes = cfg.fingerprint.scheme_policy()?;
