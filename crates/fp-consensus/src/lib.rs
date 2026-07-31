@@ -10,10 +10,11 @@
 //!   + [`FsEngine`](marshal::FsEngine) (`Deferred`/`Marshaled` + Simplex + marshal + broadcast + backfill).
 //! - [`agreement`] — the consensus-backed [`DkgAgreement`](fp_state::management::DkgAgreement)
 //!   ([`FsConsensusAgreement`](agreement::FsConsensusAgreement)) over the one log.
-//! - [`reshare`] — the **proactive-reshare driver** (Stage 5): drives generation `g+1` at each
-//!   `R`-block boundary (same `k_e`/`PK_e`/`F`, refreshed shares) over the one always-on engine.
+//! - [`keyring`] — the **per-epoch key lifecycle driver**: automatic epoch rollover (a fresh
+//!   `k_{e+1}` DKG ahead of each week's `opens_day`) plus the proactive reshare (generation
+//!   `g+1` per `R`-block boundary, same `k_e`/`PK_e`/`F`), all over the one always-on engine.
 
 pub mod agreement;
 pub mod block;
+pub mod keyring;
 pub mod marshal;
-pub mod reshare;

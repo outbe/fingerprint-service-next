@@ -3,7 +3,9 @@
 //!
 //! It stands up a faithful slice of `node-full` for every node — the always-on unified FS
 //! engine, a real generation-0 distributed DKG, `node_serve` (Evaluate) with its control ring,
-//! and the [`run_reshare_driver`] — plus one front gateway to compute fingerprints. Then it:
+//! and the [`run_keyring_driver`] (whose ROLLOVER half stays inert here: at 1 s blocks the
+//! 2-day lead trigger sits ~400k blocks away, so this scenario exercises exactly the reshare
+//! path) — plus one front gateway to compute fingerprints. Then it:
 //!
 //!   1. reaches gen-0 Live and computes a reference fingerprint `F0`;
 //!   2. starts the reshare drivers and drives the cluster past the `R`-block boundary;
@@ -35,8 +37,8 @@ use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
 use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Supervisor};
 use commonware_utils::ordered::Set;
 
+use fp_consensus::keyring::{run_keyring_driver, KeyringParams};
 use fp_consensus::marshal::FsEngine;
-use fp_consensus::reshare::{run_reshare_driver, ReshareParams};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_p2p::{
     dkg_run, node_control_channel, node_serve, DirectGateway, DkgShare, LocalAgreement,
@@ -286,27 +288,31 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         .await
         .expect("F0 must compute over the gen-0 committee (all N Live)");
 
-    // ---- start the proactive-reshare drivers (all N share the front gateway installer) ----
+    // ---- start the keyring drivers (all N share the front gateway installer). Rollover is
+    // configured at the production default lead (2 days) but stays INERT: with the anchor at
+    // `(genesis 0, 1 s blocks)`, epoch 1's trigger day 5 is height 432_000 — far beyond this
+    // run — so the scenario exercises exactly the old reshare behavior. ----
     for (idx, share) in shares.into_iter().enumerate() {
         let (rtx, rrx) = reshares[idx].take().unwrap();
         let handle = fs_handles[idx].clone();
         let control_tx = control_txs[idx].clone();
         let installer = gw_installer.clone();
-        let params = ReshareParams {
+        let params = KeyringParams {
             my_key: node_keys[idx].clone(),
             node_set: node_set.clone(),
             namespace: namespace.clone(),
             phase_timeout: PHASE_TIMEOUT,
             agreement_timeout: AGREE_TIMEOUT,
             crossover_grace: CROSSOVER_GRACE,
-            epoch: EPOCH,
             reshare_interval_blocks: R,
+            rollover_lead_days: 2,
+            anchor: TimeAnchor::new(0, 1),
             finalize_members: finalize_members.clone(),
             gateway_members: gateway_members.clone(),
-            window: (opens_day, expires_day),
         };
-        context.child("reshare").with_attribute("node", idx).spawn(move |c| {
-            run_reshare_driver(c, handle, rtx, rrx, control_tx, installer, params, share)
+        let initial = std::collections::BTreeMap::from([(EPOCH, share)]);
+        context.child("keyring").with_attribute("node", idx).spawn(move |c| {
+            run_keyring_driver(c, handle, rtx, rrx, control_tx, installer, params, initial)
         });
     }
 

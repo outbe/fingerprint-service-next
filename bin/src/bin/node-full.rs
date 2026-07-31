@@ -12,7 +12,7 @@
 //! participant set, so every process builds the gateway's committee `members` list
 //! identically with no cross-node exchange.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
@@ -25,10 +25,10 @@ use commonware_runtime::{Clock, Handle, Quota, Spawner, Supervisor};
 use commonware_utils::ordered::{Map, Set};
 
 use fp_consensus::agreement::FsConsensusAgreement;
+use fp_consensus::keyring::{run_keyring_driver, KeyringDkgChannel, KeyringParams};
 use fp_consensus::marshal::{FsEngine, FsHandle};
-use fp_consensus::reshare::{run_reshare_driver, ReshareParams};
 use fp_core::ed25519::{PrivateKey, PublicKey};
-use fp_core::{EpochStatus, FpSuite, N3f1, Share, Sharing};
+use fp_core::{EpochStatus, FpSuite, N3f1, Sharing};
 use fp_grpc::{ComputeService, FingerprintService};
 use fp_node::FpNode;
 use fp_p2p::{
@@ -37,7 +37,7 @@ use fp_p2p::{
 };
 use fp_state::dedup::{DedupConfig as DedupStoreConfig, TimeAnchor};
 use fp_state::fs::{FsCommand, FsState};
-use fp_state::management::canonical_window;
+use fp_state::management::{canonical_window, EPOCH_LEN_DAYS};
 
 use fp_bin::config::Config;
 use fp_bin::fs_adapter::FsBackendAdapter;
@@ -119,35 +119,58 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
     let net_handles: Vec<Handle<()>> = vec![node_net_handle, gw_net_handle];
     tracing::info!(node = me, n, addr = %node_addrs[me], gateway = %gw_addrs[me], boot_ms = boot_start.elapsed().as_millis() as u64, "node-full peer up");
 
-    // ----- 4. Wait for the mesh, then run the distributed DKG (agreed through the
-    // management Simplex, then stopped). -----
+    // ----- 4. Wait for the mesh, then run the D5 cold boot: one serialized gen-0 DKG per
+    // epoch whose serving window is open at genesis day — the current week + up to 3 past
+    // weeks — so settlements up to 21 days back are servable from first deployment (each
+    // agreed through the always-on FS Simplex). -----
     ctx.sleep(Duration::from_secs(cfg.committee.mesh_warmup_secs)).await;
     let FsRuntime { handle: fs_handle, engine_handles: fs_engine_handles } =
         start_fs_engine(&ctx, &cfg, node_keys[me].clone(), node_pks[me].clone(), &node_set, oracle, dedup).await?;
-    let my_share = run_boot_dkg(&ctx, &cfg, node_keys[me].clone(), &node_set, &fs_handle, dkg).await?;
+    let boot_shares = run_boot_dkg(&ctx, &cfg, node_keys[me].clone(), &node_set, &fs_handle, dkg).await?;
 
+    // `node.epoch` is bootstrap-only (validated in-window at load): the SERVED set is the
+    // derived in-window set. Its share seeds the gateway; the rest ride the installer.
+    let my_share =
+        boot_shares.get(&epoch).context("node.epoch missing from the derived in-window boot set")?;
     let sharing = my_share.sharing.clone();
     let need = sharing.required::<N3f1>() as usize;
-    tracing::info!(n, t = need, epoch, boot_ms = boot_start.elapsed().as_millis() as u64, "DKG complete — PK_e agreed; no party held k_e (time-to-DKG-complete)");
+    tracing::info!(
+        n, t = need, epochs = ?boot_shares.keys().collect::<Vec<_>>(),
+        boot_ms = boot_start.elapsed().as_millis() as u64,
+        "boot DKGs complete — every in-window PK_e agreed; no party held any k_e (time-to-DKG-complete)"
+    );
 
-    // ----- 4b. Record the epoch directory THROUGH consensus (a generation-0 Finalize). -----
-    let gen0 = submit_gen0_finalize(&fs_handle, epoch, &node_set, &node_pks, &node_addrs, sharing.clone());
+    // ----- 4b. Record every boot epoch's directory THROUGH consensus (gen-0 Finalizes). -----
+    let mut gen0_members = Vec::new();
+    for (&e, share) in &boot_shares {
+        // The members list is epoch-invariant (same committee); keep one copy for the driver.
+        gen0_members =
+            submit_gen0_finalize(&fs_handle, e, &node_set, &node_pks, &node_addrs, share.sharing.clone());
+    }
 
-    // ----- 4c. Serve the GetEpoch directory for light nodes (reshare-aware). -----
-    spawn_directory_server(&ctx, fs_handle.clone(), epoch, gen0.opens_day, boot_start, directory);
+    // ----- 4c. Serve the GetEpoch directory for light nodes (rollover- + reshare-aware). -----
+    spawn_directory_server(&ctx, fs_handle.clone(), boot_shares.keys().copied().collect(), boot_start, directory);
 
     // ----- 5. This node's co-located gateway (the gRPC OPRF backend). Built BEFORE the
     // node/lifecycle actors: the multi-epoch lifecycle bridge retires expired epochs from
-    // the gateway, so it needs the installer up front. -----
+    // the gateway, so it needs the installer up front. The seed epoch is `node.epoch`; every
+    // other boot epoch's gen-0 view is fed through the installer (same path a rollover uses). -----
     let GatewayFrontend { backend, installer: gateway_installer, members } =
         build_gateway(&ctx, &cfg, &node_set, sharing, need, gw_eval);
+    for (&e, share) in &boot_shares {
+        if e != epoch {
+            gateway_installer.install_generation(e, 0, share.sharing.clone(), members.clone());
+        }
+    }
 
-    // ----- 5b. Serve Evaluate with THIS node's own DKG share + the keyring lifecycle bridge. -----
-    let reshare_control_tx = spawn_node_and_lifecycle(
+    // ----- 5b. Serve Evaluate with EVERY boot epoch's DKG share + the keyring lifecycle
+    // bridge. All install Pending; the first whole-map verdict flips the past epochs
+    // directly Live (their opens_day has passed — D5). -----
+    let keyring_control_tx = spawn_node_and_lifecycle(
         &ctx,
         &cfg,
         boot_start,
-        my_share.share.clone(),
+        &boot_shares,
         eval,
         &fs_handle,
         gateway_installer.clone(),
@@ -155,30 +178,34 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
 
     // ----- 6. (The dedup plane is now the unified FS engine, already started above.) -----
 
-    // ----- 7b. The proactive-reshare driver (Stage 5). With `R = reshare_interval_blocks > 0`
-    // it drives generation `g+1` at each `R`-block boundary — same `k_e`/`PK_e`/`F`, refreshed
-    // shares — over the ONE always-on FS engine (never a per-epoch engine). Inert when `R = 0`.
-    // The crossover grace lets peers install their `g+1` rings before this node rolls its
-    // gateway, so the pinned-generation gather always finds ≥ t answerers (N ≥ 2 keeps `g`
-    // serving throughout). Its DKG crypto runs on the blocking pool (inside the driver). -----
+    // ----- 7b. The keyring driver: automatic epoch ROLLOVER (a fresh k_{e+1} DKG,
+    // `rollover_lead_days` ahead of each week's opens_day; 0 = kill switch) + the per-epoch
+    // proactive RESHARE (`R = reshare_interval_blocks` cadence; 0 = disabled), strictly
+    // serialized over the ONE always-on FS engine (never a per-epoch engine). Every trigger
+    // is a pure function of finalized height via the TimeAnchor. The crossover grace lets
+    // peers install their rings before this node publishes the gateway view; it is CLAMPED
+    // so a compressed-time anchor (block_interval_secs ≫ the real ~1 s block cadence) can't
+    // turn it into an hours-long wall-clock sleep. -----
     {
-        let params = ReshareParams {
+        let params = KeyringParams {
             my_key: node_keys[me].clone(),
             node_set: node_set.clone(),
             namespace: P2P_NAMESPACE.to_vec(),
             phase_timeout: Duration::from_secs(cfg.committee.dkg_phase_timeout_secs),
             agreement_timeout: Duration::from_secs(cfg.committee.reshare_agreement_timeout_secs),
-            crossover_grace: Duration::from_secs((cfg.dedup.block_interval_secs * 2).max(1)),
-            epoch,
+            crossover_grace: Duration::from_secs((cfg.dedup.block_interval_secs * 2).clamp(1, 10)),
             reshare_interval_blocks: cfg.dedup.reshare_interval_blocks,
-            finalize_members: gen0.members,
+            rollover_lead_days: cfg.dedup.rollover_lead_days,
+            anchor: TimeAnchor::new(cfg.dedup.genesis_secs, cfg.dedup.block_interval_secs),
+            finalize_members: gen0_members,
             gateway_members: members,
-            window: (gen0.opens_day, gen0.expires_day),
         };
         let handle = fs_handle.clone();
-        let (reshare_tx, reshare_rx) = reshare;
-        ctx.child("reshare").spawn(move |c| {
-            run_reshare_driver(c, handle, reshare_tx, reshare_rx, reshare_control_tx, gateway_installer, params, my_share)
+        let (keyring_tx, keyring_rx) = reshare;
+        ctx.child("keyring").spawn(move |c| {
+            run_keyring_driver(
+                c, handle, keyring_tx, keyring_rx, keyring_control_tx, gateway_installer, params, boot_shares,
+            )
         });
     }
 
@@ -398,8 +425,31 @@ async fn start_fs_engine(
     Ok(FsRuntime { handle, engine_handles })
 }
 
-/// Phase 4: run the distributed generation-0 DKG over p2p, agreed through the always-on FS
-/// consensus (the boot agreement seam), and return this node's share.
+/// The D5 cold-boot set: every epoch whose serving window is open at `genesis_day` —
+/// `{e : opens_day(e) ≤ genesis_day ≤ expires_day(e)}`. With `W = 21` this is always the
+/// current week plus the 3 preceding ones (clamped near epoch 0), so settlements up to 21
+/// days in the past are servable from the very first deployment.
+fn in_window_epochs(genesis_day: u64) -> Vec<u32> {
+    let newest = (genesis_day / EPOCH_LEN_DAYS) as u32;
+    (newest.saturating_sub(3)..=newest)
+        .filter(|&e| {
+            let (opens, expires) = canonical_window(e);
+            opens <= genesis_day && genesis_day <= expires
+        })
+        .collect()
+}
+
+/// Phase 4 (D5 cold boot): run one **serialized** distributed generation-0 DKG per
+/// in-window epoch over p2p — each agreed through the always-on FS consensus — and return
+/// this node's shares, keyed by epoch. Every epoch gets its own fresh random `k_e`
+/// (distinct `PK_e` per week). Serialization matters twice: `dkg_run` consumes its receiver
+/// per round (the [`KeyringDkgChannel`] hands each round a fresh one over the SINGLE
+/// `DKG_CHANNEL` registration), and every node runs the same epochs in the same ascending
+/// order, so the rounds line up across the committee.
+///
+/// This runs only on a FRESH deployment (no fingerprints exist for the past epochs yet, so
+/// their fresh keys can't fork anything). An epoch that ever had a key must never be
+/// re-DKG'd — the directory's SplitBrain guard rejects the Finalize as the backstop.
 async fn run_boot_dkg(
     ctx: &Ctx,
     cfg: &Config,
@@ -407,54 +457,54 @@ async fn run_boot_dkg(
     node_set: &Set<PublicKey>,
     fs_handle: &FsHandle<Suite>,
     dkg: P2pChannel,
-) -> anyhow::Result<DkgShare> {
+) -> anyhow::Result<BTreeMap<u32, DkgShare>> {
     let n = cfg.node.size;
-    let agreement =
-        FsConsensusAgreement::new(
-        fs_handle.clone(),
-        ctx.child("boot_agree"),
-        Duration::from_secs(cfg.committee.boot_agreement_timeout_secs),
-    );
+    let genesis_day = cfg.dedup.genesis_secs / 86_400;
+    let boot_epochs = in_window_epochs(genesis_day);
+    tracing::info!(n, genesis_day, epochs = ?boot_epochs, "cold boot: distributed gen-0 DKG per in-window epoch — no party ever holds any k_e…");
 
-    tracing::info!(n, "running distributed DKG over p2p — no party ever holds k_e…");
     let (dkg_tx, dkg_rx) = dkg;
-    dkg_run(
-        dkg_tx,
-        dkg_rx,
-        ctx.child("dkg"),
-        node_key,
-        node_set.clone(),
-        node_set.clone(),
-        None,
-        // The packed round namespace (D1): a boot DKG is `(epoch, generation 0)`, so it can
-        // never collide with another epoch's rounds on the shared agreement log.
-        fp_types::key_round(cfg.node.epoch, 0),
-        P2P_NAMESPACE.to_vec(),
-        None,
-        Duration::from_secs(cfg.committee.dkg_phase_timeout_secs),
-        agreement,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("distributed DKG failed: {e}"))
+    let mut channel = KeyringDkgChannel::new(ctx, dkg_tx, dkg_rx);
+    let mut shares = BTreeMap::new();
+    for e in boot_epochs {
+        // A fresh agreement seam per round: each polls its own `key_round(e, 0)` (D1).
+        let agreement = FsConsensusAgreement::new(
+            fs_handle.clone(),
+            ctx.child("boot_agree"),
+            Duration::from_secs(cfg.committee.boot_agreement_timeout_secs),
+        );
+        let (round_tx, round_rx) = channel.round();
+        let share = dkg_run(
+            round_tx,
+            round_rx,
+            ctx.child("dkg"),
+            node_key.clone(),
+            node_set.clone(),
+            node_set.clone(),
+            None,
+            fp_types::key_round(e, 0),
+            P2P_NAMESPACE.to_vec(),
+            None,
+            Duration::from_secs(cfg.committee.dkg_phase_timeout_secs),
+            agreement,
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("distributed DKG for epoch {e} failed: {err}"))?;
+        tracing::info!(epoch = e, "gen-0 DKG complete");
+        shares.insert(e, share);
+    }
+    Ok(shares)
 }
 
-/// The recorded generation-0 directory picture (phase 4b output).
-struct Gen0Directory {
-    /// Canonical window-open day for the epoch.
-    opens_day: u64,
-    /// Canonical window-expiry day for the epoch.
-    expires_day: u64,
-    /// `(share index, endpoint, node PK)` per member — byte-identical on every process;
-    /// reused by the reshare driver for `Finalize{g+1}`.
-    members: Vec<(u32, String, PublicKey)>,
-}
-
-/// Phase 4b: record the epoch directory THROUGH consensus: submit a generation-0 Finalize.
-/// It is byte-identical on every node (PK_e + Y_i from the DKG, sorted members, pure window),
+/// Phase 4b: record ONE epoch's directory THROUGH consensus: submit its generation-0
+/// Finalize (called once per boot epoch — each has its own PK_e + window) and return the
+/// `(share index, endpoint, node PK)` members list (epoch-invariant, reused by the keyring
+/// driver for every later Finalize). It is
+/// byte-identical on every node (PK_e + Y_i from the DKG, sorted members, pure window),
 /// so the N submissions are command-id-deduped to one; the leader's copy lands, every node
 /// applies it, and the finalized (PK_e, committee, window) becomes readable via
-/// `FsHandle::epoch_status`. The secret share stays local (never in the log). The keyring
-/// bridge that consumes this status to gate Pending→Live→Expired is step 5d.
+/// `FsHandle::epoch_statuses`. The secret share stays local (never in the log). The keyring
+/// bridge that consumes these statuses to gate Pending→Live→Expired is step 5b.
 fn submit_gen0_finalize(
     fs_handle: &FsHandle<Suite>,
     epoch: u32,
@@ -462,7 +512,7 @@ fn submit_gen0_finalize(
     node_pks: &[PublicKey],
     node_addrs: &[SocketAddr],
     sharing: Sharing<Var>,
-) -> Gen0Directory {
+) -> Vec<(u32, String, PublicKey)> {
     let (opens_day, expires_day) = canonical_window(epoch);
     // Share index i is the sorted position of the node's pubkey in `node_set`, so build the
     // directory members from `node_set` (not `node_addrs`, which is unsorted) paired with each
@@ -486,70 +536,73 @@ fn submit_gen0_finalize(
         opens_day,
         expires_day,
         sharing,
-        members: finalize_members.clone(), // reused by the reshare driver for `Finalize{g+1}`
+        members: finalize_members.clone(), // reused by the keyring driver for later Finalizes
     });
     tracing::info!(epoch, "submitted generation-0 Finalize — recording the epoch directory through consensus");
-    Gen0Directory { opens_day, expires_day, members: finalize_members }
+    finalize_members
 }
 
 /// Phase 4c: serve the GetEpoch directory (spec-0004 §6) so a storage-less light node can
-/// fetch this epoch's (PK_e, committee incl. ed25519 keys, window, sharing) and gateway to
-/// the committee. The served directory REFRESHES as generations advance: after a reshare
-/// finalizes generation g+1, a re-snapshot is pushed to the serving actor, so a light node
-/// fetching post-reshare sees the new-generation committee (PK_e unchanged, refreshed Y_i).
-/// Actor + channels (the refresh mpsc), not a shared lock. Never aborted.
+/// fetch any served epoch's (PK_e, committee incl. ed25519 keys, window, sharing) and
+/// gateway to the committee. The served directory REFRESHES on ANY `(epoch, generation)`
+/// change — a reshare bumping a generation OR a rollover finalizing a brand-new epoch — so
+/// a light node fetching later always sees the current picture. Actor + channels (the
+/// refresh mpsc), not a shared lock. Never aborted.
 fn spawn_directory_server(
     ctx: &Ctx,
     handle: FsHandle<Suite>,
-    epoch: u32,
-    opens_day: u64,
+    boot_epochs: Vec<u32>,
     boot_start: Instant,
     directory: P2pChannel,
 ) {
     let (dir_tx, dir_rx) = directory;
     ctx.child("directory").spawn(move |c| async move {
-        // Poll until the gen-0 Finalize lands in the directory, then snapshot it as the
-        // initial served record.
-        loop {
-            if handle.epoch_status(epoch, opens_day).await.is_some() {
-                break;
+        // Poll until EVERY boot epoch's gen-0 Finalize lands, then snapshot the directory
+        // as the initial served record (a light node may legitimately ask for any of them).
+        'wait: loop {
+            for &e in &boot_epochs {
+                if handle.epoch_status(e, canonical_window(e).0).await.is_none() {
+                    c.sleep(Duration::from_millis(200)).await;
+                    continue 'wait;
+                }
             }
-            c.sleep(Duration::from_millis(200)).await;
+            break;
         }
-        tracing::info!(epoch, boot_ms = boot_start.elapsed().as_millis() as u64, "epoch directory finalized in the FS log (time-to-directory)");
+        tracing::info!(epochs = ?boot_epochs, boot_ms = boot_start.elapsed().as_millis() as u64, "epoch directory finalized in the FS log (time-to-directory)");
         let Some(initial) = handle.directory().await else { return };
-        let mut last_gen = initial.latest_generation(epoch);
+        // The change-detection snapshot: EVERY epoch's latest generation (not just one
+        // epoch's) — a rollover adds a key, a reshare bumps a value; either must refresh.
+        let mut last = initial.latest_generations();
         let (mut refresh_tx, refresh_rx) = directory_refresh_channel();
-        tracing::info!(epoch, "serving GetEpoch directory for light nodes (reshare-aware)");
+        tracing::info!("serving GetEpoch directory for light nodes (rollover- + reshare-aware)");
         // The refreshing GetEpoch server owns the p2p channels + the refresh inbox.
         drop(c.child("dir_serve").spawn(move |_| {
             directory_serve_refreshing(dir_tx, dir_rx, initial, refresh_rx)
         }));
-        // Refresh feed: on each applied-height ping, if the directory's latest generation
-        // advanced (a reshare finalized g+1), re-snapshot and hand the fresh directory to
-        // the serving actor. Only pushes on a real generation change.
+        // Refresh feed: on each applied-height ping, if any (epoch, latest generation)
+        // changed, re-snapshot and hand the fresh directory to the serving actor.
         let Some(mut pings) = handle.subscribe().await else { return };
         while pings.recv().await.is_some() {
             if let Some(dir) = handle.directory().await {
-                let g = dir.latest_generation(epoch);
-                if g != last_gen && refresh_tx.refresh(dir) {
-                    last_gen = g;
+                let now = dir.latest_generations();
+                if now != last && refresh_tx.refresh(dir) {
+                    last = now;
                 }
             }
         }
     });
 }
 
-/// Phase 5: serve Evaluate with THIS node's own DKG share. The epoch is installed
-/// `Pending`; the lifecycle bridge spawned here promotes it Pending→Live→Expired from the
-/// consensus directory (`epoch_status`), replacing the old hardcoded `Live`. The secret
-/// share stays local — only the STATUS is gated on consensus. Returns the second control
-/// sender, for the reshare driver.
+/// Phase 5b: serve Evaluate with EVERY boot epoch's DKG share. All install `Pending`; the
+/// lifecycle bridge spawned here drives Pending→Live→Expired from the consensus directory's
+/// whole-map verdicts — a past epoch (opens_day already behind us) flips directly Live on
+/// the first verdict (D5). The secret shares stay local — only the STATUS is gated on
+/// consensus. Returns the second control sender, for the keyring driver.
 fn spawn_node_and_lifecycle(
     ctx: &Ctx,
     cfg: &Config,
     boot_start: Instant,
-    share: Share,
+    boot_shares: &BTreeMap<u32, DkgShare>,
     eval: P2pChannel,
     fs_handle: &FsHandle<Suite>,
     gateway_installer: GatewayInstaller,
@@ -557,11 +610,13 @@ fn spawn_node_and_lifecycle(
     let epoch = cfg.node.epoch;
     let active_generations = cfg.dedup.active_generations as usize;
     let mut node = FpNode::<Suite>::with_generations_retained(active_generations);
-    node.install_epoch(epoch, 0, share, EpochStatus::Pending);
+    for (&e, share) in boot_shares {
+        node.install_epoch(e, 0, share.share.clone(), EpochStatus::Pending);
+    }
     let (mut control_tx, control_rx) = node_control_channel();
-    // A second sender for the reshare driver: it installs each reshared `g+1` share RELIABLY
-    // (awaiting capacity), unlike the idempotent, lossy status verdicts the lifecycle bridge sends.
-    let reshare_control_tx = control_tx.clone();
+    // A second sender for the keyring driver: it installs each new share RELIABLY (awaiting
+    // capacity), unlike the idempotent, lossy status verdicts the lifecycle bridge sends.
+    let keyring_control_tx = control_tx.clone();
     // The erased-share feed: `node_serve` forwards each `(epoch, node_id)` a verdict erased;
     // the ack task below turns each into a consensus `DestructionAck`.
     let (erased_tx, mut erased_rx) = futures::channel::mpsc::unbounded();
@@ -619,7 +674,7 @@ fn spawn_node_and_lifecycle(
             }
         });
     }
-    reshare_control_tx
+    keyring_control_tx
 }
 
 /// The co-located gateway front end (phase 7 output).

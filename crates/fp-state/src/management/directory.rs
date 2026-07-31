@@ -239,6 +239,16 @@ impl<S: FpSuite> EpochDirectory<S> {
         self.epochs.get(&epoch)?.keys().next_back().copied()
     }
 
+    /// The newest finalized generation of EVERY epoch — the change-detection snapshot the
+    /// directory server's refresh feed compares between height pings (any new epoch OR a
+    /// generation bump on any epoch must push a fresh snapshot to light nodes).
+    pub fn latest_generations(&self) -> BTreeMap<u32, u32> {
+        self.epochs
+            .iter()
+            .filter_map(|(&e, gens)| gens.keys().next_back().map(|&g| (e, g)))
+            .collect()
+    }
+
     /// The retained generations of `epoch`, ascending.
     pub fn list_generations(&self, epoch: u32) -> Vec<u32> {
         self.epochs.get(&epoch).map(|g| g.keys().copied().collect()).unwrap_or_default()

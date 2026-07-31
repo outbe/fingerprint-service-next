@@ -38,7 +38,10 @@ pub struct NodeConfig {
     pub size: usize,
     /// This process's index in `0..size`.
     pub index: usize,
-    /// The settlement key epoch this deployment serves.
+    /// The settlement key epoch current at genesis — **bootstrap-only**: the SERVED set is
+    /// the derived in-window set (`{e : opens_day(e) ≤ genesis_day ≤ expires_day(e)}`, the
+    /// current week + up to 3 past weeks), and rollover extends it forward automatically.
+    /// Validated at load: `canonical_window(epoch)` must contain `dedup.genesis_secs`'s day.
     pub epoch: u32,
     /// Base p2p port; node `i` binds `base_port + i`.
     pub base_port: u16,
@@ -121,15 +124,34 @@ impl Config {
     /// Parse + validate the HOCON config at `path`.
     pub fn load(path: &str) -> anyhow::Result<Self> {
         let cfg: Config = fp_config::load(path)?;
-        if cfg.node.size < 4 {
-            anyhow::bail!("node.size must be >= 4 (3f+1), got {}", cfg.node.size);
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Full-node config invariants (split from [`Config::load`] so tests can exercise them
+    /// on an in-memory config; `node-light` deliberately bypasses this — its `index` is a
+    /// light-slot index and its dedup section may be defaulted).
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.node.size < 4 {
+            anyhow::bail!("node.size must be >= 4 (3f+1), got {}", self.node.size);
         }
-        if cfg.node.index >= cfg.node.size {
-            anyhow::bail!("node.index {} out of range for size {}", cfg.node.index, cfg.node.size);
+        if self.node.index >= self.node.size {
+            anyhow::bail!("node.index {} out of range for size {}", self.node.index, self.node.size);
+        }
+        // `node.epoch` is bootstrap-only, but it must be one of the epochs the derived
+        // in-window boot set actually contains — i.e. its window must cover genesis day —
+        // or boot would look up a share the D5 cold boot never created.
+        let genesis_day = self.dedup.genesis_secs / 86_400;
+        let (opens, expires) = fp_state::management::canonical_window(self.node.epoch);
+        if genesis_day < opens || genesis_day > expires {
+            anyhow::bail!(
+                "node.epoch {} window [{opens}, {expires}] does not contain dedup.genesis_secs' day {genesis_day}",
+                self.node.epoch
+            );
         }
         // Reject a malformed scheme list here rather than at the first request.
-        cfg.fingerprint.scheme_policy()?;
-        Ok(cfg)
+        self.fingerprint.scheme_policy()?;
+        Ok(())
     }
 }
 
@@ -154,9 +176,30 @@ mod tests {
         assert!(cfg.dedup.enabled);
         assert_eq!(cfg.dedup.genesis_secs, 1_758_628_800);
         assert_eq!(cfg.dedup.reshare_interval_blocks, 0);
+        assert_eq!(cfg.dedup.rollover_lead_days, 2, "rollover defaults ON with a 2-day lead");
         assert_eq!(cfg.dedup.active_generations, 3);
         assert_eq!(cfg.grpc.listen.port(), 53000);
         assert_eq!(cfg.log.level, "warn");
+    }
+
+    /// `node.epoch` must be in-window at `dedup.genesis_secs`'s day (bootstrap validation):
+    /// the harness pair `(epoch 2907, genesis day 20354)` passes, a stale epoch is rejected
+    /// with the window in the error.
+    #[test]
+    fn epoch_window_must_contain_genesis_day() {
+        let ok = r#"
+            node { seed = 7, size = 4, index = 2, epoch = 2907, base_port = 29000 }
+            dedup { genesis_secs = 1758628800 }
+            grpc { listen = "127.0.0.1:53000" }
+        "#;
+        let cfg: Config = fp_config::load_str(ok).unwrap();
+        cfg.validate().expect("epoch 2907 is in-window at genesis day 20354");
+
+        // Epoch 2902 expired weeks before this genesis instant.
+        let stale = ok.replace("epoch = 2907", "epoch = 2902");
+        let cfg: Config = fp_config::load_str(&stale).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("node.epoch 2902"), "error should name the epoch, got: {err}");
     }
 
     /// The `fingerprint { … }` section is optional (defaults to `dbc` + `aba`) and overrides
