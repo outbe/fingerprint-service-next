@@ -136,15 +136,24 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
     // ----- 4c. Serve the GetEpoch directory for light nodes (reshare-aware). -----
     spawn_directory_server(&ctx, fs_handle.clone(), epoch, gen0.opens_day, boot_start, directory);
 
-    // ----- 5. Serve Evaluate with THIS node's own DKG share + the keyring lifecycle bridge. -----
-    let reshare_control_tx =
-        spawn_node_and_lifecycle(&ctx, &cfg, boot_start, my_share.share.clone(), eval, &fs_handle);
-
-    // ----- 6. (The dedup plane is now the unified FS engine, already started above.) -----
-
-    // ----- 7. This node's co-located gateway (the gRPC OPRF backend). -----
+    // ----- 5. This node's co-located gateway (the gRPC OPRF backend). Built BEFORE the
+    // node/lifecycle actors: the multi-epoch lifecycle bridge retires expired epochs from
+    // the gateway, so it needs the installer up front. -----
     let GatewayFrontend { backend, installer: gateway_installer, members } =
         build_gateway(&ctx, &cfg, &node_set, sharing, need, gw_eval);
+
+    // ----- 5b. Serve Evaluate with THIS node's own DKG share + the keyring lifecycle bridge. -----
+    let reshare_control_tx = spawn_node_and_lifecycle(
+        &ctx,
+        &cfg,
+        boot_start,
+        my_share.share.clone(),
+        eval,
+        &fs_handle,
+        gateway_installer.clone(),
+    );
+
+    // ----- 6. (The dedup plane is now the unified FS engine, already started above.) -----
 
     // ----- 7b. The proactive-reshare driver (Stage 5). With `R = reshare_interval_blocks > 0`
     // it drives generation `g+1` at each `R`-block boundary — same `k_e`/`PK_e`/`F`, refreshed
@@ -543,6 +552,7 @@ fn spawn_node_and_lifecycle(
     share: Share,
     eval: P2pChannel,
     fs_handle: &FsHandle<Suite>,
+    gateway_installer: GatewayInstaller,
 ) -> NodeMailbox {
     let epoch = cfg.node.epoch;
     let active_generations = cfg.dedup.active_generations as usize;
@@ -552,35 +562,60 @@ fn spawn_node_and_lifecycle(
     // A second sender for the reshare driver: it installs each reshared `g+1` share RELIABLY
     // (awaiting capacity), unlike the idempotent, lossy status verdicts the lifecycle bridge sends.
     let reshare_control_tx = control_tx.clone();
-    // The erased-share feed: `node_serve` forwards each `(epoch, node_id)` a verdict erased.
-    // The receiver is dropped here (forwards are fire-and-forget); the DestructionAck
-    // submitter that drains it arrives with the multi-epoch lifecycle bridge.
-    let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
+    // The erased-share feed: `node_serve` forwards each `(epoch, node_id)` a verdict erased;
+    // the ack task below turns each into a consensus `DestructionAck`.
+    let (erased_tx, mut erased_rx) = futures::channel::mpsc::unbounded();
     // `.shared(true)`: node_serve does CPU-bound blocking work per request (the parallel
     // decode+eval), so run it on the runtime's blocking pool rather than a cooperative
     // worker — it must not park a worker that also drives consensus/gRPC. The node ACTOR
     // owns its keys and applies status verdicts from its own loop (no shared lock).
     let (ev_tx, ev_rx) = eval;
     ctx.child("node").shared(true).spawn(move |_| node_serve(ev_tx, ev_rx, node, control_rx, erased_tx));
-    // The keyring lifecycle bridge: on each finalized-height ping, read the epoch's consensus
-    // directory status as of that height's day and feed the verdict to the node actor
-    // (Pending→Live at window open; Expired erases the share — S4). Until the DKG Finalize
-    // lands (`epoch_status` is `None`), no verdict is sent and the node stays Pending.
+    // The DestructionAck submitter (S4 §5.4): each erased share is confirmed THROUGH
+    // consensus, so once ≥ quorum distinct nodes ack, the epoch's key is provably
+    // destroyed. The command existed on the wire before but was never submitted.
+    {
+        use futures::StreamExt as _;
+        let handle = fs_handle.clone();
+        ctx.child("destruction_ack").spawn(move |_| async move {
+            while let Some((epoch, node_id)) = erased_rx.next().await {
+                tracing::info!(epoch, node_id, "share erased — submitting DestructionAck");
+                handle.submit(FsCommand::DestructionAck { epoch, node_id });
+            }
+        });
+    }
+    // The keyring lifecycle bridge: on each finalized-height ping, read EVERY finalized
+    // epoch's directory status as of that height's day and feed the WHOLE MAP to the node
+    // actor (Pending→Live at window open; Expired erases the share — S4). A held epoch
+    // missing from the map stays Pending (D4), so until its Finalize lands nothing is
+    // demoted. Epochs that newly flip Expired are also RETIRED from the gateway, so combine
+    // rounds for them fail UnknownEpoch instead of gathering from erased rings.
     {
         let handle = fs_handle.clone();
         let anchor = TimeAnchor::new(cfg.dedup.genesis_secs, cfg.dedup.block_interval_secs);
         ctx.child("lifecycle").spawn(move |_| async move {
             let Some(mut pings) = handle.subscribe().await else { return };
             let mut logged_live = false;
+            let mut retired: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
             while let Some(h) = pings.recv().await {
                 let day = anchor.current_day(h);
-                if let Some(status) = handle.epoch_status(epoch, day).await {
-                    if status == EpochStatus::Live && !logged_live {
-                        tracing::info!(epoch, boot_ms = boot_start.elapsed().as_millis() as u64, "epoch went Live (time-to-Live — node now serves Evaluate)");
-                        logged_live = true;
-                    }
-                    control_tx.apply_statuses(std::collections::BTreeMap::from([(epoch, status)]));
+                let Some(verdicts) = handle.epoch_statuses(day).await else { break };
+                if verdicts.is_empty() {
+                    continue; // nothing finalized yet — the node stays Pending
                 }
+                if !logged_live && verdicts.get(&epoch) == Some(&EpochStatus::Live) {
+                    tracing::info!(epoch, boot_ms = boot_start.elapsed().as_millis() as u64, "epoch went Live (time-to-Live — node now serves Evaluate)");
+                    logged_live = true;
+                }
+                // Retire NEWLY-expired epochs from the gateway (idempotent, but tracked so
+                // the log isn't spammed every ping while the tombstone persists).
+                for (&e, &status) in &verdicts {
+                    if status == EpochStatus::Expired && retired.insert(e) {
+                        tracing::info!(epoch = e, day, "epoch expired — retiring from the gateway");
+                        gateway_installer.retire_epoch(e);
+                    }
+                }
+                control_tx.apply_statuses(verdicts);
             }
         });
     }
