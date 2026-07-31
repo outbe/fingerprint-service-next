@@ -65,3 +65,15 @@ thiserror = "2.0"
 opt-level = 3
 lto = true
 codegen-units = 1
+
+# The profile the CI gate jobs build their test binaries with. Those tests need the
+# optimisation level — the OPRF and consensus need runtime headroom on a shared runner —
+# but not the link-time work: fat LTO plus a single codegen unit serialises the whole
+# workspace into one non-parallel link, which is where those jobs spend most of their
+# wall clock. Dropping both keeps opt-level 3 while letting codegen fan out across cores.
+# `throughput` deliberately stays on `release`: it reports sustained throughput numbers,
+# so it has to measure the profile deployments actually ship.
+[profile.ci]
+inherits = "release"
+lto = false
+codegen-units = 16

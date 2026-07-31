@@ -6,7 +6,7 @@
 |---|---|---|
 | **`lint`** | `cargo clippy --workspace --all-targets -D warnings` | ✅ required |
 | **`test`** | `cargo test --workspace --locked` — the standard suite, including the deterministic 4-node live-consensus test (`fp-consensus` `marshal_live`: claim → seal → replay → `ClaimAfterSeal` freeze) | ✅ required |
-| **`e2e-gate`** | `bin/tests/multiprocess.rs` (`--ignored`, release): a real multi-node `node-full` committee boots the distributed DKG, then serves the **unchanged TP compute path** (v1 `ComputeSingle`/`ComputeBatch`) **and** the hardened dedup/seal path (v2 claim → cross-node duplicate → seal → `GetSealedBatch` recovery → `ClaimAfterSeal` freeze) | ✅ required |
+| **`e2e-gate`** | `bin/tests/multiprocess.rs` (`--ignored`, `ci` profile — `release` optimisation without its fat-LTO link, see `[profile.ci]` in `Cargo.toml`): a real multi-node `node-full` committee boots the distributed DKG, then serves the **unchanged TP compute path** (v1 `ComputeSingle`/`ComputeBatch`) **and** the hardened dedup/seal path (v2 claim → cross-node duplicate → seal → `GetSealedBatch` recovery → `ClaimAfterSeal` freeze) | ✅ required |
 | **`throughput`** | `bin/tests/throughput.rs` load + kill-one fault test | manual only (`workflow_dispatch`) — thermally sensitive measurement, not a gate |
 
 Together `test` + `e2e-gate` are the milestone exit criterion: *the unchanged TP flow runs entirely against the new FS, with the hardened seal accounting exercised on a multi-node deployment.*
