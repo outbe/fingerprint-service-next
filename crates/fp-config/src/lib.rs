@@ -37,6 +37,13 @@ pub struct DedupConfig {
     /// reshares (same `k_e` / `PK_e`, refreshed `Y_i`) → a new generation.
     #[serde(default)]
     pub reshare_interval_blocks: u64,
+    /// How many days BEFORE an epoch's `opens_day` its rollover DKG runs (a fresh `k_{e+1}`
+    /// for the next settlement week, finalized + installed Pending so it flips Live exactly
+    /// at the boundary). `0` = **kill switch**: no automatic rollover, the pre-rollover
+    /// single-epoch behavior. The trigger is a pure function of finalized height via the
+    /// `TimeAnchor` — never wall clock.
+    #[serde(default = "default_rollover_lead_days")]
+    pub rollover_lead_days: u64,
     /// How many reshare generations to keep live concurrently (`≥ 1`). Aligns the directory
     /// (`keep_generations`), the node share-ring, and the gateway's pinned-generation window.
     #[serde(default = "default_active_generations")]
@@ -51,6 +58,7 @@ impl Default for DedupConfig {
             block_interval_secs: default_block_interval_secs(),
             blocks_per_epoch: default_blocks_per_epoch(),
             reshare_interval_blocks: 0,
+            rollover_lead_days: default_rollover_lead_days(),
             active_generations: default_active_generations(),
         }
     }
@@ -122,6 +130,10 @@ pub fn default_blocks_per_epoch() -> u64 {
 pub fn default_active_generations() -> u32 {
     3
 }
+/// Days of rollover lead before an epoch opens (default `2`; `0` disables rollover).
+pub fn default_rollover_lead_days() -> u64 {
+    2
+}
 /// Default accepted financial-institution identifier schemes ([`DEFAULT_SCHEMES`] — `dbc`, `aba`).
 pub fn default_financial_institution_id_schemes() -> Vec<String> {
     DEFAULT_SCHEMES.iter().map(|s| s.to_string()).collect()
@@ -180,7 +192,7 @@ mod tests {
     fn hocon_sections_defaults_and_reshare_knobs() {
         let src = r#"
             grpc { listen = "127.0.0.1:50051" }
-            dedup { enabled = true, genesis_secs = 1758628800, reshare_interval_blocks = 64, active_generations = 4 }
+            dedup { enabled = true, genesis_secs = 1758628800, reshare_interval_blocks = 64, active_generations = 4, rollover_lead_days = 3 }
         "#;
         let s: Sample = hocon::HoconLoader::new().load_str(src).unwrap().resolve().unwrap();
         assert_eq!(s.grpc.listen.port(), 50051);
@@ -188,6 +200,7 @@ mod tests {
         assert_eq!(s.dedup.genesis_secs, 1_758_628_800);
         assert_eq!(s.dedup.reshare_interval_blocks, 64);
         assert_eq!(s.dedup.active_generations, 4);
+        assert_eq!(s.dedup.rollover_lead_days, 3);
         // Field-level defaults honored for omitted dedup keys.
         assert_eq!(s.dedup.block_interval_secs, 1);
         assert_eq!(s.dedup.blocks_per_epoch, 1_000_000);
@@ -237,6 +250,7 @@ mod tests {
             .unwrap();
         assert!(!s.dedup.enabled);
         assert_eq!(s.dedup.reshare_interval_blocks, 0);
+        assert_eq!(s.dedup.rollover_lead_days, 2, "rollover defaults ON with a 2-day lead");
         assert_eq!(s.dedup.active_generations, 3);
     }
 }

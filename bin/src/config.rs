@@ -221,6 +221,10 @@ pub struct CommitteeConfig {
     /// Per-lookup deadline of a light node's directory fetch. Full nodes ignore this.
     #[serde(default = "default_directory_fetch_timeout_secs")]
     pub directory_fetch_timeout_secs: u64,
+    /// How often a light node's directory-sync actor re-probes the committee for reshares
+    /// (newer generations) and rollovers (new epochs). Full nodes ignore this.
+    #[serde(default = "default_directory_refresh_secs")]
+    pub directory_refresh_secs: u64,
 }
 
 /// Default DKG/reshare per-phase deadline (`5`s).
@@ -243,6 +247,10 @@ fn default_directory_fetch_attempts() -> usize {
 fn default_directory_fetch_timeout_secs() -> u64 {
     10
 }
+/// Default light-node directory-sync period (`30`s).
+fn default_directory_refresh_secs() -> u64 {
+    30
+}
 
 impl Default for CommitteeConfig {
     fn default() -> Self {
@@ -254,6 +262,7 @@ impl Default for CommitteeConfig {
             reshare_agreement_timeout_secs: default_reshare_agreement_timeout_secs(),
             directory_fetch_attempts: default_directory_fetch_attempts(),
             directory_fetch_timeout_secs: default_directory_fetch_timeout_secs(),
+            directory_refresh_secs: default_directory_refresh_secs(),
         }
     }
 }
@@ -265,6 +274,9 @@ impl Config {
         // Committee shape: mode-aware, because `size`/`index` mean different things (and are
         // absent) under an explicit `mesh { }` block.
         cfg.validate_committee_index()?;
+        // `node.epoch` is bootstrap-only, but it must be one of the epochs the D5 cold boot
+        // actually derives from `dedup.genesis_secs` — checked in both addressing modes.
+        cfg.validate_epoch_window()?;
         // Reject a malformed scheme list here rather than at the first request.
         cfg.fingerprint.scheme_policy()?;
         Ok(cfg)
@@ -348,6 +360,24 @@ impl Config {
         }
         Ok(())
     }
+
+    /// `node.epoch` must be IN-WINDOW at `dedup.genesis_secs`'s day: the D5 cold boot derives
+    /// its WHOLE in-window epoch set (`{e : opens_day(e) ≤ genesis_day ≤ expires_day(e)}` —
+    /// the current settlement week plus up to 3 past ones) purely from `genesis_secs`, and
+    /// `node.epoch` seeds the Evaluate actor's generation-0 view. An out-of-window value would
+    /// have `node-full` look up a share the boot DKGs never created. Applies identically in
+    /// both addressing modes — the check is on `(node.epoch, dedup.genesis_secs)` alone.
+    fn validate_epoch_window(&self) -> anyhow::Result<()> {
+        let genesis_day = self.dedup.genesis_secs / 86_400;
+        let (opens, expires) = fp_state::management::canonical_window(self.node.epoch);
+        if genesis_day < opens || genesis_day > expires {
+            anyhow::bail!(
+                "node.epoch {} window [{opens}, {expires}] does not contain dedup.genesis_secs' day {genesis_day}",
+                self.node.epoch
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -376,9 +406,29 @@ mod tests {
         assert!(cfg.dedup.enabled);
         assert_eq!(cfg.dedup.genesis_secs, 1_758_628_800);
         assert_eq!(cfg.dedup.reshare_interval_blocks, 0);
+        assert_eq!(cfg.dedup.rollover_lead_days, 2, "rollover defaults ON with a 2-day lead");
         assert_eq!(cfg.dedup.active_generations, 3);
+        assert_eq!(cfg.committee.directory_refresh_secs, 30);
         assert_eq!(cfg.grpc.listen.port(), 53000);
         assert_eq!(cfg.log.level, "warn");
+    }
+
+    /// `node.epoch` must be in-window at `dedup.genesis_secs`'s day (bootstrap validation):
+    /// the harness pair `(epoch 2907, genesis day 20354)` passes, a stale epoch is rejected
+    /// with the window in the error.
+    #[test]
+    fn epoch_window_must_contain_genesis_day() {
+        let ok = "node { seed = 7, size = 4, index = 2, epoch = 2907, base_port = 29000 }\n\
+                  dedup { genesis_secs = 1758628800 }\n\
+                  grpc { listen = \"127.0.0.1:53000\" }\n";
+        let cfg: Config = fp_config::load_str(ok).unwrap();
+        cfg.validate_epoch_window().expect("epoch 2907 is in-window at genesis day 20354");
+
+        // Epoch 2902 expired weeks before this genesis instant.
+        let stale = ok.replace("epoch = 2907", "epoch = 2902");
+        let cfg: Config = fp_config::load_str(&stale).unwrap();
+        let err = cfg.validate_epoch_window().unwrap_err().to_string();
+        assert!(err.contains("node.epoch 2902"), "error should name the epoch, got: {err}");
     }
 
     /// The `fingerprint { … }` section is optional (defaults to `dbc` + `aba`) and overrides

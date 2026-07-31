@@ -140,16 +140,23 @@ impl<S: FpSuite> FpNode<S> {
     /// **erased** ([`forget_epoch`](FpNode::forget_epoch), S4 forward secrecy) —
     /// the secret is destroyed even though the directory keeps a public
     /// tombstone for clean `EXPIRED` replies. Others are transitioned in place
-    /// (e.g. `Pending → Live` at open). Returns the epochs erased this sync, the
-    /// basis for a node's destruction ack (spec-0004 §5).
-    pub fn apply_status<F: Fn(u32) -> EpochStatus>(&mut self, status_of: F) -> Vec<u32> {
+    /// (e.g. `Pending → Live` at open). Returns the `(epoch, node_id)` pairs
+    /// erased this sync — the basis for a node's `DestructionAck` (spec-0004 §5),
+    /// which must name the confirming participant index. The index is captured
+    /// **before** `forget_epoch` runs: erasure destroys the share, and the index
+    /// lives inside it.
+    pub fn apply_status<F: Fn(u32) -> EpochStatus>(&mut self, status_of: F) -> Vec<(u32, u32)> {
         let held: Vec<u32> = self.keys.keys().copied().collect();
         let mut erased = Vec::new();
         for epoch in held {
             match status_of(epoch) {
                 EpochStatus::Expired => {
+                    // Capture the participant index while the share still exists (a held
+                    // epoch always has ≥ 1 generation, so this cannot fail).
+                    if let Ok(node_id) = self.node_id(epoch) {
+                        erased.push((epoch, node_id));
+                    }
                     self.forget_epoch(epoch);
-                    erased.push(epoch);
                 }
                 live_or_pending => {
                     if let Some(key) = self.keys.get_mut(&epoch) {

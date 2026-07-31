@@ -292,6 +292,31 @@ impl<S: FpSuite> EpochDirectory<S> {
         Some(Self::derive_status(rec.opens_day, rec.expires_day, current_day))
     }
 
+    /// The derived status of **every** finalized epoch on `current_day` — the whole-map
+    /// verdict the keyring lifecycle bridge feeds to the share ring each height ping (D4). A
+    /// held-but-unfinalized epoch is simply absent (the bridge's default is `Pending`, never
+    /// `Expired`); an expired epoch stays present as a tombstone verdict, which is what
+    /// drives the share erasure (S4).
+    pub fn statuses(&self, current_day: u64) -> BTreeMap<u32, EpochStatus> {
+        self.epochs
+            .iter()
+            .filter_map(|(&epoch, gens)| {
+                let rec = gens.values().next_back()?;
+                Some((epoch, Self::derive_status(rec.opens_day, rec.expires_day, current_day)))
+            })
+            .collect()
+    }
+
+    /// The newest finalized generation of EVERY epoch — the change-detection snapshot the
+    /// directory server's refresh feed compares between height pings (any new epoch OR a
+    /// generation bump on any epoch must push a fresh snapshot to light nodes).
+    pub fn latest_generations(&self) -> BTreeMap<u32, u32> {
+        self.epochs
+            .iter()
+            .filter_map(|(&e, gens)| gens.keys().next_back().map(|&g| (e, g)))
+            .collect()
+    }
+
     /// The number of committee members for `epoch`'s latest generation (`None` if
     /// unknown) — the `n` from which the threshold `t` is derived.
     pub fn committee_size(&self, epoch: u32) -> Option<usize> {
@@ -408,5 +433,83 @@ mod tests {
             assert!(d3.finalize_epoch(0, g, &dealt.sharing, &members, opens, expires).unwrap().is_yes());
         }
         assert_eq!(d3.list_generations(0), vec![2, 3, 4], "default keeps the last 3");
+    }
+
+    /// `statuses(day)` derives the whole-map verdict: one entry per finalized epoch, each
+    /// from its own canonical window — a Pending/Live/Expired mix on one day — and an
+    /// unfinalized epoch is simply absent (the bridge treats missing as Pending, D4).
+    #[test]
+    fn statuses_covers_every_finalized_epoch() {
+        let mut rng = StdRng::seed_from_u64(0xD18);
+        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"dir-statuses", 5).unwrap().dealt_key();
+        let members: Vec<(u32, String, IdentityPublic<Suite>)> = dealt
+            .shares
+            .iter()
+            .map(|s| {
+                let k = ed25519::PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                (s.index.get(), format!("n{}", s.index.get()), k)
+            })
+            .collect();
+
+        // Epochs 0..=4 finalized (reusing one sharing — windows are what matter here).
+        let mut dir = EpochDirectory::<Suite>::new();
+        for e in 0..5u32 {
+            let (opens, expires) = canonical_window(e);
+            assert!(dir.finalize_epoch(e, 0, &dealt.sharing, &members, opens, expires).unwrap().is_yes());
+        }
+
+        // Day 27: epoch 0 on its LAST in-window day (expires_day 27 inclusive), 1..=3 live
+        // (opens 7/14/21 ≤ 27 ≤ expires 34/41/48), 4 still pending (opens day 28).
+        let verdicts = dir.statuses(27);
+        let expected: BTreeMap<u32, EpochStatus> = BTreeMap::from([
+            (0, EpochStatus::Live), // last in-window day (expires_day inclusive)
+            (1, EpochStatus::Live),
+            (2, EpochStatus::Live),
+            (3, EpochStatus::Live),
+            (4, EpochStatus::Pending), // opens day 28
+        ]);
+        assert_eq!(verdicts, expected);
+
+        // Day 28: epoch 0 flips Expired (tombstone verdict — drives S4 erasure), 4 opens.
+        let verdicts = dir.statuses(28);
+        assert_eq!(verdicts[&0], EpochStatus::Expired);
+        assert_eq!(verdicts[&4], EpochStatus::Live);
+        // An unfinalized epoch is ABSENT, not Expired.
+        assert!(!verdicts.contains_key(&9), "unfinalized epoch must be missing");
+    }
+
+    /// `latest_generations` — the directory server's refresh-feed change-detection
+    /// snapshot — returns the NEWEST generation per epoch, and changes on exactly the two
+    /// events a light node must see: a reshare bumping a held epoch's generation, and a
+    /// rollover finalizing a brand-new epoch.
+    #[test]
+    fn latest_generations_tracks_reshare_bumps_and_new_epochs() {
+        let mut rng = StdRng::seed_from_u64(0xD19);
+        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"dir-latest", 5).unwrap().dealt_key();
+        let members: Vec<(u32, String, IdentityPublic<Suite>)> = dealt
+            .shares
+            .iter()
+            .map(|s| {
+                let k = ed25519::PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                (s.index.get(), format!("n{}", s.index.get()), k)
+            })
+            .collect();
+
+        let mut dir = EpochDirectory::<Suite>::new();
+        assert!(dir.latest_generations().is_empty(), "empty directory → empty snapshot");
+
+        // Gen-0 finalize of epoch 0.
+        let (o0, x0) = canonical_window(0);
+        assert!(dir.finalize_epoch(0, 0, &dealt.sharing, &members, o0, x0).unwrap().is_yes());
+        assert_eq!(dir.latest_generations(), BTreeMap::from([(0, 0)]));
+
+        // A reshare bump (same PK_e, generation 1) CHANGES the snapshot for that epoch.
+        assert!(dir.finalize_epoch(0, 1, &dealt.sharing, &members, o0, x0).unwrap().is_yes());
+        assert_eq!(dir.latest_generations(), BTreeMap::from([(0, 1)]), "reshare bump must be visible");
+
+        // A rollover (brand-new epoch, gen 0) ADDS a key without touching the others.
+        let (o1, x1) = canonical_window(1);
+        assert!(dir.finalize_epoch(1, 0, &dealt.sharing, &members, o1, x1).unwrap().is_yes());
+        assert_eq!(dir.latest_generations(), BTreeMap::from([(0, 1), (1, 0)]), "new epoch must be visible");
     }
 }

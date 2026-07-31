@@ -103,6 +103,10 @@ const OPTS: ClusterOpts = ClusterOpts {
     log_level: "warn",
     reshare_interval_blocks: None,
     active_generations: None,
+    block_interval_secs: None,
+    // Kill switch, as in `multiprocess.rs`: genesis day 20354 == opens_day(2908) − 2, so
+    // the default lead would roll mid-test.
+    rollover_lead_days: Some(0),
     // The dialer's DNS branch and the listener's source-IP filter are `debug!`-only, so the
     // only way to see either is to keep the children's output.
     log_to_files: true,

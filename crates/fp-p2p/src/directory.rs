@@ -110,6 +110,9 @@ impl Read for DirMember {
 pub struct FetchedEpoch {
     /// The epoch number.
     pub epoch: u32,
+    /// The reshare generation this record is for (0 = the initial DKG) — what a light
+    /// node's directory-sync compares to detect a reshare it must re-install.
+    pub generation: u32,
     /// Status derived from the queried day and the epoch window.
     pub status: EpochStatus,
     /// Group public key `PK_e ∈ G2` — the front door's verification trust anchor.
@@ -131,6 +134,7 @@ impl FetchedEpoch {
     fn from_info(info: &EpochInfo<Suite>) -> Self {
         Self {
             epoch: info.epoch,
+            generation: info.generation,
             status: info.status,
             pk_e: info.pk_e,
             members: info
@@ -197,6 +201,9 @@ impl Write for DirFrame {
             DirFrame::Found(fe) => {
                 TAG_FOUND.write(buf);
                 fe.epoch.write(buf);
+                // The generation rides right after the epoch (a wire change — coordinated
+                // upgrade, same flag-day as the key_round repacking).
+                fe.generation.write(buf);
                 Self::status_tag(fe.status).write(buf);
                 fe.opens_day.write(buf);
                 fe.expires_day.write(buf);
@@ -218,6 +225,7 @@ impl EncodeSize for DirFrame {
             DirFrame::Get { epoch, day } => epoch.encode_size() + day.encode_size(),
             DirFrame::Found(fe) => {
                 fe.epoch.encode_size()
+                    + fe.generation.encode_size()
                     + 1 // status tag
                     + fe.opens_day.encode_size()
                     + fe.expires_day.encode_size()
@@ -238,6 +246,7 @@ impl Read for DirFrame {
             TAG_UNKNOWN => DirFrame::Unknown { epoch: u32::read(buf)? },
             TAG_FOUND => {
                 let epoch = u32::read(buf)?;
+                let generation = u32::read(buf)?;
                 let status = Self::status_from_tag(u8::read(buf)?)?;
                 let opens_day = u64::read(buf)?;
                 let expires_day = u64::read(buf)?;
@@ -246,7 +255,7 @@ impl Read for DirFrame {
                 let participants =
                     NonZeroU32::new(MAX_PARTICIPANTS).ok_or(CodecError::Invalid("DirFrame", "participants"))?;
                 let sharing = Sharing::<Var>::read_cfg(buf, &(participants, ModeVersion::v0()))?;
-                DirFrame::Found(Box::new(FetchedEpoch { epoch, status, pk_e, members, opens_day, expires_day, sharing }))
+                DirFrame::Found(Box::new(FetchedEpoch { epoch, generation, status, pk_e, members, opens_day, expires_day, sharing }))
             }
             _ => return Err(CodecError::Invalid("DirFrame", "unknown frame tag")),
         })
@@ -506,6 +515,7 @@ mod frame_tests {
         };
 
         assert_eq!(back.epoch, 2907);
+        assert_eq!(back.generation, 0, "the generation rides the frame");
         assert_eq!((back.opens_day, back.expires_day), (opens, expires));
         assert_eq!(back.pk_e.encode().to_vec(), dealt.sharing.public().encode().to_vec());
         assert_eq!(back.members.len(), 5);

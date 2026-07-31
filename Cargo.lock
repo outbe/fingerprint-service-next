@@ -1738,6 +1738,7 @@ dependencies = [
  "fp-p2p",
  "fp-state",
  "fp-types",
+ "futures",
  "hex",
  "pilota",
  "rand 0.10.2",

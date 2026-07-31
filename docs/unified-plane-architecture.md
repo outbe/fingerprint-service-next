@@ -274,13 +274,47 @@ transition window while nodes converge on `g+1`.
 ```rust
 struct KeyLifecycleConfig {
     reshare_interval_blocks: u64,   // R — proactive-reshare cadence (0 = disabled)
+    rollover_lead_days: u64,        // days of fresh-key DKG lead before a week opens (0 = kill switch)
     active_generations: u32,        // N — generations kept live per epoch (transition buffer)
 }
 ```
 
-The reshare is triggered deterministically at `height % R == 0` and coordinated by one
-`AgreeQualifiedLogs` + one `Finalize{generation+1}` per round on the unified log — so all nodes agree on
-exactly when each generation begins.
+A reshare is triggered deterministically per epoch at origin-relative `R`-block boundaries and
+coordinated by one `AgreeQualifiedLogs` + one `Finalize{generation+1}` per round on the unified log —
+so all nodes agree on exactly when each generation begins.
+
+### 3.8 The keyring driver: multi-epoch serving + automatic rollover
+
+The single-epoch pin is gone: a committee serves **every epoch whose 28-day window is open** —
+at cold boot, one serialized gen-0 DKG per in-window epoch (the current week + up to 3 past
+ones, so 21-day-old settlements serve from first deployment; safe on a fresh deployment only —
+an epoch that ever had a key is never re-DKG'd, with the directory's SplitBrain guard as the
+backstop), and thereafter the `fp-consensus::keyring` driver rolls forward automatically:
+
+- **Round namespace.** Every DKG/agreement round is `fp_types::key_round(epoch, gen) =
+  (epoch << 32) | gen` — boot rounds, reshares, and rollover DKGs can never collide on the one
+  agreement log. No wire change, but a coordinated upgrade (old/new nodes disagree on rounds).
+- **Rollover.** At the first finalized height whose `TimeAnchor` day reaches
+  `opens_day(e+1) − rollover_lead_days`, the driver runs a fresh-key DKG for `e+1`
+  (round `key_round(e+1, 0)`), submits its `Finalize`, installs the share Pending into the node
+  ring, and publishes the gateway view after a crossover grace. The lifecycle bridge promotes
+  it Live exactly at `opens_day`. Purely height-driven — no wall clock, no weekly restart.
+- **Whole-map verdicts.** The lifecycle bridge feeds the node ring the directory's verdict for
+  EVERY finalized epoch per height ping; a held epoch missing from the map defaults to Pending
+  (never Expired), so a just-installed rollover share can't be erased pre-Finalize. Expired
+  verdicts erase shares (S4), retire the epoch from the gateway (→ `UnknownEpoch`), and feed
+  the `DestructionAck` submitter — quorum acks flip `is_destroyed`.
+- **Restart gap (owned by P1/P2 hardening).** ManagementState and the DKG shares are in-memory:
+  a whole-committee restart today re-runs boot DKGs and CANNOT recover previously-keyed epochs
+  (SplitBrain rejects the re-DKG — safe, but those epochs stop serving). Durable mgmt snapshots
+  (P1) + sealed per-node share stores (P2) close this; until then the weekly-restart deployment
+  model must not be retired.
+- **Known liveness edge.** A round whose `AgreeQualifiedLogs` SETTLED but whose DKG then failed
+  locally wedges that `(epoch, generation)` round number (the agreement is accept-first and
+  conflict-rejecting; retries re-derive the same round). The pre-install + settle idiom in
+  `run_round`/boot makes this unlikely (deals are one-shot — the settle keeps the fastest
+  node's phase 1 behind every peer's inbox swap), but a deterministic retry namespace is a
+  hardening follow-up.
 
 ## 4. Invariants (must hold)
 

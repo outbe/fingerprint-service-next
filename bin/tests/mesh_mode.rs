@@ -64,6 +64,10 @@ const OPTS: ClusterOpts = ClusterOpts {
     log_level: "warn",
     reshare_interval_blocks: None,
     active_generations: None,
+    block_interval_secs: None,
+    // Kill switch, as in `multiprocess.rs`: genesis day 20354 == opens_day(2908) − 2, so
+    // the default lead would roll mid-test.
+    rollover_lead_days: Some(0),
     log_to_files: false,
     rust_log: None,
     client_name: "fp-mesh",
@@ -244,6 +248,7 @@ async fn a_key_that_is_not_in_the_peer_list_kills_the_process_at_startup() {
              mesh {{\n  listen = \"127.0.0.1:29399\"\n  private_key_file = \"{}\"\n  \
              committee_peers = [\n    {}\n  ]\n  \
              profile = \"local\"\n  allow_private_ips = true\n}}\n\
+             dedup {{ genesis_secs = {SECS} }}\n\
              grpc {{ listen = \"127.0.0.1:53299\" }}\n\
              log {{ level = \"warn\" }}\n",
             stranger.display(),

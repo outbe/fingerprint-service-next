@@ -126,6 +126,10 @@ const OPTS: ClusterOpts = ClusterOpts {
     log_level: "warn",
     reshare_interval_blocks: None,
     active_generations: None,
+    block_interval_secs: None,
+    // Kill switch, as in `multiprocess.rs`: genesis day 20354 == opens_day(2908) − 2, so
+    // the default lead would roll mid-test.
+    rollover_lead_days: Some(0),
     // The handshake quota and every connection event are `debug!`-only in `commonware_p2p`, and
     // they are what proves this test ran the profile it claims to.
     log_to_files: true,
