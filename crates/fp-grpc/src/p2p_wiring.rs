@@ -83,18 +83,22 @@ fn grpc_front_door_over_p2p_committee() {
             node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
             // Pure-OPRF wiring test: the epoch is installed Live directly, so the lifecycle
             // mailbox is left idle (both handles are dropped immediately — the actor must keep
-            // serving with its control channel closed).
+            // serving with its control channel closed). The erased-share feed is likewise
+            // unused (receiver dropped, sends ignored).
+            let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
             drop(eval_spawn(
                 context.child("host"),
                 tx,
                 rx,
                 pk.clone(),
                 node,
+                epoch,
                 dealt.sharing.clone(),
                 g_members.clone(),
                 need,
                 Duration::from_secs(5),
                 1, // single-generation test committee
+                erased_tx,
             ));
         }
         let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };

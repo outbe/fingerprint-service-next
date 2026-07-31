@@ -18,7 +18,7 @@
 //! aren't), so — unlike the dedup store — the mempool and the sync-reply waiters are keyed
 //! by a **command-id** = `sha256(encode(cmd))` rather than by the command value.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -258,6 +258,13 @@ enum StoreMessage<S: FpSuite> {
     /// The finalized epoch's day-derived status, if the epoch is in the directory (the
     /// keyring lifecycle bridge polls this to promote Pending → Live → Expired).
     EpochStatus { epoch: u32, day: u64, response: oneshot::Sender<Option<EpochStatus>> },
+    /// The day-derived status of EVERY finalized epoch — the whole-map verdict the
+    /// multi-epoch lifecycle bridge feeds to the share ring each height ping (D4: an epoch
+    /// missing from the map is treated as Pending downstream, never Expired).
+    EpochStatuses { day: u64, response: oneshot::Sender<BTreeMap<u32, EpochStatus>> },
+    /// Whether ≥ quorum distinct nodes have acked erasure of `epoch`'s key (S4 complete) —
+    /// the read surface for the DestructionAck loop.
+    IsDestroyed { epoch: u32, response: oneshot::Sender<bool> },
     /// A snapshot clone of the current canonical [`EpochDirectory`] — what `directory_serve`
     /// answers `GetEpoch` from (so a storage-less light node can bootstrap its gateway).
     Directory { response: oneshot::Sender<EpochDirectory<S>> },
@@ -331,6 +338,26 @@ impl<S: FpSuite> FsHandle<S> {
         let (response, rx) = oneshot::channel();
         self.sender.send_lossy(StoreMessage::EpochStatus { epoch, day, response });
         rx.await.ok().flatten()
+    }
+
+    /// The day-derived [`EpochStatus`] of **every** finalized epoch — the whole-map verdict
+    /// the multi-epoch lifecycle bridge sends per height ping (a single-epoch ping would
+    /// wrongly demote every OTHER held epoch, D4). `None` only if the FS actor has closed —
+    /// distinct from an empty directory, so the bridge can skip a ping instead of sending
+    /// an all-Pending verdict.
+    pub async fn epoch_statuses(&self, day: u64) -> Option<BTreeMap<u32, EpochStatus>> {
+        let (response, rx) = oneshot::channel();
+        self.sender.send_lossy(StoreMessage::EpochStatuses { day, response });
+        rx.await.ok()
+    }
+
+    /// Whether ≥ quorum distinct nodes have confirmed erasure of `epoch`'s key — the S4
+    /// "provably destroyed" verdict accumulated from `DestructionAck`s. `false` also when
+    /// the FS actor has closed.
+    pub async fn is_destroyed(&self, epoch: u32) -> bool {
+        let (response, rx) = oneshot::channel();
+        self.sender.send_lossy(StoreMessage::IsDestroyed { epoch, response });
+        rx.await.unwrap_or(false)
     }
 
     /// A snapshot clone of the current canonical [`EpochDirectory`] — the finalized
@@ -448,6 +475,8 @@ enum ApplierMsg<S: FpSuite> {
     Apply { block: Box<FsBlk<S>>, ack: Exact },
     DkgQualified { round: u64, response: oneshot::Sender<Option<QualifiedLogs<S>>> },
     EpochStatus { epoch: u32, day: u64, response: oneshot::Sender<Option<EpochStatus>> },
+    EpochStatuses { day: u64, response: oneshot::Sender<BTreeMap<u32, EpochStatus>> },
+    IsDestroyed { epoch: u32, response: oneshot::Sender<bool> },
     Directory { response: oneshot::Sender<EpochDirectory<S>> },
     CommittedRoot { response: oneshot::Sender<[u8; 32]> },
     IsClaimed { fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>> },
@@ -483,6 +512,10 @@ trait StateMailbox<S: FpSuite> {
     fn dkg_qualified(&self, round: u64, response: oneshot::Sender<Option<QualifiedLogs<S>>>);
     /// Route the finalized epoch-status query.
     fn epoch_status(&self, epoch: u32, day: u64, response: oneshot::Sender<Option<EpochStatus>>);
+    /// Route the whole-map epoch-statuses query (one verdict per finalized epoch).
+    fn epoch_statuses(&self, day: u64, response: oneshot::Sender<BTreeMap<u32, EpochStatus>>);
+    /// Route the destruction-quorum query.
+    fn is_destroyed(&self, epoch: u32, response: oneshot::Sender<bool>);
     /// Route the epoch-directory snapshot query.
     fn directory(&self, response: oneshot::Sender<EpochDirectory<S>>);
 }
@@ -521,6 +554,12 @@ impl<S: FpSuite> StateMailbox<S> for ApplierMailbox<S> {
     }
     fn epoch_status(&self, epoch: u32, day: u64, response: oneshot::Sender<Option<EpochStatus>>) {
         self.sender.send_lossy(ApplierMsg::EpochStatus { epoch, day, response });
+    }
+    fn epoch_statuses(&self, day: u64, response: oneshot::Sender<BTreeMap<u32, EpochStatus>>) {
+        self.sender.send_lossy(ApplierMsg::EpochStatuses { day, response });
+    }
+    fn is_destroyed(&self, epoch: u32, response: oneshot::Sender<bool>) {
+        self.sender.send_lossy(ApplierMsg::IsDestroyed { epoch, response });
     }
     fn directory(&self, response: oneshot::Sender<EpochDirectory<S>>) {
         self.sender.send_lossy(ApplierMsg::Directory { response });
@@ -582,6 +621,12 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
                     }
                     ApplierMsg::EpochStatus { epoch, day, response } => {
                         response.send_lossy(self.state.mgmt.directory().status(epoch, day));
+                    }
+                    ApplierMsg::EpochStatuses { day, response } => {
+                        response.send_lossy(self.state.mgmt.directory().statuses(day));
+                    }
+                    ApplierMsg::IsDestroyed { epoch, response } => {
+                        response.send_lossy(self.state.mgmt.is_destroyed(epoch));
                     }
                     ApplierMsg::Directory { response } => {
                         response.send_lossy(self.state.mgmt.directory().clone());
@@ -873,6 +918,12 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
                     }
                     StoreMessage::EpochStatus { epoch, day, response } => {
                         self.applier.epoch_status(epoch, day, response);
+                    }
+                    StoreMessage::EpochStatuses { day, response } => {
+                        self.applier.epoch_statuses(day, response);
+                    }
+                    StoreMessage::IsDestroyed { epoch, response } => {
+                        self.applier.is_destroyed(epoch, response);
                     }
                     StoreMessage::Directory { response } => {
                         self.applier.directory(response);
@@ -1274,6 +1325,63 @@ mod tests {
             assert!(applier.state.mgmt.dkg_qualified(3).is_some(), "AgreeQualifiedLogs applied → dkg_qualified");
             assert_ne!(applier.state.dedup.committed_root(), [0u8; 32]);
             // (Mempool pruning moved to the live loop's `Apply` handler — covered by the live tests.)
+        });
+    }
+
+    /// `DestructionAck`s from ≥ quorum DISTINCT node_ids flip `is_destroyed` (the S4
+    /// destruction loop), applied through the same finalized-block path as every other
+    /// command — and a duplicate ack from one node never double-counts.
+    #[test]
+    fn destruction_ack_quorum_flips_is_destroyed() {
+        deterministic::Runner::default().start(|context| async move {
+            let d = dealt(0xDA);
+            let state = FsState::<PsoFpV1, deterministic::Context>::open(
+                context.child("state"),
+                DedupConfig::new(TimeAnchor::new(0, 1), "fsm-ack"),
+            )
+            .await
+            .unwrap()
+            .recover(0)
+            .await
+            .unwrap();
+            let genesis = fs_genesis_block::<PsoFpV1>().digest();
+            let (mut store, _handle) = FsStore::new(context.child("store"), state, genesis);
+
+            // Finalize epoch 0 first — `committee_size` (5) is what the quorum derives from.
+            store.push(FsCommand::Finalize {
+                epoch: 0,
+                generation: 0,
+                opens_day: 0,
+                expires_day: 27,
+                sharing: d.sharing.clone(),
+                members: d
+                    .shares
+                    .iter()
+                    .map(|s| {
+                        let key = PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                        (s.index.get(), format!("n{}:0", s.index.get()), key)
+                    })
+                    .collect(),
+            });
+            // Three DISTINCT acks + one duplicate: below quorum(5) = 4 (N3f1, f = 1).
+            for node_id in [0u32, 1, 2, 2] {
+                store.push(FsCommand::DestructionAck { epoch: 0, node_id });
+            }
+            let block = store.build(None, fs_genesis_context());
+            let parent = (block.digest(), block.height().get());
+            let mut applier = store.applier_task.take().expect("applier present");
+            applier.apply_block(block).await.expect("apply block 1");
+            assert_eq!(applier.state.mgmt.ack_count(0), 3, "duplicate ack must not double-count");
+            assert!(!applier.state.mgmt.is_destroyed(0), "3 distinct acks < quorum(5) = 4");
+
+            // The 4th distinct ack crosses quorum → provably destroyed. (The mempool still
+            // holds block 1's commands — live-loop pruning is out of scope here — and
+            // re-applying them is idempotent, exactly as a marshal redelivery would be.)
+            store.push(FsCommand::DestructionAck { epoch: 0, node_id: 3 });
+            let block2 = store.build(Some(parent), fs_genesis_context());
+            applier.apply_block(block2).await.expect("apply block 2");
+            assert_eq!(applier.state.mgmt.ack_count(0), 4);
+            assert!(applier.state.mgmt.is_destroyed(0), "quorum acks ⇒ is_destroyed");
         });
     }
 

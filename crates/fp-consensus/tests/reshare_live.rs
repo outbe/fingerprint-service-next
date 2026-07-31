@@ -3,9 +3,11 @@
 //!
 //! It stands up a faithful slice of `node-full` for every node — the always-on unified FS
 //! engine, a real generation-0 distributed DKG, the merged Evaluate actor ([`eval_spawn`]) with
-//! its control mailbox, and the [`run_reshare_driver`]. Exactly as in production there is **one
-//! p2p identity per host**: node 0 is both a share-holding committee member AND the host whose
-//! front door computes the fingerprints. Then it:
+//! its control mailbox, and the [`run_keyring_driver`] (whose ROLLOVER half stays inert here —
+//! `rollover_lead_days: 0`, the kill switch — so this scenario exercises exactly the reshare
+//! path). Exactly as in production there is **one p2p identity per host**: node 0 is both a
+//! share-holding committee member AND the host whose front door computes the fingerprints.
+//! Then it:
 //!
 //!   1. reaches gen-0 Live and computes a reference fingerprint `F0`;
 //!   2. starts the reshare drivers and drives the cluster past the `R`-block boundary;
@@ -42,8 +44,8 @@ use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
 use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Supervisor};
 use commonware_utils::ordered::Set;
 
+use fp_consensus::keyring::{run_keyring_driver, KeyringParams};
 use fp_consensus::marshal::FsEngine;
-use fp_consensus::reshare::{run_reshare_driver, ReshareParams};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_p2p::{
     dkg_run, eval_spawn, DirectGateway, DkgShare, LocalAgreement, OprfBackend,
@@ -253,25 +255,29 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         // Node share-ring retention window = `keep` (the node-ring third of the aligned windows).
         let mut node = FpNode::<Suite>::with_generations_retained(keep as usize);
         node.install_epoch(EPOCH, 0, share.share.clone(), EpochStatus::Live);
-        // Actor pinned-generation window = `keep` (the third of the aligned windows).
+        // Actor pinned-generation window = `keep` (the third of the aligned windows). The
+        // erased-share feed is unused here (no expiry) — receiver dropped, sends ignored.
+        let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
         let (mailbox, combine) = eval_spawn(
             context.child("eval").with_attribute("node", idx),
             etx,
             erx,
             node_pks[idx].clone(),
             node,
+            EPOCH,
             gen0_sharing.clone(),
             members.clone(),
             N, // need = N
             COMBINE_TIMEOUT,
             keep as usize,
+            erased_tx,
         );
         mailboxes.push(mailbox);
         if idx == 0 {
             node0_combine = Some(combine);
         }
     }
-    let backend = DirectGateway::new(EPOCH, pk_e, node0_combine.expect("node 0 combine handle"));
+    let backend = DirectGateway::new(node0_combine.expect("node 0 combine handle"));
 
     // Record the gen-0 directory THROUGH consensus (node 0 submits; every node applies it).
     fs_handles[0].submit(FsCommand::Finalize {
@@ -291,26 +297,31 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         .await
         .expect("F0 must compute over the gen-0 committee (all N Live)");
 
-    // ---- start the proactive-reshare drivers: each drives its OWN host's mailbox (one
-    // identity per host ⇒ one control surface, for both the ring install and the pin roll) ----
+    // ---- start the keyring drivers: each drives its OWN host's mailbox (one identity per
+    // host ⇒ one control surface, for both the ring install and the pin roll). Rollover is
+    // configured at the production default lead (2 days) but stays INERT: with the anchor at
+    // `(genesis 0, 1 s blocks)`, epoch 1's trigger day would be height ~432000 — far beyond
+    // this run — so the scenario exercises exactly the reshare path. ----
     for (idx, share) in shares.into_iter().enumerate() {
         let (rtx, rrx) = reshares[idx].take().unwrap();
         let handle = fs_handles[idx].clone();
         let mailbox = mailboxes[idx].clone();
-        let params = ReshareParams {
+        let params = KeyringParams {
             my_key: node_keys[idx].clone(),
             node_set: node_set.clone(),
             namespace: namespace.clone(),
             phase_timeout: PHASE_TIMEOUT,
             agreement_timeout: AGREE_TIMEOUT,
             crossover_grace: CROSSOVER_GRACE,
-            epoch: EPOCH,
             reshare_interval_blocks: R,
+            rollover_lead_days: 0, // kill switch — this scenario is reshare-only
+            anchor: TimeAnchor::new(0, 1),
             finalize_members: finalize_members.clone(),
-            window: (opens_day, expires_day),
+            next_epoch_floor: 0, // nothing recovered — a fresh scenario
         };
-        context.child("reshare").with_attribute("node", idx).spawn(move |c| {
-            run_reshare_driver(c, handle, rtx, rrx, mailbox, params, share)
+        let initial = std::collections::BTreeMap::from([(EPOCH, share)]);
+        context.child("keyring").with_attribute("node", idx).spawn(move |c| {
+            run_keyring_driver(c, handle, rtx, rrx, mailbox, params, initial)
         });
     }
 
