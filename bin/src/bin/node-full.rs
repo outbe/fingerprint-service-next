@@ -56,6 +56,14 @@ use fp_types::{
 // The DKG/agreement timing knobs live in `committee { … }` config (serde defaults preserve
 // the previous constants: dkg_phase 5s / boot_agreement 300s / reshare_agreement 30s).
 
+/// Crossover-grace clamp (wall-clock seconds), applied to the derived `2 × block_interval`:
+/// at least 1 s so peers get a real window to install a fresh share before the gateway pins
+/// it, and at most 10 s so a compressed-time anchor (test configs set `block_interval_secs`
+/// to minutes-or-hours of DAY MATH per block while blocks still land ~1 s apart) can't turn
+/// the grace into an hours-long sleep that outlives the epoch being rolled.
+const CROSSOVER_GRACE_MIN_SECS: u64 = 1;
+const CROSSOVER_GRACE_MAX_SECS: u64 = 10;
+
 /// This binary's runtime context — every actor below is spawned from a child of it.
 type Ctx = commonware_runtime::tokio::Context;
 /// One registered p2p channel: the `(sender, receiver)` pair `Network::register` returns.
@@ -193,7 +201,9 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
             namespace: P2P_NAMESPACE.to_vec(),
             phase_timeout: Duration::from_secs(cfg.committee.dkg_phase_timeout_secs),
             agreement_timeout: Duration::from_secs(cfg.committee.reshare_agreement_timeout_secs),
-            crossover_grace: Duration::from_secs((cfg.dedup.block_interval_secs * 2).clamp(1, 10)),
+            crossover_grace: Duration::from_secs(
+                (cfg.dedup.block_interval_secs * 2).clamp(CROSSOVER_GRACE_MIN_SECS, CROSSOVER_GRACE_MAX_SECS),
+            ),
             reshare_interval_blocks: cfg.dedup.reshare_interval_blocks,
             rollover_lead_days: cfg.dedup.rollover_lead_days,
             anchor: TimeAnchor::new(cfg.dedup.genesis_secs, cfg.dedup.block_interval_secs),
@@ -658,12 +668,18 @@ fn spawn_node_and_lifecycle(
         let handle = fs_handle.clone();
         let anchor = TimeAnchor::new(cfg.dedup.genesis_secs, cfg.dedup.block_interval_secs);
         ctx.child("lifecycle").spawn(move |_| async move {
-            let Some(mut pings) = handle.subscribe().await else { return };
+            let Some(mut pings) = handle.subscribe().await else {
+                tracing::warn!("lifecycle bridge: FS plane closed before subscribe");
+                return;
+            };
             let mut logged_live = false;
             let mut retired: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
             while let Some(h) = pings.recv().await {
                 let day = anchor.current_day(h);
-                let Some(verdicts) = handle.epoch_statuses(day).await else { break };
+                let Some(verdicts) = handle.epoch_statuses(day).await else {
+                    tracing::warn!(height = h, "lifecycle bridge: FS actor closed mid-ping — no more verdicts");
+                    break;
+                };
                 if verdicts.is_empty() {
                     continue; // nothing finalized yet — the node stays Pending
                 }
@@ -681,6 +697,7 @@ fn spawn_node_and_lifecycle(
                 }
                 control_tx.apply_statuses(verdicts);
             }
+            tracing::warn!("lifecycle bridge: applied-height ping stream ended");
         });
     }
     keyring_control_tx
@@ -730,4 +747,29 @@ fn build_gateway(
     // returns, so one backend serves every epoch the gateway holds.
     let backend = DirectGateway::new(gateway);
     GatewayFrontend { backend, installer, members }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_window_epochs;
+
+    /// The D5 boot-set boundary math: `{e : opens_day(e) ≤ genesis_day ≤ expires_day(e)}`
+    /// with `L = 7`, `W = 21` — window edges are INCLUSIVE on both sides, and the set
+    /// clamps (never underflows) near epoch 0.
+    #[test]
+    fn in_window_epochs_covers_the_d5_boundaries() {
+        // Mid-window: day 25 sits inside epoch 3's week (21..=27); epochs 0..=3 all open.
+        assert_eq!(in_window_epochs(25), vec![0, 1, 2, 3]);
+        // Exactly on expires_day(0) = 27: epoch 0 is STILL in-window on its last day.
+        assert_eq!(in_window_epochs(27), vec![0, 1, 2, 3]);
+        // Exactly on opens_day(4) = 28: epoch 4 enters, epoch 0 fell out the day before.
+        assert_eq!(in_window_epochs(28), vec![1, 2, 3, 4]);
+        // Near epoch 0 the set clamps instead of underflowing (saturating_sub):
+        assert_eq!(in_window_epochs(0), vec![0], "genesis day 0 → only epoch 0 exists");
+        assert_eq!(in_window_epochs(6), vec![0], "all of week 0 → still only epoch 0");
+        assert_eq!(in_window_epochs(7), vec![0, 1], "opens_day(1) → epoch 1 enters");
+        assert_eq!(in_window_epochs(20), vec![0, 1, 2], "week 2, clamp still short of 4");
+        // Steady state (the production shape): always exactly the last 4 weeks.
+        assert_eq!(in_window_epochs(20354), vec![2904, 2905, 2906, 2907]);
+    }
 }

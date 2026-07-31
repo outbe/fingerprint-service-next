@@ -16,6 +16,12 @@
 //!    provably past its window — no clock needed.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
+
+use commonware_runtime::Clock;
+use fp_core::ed25519::PublicKey;
+use fp_p2p::{DirectoryClient, GatewayInstaller};
+use fp_state::management::canonical_window;
 
 /// The epochs one sync round probes: every held epoch plus the next one (rule 1).
 pub fn sync_targets(held: &BTreeMap<u32, u32>) -> Vec<u32> {
@@ -35,6 +41,47 @@ pub fn should_install(held: &BTreeMap<u32, u32>, epoch: u32, generation: u32) ->
 /// The held epochs to retire this round (rule 3): every `e` with `e + 4` also held.
 pub fn retirees(held: &BTreeMap<u32, u32>) -> Vec<u32> {
     held.keys().copied().filter(|e| held.contains_key(&(e + 4))).collect()
+}
+
+/// The directory-sync ACTOR: every `period`, apply the three rules through the fetch
+/// client and the gateway installer. Owns the `held` map (seeded by the boot probe) and
+/// communicates only over the client/installer handles — no locks. Runs until the process
+/// ends (spawn it detached). Lives here, not in the binary, so the deterministic-runtime
+/// integration test (`bin/tests/light_node.rs`) drives the EXACT actor the binary runs.
+pub async fn run_directory_sync<E: Clock>(
+    ctx: E,
+    client: DirectoryClient,
+    installer: GatewayInstaller,
+    mut held: BTreeMap<u32, u32>,
+    period: Duration,
+) {
+    loop {
+        ctx.sleep(period).await;
+        for e in sync_targets(&held) {
+            match client.fetch(e, canonical_window(e).0).await {
+                Ok(Some(f)) => {
+                    if should_install(&held, e, f.generation) {
+                        tracing::info!(epoch = e, generation = f.generation, "directory sync: installing");
+                        let members: Vec<(PublicKey, u32)> =
+                            f.members.iter().map(|m| (m.p2p_key.clone(), m.node_id)).collect();
+                        installer.install_generation(e, f.generation, f.sharing, members);
+                        held.insert(e, f.generation);
+                    }
+                }
+                // Routine for the `max+1` probe: it answers Unknown until a rollover lands.
+                Ok(None) => tracing::debug!(epoch = e, "directory sync: epoch not finalized on the server"),
+                // A transport hiccup is non-fatal (re-probed next round) but must be
+                // OBSERVABLE — a permanently failing fetch means this light node silently
+                // stops tracking reshares/rollovers.
+                Err(err) => tracing::warn!(epoch = e, %err, "directory sync: fetch failed; re-probing next round"),
+            }
+        }
+        for e in retirees(&held) {
+            tracing::info!(epoch = e, "directory sync: retiring expired epoch");
+            installer.retire_epoch(e);
+            held.remove(&e);
+        }
+    }
 }
 
 #[cfg(test)]

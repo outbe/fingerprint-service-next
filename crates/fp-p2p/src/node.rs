@@ -140,8 +140,12 @@ pub async fn node_serve<S, R>(
                 match ctrl {
                     Some(NodeControl::ApplyStatuses { verdicts }) => {
                         for (epoch, node_id) in apply_verdicts(&mut node, &verdicts) {
-                            // Fire-and-forget: a dropped receiver (no ack consumer) is fine.
-                            let _ = erased_tx.unbounded_send((epoch, node_id));
+                            // Fire-and-forget, but observable: with no consumer (receiver
+                            // dropped — deliberate in tests, a dead ack task in prod) this
+                            // erasure's DestructionAck will never be submitted (S4).
+                            if erased_tx.unbounded_send((epoch, node_id)).is_err() {
+                                tracing::warn!(epoch, node_id, "erased-share feed has no consumer — DestructionAck not submitted");
+                            }
                         }
                     }
                     Some(NodeControl::InstallGeneration { epoch, generation, share }) => {

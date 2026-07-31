@@ -164,32 +164,14 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
     // plus `max_held + 1` (a rollover appears as exactly the next epoch; epochs are dense),
     // install the news, and retire `e` once `e + 4` is held — the CLOCK-FREE expiry rule
     // (`expires_day(e) = 7e + 27 < 7(e + 4) = opens_day(e + 4)`); a light node has no
-    // consensus height to derive a day from. Decision rules live in `fp_bin::light_sync`. -----
+    // consensus height to derive a day from. The actor + its decision rules live in
+    // `fp_bin::light_sync`, where the deterministic-runtime test drives the same body. -----
     {
         let sync_client = client.clone();
         let sync_installer = installer.clone();
         let period = Duration::from_secs(cfg.committee.directory_refresh_secs.max(1));
-        ctx.child("dir_sync").spawn(move |c| async move {
-            loop {
-                c.sleep(period).await;
-                for e in light_sync::sync_targets(&held) {
-                    let Ok(Some(f)) = sync_client.fetch(e, canonical_window(e).0).await else {
-                        continue; // unknown epoch / transport hiccup — probe again next round
-                    };
-                    if light_sync::should_install(&held, e, f.generation) {
-                        tracing::info!(epoch = e, generation = f.generation, "directory sync: installing");
-                        let ms: Vec<(PublicKey, u32)> =
-                            f.members.iter().map(|m| (m.p2p_key.clone(), m.node_id)).collect();
-                        sync_installer.install_generation(e, f.generation, f.sharing, ms);
-                        held.insert(e, f.generation);
-                    }
-                }
-                for e in light_sync::retirees(&held) {
-                    tracing::info!(epoch = e, "directory sync: retiring expired epoch");
-                    sync_installer.retire_epoch(e);
-                    held.remove(&e);
-                }
-            }
+        ctx.child("dir_sync").spawn(move |c| {
+            light_sync::run_directory_sync(c, sync_client, sync_installer, held, period)
         });
     }
 

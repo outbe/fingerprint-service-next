@@ -1520,7 +1520,7 @@ fn gateway_pins_latest_generation_after_reshare() {
             context.child("node").spawn(move |_| {
                 let (_control, control_rx) = node_control_channel();
                 // The erased feed is unused here (no expiry) — receiver dropped, sends ignored.
-                    node_serve(tx, rx, node, control_rx, futures::channel::mpsc::unbounded().0)
+                node_serve(tx, rx, node, control_rx, futures::channel::mpsc::unbounded().0)
             });
         }
         let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };

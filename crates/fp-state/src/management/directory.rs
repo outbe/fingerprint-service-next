@@ -396,4 +396,39 @@ mod tests {
         // An unfinalized epoch is ABSENT, not Expired.
         assert!(!verdicts.contains_key(&9), "unfinalized epoch must be missing");
     }
+
+    /// `latest_generations` — the directory server's refresh-feed change-detection
+    /// snapshot — returns the NEWEST generation per epoch, and changes on exactly the two
+    /// events a light node must see: a reshare bumping a held epoch's generation, and a
+    /// rollover finalizing a brand-new epoch.
+    #[test]
+    fn latest_generations_tracks_reshare_bumps_and_new_epochs() {
+        let mut rng = StdRng::seed_from_u64(0xD19);
+        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"dir-latest", 5).unwrap().dealt_key();
+        let members: Vec<(u32, String, IdentityPublic<Suite>)> = dealt
+            .shares
+            .iter()
+            .map(|s| {
+                let k = ed25519::PrivateKey::random(&mut StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                (s.index.get(), format!("n{}", s.index.get()), k)
+            })
+            .collect();
+
+        let mut dir = EpochDirectory::<Suite>::new();
+        assert!(dir.latest_generations().is_empty(), "empty directory → empty snapshot");
+
+        // Gen-0 finalize of epoch 0.
+        let (o0, x0) = canonical_window(0);
+        dir.finalize_epoch(0, 0, &dealt.sharing, &members, o0, x0).unwrap();
+        assert_eq!(dir.latest_generations(), BTreeMap::from([(0, 0)]));
+
+        // A reshare bump (same PK_e, generation 1) CHANGES the snapshot for that epoch.
+        dir.finalize_epoch(0, 1, &dealt.sharing, &members, o0, x0).unwrap();
+        assert_eq!(dir.latest_generations(), BTreeMap::from([(0, 1)]), "reshare bump must be visible");
+
+        // A rollover (brand-new epoch, gen 0) ADDS a key without touching the others.
+        let (o1, x1) = canonical_window(1);
+        dir.finalize_epoch(1, 0, &dealt.sharing, &members, o1, x1).unwrap();
+        assert_eq!(dir.latest_generations(), BTreeMap::from([(0, 1), (1, 0)]), "new epoch must be visible");
+    }
 }
