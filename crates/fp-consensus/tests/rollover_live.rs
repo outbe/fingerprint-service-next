@@ -186,7 +186,11 @@ async fn rollover_scenario(mut context: deterministic::Context) {
             let mut channel = KeyringDkgChannel::new(&c, dtx, drx);
             let mut shares: BTreeMap<u32, DkgShare> = BTreeMap::new();
             for e in epochs {
+                // Pre-install the round's inbox, then settle — deals are one-shot, and a
+                // peer still lingering in the previous round's serve-grace must not miss
+                // them (node-full's boot does the same; see run_boot_dkg).
                 let (tx, rx) = channel.round();
+                c.sleep(PHASE_TIMEOUT).await;
                 let share = dkg_run(
                     tx,
                     rx,

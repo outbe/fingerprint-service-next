@@ -51,6 +51,11 @@ const OPTS: ClusterOpts = ClusterOpts {
     log_level: "warn",
     reshare_interval_blocks: Some(32),
     active_generations: Some(3),
+    block_interval_secs: None,
+    // Kill switch: genesis day 20354 == opens_day(2908) − 2, so the DEFAULT 2-day lead
+    // would roll mid-test; 0 keeps this gate exactly pre-rollover. The roll itself is
+    // exercised by `multiprocess_epoch_rollover` below.
+    rollover_lead_days: Some(0),
     log_to_files: false,
     client_name: "fp-mp",
 };
@@ -237,6 +242,115 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
 
     let unsealed = get_sealed_once(&c1v2, [0xEE_u8; 32]).await.expect("read");
     assert!(!unsealed.sealed, "an unsealed cursor reads back sealed=false");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ----- the epoch-rollover gate (real processes, compressed consensus time) -----
+
+/// The rollover gate's own port range (distinct from the dedup gate's, so a stray survivor
+/// from one run can't collide with the other).
+const RO_BASE_PORT: u16 = 31_000;
+const RO_GRPC_BASE: u16 = 55_000;
+
+/// Compressed consensus time: 18 min of "day math" per block → 80 blocks per day. Genesis
+/// sits mid-day 20354, so the epoch boundary (day 20356 = `opens_day(2908)` =
+/// `expires_day(2904) + 1`) arrives at height 120 — ~2 min of real block production, while
+/// the ~40 s boot (mesh warmup + 4 serialized DKGs) still fits WELL inside epoch 2904's
+/// remaining 1.5 in-window days (blocks 0..120). Block PRODUCTION stays at its real ~1 s
+/// cadence; only the height→day mapping is compressed.
+const RO_BLOCK_INTERVAL: u64 = 1_080;
+
+const RO_OPTS: ClusterOpts = ClusterOpts {
+    n: N,
+    seed: 8, // a different committee than the dedup gate (its own storage partitions)
+    epoch: EPOCH,
+    genesis_secs: SECS, // day 20354 == opens_day(2908) − 2 → the roll is due from boot
+    base_port: RO_BASE_PORT,
+    grpc_base: RO_GRPC_BASE,
+    combine_timeout_ms: 5000,
+    log_level: "warn",
+    reshare_interval_blocks: None, // reshare off — this gate isolates rollover + expiry
+    active_generations: None,
+    block_interval_secs: Some(RO_BLOCK_INTERVAL),
+    rollover_lead_days: None, // the binary's default lead (2 days) — due immediately
+    log_to_files: false,
+    client_name: "fp-ro",
+};
+
+/// Fingerprint a settlement instant via v1 compute, retrying until it succeeds (`Some`) or
+/// the budget runs out (`None`) — the claim's epoch is derived from `settlement` server-side.
+async fn fp_until(client: &FingerprintServiceClient, settlement: u64, tries: usize) -> Option<Vec<u8>> {
+    for _ in 0..tries {
+        let req = pb::ComputeSingleFingerprintRequest {
+            transaction_data: Some(common::tx_data(12, 340_000_000_000_000_000, settlement)),
+            _unknown_fields: Default::default(),
+        };
+        if let Ok(Ok(resp)) =
+            tokio::time::timeout(Duration::from_secs(15), client.compute_single_fingerprint(req)).await
+        {
+            if let Some(f) = resp.into_inner().fingerprint {
+                return Some(f.fingerprint.to_vec());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    None
+}
+
+/// Epoch rollover + expiry over REAL `node-full` processes (compressed consensus time):
+/// the D5 boot serves the whole in-window set {2904..=2907} — including a settlement 20
+/// days before genesis — then epoch 2908 rolls in automatically at its boundary while 2907
+/// keeps serving byte-stably, and 2904 (whose window ends at the same boundary) stops
+/// being served. ~60–120 s wall (boot DKGs + a few real blocks), so `#[ignore]`d.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "heavy multi-process e2e: spawns N node-full processes; run with --ignored"]
+async fn multiprocess_epoch_rollover() {
+    let dir = std::env::temp_dir().join(format!("fp-ro-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cluster = common::spawn_cluster(&dir, &RO_OPTS);
+
+    let c0 = RO_OPTS.client(0);
+    const DAY: u64 = 86_400;
+    let settle_cur = SECS; // epoch 2907
+    let settle_old = SECS - 20 * DAY; // 20-day-old settlement → epoch 2904 (in-window at genesis)
+    let settle_next = SECS + 7 * DAY; // next week → epoch 2908 (the rollover target)
+    assert_eq!(settle_old / 604_800, 2904);
+    assert_eq!(settle_next / 604_800, 2908);
+
+    // Boot (D5): the current epoch serves…
+    let f_cur = fp_until(&c0, settle_cur, 400).await.expect("cluster never booted (multi-epoch DKGs)");
+    // …and so does a settlement dated 20 days before genesis — the production defect this
+    // feature exists to fix (previously: FAILED_PRECONDITION "no key for epoch 2904").
+    let f_old = fp_until(&c0, settle_old, 100).await.expect("a 20-day-old settlement must serve at boot");
+    assert_ne!(f_cur, f_old, "distinct epochs carry distinct keys");
+
+    // Rollover: epoch 2908 goes Live at its boundary (day 20356 = height 8 compressed) with
+    // NO restart and NO config bump — the whole point.
+    let f_next = fp_until(&c0, settle_next, 400).await.expect("epoch 2908 never rolled in");
+    assert_ne!(f_next, f_cur, "the rolled-in epoch has a fresh key");
+
+    // Across the roll, the current epoch keeps serving byte-stably…
+    let f_cur2 = fp_until(&c0, settle_cur, 100).await.expect("epoch 2907 must keep serving");
+    assert_eq!(f_cur2, f_cur, "epoch 2907's fingerprint drifted across the roll");
+
+    // …and 2904 — whose window ended at the SAME boundary (expires_day 20355) — expires:
+    // shares erased (S4), gateway retired → the compute is rejected. Poll until the
+    // lifecycle bridge has swept it; require THREE consecutive rejections so a transient
+    // combine hiccup can't fake an expiry.
+    let mut consecutive_rejects = 0;
+    for _ in 0..200 {
+        if fp_until(&c0, settle_old, 1).await.is_none() {
+            consecutive_rejects += 1;
+            if consecutive_rejects == 3 {
+                break;
+            }
+        } else {
+            consecutive_rejects = 0;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    assert_eq!(consecutive_rejects, 3, "epoch 2904 must stop serving after its window closes");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

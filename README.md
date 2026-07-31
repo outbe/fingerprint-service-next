@@ -47,11 +47,16 @@ done
 for i in 0 1 2 3; do ./target/debug/node-full node$i.conf & done
 ```
 
-A committee serves **one key epoch**, selected by the settlement instant of the
-transactions it fingerprints (`epoch = floor(settlement_secs / 604800)`), and
-`genesis_secs` anchors consensus time inside that epoch's validity window. The
-values above serve epoch 2907, which is what the bundled client's demo
-transaction settles in — change both together to serve a different one.
+A committee serves **every key epoch whose 28-day validity window is open** —
+epochs are settlement weeks (`epoch = floor(settlement_secs / 604800)`), each
+valid from its first day through 21 days past its last. At first boot the
+committee runs one DKG per in-window epoch (the current week plus up to three
+past ones, so settlements dated up to 21 days back are servable from day one),
+and thereafter **rolls forward automatically**: `rollover_lead_days` before each
+new week opens, the keyring driver runs a fresh DKG for it — no restart, no
+config bump. `node.epoch` is therefore *bootstrap-only* (the epoch current at
+`genesis_secs`; validated to be in-window); the values above boot at epoch 2907,
+which is what the bundled client's demo transaction settles in.
 
 Each node logs a boot timeline — peer up, mesh warmup, DKG complete, epoch
 finalized, `ready — serving FingerprintService`. Once ready, drive any node's
@@ -79,7 +84,7 @@ is a startup error, never a silently defaulted one.
 |---|---|
 | `node` | `seed`, `size`, `index`, `epoch`, `base_port`, `light_nodes` — node `i` binds `base_port + i`, its co-located gateway `base_port + n + i`, light slots `base_port + 2n + i` |
 | `committee` | `combine_timeout_ms`, `mesh_warmup_secs`, DKG/reshare phase and agreement deadlines |
-| `dedup` | `enabled`, `genesis_secs`, `block_interval_secs`, `blocks_per_epoch`, `reshare_interval_blocks` (`0` disables proactive resharing), `active_generations` |
+| `dedup` | `enabled`, `genesis_secs`, `block_interval_secs`, `blocks_per_epoch`, `reshare_interval_blocks` (`0` disables proactive resharing), `rollover_lead_days` (days of DKG lead before each new week opens; default `2`, `0` = **kill switch** back to single-epoch behavior), `active_generations` |
 | `fingerprint` | `financial_institution_id_schemes` — the accepted `{scheme}:{value}` identifier schemes, default `["dbc", "aba"]` |
 | `grpc` | `listen` |
 | `log` | `level` (`RUST_LOG` overrides) |
@@ -91,9 +96,12 @@ dedup buckets instead of failing loudly).
 
 `node-light` is a storage-less front-end: it joins the mesh, fetches the epoch
 directory from a full node, and gateways to the committee, serving the
-compute-only API with no DKG, consensus, or disk of its own. Reserve slots for
-them with `node.light_nodes >= 1` on every full node, then run `node-light` with
-an `index` selecting a light slot.
+compute-only API with no DKG, consensus, or disk of its own. It serves the same
+multi-epoch window: at boot it probes the full in-window set, and a directory-sync
+actor (every `committee.directory_refresh_secs`, default 30 s) picks up reshares
+and rollovers, retiring an epoch — clock-free — once its `+4` successor appears.
+Reserve slots for them with `node.light_nodes >= 1` on every full node, then run
+`node-light` with an `index` selecting a light slot.
 
 The p2p mesh is currently **loopback-addressed**, so a committee's processes
 must share one network namespace. Multi-host deployment needs configurable peer

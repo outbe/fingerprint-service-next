@@ -467,13 +467,22 @@ async fn run_boot_dkg(
     let mut channel = KeyringDkgChannel::new(ctx, dkg_tx, dkg_rx);
     let mut shares = BTreeMap::new();
     for e in boot_epochs {
+        // Install this round's inbox FIRST, then settle for one phase timeout before
+        // dealing. Deals are sent exactly once (dkg phase 1), and back-to-back serialized
+        // rounds skew across nodes (each lingers in the previous round's serve-grace a
+        // little differently) — a deal that arrives before a peer swapped its inbox would
+        // be lost in the stale round's buffers and fail the round. Pre-installing makes
+        // the inbox live immediately; the settle lets every peer reach the same point
+        // before the fastest node's phase 1 fires. (`keyring::run_round` uses the same
+        // idiom — a rollover already due at genesis starts under driver-spawn skew.)
+        let (round_tx, round_rx) = channel.round();
+        ctx.sleep(Duration::from_secs(cfg.committee.dkg_phase_timeout_secs)).await;
         // A fresh agreement seam per round: each polls its own `key_round(e, 0)` (D1).
         let agreement = FsConsensusAgreement::new(
             fs_handle.clone(),
             ctx.child("boot_agree"),
             Duration::from_secs(cfg.committee.boot_agreement_timeout_secs),
         );
-        let (round_tx, round_rx) = channel.round();
         let share = dkg_run(
             round_tx,
             round_rx,

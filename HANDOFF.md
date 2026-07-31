@@ -501,3 +501,59 @@ convergent; what's left is the gRPC edge, per-node binary, and a couple of enhan
 chunking/`MAX_MSG` tuning (or adopt commonware `marshal`); enabling attestation;
 gateway/front-door HA; the idle-engine-vs-Eval starvation (HANDOFF caveat i) now the FS
 engine is always-on; consensus sharding only if replication proves insufficient.
+
+
+# EPOCH ROLLOVER (2026-07) — multi-epoch keyring, automatic weekly rollover
+
+Fixes the production defect where a committee served exactly ONE key epoch (every
+Thursday-boundary consent and every amendment referencing a prior settlement week failed
+`FAILED_PRECONDITION: no key for epoch N`). Core slices landed (see
+`docs/unified-plane-architecture.md` §3.8 for the design):
+
+1. **Epoch-axis gateway + verdict map + `key_round`** (`fp-p2p`, `fp-node`, `fp-types`):
+   reader views are `epoch → generation → view`; `DirectGateway` lost its epoch/PK pin
+   (`combine` returns the pinned view's `PK_e`); `NodeControl::ApplyStatuses` carries the
+   WHOLE verdict map (missing entry ⇒ Pending, never Expired); `FpNode::apply_status`
+   captures `(epoch, node_id)` BEFORE erasure. `fp_types::key_round(epoch, gen)` packs the
+   DKG/agreement round namespace — **coordinated upgrade** (no wire change, but old/new
+   nodes disagree on round numbers; the `GetEpoch` "F" frame also gained the generation).
+2. **Multi-epoch lifecycle + S4 close** (`fp-state`, `fp-consensus`, `bin`):
+   `EpochDirectory::statuses(day)` / `FsHandle::epoch_statuses` / `FsHandle::is_destroyed`;
+   the node-full bridge sends whole-map verdicts, retires newly-Expired epochs from the
+   gateway, and SUBMITS `FsCommand::DestructionAck` (existed on the wire, never submitted
+   before) — quorum acks now flip `is_destroyed`.
+3. **Keyring driver** (`fp-consensus/src/keyring.rs`, ex-`reshare.rs`): rollover (fresh-key
+   DKG `rollover_lead_days` before each week opens; `0` = kill switch; serde default 2) +
+   per-epoch origin-relative reshares, strictly serialized, all triggers height-pure via
+   `TimeAnchor`. D5 cold boot: one gen-0 DKG per in-window epoch (current week + ≤3 past),
+   so 21-day-old settlements serve from first deployment. `node.epoch` is bootstrap-only.
+4. **node-light directory sync** (`fp_bin::light_sync` + actor): probes held ∪ {max+1}
+   per `committee.directory_refresh_secs`, installs reshares/rollovers, retires `e` once
+   `e+4` appears (clock-free).
+5. **Gates**: `fp-consensus/tests/rollover_live.rs` (deterministic, compressed 1 h/block
+   anchor — the acceptance bar) and `multiprocess_epoch_rollover` (`#[ignore]`, real
+   processes, compressed 18 min/block; ~90 s wall). The pre-rollover gates pin
+   `rollover_lead_days = 0`: their genesis day 20354 is exactly `opens_day(2908) − 2`, so
+   the default lead would roll mid-test.
+
+## Gotchas discovered while landing this
+
+- **Deals are one-shot.** `dkg_run` sends deals exactly once (phase 1) and lingers in a
+  serve-grace before returning; back-to-back serialized rounds therefore race — a fast
+  node's next-round deals can land in a straggler's PREVIOUS round inbox and die. Fix
+  idiom (boot + `keyring::run_round`): take `channel.round()` (install the fresh inbox
+  FIRST), then sleep one `phase_timeout` before `dkg_run`. Do not remove those settles.
+- **Settled-but-failed rounds wedge.** If a round's `AgreeQualifiedLogs` lands but the DKG
+  then fails locally on too many nodes, retries of the same `key_round(e, g)` can never
+  finalize (the agreement is accept-first/conflict-rejecting and the agreed logs died with
+  the failed attempt). The settle idiom makes this unlikely; a deterministic retry
+  namespace is a hardening follow-up.
+- **Restart gap (P1/P2 hardening owns it).** ManagementState + shares are in-memory; a
+  whole-committee restart re-runs boot DKGs and the SplitBrain guard (correctly) rejects
+  re-keying previously-served epochs — they stop serving. Until durable mgmt snapshots
+  (P1) + sealed share stores (P2, four distinct sealing keys) land, keep the weekly
+  redeploy model; production hardening is blocked on PR #16.
+- **Compressed-time tests**: `dedup.block_interval_secs` only compresses the height→day
+  mapping (block PRODUCTION stays ~1 s), and the crossover grace in node-full is clamped
+  to ≤ 10 s so a compressed anchor can't turn it into an hours-long wall sleep. Budget a
+  compressed gate so the whole BOOT fits inside the oldest epoch's remaining window.

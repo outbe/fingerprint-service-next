@@ -387,10 +387,16 @@ where
     let round = fp_types::key_round(epoch, generation);
     let (opens_day, expires_day) = canonical_window(epoch);
 
-    // 1. Fresh DKG channel for this round + the bounded consensus-backed agreement seam. The
-    //    agreement's clock is a child context (`tokio::Context` isn't `Clone`; `child` is how
-    //    the runtime hands out fresh contexts).
+    // 1. Fresh DKG channel for this round — installed FIRST, then a one-phase settle before
+    //    any frame is sent. Deals are one-shot (dkg phase 1), and nodes reach a trigger at
+    //    slightly different times (ping skew; at boot, driver-spawn skew — a rollover whose
+    //    lead window is already open at genesis is due on the very first ping): a deal that
+    //    arrives before a peer swapped its inbox would die in the previous round's buffers
+    //    and fail the round. Pre-install + settle keeps the fastest node's phase 1 behind
+    //    every peer's inbox swap. Then the bounded consensus-backed agreement seam (its
+    //    clock is a child context — `tokio::Context` isn't `Clone`).
     let (send, recv) = channel.round();
+    ctx.sleep(params.phase_timeout).await;
     let agreement = FsConsensusAgreement::new(
         fs_handle.clone(),
         ctx.child("keyring_agree"),
