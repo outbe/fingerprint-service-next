@@ -63,6 +63,10 @@ const OPTS: ClusterOpts = ClusterOpts {
     log_level: "warn",
     reshare_interval_blocks: None,
     active_generations: None,
+    block_interval_secs: None,
+    // Kill switch, as in `multiprocess.rs`: genesis day 20354 == opens_day(2908) − 2, so
+    // the default lead would roll (and run an extra DKG) mid-load-test.
+    rollover_lead_days: Some(0),
     log_to_files: true, // node logs land in the temp dir for post-mortems
     rust_log: None,
     client_name: "fp-tp",

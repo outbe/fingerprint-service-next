@@ -110,6 +110,15 @@ pub struct ClusterOpts {
     pub reshare_interval_blocks: Option<u64>,
     /// `dedup.active_generations`, when the test exercises resharing.
     pub active_generations: Option<u64>,
+    /// `dedup.block_interval_secs` — `None` = the 1 s default. A rollover gate compresses
+    /// consensus time through this (hours of "day math" per block) so an epoch boundary
+    /// crosses in seconds of real block production.
+    pub block_interval_secs: Option<u64>,
+    /// `dedup.rollover_lead_days` — `None` = the binary's default (2). The pre-rollover
+    /// gates pass `Some(0)` (the kill switch) to stay behavior-identical: their genesis
+    /// day 20354 is exactly `opens_day(2908) − 2`, so the default lead would roll
+    /// mid-test at ANY block interval.
+    pub rollover_lead_days: Option<u64>,
     /// `true` → each node's stdout/stderr goes to `dir/node{i}.log` / `dir/light{i}.log`;
     /// `false` → discarded.
     pub log_to_files: bool,
@@ -172,14 +181,18 @@ pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
     let mut kids = Vec::with_capacity(opts.n + opts.light_nodes);
     for i in 0..opts.n {
         let mut dedup = format!(
-            "enabled = true, genesis_secs = {}, block_interval_secs = 1",
-            opts.genesis_secs
+            "enabled = true, genesis_secs = {}, block_interval_secs = {}",
+            opts.genesis_secs,
+            opts.block_interval_secs.unwrap_or(1),
         );
         if let Some(blocks) = opts.reshare_interval_blocks {
             dedup.push_str(&format!(", reshare_interval_blocks = {blocks}"));
         }
         if let Some(generations) = opts.active_generations {
             dedup.push_str(&format!(", active_generations = {generations}"));
+        }
+        if let Some(lead) = opts.rollover_lead_days {
+            dedup.push_str(&format!(", rollover_lead_days = {lead}"));
         }
         let cfg_path = dir.join(format!("node{i}.conf"));
         std::fs::write(
@@ -355,14 +368,18 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
     let mut kids = Vec::with_capacity(opts.n);
     for i in 0..opts.n {
         let mut dedup = format!(
-            "enabled = true, genesis_secs = {}, block_interval_secs = 1",
-            opts.genesis_secs
+            "enabled = true, genesis_secs = {}, block_interval_secs = {}",
+            opts.genesis_secs,
+            opts.block_interval_secs.unwrap_or(1),
         );
         if let Some(blocks) = opts.reshare_interval_blocks {
             dedup.push_str(&format!(", reshare_interval_blocks = {blocks}"));
         }
         if let Some(generations) = opts.active_generations {
             dedup.push_str(&format!(", active_generations = {generations}"));
+        }
+        if let Some(lead) = opts.rollover_lead_days {
+            dedup.push_str(&format!(", rollover_lead_days = {lead}"));
         }
         let cfg_path = dir.join(format!("node{i}.conf"));
         std::fs::write(
