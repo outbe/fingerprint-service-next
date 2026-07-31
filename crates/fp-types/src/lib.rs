@@ -73,6 +73,22 @@ pub const BACKFILL_QUOTA_PER_S: NonZeroU32 = NonZeroU32::new(32).unwrap();
 /// Buffered block broadcast (~1 per block).
 pub const BROADCAST_QUOTA_PER_S: NonZeroU32 = NonZeroU32::new(16).unwrap();
 
+/// The DKG/agreement round for `(epoch, generation)`: `(epoch << 32) | generation`.
+///
+/// Agreement rounds stay a flat `u64` on the wire, but a flat namespace collides once
+/// multiple epochs run DKGs concurrently: boot historically used round `0`, reshares used
+/// `round = generation`, and an epoch-`e+1` rollover DKG would need a round of its own —
+/// `key_round(0, 0) == 0 == reshare generation 0`. Packing the epoch into the high 32 bits
+/// keeps every `(epoch, generation)` pair collision-free with **no wire change**; it does
+/// require a coordinated upgrade (old and new nodes disagree on round numbers).
+///
+/// Every caller that picks a DKG/agreement round — boot DKGs, reshares, rollover DKGs —
+/// MUST derive it through this helper, or two rounds can bleed into each other on the
+/// shared agreement log.
+pub const fn key_round(epoch: u32, generation: u32) -> u64 {
+    (epoch as u64) << 32 | generation as u64
+}
+
 /// The production OPRF suite: BLS12-381 MinSig, `N3f1`, BN254 Poseidon2 finalization.
 pub type Suite = fp_core::PsoFpV1;
 
@@ -85,3 +101,28 @@ pub type Scheme = commonware_consensus::simplex::scheme::ed25519::Scheme;
 /// `available_parallelism` — that would oversubscribe against the process-wide rayon OPRF
 /// pool and the tokio blocking pool (where the CPU-bound BLS verifies run).
 pub const RUNTIME_WORKER_THREADS: usize = 4;
+
+#[cfg(test)]
+mod tests {
+    use super::key_round;
+
+    /// Distinct `(epoch, generation)` pairs map to distinct rounds — the collision-freedom
+    /// the packed namespace exists for. The legacy flat rounds are the epoch-0 slice
+    /// (`key_round(0, g) == g`), so the packing is backward-readable for epoch 0.
+    #[test]
+    fn key_round_is_collision_free() {
+        let pairs =
+            [(0u32, 0u32), (0, 1), (0, 2), (1, 0), (1, 1), (2907, 0), (2907, 1), (2908, 0), (u32::MAX, u32::MAX)];
+        let rounds: Vec<u64> = pairs.iter().map(|&(e, g)| key_round(e, g)).collect();
+        for (i, a) in rounds.iter().enumerate() {
+            for (j, b) in rounds.iter().enumerate() {
+                assert_eq!(i == j, a == b, "key_round{:?} vs key_round{:?}", pairs[i], pairs[j]);
+            }
+        }
+        // The epoch-0 slice matches the legacy flat rounds (boot round 0, reshare round = g).
+        assert_eq!(key_round(0, 0), 0);
+        assert_eq!(key_round(0, 7), 7);
+        // Adjacent epochs never collide even at generation extremes.
+        assert_ne!(key_round(1, 0), key_round(0, u32::MAX));
+    }
+}

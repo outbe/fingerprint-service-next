@@ -15,9 +15,17 @@
 //! [`RoundStart::local`] and `gather`'s `local` parameter. Without it a host loses one
 //! answerer, which is fatal at `n = 4, t = 3`.
 //!
+//! **The epoch axis.** A host serves every epoch whose window is open, each with its own key
+//! (`k_e`, so a distinct `PK_e` and its own reshare-generation chain) — the views map is
+//! `epoch → generation → view`, and `combine`/`"C"`/`"Q"` all carry the epoch on the wire
+//! already ([`crate::frame::peek_eval_header`] / [`crate::frame::peek_combine_epoch`]). An
+//! unknown or retired epoch is a normal typed miss (`None` from [`begin_round`]) — never a
+//! panic — mapped to [`OprfError::UnknownEpoch`] for the in-process path and a `"E"` `Failed`
+//! frame for a peer's remote `"C"`.
+//!
 //! **What the actor owns, with no lock and no `Arc<Mutex>` anywhere:** the `receiver`, the
-//! [`FpNode`] share ring, the `generation → view` map, the `rid → inbox` routing table, and
-//! the single `rid` counter. Everything else talks to it by mailbox.
+//! [`FpNode`] share ring, the `epoch → generation → view` map, the `rid → inbox` routing
+//! table, and the single `rid` counter. Everything else talks to it by mailbox.
 //!
 //! **What the actor must never do:** run BLS, or run a `gather`. Each `"Q"` is offloaded to
 //! the blocking pool (`.shared(true)`) and each round runs on its own task, so a slow round
@@ -64,26 +72,34 @@ impl GenView {
 /// enum, because one actor owns both halves of the state. Callers never see it — they use
 /// [`EvalMailbox`] / [`CombineHandle`].
 enum EvalControl {
-    /// The gRPC front door opening a round: the ACTOR allocates the `rid`, registers the
-    /// inbox and pins the generation, then replies — one mailbox hop for all three. Because
-    /// the rid is allocated *inside* the actor, "registered before fan-out" is structural
-    /// rather than a consequence of select bias: the caller cannot fan out before it learns
-    /// its rid, and it learns it only from this reply.
+    /// The gRPC front door opening a round for `epoch`: the ACTOR allocates the `rid`,
+    /// registers the inbox and pins that epoch's newest generation, then replies — one
+    /// mailbox hop for all three. Because the rid is allocated *inside* the actor,
+    /// "registered before fan-out" is structural rather than a consequence of select bias:
+    /// the caller cannot fan out before it learns its rid, and it learns it only from this
+    /// reply. `None` on the reply means `epoch` is unknown/retired here.
     BeginRound {
         epoch: u32,
         inbox: mpsc::UnboundedSender<(PublicKey, Bytes)>,
-        reply: oneshot::Sender<RoundStart>,
+        reply: oneshot::Sender<Option<RoundStart>>,
     },
-    /// Apply an epoch's consensus-directory status (Pending→Live at window open; `Expired`
-    /// erases the share — S4 forward secrecy). Idempotent and re-sent per height ping.
-    ApplyStatus { epoch: u32, status: EpochStatus },
+    /// Apply the consensus directory's WHOLE-MAP status verdicts (Pending→Live at window
+    /// open; `Expired` erases the share — S4 forward secrecy). A held epoch MISSING from the
+    /// map is treated as `Pending`, never `Expired` — a just-installed rollover share whose
+    /// `Finalize` hasn't applied yet must not be erased. Idempotent and re-sent per height
+    /// ping.
+    ApplyStatuses { verdicts: BTreeMap<u32, EpochStatus> },
     /// Install a freshly-resharded share for `(epoch, generation)` into the ring. One-shot:
     /// unlike a status verdict it is never re-sent, so it must be delivered reliably.
     InstallGeneration { epoch: u32, generation: u32, share: Share },
-    /// Roll the PINNED gather generation to `generation` (the reshare crossover). The actor
-    /// rebuilds `Membership` from its own stored committee list, so this carries only the
-    /// new public `sharing`.
-    InstallView { generation: u32, sharing: Sharing<Var> },
+    /// Roll `epoch`'s PINNED gather generation to `generation` (the reshare crossover, or a
+    /// rollover's first install). The actor rebuilds `Membership` from its own stored
+    /// committee list, so this carries only the new public `sharing`.
+    InstallView { epoch: u32, generation: u32, sharing: Sharing<Var> },
+    /// Drop every view of `epoch` (post-expiry) — subsequent rounds for it fail
+    /// [`OprfError::UnknownEpoch`]. The gather half of S4: the node ring erases the share
+    /// (via `ApplyStatuses`), this stops the serving.
+    RetireEpoch { epoch: u32 },
 }
 
 /// What one round is pinned to, as decided by the actor.
@@ -109,43 +125,62 @@ struct RoundStart {
     me: PublicKey,
 }
 
-/// Open a round: reap dead entries, allocate the rid, register the inbox, pin the newest
-/// generation, and resolve this host's own share for it. Shared verbatim by the in-process
-/// `BeginRound` and the remote `"C"` path so both get the identical bookkeeping — in
-/// particular both pin the LATEST generation (the old standalone `handle_combine` hardcoded
-/// generation 0 and would have timed out on any host that had resharded).
+/// Open a round for `epoch`: reap dead entries, allocate the rid, register the inbox, pin
+/// that epoch's newest generation, and resolve this host's own share for it. Shared verbatim
+/// by the in-process `BeginRound` and the remote `"C"` path so both get the identical
+/// bookkeeping — in particular both pin the LATEST generation (the old standalone
+/// `handle_combine` hardcoded generation 0 and would have timed out on any host that had
+/// resharded).
+///
+/// `None` when `epoch` has no view here (never installed, or retired) — checked BEFORE any
+/// bookkeeping mutation, so an unknown epoch costs no rid and leaves no stray inbox
+/// registration.
 fn begin_round(
     pending: &mut HashMap<u64, mpsc::UnboundedSender<(PublicKey, Bytes)>>,
     next_rid: &mut u64,
-    views: &BTreeMap<u32, GenView>,
+    views: &BTreeMap<u32, BTreeMap<u32, GenView>>,
     node: &FpNode<Suite>,
     me: &PublicKey,
     epoch: u32,
     inbox: mpsc::UnboundedSender<(PublicKey, Bytes)>,
-) -> RoundStart {
+) -> Option<RoundStart> {
+    let gens = views.get(&epoch)?;
     pending.retain(|_, tx| !tx.is_closed()); // reap finished rounds
     let rid = *next_rid;
     // A 2^64 wrap is unreachable — and only live rounds are ever in the map, so a wrapped
     // id could not collide with one anyway.
     *next_rid += 1;
     pending.insert(rid, inbox);
-    // Pin the LATEST generation (gen 0 is always seeded and pruning keeps the newest, so the
-    // map is never empty).
-    let (&generation, view) = views.iter().next_back().expect("generation 0 always seeded");
+    // Pin the LATEST generation of this epoch (an epoch present in `views` always has ≥ 1
+    // generation — `InstallView` inserts before pruning, `RetireEpoch` removes the whole key).
+    let (&generation, view) = gens.iter().next_back().expect("epoch present ⇒ non-empty generation map");
     let local =
         view.membership.contains(me).then(|| node.live_share_cloned(epoch, generation).ok()).flatten();
-    RoundStart {
+    Some(RoundStart {
         rid,
         generation,
         sharing: view.sharing.clone(),
         membership: view.membership.clone(),
         local,
         me: me.clone(),
-    }
+    })
 }
 
-/// The one loop. Owns the host's `EVAL` receiver, share ring, generation views and round
-/// table; routes every frame on the channel by tag.
+/// Apply a whole-map verdict to the node's keyring. The closure's default for a held epoch
+/// MISSING from `verdicts` is `Pending` — NEVER `Expired`: the verdict map only covers
+/// finalized epochs, so a just-installed rollover share whose `Finalize` hasn't applied yet
+/// would otherwise be erased before it could go Live. Returns the `(epoch, node_id)` pairs
+/// erased (the `DestructionAck` feed).
+fn apply_verdicts(node: &mut FpNode<Suite>, verdicts: &BTreeMap<u32, EpochStatus>) -> Vec<(u32, u32)> {
+    node.apply_status(|e| verdicts.get(&e).copied().unwrap_or(EpochStatus::Pending))
+}
+
+/// The one loop. Owns the host's `EVAL` receiver, share ring, epoch/generation views and
+/// round table; routes every frame on the channel by tag.
+///
+/// Each `(epoch, node_id)` whose share a verdict ERASED is forwarded on `erased_tx` — the
+/// feed the `DestructionAck` submitter drains (S4 §5.4). A caller that doesn't ack (tests,
+/// a light host) may simply drop the receiver; the forward is fire-and-forget.
 #[allow(clippy::too_many_arguments)]
 async fn eval_serve<S, R, E>(
     context: E,
@@ -154,11 +189,12 @@ async fn eval_serve<S, R, E>(
     me: PublicKey,
     mut node: FpNode<Suite>,
     control: mpsc::UnboundedReceiver<EvalControl>,
-    mut views: BTreeMap<u32, GenView>,
+    mut views: BTreeMap<u32, BTreeMap<u32, GenView>>,
     members: Vec<(PublicKey, u32)>,
     need: usize,
     timeout: Duration,
     active_generations: usize,
+    erased_tx: mpsc::UnboundedSender<(u32, u32)>,
 ) where
     S: Sender<PublicKey = PublicKey>,
     R: Receiver<PublicKey = PublicKey>,
@@ -189,20 +225,31 @@ async fn eval_serve<S, R, E>(
                     // The caller may have gone away; the round is reaped on the next sweep.
                     let _ = reply.send(start);
                 }
-                Some(EvalControl::ApplyStatus { epoch, status }) => {
-                    node.apply_status(|e| if e == epoch { status } else { EpochStatus::Pending });
+                Some(EvalControl::ApplyStatuses { verdicts }) => {
+                    for (epoch, node_id) in apply_verdicts(&mut node, &verdicts) {
+                        // Fire-and-forget: a dropped receiver (no ack consumer) is fine.
+                        let _ = erased_tx.unbounded_send((epoch, node_id));
+                    }
                 }
                 Some(EvalControl::InstallGeneration { epoch, generation, share }) => {
-                    // A reshare's new share; the epoch is already Live, so the insert
-                    // preserves its status (the passed Pending is ignored).
+                    // A reshare's new share for a Live epoch keeps its status (`or_insert`
+                    // semantics — the passed Pending is ignored); a rollover's brand-new
+                    // epoch is genuinely installed Pending and promoted Live by the next
+                    // verdict at its `opens_day`.
                     node.install_epoch(epoch, generation, share, EpochStatus::Pending);
                 }
-                Some(EvalControl::InstallView { generation, sharing }) => {
-                    views.insert(generation, GenView::new(sharing, &members));
-                    if let Some(&newest) = views.keys().next_back() {
+                Some(EvalControl::InstallView { epoch, generation, sharing }) => {
+                    let gens = views.entry(epoch).or_default();
+                    gens.insert(generation, GenView::new(sharing, &members));
+                    // Generation pruning is PER EPOCH — concurrent epochs each keep their
+                    // own `active_generations` window.
+                    if let Some(&newest) = gens.keys().next_back() {
                         let floor = newest.saturating_sub(active_generations as u32 - 1);
-                        views.retain(|&g, _| g >= floor);
+                        gens.retain(|&g, _| g >= floor);
                     }
+                }
+                Some(EvalControl::RetireEpoch { epoch }) => {
+                    views.remove(&epoch);
                 }
                 // NOT `break`. A closed control channel means every mailbox handle was
                 // dropped — it does NOT mean this host has stopped serving `Evaluate`.
@@ -286,11 +333,20 @@ async fn eval_serve<S, R, E>(
                         // `need` → a liveness DoS. Growth is bounded by the round `timeout`
                         // and by per-peer p2p quotas; junk is dropped by per-shard verify.
                         let (tx, rx) = mpsc::unbounded();
-                        let start = begin_round(&mut pending, &mut next_rid, &views, &node, &me, epoch, tx.clone());
-                        let sender_c = sender.clone();
-                        drop(context.child("combine").spawn(move |ctx| {
-                            combine_round(sender_c, rx, tx, ctx, start, need, timeout, epoch, bytes, from, client_req_id)
-                        }));
+                        match begin_round(&mut pending, &mut next_rid, &views, &node, &me, epoch, tx.clone()) {
+                            Some(start) => {
+                                let sender_c = sender.clone();
+                                drop(context.child("combine").spawn(move |ctx| {
+                                    combine_round(sender_c, rx, tx, ctx, start, need, timeout, epoch, bytes, from, client_req_id)
+                                }));
+                            }
+                            // Unknown/retired epoch: no view to gather against — fail fast
+                            // rather than spawn a round that could never resolve.
+                            None => {
+                                let mut reply_to = sender.clone();
+                                reply_to.send(Recipients::One(from), Frame::Failed { rid: client_req_id }.encode(), false);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -357,11 +413,16 @@ async fn combine_round<S, E>(
 ///   authenticate its own in-process shard.
 /// * `node` — the share ring. `FpNode::new()` (empty) on a share-less light host, which then
 ///   answers no `"Q"` at all but still gathers normally.
-/// * `sharing` / `members` — generation 0's public view and the committee (`node PK`, share
-///   index), stable across generations; `members` is retained so [`EvalMailbox::install_view`]
-///   need only carry the new `sharing`.
+/// * `epoch` / `sharing` / `members` — the SEED epoch's generation-0 public view (further
+///   epochs arrive via [`EvalMailbox::install_view`]) and the committee (`node PK`, share
+///   index), stable across generations AND epochs — the same committee reshares its key
+///   weekly, it does not change membership — so `members` is retained once and reused for
+///   every later [`EvalMailbox::install_view`], which need only carry the new `sharing`.
 /// * `need` — `t` verified shards; `timeout` bounds each round; `active_generations` is the
-///   pinned-view retention window (keep it equal to the node ring's and the directory's).
+///   pinned-view retention window, kept **per epoch** (equal to the node ring's and the
+///   directory's).
+/// * `erased_tx` — forwards each `(epoch, node_id)` a verdict ERASES (S4); the caller wires a
+///   `DestructionAck` submitter to its receiver, or drops the receiver to ignore it.
 ///
 /// The actor is detached and runs until the p2p channel closes; it deliberately does NOT stop
 /// when the mailbox handles are dropped.
@@ -372,18 +433,20 @@ pub fn eval_spawn<S, R, E>(
     receiver: R,
     me: PublicKey,
     node: FpNode<Suite>,
+    epoch: u32,
     sharing: Sharing<Var>,
     members: Vec<(PublicKey, u32)>,
     need: usize,
     timeout: Duration,
     active_generations: usize,
+    erased_tx: mpsc::UnboundedSender<(u32, u32)>,
 ) -> (EvalMailbox, CombineHandle<S, E>)
 where
     S: Sender<PublicKey = PublicKey>,
     R: Receiver<PublicKey = PublicKey>,
     E: Spawner + Clock,
 {
-    let views = BTreeMap::from([(0u32, GenView::new(sharing, &members))]);
+    let views = BTreeMap::from([(epoch, BTreeMap::from([(0u32, GenView::new(sharing, &members))]))]);
     let (to_actor, control_rx) = mpsc::unbounded();
     // The actor runs on a COOPERATIVE worker (not `.shared(true)`): it must stay responsive
     // to route frames, and every CPU-bound step it triggers is offloaded individually.
@@ -393,7 +456,7 @@ where
     drop(context.child("eval_actor").spawn(move |ctx| {
         eval_serve(
             ctx, actor_sender, receiver, me, node, control_rx, views, members, need, timeout,
-            active_generations.max(1),
+            active_generations.max(1), erased_tx,
         )
     }));
     let mailbox = EvalMailbox { tx: to_actor.clone() };
@@ -402,21 +465,21 @@ where
 }
 
 /// The lifecycle control surface of a running Evaluate actor: keyring status verdicts,
-/// reshared-share installs, and generation rolls. Cloneable; the actor owns the state, so
-/// there is no lock anywhere — every method is a mailbox message. A host has one identity, so
-/// it has exactly one control surface: the keyring bridge and the reshare driver both drive
-/// this.
+/// reshared-share installs, and generation/epoch rolls. Cloneable; the actor owns the state,
+/// so there is no lock anywhere — every method is a mailbox message. A host has one identity,
+/// so it has exactly one control surface: the keyring bridge and the keyring driver both
+/// drive this.
 #[derive(Clone)]
 pub struct EvalMailbox {
     tx: mpsc::UnboundedSender<EvalControl>,
 }
 
 impl EvalMailbox {
-    /// Apply an epoch's consensus-directory status verdict. Fire-and-forget: verdicts are
-    /// idempotent (latest wins) and re-sent on every height ping, so a send to a dead actor
-    /// is simply dropped.
-    pub fn apply_status(&self, epoch: u32, status: EpochStatus) {
-        let _ = self.tx.unbounded_send(EvalControl::ApplyStatus { epoch, status });
+    /// Apply the consensus directory's whole-map status verdicts. Fire-and-forget: verdict
+    /// maps are idempotent (latest wins) and re-sent on every height ping, so a send to a
+    /// dead actor is simply dropped.
+    pub fn apply_statuses(&self, verdicts: BTreeMap<u32, EpochStatus>) {
+        let _ = self.tx.unbounded_send(EvalControl::ApplyStatuses { verdicts });
     }
 
     /// Install a freshly-resharded share for `(epoch, generation)`. **Reliable**: unlike a
@@ -428,12 +491,21 @@ impl EvalMailbox {
         self.tx.unbounded_send(EvalControl::InstallGeneration { epoch, generation, share }).map_err(|_| ())
     }
 
-    /// Roll the pinned gather generation to `generation` (the reshare crossover, once ≥ `t`
-    /// hosts hold the new share). The actor keeps the last `active_generations` views, so a
-    /// round already pinned to a prior generation still resolves. Fire-and-forget: if the
-    /// actor is gone the host is dead anyway and every round fails loudly.
-    pub fn install_view(&self, generation: u32, sharing: Sharing<Var>) {
-        let _ = self.tx.unbounded_send(EvalControl::InstallView { generation, sharing });
+    /// Roll `epoch`'s pinned gather generation to `generation` (the reshare crossover, once
+    /// ≥ `t` hosts hold the new share — or a rollover's first publish for a brand-new epoch).
+    /// The actor keeps the last `active_generations` views per epoch, so a round already
+    /// pinned to a prior generation still resolves. Fire-and-forget: if the actor is gone the
+    /// host is dead anyway and every round fails loudly.
+    pub fn install_view(&self, epoch: u32, generation: u32, sharing: Sharing<Var>) {
+        let _ = self.tx.unbounded_send(EvalControl::InstallView { epoch, generation, sharing });
+    }
+
+    /// Drop every view of `epoch` (the lifecycle bridge, once the directory reports it
+    /// Expired) — subsequent combine rounds for it fail [`OprfError::UnknownEpoch`], the
+    /// gather half of S4 (the node ring erases the share via [`Self::apply_statuses`]; this
+    /// stops the serving). Fire-and-forget, same as [`Self::install_view`].
+    pub fn retire_epoch(&self, epoch: u32) {
+        let _ = self.tx.unbounded_send(EvalControl::RetireEpoch { epoch });
     }
 }
 
@@ -456,24 +528,35 @@ where
 {
     /// Fan `blinded` out to the committee for `epoch`, gather `need` verified shards of the
     /// pinned generation — including this host's OWN shard, computed in-process — and
-    /// Lagrange-combine to `[k_e]B_j`.
+    /// Lagrange-combine to `[k_e]B_j`; returns the combined points **plus the pinned view's
+    /// `PK_e`** (`sharing.public()`), so the caller can verify σ per epoch without pinning
+    /// any epoch state of its own (D3). An unknown/retired epoch fails
+    /// [`OprfError::UnknownEpoch`].
     ///
     /// One mailbox hop returns the rid, the pinned view AND this host's share for it, so the
     /// round is registered before it can possibly fan out.
-    pub async fn combine(&self, epoch: u32, blinded: &[Point<Suite>]) -> Result<Vec<Point<Suite>>, OprfError> {
+    pub async fn combine(
+        &self,
+        epoch: u32,
+        blinded: &[Point<Suite>],
+    ) -> Result<(Vec<Point<Suite>>, GroupKey<Suite>), OprfError> {
         let (tx, mut inbox) = mpsc::unbounded();
         let (reply_tx, reply_rx) = oneshot::channel();
         self.to_actor
             .unbounded_send(EvalControl::BeginRound { epoch, inbox: tx.clone(), reply: reply_tx })
             .map_err(|_| OprfError::Transport("eval actor closed".into()))?;
-        let RoundStart { rid, generation, sharing, membership, local, me } =
-            reply_rx.await.map_err(|_| OprfError::Transport("eval actor closed".into()))?;
+        let RoundStart { rid, generation, sharing, membership, local, me } = reply_rx
+            .await
+            .map_err(|_| OprfError::Transport("eval actor closed".into()))?
+            .ok_or(OprfError::UnknownEpoch(epoch))?;
+        let pk_e = *sharing.public();
         let mut sender = self.sender.clone();
-        gather(
+        let combined = gather(
             &mut sender, &mut inbox, &tx, &me, local, &membership, &sharing, self.need, &self.clock, self.timeout, rid,
             epoch, generation, blinded,
         )
-        .await
+        .await?;
+        Ok((combined, pk_e))
     }
 }
 
@@ -481,17 +564,18 @@ where
 /// `PK_e`** → unblind → finalize, over this host's own [`CombineHandle`]. Implements
 /// [`OprfBackend`], so the gRPC service is identical to the remote-`"C"` [`GatewayClient`]
 /// path.
+///
+/// Epoch-agnostic (D3): it holds no `epoch`/`PK_e` pin — each round's `PK_e` is the one
+/// `combine` returns from the pinned view, so this one backend serves every epoch the host
+/// holds. An epoch the host doesn't hold fails [`OprfError::UnknownEpoch`] inside `combine`.
 pub struct DirectGateway<S, E> {
-    epoch: u32,
-    pk_e: GroupKey<Suite>,
     gateway: CombineHandle<S, E>,
 }
 
 impl<S, E> DirectGateway<S, E> {
-    /// Build the backend for `epoch`, verifying combined points against `pk_e`, over the
-    /// `gateway` handle that gathers the committee's shards.
-    pub fn new(epoch: u32, pk_e: GroupKey<Suite>, gateway: CombineHandle<S, E>) -> Self {
-        Self { epoch, pk_e, gateway }
+    /// Build the backend over a `gateway` handle that gathers the committee's shards.
+    pub fn new(gateway: CombineHandle<S, E>) -> Self {
+        Self { gateway }
     }
 }
 
@@ -503,16 +587,15 @@ where
     E: Spawner + Clock + Send + Sync + 'static,
 {
     async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfError> {
-        if epoch != self.epoch {
-            return Err(OprfError::UnknownEpoch(epoch));
-        }
         let batch_start = Instant::now();
         let (blinded, rhos) = blind_batch(&preimages);
         let blind_ms = batch_start.elapsed().as_millis() as u64;
         // The gather round (fan-out + collect `t` verified shards + Lagrange) — its own detailed
-        // breakdown is logged inside `gather`; here we bound the whole combine step.
+        // breakdown is logged inside `gather`; here we bound the whole combine step. The
+        // pinned view's `PK_e` rides back with the combined points (per-epoch keys, D3); an
+        // unheld epoch fails UnknownEpoch here.
         let combine_t0 = Instant::now();
-        let combined = self.gateway.combine(epoch, &blinded).await?;
+        let (combined, pk_e) = self.gateway.combine(epoch, &blinded).await?;
         let combine_ms = combine_t0.elapsed().as_millis() as u64;
         // Trust anchor: every σ_j MUST verify e(σ_j,g₂)==e(B_j,PK_e) — batched into one
         // pairing. Preserved even though the aggregator is now co-resident with a share
@@ -521,7 +604,6 @@ where
         // (a CPU-bound MSM must not starve the Simplex timers / gRPC handler on a cooperative
         // worker); the verify LOGIC is unchanged. A spawn failure is treated as verify-fail
         // (reject) — the safe default.
-        let pk_e = self.pk_e;
         let verify_t0 = Instant::now();
         let (verified, combined) = self
             .gateway
@@ -548,5 +630,40 @@ where
             "DirectGateway fingerprint_batch complete"
         );
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fp_state::management::dkg::LocalCommittee;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    /// D4: a held epoch MISSING from the verdict map stays Pending — it is neither promoted
+    /// nor (crucially) erased. Only an explicit `Expired` verdict erases, and the erasure
+    /// reports the pre-captured `(epoch, node_id)`.
+    #[test]
+    fn missing_verdict_is_pending_never_expired() {
+        let mut rng = StdRng::seed_from_u64(0xD4);
+        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"verdicts", 4).unwrap().dealt_key();
+        let my_id = dealt.shares[0].index.get();
+
+        let mut node = FpNode::<Suite>::new();
+        node.install_epoch(1, 0, dealt.shares[0].clone(), EpochStatus::Pending);
+        node.install_epoch(2, 0, dealt.shares[0].clone(), EpochStatus::Pending);
+
+        // Epoch 1 goes Live; epoch 2 is ABSENT from the map (e.g. its Finalize hasn't
+        // applied yet) → it must stay held (Pending), not be erased.
+        let verdicts = BTreeMap::from([(1u32, EpochStatus::Live)]);
+        assert!(apply_verdicts(&mut node, &verdicts).is_empty(), "nothing may be erased");
+        assert!(node.is_live(1));
+        assert!(!node.is_live(2), "missing verdict → Pending");
+        assert!(node.node_id(2).is_ok(), "epoch 2 still held");
+
+        // Only an explicit Expired erases — and reports the node_id captured pre-erasure.
+        let verdicts = BTreeMap::from([(1u32, EpochStatus::Expired), (2u32, EpochStatus::Live)]);
+        assert_eq!(apply_verdicts(&mut node, &verdicts), vec![(1, my_id)]);
+        assert!(node.node_id(1).is_err(), "epoch 1 erased");
+        assert!(node.is_live(2), "epoch 2 promoted Live");
     }
 }
