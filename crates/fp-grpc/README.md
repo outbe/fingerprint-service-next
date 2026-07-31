@@ -93,7 +93,8 @@ The generated wire code lives under `src/net/**` and is not documented here.
   `DUPLICATE` (with `winning_context`), and compute-only (`UNSPECIFIED`, backend never
   called).
 - **`p2p_wiring.rs`** stands up the full topology in one process on commonware's deterministic
-  runtime — gRPC service → `GatewayClient` → `gateway_serve` → committee `node_serve` over
-  simulated p2p — and confirms the gRPC-driven `F` matches the reference.
+  runtime — gRPC service → `GatewayClient` → a remote `"C"` to host 0's merged Evaluate actor
+  (`eval_spawn`) → the committee over simulated p2p — and confirms the gRPC-driven `F` matches
+  the reference. It is the crate's only coverage of the `"C"`/`"R"` wire path.
 - **`server.rs`** binds the volo server on a real TCP socket and round-trips a call with a
   volo gRPC client (TCP smoke test), asserting the returned `F` equals the reference OPRF.

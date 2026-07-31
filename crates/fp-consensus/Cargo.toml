@@ -15,9 +15,9 @@ fp-types = { path = "../fp-types" }
 # `NodeControl` (share install), and the gateway `GatewayInstaller`. fp-p2p does NOT depend on
 # fp-consensus, so this adds no cycle.
 fp-p2p = { path = "../fp-p2p" }
-commonware-consensus = { version = "2026.5.0", features = ["mocks"] }
-commonware-broadcast = "2026.5.0"
-commonware-resolver = "2026.5.0"
+commonware-consensus = { version = "2026.7.0", features = ["mocks"] }
+commonware-broadcast = "2026.7.0"
+commonware-resolver = "2026.7.0"
 commonware-cryptography.workspace = true
 commonware-codec.workspace = true
 commonware-storage.workspace = true
@@ -25,11 +25,11 @@ commonware-utils.workspace = true
 futures = "0.3"
 # The reusable management-engine wiring (Simplex `Engine` over our `CmdBlock`s):
 # runtime traits + p2p Sender/Receiver bounds + the actor/strategy plumbing.
-commonware-runtime = "2026.5.0"
-commonware-p2p = "2026.5.0"
-commonware-parallel = { version = "2026.5.0", features = ["std"] }
-commonware-actor = "2026.5.0"
-commonware-macros = { version = "2026.5.0", features = ["std"] }
+commonware-runtime = "2026.7.0"
+commonware-p2p = "2026.7.0"
+commonware-parallel = { version = "2026.7.0", features = ["std"] }
+commonware-actor = "2026.7.0"
+commonware-macros = { version = "2026.7.0", features = ["std"] }
 rand.workspace = true
 rand_core.workspace = true
 thiserror.workspace = true
@@ -41,7 +41,7 @@ rand.workspace = true
 hex.workspace = true
 commonware-math.workspace = true
 # The harness adds the deterministic runtime + simulated p2p on top of the above.
-commonware-runtime = { version = "2026.5.0", features = ["test-utils"] }
+commonware-runtime = { version = "2026.7.0", features = ["test-utils"] }
 futures = "0.3"
 # The reshare test compares the OPRF-computed fingerprint `F` (an `ark_bn254::Fr`) across a bump.
 ark-bn254.workspace = true

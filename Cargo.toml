@@ -36,13 +36,13 @@ repository = "https://github.com/psobn/pso-transaction-fingerprinting-research"
 
 [workspace.dependencies]
 # Threshold BLS / DKG / consensus spine (matches pso-chain-research pin)
-commonware-cryptography = "2026.5.0"
-commonware-math = "2026.5.0"      # algebra traits: HashToGroup, Field, CryptoGroup, Random
-commonware-utils = "2026.5.0"     # NZU32!, N3f1 (the 3f+1 fault model → quorum)
-commonware-parallel = "2026.5.0"  # Sequential strategy for recover
-commonware-codec = "2026.5.0"     # Encode/Decode (48-byte compressed G1 bytes)
-commonware-storage = "2026.5.0"   # freezer (disk-resident dedup KV) + journal WAL + metadata
-commonware-runtime = "2026.5.0"   # Storage/Clock/Metrics context for the store
+commonware-cryptography = "2026.7.0"
+commonware-math = "2026.7.0"      # algebra traits: HashToGroup, Field, CryptoGroup, Random
+commonware-utils = "2026.7.0"     # NZU32!, N3f1 (the 3f+1 fault model → quorum)
+commonware-parallel = "2026.7.0"  # Sequential strategy for recover
+commonware-codec = "2026.7.0"     # Encode/Decode (48-byte compressed G1 bytes)
+commonware-storage = "2026.7.0"   # freezer (disk-resident dedup KV) + journal WAL + metadata
+commonware-runtime = "2026.7.0"   # Storage/Clock/Metrics context for the store
 # Chain BN254 Poseidon2 (noir/barretenberg-compatible) — same instance as imt.rs.
 # Cross-repo git dependency (org convention, cf. pso-chain-next) so every build — CI, a
 # fresh clone, the deployment image — resolves it uniformly; the committed Cargo.lock pins
@@ -52,8 +52,11 @@ commonware-runtime = "2026.5.0"   # Storage/Clock/Metrics context for the store
 pso-poseidon = { git = "https://github.com/psonet/pso-poseidon", tag = "v0.4.0" }
 ark-bn254 = "0.6"
 ark-ff = "0.6"
-rand = "0.8"
-rand_core = "0.6.4"
+# The rand 0.10 line (commonware 2026.7 moved to it, skipping 0.9): `rand_core::CryptoRng`
+# replaces the 0.6-era `CryptoRngCore`, and `rngs::OsRng` is now `rngs::SysRng`.
+rand = "0.10"        # SysRng (OS entropy source) + StdRng/SeedableRng for seeded test RNGs
+rand_core = "0.10"   # the CryptoRng / Rng traits every RNG bound is written against
+rand_chacha = "0.10" # ChaCha20Rng — the CSPRNG behind fp_core::csprng() (same crate commonware uses)
 hex = "0.4"
 sha2 = "0.11"
 thiserror = "2.0"

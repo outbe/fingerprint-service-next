@@ -31,7 +31,7 @@ pub fn fr_from_be32(bytes: &[u8; 32]) -> Fr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::{rngs::StdRng, RngCore, SeedableRng};
+    use rand::{rngs::StdRng, Rng, SeedableRng};
 
     #[test]
     fn round_trips() {

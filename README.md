@@ -66,9 +66,23 @@ gRPC front door with the bundled client:
 32-byte `loader_context` through consensus, so a second call with the same
 amount under a *different* context reports `DUPLICATE`.
 
+The configs above are **seed mode**: one box, every identity and address derived
+from the shared `seed`. To run a committee **across hosts**, mint one key per
+host and declare the cluster instead:
+
+```bash
+cli keygen --out /etc/fp/node.key --address fp0.example.net:18100 --egress 203.0.113.10
+# → { public_key = "1f0a…3f5a", address = "fp0.example.net:18100", egress = "203.0.113.10" },
+```
+
+Collect the printed lines into one `mesh.committee_peers` block, copy it
+byte-identically to every host, and give each host its own `listen` and
+`private_key_file` — see [Configuration](#configuration) and
+[`deploy/README.md`](deploy/README.md).
+
 A container image carrying all three binaries is published to
 `ghcr.io/psonet/fingerprint-service-next` on each release tag; it takes the same
-HOCON config, mounted at run time. See [`deploy/README.md`](deploy/README.md).
+HOCON config, mounted at run time.
 
 ## Configuration
 
@@ -77,27 +91,35 @@ is a startup error, never a silently defaulted one.
 
 | Section | Keys |
 |---|---|
-| `node` | `seed`, `size`, `index`, `epoch`, `base_port`, `light_nodes` — node `i` binds `base_port + i`, its co-located gateway `base_port + n + i`, light slots `base_port + 2n + i` |
+| `node` | `index`, `epoch` in both modes; `seed`, `size`, `base_port`, `light_nodes` in **seed mode** only — node `i` binds `base_port + i`, light slot `i` binds `base_port + n + i` |
+| `mesh` | **mesh mode**: `listen`, `private_key_file`, `committee_peers`, `light_peers`, `profile`, `allow_private_ips`, `bypass_ip_check` — declared identities and addresses, for a committee spread across hosts |
 | `committee` | `combine_timeout_ms`, `mesh_warmup_secs`, DKG/reshare phase and agreement deadlines |
 | `dedup` | `enabled`, `genesis_secs`, `block_interval_secs`, `blocks_per_epoch`, `reshare_interval_blocks` (`0` disables proactive resharing), `active_generations` |
 | `fingerprint` | `financial_institution_id_schemes` — the accepted `{scheme}:{value}` identifier schemes, default `["dbc", "aba"]` |
 | `grpc` | `listen` |
 | `log` | `level` (`RUST_LOG` overrides) |
 
-Every node in a committee must agree on `seed`/`size`/`base_port`/`epoch` (they
-derive the identical mesh) and on `financial_institution_id_schemes` (it gates
-what enters the canonical preimage, so a mismatch splits one institution across
-dedup buckets instead of failing loudly).
+**Two addressing modes, chosen by the presence of `mesh { }` and nothing else.**
+Without it, every identity and address is derived from `seed`/`size`/`base_port`
+onto loopback — a single-box devnet default, and never a security boundary,
+since the `seed` sits in plaintext in every config and every node's private key
+is a deterministic function of it. With it, each host holds one key
+(`cli keygen`) and the cluster's peer table is declared, so the committee can
+span hosts. Mixing the two is a hard startup error naming the offending key,
+not a silently ignored leftover.
+
+Whichever mode, every node must agree on `epoch` and on
+`financial_institution_id_schemes` (it gates what enters the canonical preimage,
+so a mismatch splits one institution across dedup buckets instead of failing
+loudly), plus — in mesh mode — a byte-identical `committee_peers` block, whose
+text each host stringifies into the generation-0 directory.
 
 `node-light` is a storage-less front-end: it joins the mesh, fetches the epoch
-directory from a full node, and gateways to the committee, serving the
-compute-only API with no DKG, consensus, or disk of its own. Reserve slots for
-them with `node.light_nodes >= 1` on every full node, then run `node-light` with
-an `index` selecting a light slot.
-
-The p2p mesh is currently **loopback-addressed**, so a committee's processes
-must share one network namespace. Multi-host deployment needs configurable peer
-addresses and provisioned per-node keys.
+directory from a full node, and combines against the committee, serving the
+compute-only API with no DKG, consensus, or disk of its own. Reserve its slot
+with `node.light_nodes >= 1` in seed mode, or list it in `mesh.light_peers` in
+mesh mode — every full node must know it either way, since an authenticated link
+forms only if both sides carry the other's entry.
 
 ## Repository layout
 
@@ -108,7 +130,7 @@ addresses and provisioned per-node keys.
 | `fp-node` | The `Evaluate` role: holds a per-epoch, per-generation share and returns shards for blinded points |
 | `fp-state` | The replicated state machines the log applies into: committee/directory/DKG management, the disk-resident dedup claim and seal store, and the unified state composing both |
 | `fp-consensus` | The always-on unified log: Simplex plus marshal, the DKG-agreement seam, and the proactive-reshare driver |
-| `fp-p2p` | Authenticated transport: Evaluate serving, the untrusted combining gateway, DKG and reshare, and epoch-directory serve/fetch |
+| `fp-p2p` | Authenticated transport, one p2p identity per host: the merged Evaluate actor (answers peers' shard requests, routes replies, serves a remote combine, and gathers its own rounds — contributing its own shard in-process), DKG and reshare, and epoch-directory serve/fetch |
 | `fp-grpc` / `fp-client` | The client-facing service (v1 compute-only, v2 dedup and seal) and a typed client for it |
 | `fp-config` / `fp-types` | HOCON config types; shared p2p namespaces, channel IDs, and suite aliases |
 | `bin/` | The `node-full`, `node-light`, and `cli` binaries plus their boot wiring |

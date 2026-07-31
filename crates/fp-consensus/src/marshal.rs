@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use commonware_actor::Feedback;
@@ -34,7 +35,10 @@ use commonware_consensus::simplex::types::{Activity as SimplexActivity, Context 
 use commonware_consensus::simplex::{Config as SimplexConfig, Engine as SimplexEngine, Floor, ForwardingPolicy};
 use commonware_consensus::types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta};
 use commonware_consensus::{Application, Heightable as _, Reporter, Reporters};
-use commonware_cryptography::certificate::{ConstantProvider, Scheme as _};
+// 2026.7 split the old `Scheme` trait in two: `Verifier` (the verification surface, which
+// now owns `certificate_codec_config_unbounded`) and `Scheme: Verifier` (the signing
+// surface). We only call the former here.
+use commonware_cryptography::certificate::{ConstantProvider, Verifier as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_cryptography::sha256::Digest;
 use commonware_cryptography::{Digestible, Hasher, Sha256, Signer as _};
@@ -49,13 +53,19 @@ use commonware_utils::channel::fallible::{AsyncFallibleExt, FallibleExt, Oneshot
 use commonware_utils::channel::{mpsc, oneshot};
 use commonware_utils::Acknowledgement;
 use futures::StreamExt as _;
-use rand::Rng;
+// `Rng` is what commonware's `Application<E>` bounds its context on; `CryptoRng` (=
+// `Rng + TryCryptoRng<Error = Infallible>`) is what the marshal/Simplex stack bounds on and
+// what both `commonware_runtime::{deterministic, tokio}::Context` satisfy. Taken from
+// `rand_core` — in rand 0.10 `rand::Rng` is just a re-export of it, but 0.8's `rand::Rng`
+// was the *extension* trait (now `RngExt`), so name the source to keep the meaning pinned.
+use rand_core::{CryptoRng, Rng};
 
 use fp_core::{EpochStatus, FpSuite};
 use fp_state::dedup::{
-    ApplyResult, ClaimEntry, ClaimOutcome, DedupValue, LoaderContext, SealHandle, SealRecord, StoreContext,
+    ApplyError, ApplyResult, ClaimEntry, ClaimOutcome, DedupValue, LoaderContext, SealHandle, SealRecord,
+    StoreContext,
 };
-use fp_state::fs::{FsApplyError, FsCommand, FsOutcome, FsRejection, FsState};
+use fp_state::fs::{FsApplyError, FsCommand, FsOutcome, FsRejection, FsState, MgmtRestore, UnrecoveredFsState};
 use fp_state::management::{EpochDirectory, QualifiedLogs};
 
 use crate::block::FsBlock;
@@ -414,6 +424,12 @@ impl<S: FpSuite> Reporter for FsHandle<S> {
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         if let Update::Block(block, ack) = activity {
+            // 2026.7 changed `Update::Block` to carry an `Arc<B>` so marshal can fan one block
+            // out to several reporters without cloning it. We are the sole reporter and the
+            // applier needs an owned block, so take it out of the `Arc` when the refcount is 1
+            // (the normal case — no copy, same as the pre-2026.7 owned block) and fall back to
+            // a clone only if marshal really did hand a copy to someone else.
+            let block = Arc::try_unwrap(block).unwrap_or_else(|shared| (*shared).clone());
             self.sender.send_lossy(StoreMessage::Apply { block, ack });
         }
         Feedback::Ok
@@ -617,8 +633,18 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
         // The dedup store flush — every finalized block awaits this storage `sync()` before the
         // NEXT block applies; this is the durability point the marshal ack asserts, so a failed
         // sync MUST propagate (acking it would let marshal advance past a non-durable block).
+        //
+        // `FsState::sync` is NOT a bare fsync: it commits the freezer checkpoint set that makes
+        // those buckets re-openable at all, plus — in the SAME atomic metadata commit — the
+        // management half's snapshot when that half moved in this block. Marshal's recovery point
+        // is its own durable cursor and it resumes at cursor+1, so a block acked while its
+        // checkpoint is stale is never re-delivered: its claims would be silently, permanently
+        // lost, and its `Finalize` / `AgreeQualifiedLogs` / ack would leave the restarted node
+        // unable to serve the epoch it had already committed to. Nothing here may be made lazy or
+        // moved after the ack. (A block that changed neither half still costs only the bucket
+        // commit — the management snapshot is written on change, never per block.)
         let sync_t0 = Instant::now();
-        self.state.dedup.sync().await.map_err(FsApplyError::from)?;
+        self.state.sync().await.map_err(FsApplyError::from)?;
         let sync_ms = sync_t0.elapsed().as_millis() as u64;
         let total_ms = apply_start.elapsed().as_millis() as u64;
         // Empty heartbeat blocks (the idle plane's ~1/interval pace) are common — `debug`; only
@@ -912,7 +938,7 @@ pub fn fs_genesis_block<S: FpSuite>() -> FsBlk<S> {
 pub struct FsEngine<S, E, NP, BL>
 where
     S: FpSuite,
-    E: StoreContext + Spawner + Supervisor + Rng + rand_core::CryptoRngCore,
+    E: StoreContext + Spawner + Supervisor + CryptoRng,
     NP: Provider<PublicKey = PublicKey>,
     BL: Blocker<PublicKey = PublicKey>,
 {
@@ -929,7 +955,7 @@ where
 impl<S, E, NP, BL> FsEngine<S, E, NP, BL>
 where
     S: FpSuite,
-    E: StoreContext + Spawner + Supervisor + Rng + rand_core::CryptoRngCore,
+    E: StoreContext + Spawner + Supervisor + CryptoRng,
     NP: Provider<PublicKey = PublicKey>,
     BL: Blocker<PublicKey = PublicKey>,
 {
@@ -937,26 +963,34 @@ where
     /// and the Simplex engine) without spawning any of them. The marshal block-backfill
     /// resolver is built here from `backfill` (its `init` yields the receiver + mailbox tuple
     /// at construction), so only the four runtime channels remain for [`FsEngine::start`].
+    ///
+    /// It also **recovers** `state` — the one step that must sit between marshal's `init` and
+    /// the application actor, because it needs marshal's durable cursor (step `(5b)`). The
+    /// `Err` is that recovery's: a local store fault, including the deliberate halt when the
+    /// dedup store finds acked data no checkpoint vouches for. Do not boot past it.
     #[allow(clippy::too_many_arguments)]
     pub async fn new<PS, PR>(
         context: E,
         me: PublicKey,
         scheme: Sch,
-        state: FsState<S, E>,
+        state: UnrecoveredFsState<S, E>,
+        // Whether to read the management half's durable snapshot back. Not a tuning knob — see
+        // `UnrecoveredFsState::recover_with`: restoring the directory while the DKG share is
+        // still non-durable leaves a node stuck rather than served, so the binaries pass `Skip`
+        // until that lands, and the state tests pass `Restore` to keep the path honest.
+        mgmt: MgmtRestore,
         peer_provider: NP,
         blocker: BL,
         blocks_per_epoch: NonZeroU64,
         partition_prefix: String,
         backfill: (PS, PR),
-    ) -> Self
+    ) -> Result<Self, ApplyError>
     where
         PS: P2pSender<PublicKey = PublicKey>,
         PR: P2pReceiver<PublicKey = PublicKey>,
     {
         let genesis_block = fs_genesis_block::<S>();
         let genesis_digest = genesis_block.digest();
-
-        let (store_actor, fs_handle) = FsStore::new(context.child("fs_store"), state, genesis_digest);
 
         let page_cache = CacheRef::from_pooler(&context, NonZeroU16::new(1024).unwrap(), NonZeroUsize::new(10).unwrap());
         // Above the Append floor (page_size*2 = 2048): 1024 was under it, so the runtime bumped
@@ -1048,8 +1082,9 @@ where
         .await
         .expect("init blocks archive");
 
-        // (5) marshal actor.
-        let (marshal, marshal_mailbox, _last_height): (_, MarshalMailbox<Sch, FsVariant<S>>, Option<Height>) =
+        // (5) marshal actor. Its third return value is the DURABLE processed cursor — the last
+        // height it acked before this boot, or `None` if it never acked one.
+        let (marshal, marshal_mailbox, last_processed): (_, MarshalMailbox<Sch, FsVariant<S>>, Option<Height>) =
             MarshalActor::init(
                 context.child("marshal"),
                 finalizations,
@@ -1073,6 +1108,20 @@ where
                 },
             )
             .await;
+
+        // (5b) The application store, recovered against marshal's cursor. Marshal resumes at
+        // `cursor + 1` and NEVER re-delivers an acked block, so that height is exactly what the
+        // dedup store needs to tell "un-acked bytes from a crash before the first checkpoint"
+        // (discard — the replay recreates them) from "acked bytes whose checkpoint metadata was
+        // lost" (halt — nothing will ever deliver them again). Hence the ordering: the store is
+        // opened by the caller, recovered HERE (after marshal, before the applier exists), and
+        // only then handed to the actor that applies blocks to it.
+        let resume_height = last_processed.map_or(0, |h| h.get().saturating_add(1));
+        // Whether the management snapshot is read back is the CALLER's call (see the `mgmt`
+        // parameter): it is always written, but restoring it while the DKG share is
+        // non-durable makes a restarted node stuck rather than served.
+        let state = state.recover_with(resume_height, mgmt).await?;
+        let (store_actor, fs_handle) = FsStore::new(context.child("fs_store"), state, genesis_digest);
 
         // (6) Deferred (== alto `Marshaled`): provides Automaton/Relay from our Application,
         // defers verify to marshal (park-on-miss backfill), and forwards finalized
@@ -1115,7 +1164,7 @@ where
             },
         );
 
-        Self { fs_handle, store_actor, buffer, buffer_mailbox, marshal, marshaled, consensus, resolver_tuple }
+        Ok(Self { fs_handle, store_actor, buffer, buffer_mailbox, marshal, marshaled, consensus, resolver_tuple })
     }
 
     /// Spawn all components in the canonical alto order — **buffer → marshal → application
@@ -1164,10 +1213,15 @@ mod tests {
     fn store_build_apply_touches_both_halves() {
         deterministic::Runner::default().start(|context| async move {
             let d = dealt(0xC0);
-            let state = FsState::<PsoFpV1, deterministic::Context>::new(
+            let state = FsState::<PsoFpV1, deterministic::Context>::open(
                 context.child("state"),
                 DedupConfig::new(TimeAnchor::new(0, 1), "fsm"),
-            );
+            )
+            .await
+            .unwrap()
+            .recover(0)
+            .await
+            .unwrap();
             let genesis = fs_genesis_block::<PsoFpV1>().digest();
             let (mut store, _handle) = FsStore::new(context.child("store"), state, genesis);
 
@@ -1182,7 +1236,7 @@ mod tests {
                     .shares
                     .iter()
                     .map(|s| {
-                        let key = PrivateKey::random(&mut StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                        let key = PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
                         (s.index.get(), format!("n{}:0", s.index.get()), key)
                     })
                     .collect(),
@@ -1230,10 +1284,15 @@ mod tests {
     #[test]
     fn build_caps_block_to_p2p_frame_limit() {
         deterministic::Runner::default().start(|context| async move {
-            let state = FsState::<PsoFpV1, deterministic::Context>::new(
+            let state = FsState::<PsoFpV1, deterministic::Context>::open(
                 context.child("state"),
                 DedupConfig::new(TimeAnchor::new(0, 1), "fsm-cap"),
-            );
+            )
+            .await
+            .unwrap()
+            .recover(0)
+            .await
+            .unwrap();
             let genesis = fs_genesis_block::<PsoFpV1>().digest();
             let (mut store, _handle) = FsStore::new(context.child("store"), state, genesis);
 

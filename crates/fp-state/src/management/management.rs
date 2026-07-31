@@ -40,8 +40,9 @@ const TAG_AGREE_QUALIFIED: u8 = 2;
 /// Sorted by dealer key, so the agreement is order-independent.
 pub type QualifiedLogs<S> = Vec<(IdentityPublic<S>, [u8; 32])>;
 
-use super::directory::EpochDirectory;
+use super::directory::{Changed, EpochDirectory};
 use super::error::CommitteeError;
+use super::snapshot::MgmtSnapshot;
 
 /// A management decision that consensus totally-orders. These are the only
 /// inputs to the canonical directory; the payloads are codec-serializable
@@ -244,39 +245,101 @@ impl<S: FpSuite> ManagementState<S> {
     /// command (e.g. a split-brain `Finalize`) leaves the state unchanged and
     /// returns the error — and because the transition is deterministic, **every**
     /// node rejects it identically, so they stay consistent (S6).
-    pub fn apply(&mut self, command: Command<S>) -> Result<(), CommitteeError> {
+    ///
+    /// An accepted command reports whether it actually MUTATED this state
+    /// ([`Changed`]): all three commands have an accept-but-unchanged arm (an identical
+    /// re-`Finalize`, a duplicate `DestructionAck`, a re-agreement of the same set), and the
+    /// durable snapshot is written only when the half moved. A REJECTED command never mutates,
+    /// so `Err` implies no snapshot is owed either.
+    pub fn apply(&mut self, command: Command<S>) -> Result<Changed, CommitteeError> {
         match command {
             Command::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
                 self.directory.finalize_epoch(epoch, generation, &sharing, &members, opens_day, expires_day)
             }
             Command::DestructionAck { epoch, node_id } => {
-                let count = {
+                // `BTreeSet::insert` reports whether this node had already acked — a duplicate
+                // ack mutates nothing (and cannot have created the entry, or it would be new).
+                let (inserted, count) = {
                     let acks = self.acks.entry(epoch).or_default();
-                    acks.insert(node_id);
-                    acks.len() as u32
+                    let inserted = acks.insert(node_id);
+                    (inserted, acks.len() as u32)
                 };
+                let mut newly_destroyed = false;
                 if let Some(n) = self.directory.committee_size(epoch) {
                     if count >= S::Faults::quorum(n) {
-                        self.destroyed.insert(epoch);
+                        newly_destroyed = self.destroyed.insert(epoch);
                     }
                 }
-                Ok(())
+                Ok(Changed::from(inserted || newly_destroyed))
             }
             Command::AgreeQualifiedLogs { round, mut qualified } => {
                 // Normalize order so agreement is independent of proposal order.
                 qualified.sort_by(|a, b| a.0.cmp(&b.0));
                 match self.dkg_agreements.get(&round) {
                     // Idempotent re-agreement of the same set: accept silently.
-                    Some(existing) if *existing == qualified => Ok(()),
+                    Some(existing) if *existing == qualified => Ok(Changed::No),
                     // A different set for an already-agreed round: reject (S6).
                     Some(_) => Err(CommitteeError::DkgAgreementConflict(round)),
                     None => {
                         self.dkg_agreements.insert(round, qualified);
-                        Ok(())
+                        Ok(Changed::Yes)
                     }
                 }
             }
         }
+    }
+
+    /// This state as a durable snapshot — encoded with [`MgmtSnapshot::to_body`].
+    ///
+    /// The directory contributes its `finalize_epoch` INPUTS (ascending, `Y_i` re-derived on
+    /// restore); the three bookkeeping structures go in verbatim.
+    pub fn snapshot(&self) -> MgmtSnapshot<S> {
+        MgmtSnapshot {
+            epochs: self.directory.snapshot_epochs(),
+            acks: self.acks.clone(),
+            destroyed: self.destroyed.clone(),
+            dkg_agreements: self.dkg_agreements.clone(),
+        }
+    }
+
+    /// Rebuild the state from a decoded [`MgmtSnapshot`], under the CONFIGURED
+    /// `keep_generations` (retention is live config, never snapshotted).
+    ///
+    /// The directory is rebuilt through [`EpochDirectory::finalize_epoch`] — the one
+    /// constructor — in ascending `(epoch, generation)` order, so:
+    /// * every `Y_i` is re-derived from the restored sharing (`Y_i = f(sharing)` by construction),
+    ///   and a member outside the sharing fails loudly as [`CommitteeError::UnknownMember`]
+    ///   rather than yielding a plausible-but-wrong verification key;
+    /// * the retention prune drops the OLDEST generation, so shrinking `N` across a restart keeps
+    ///   the newest `N` (what a live node would converge to on its next `Finalize`).
+    ///
+    /// `acks` / `destroyed` / `dkg_agreements` are assigned VERBATIM. `destroyed` in particular
+    /// MUST NOT be recomputed: an epoch enters it only when the quorum-th ack applies *while the
+    /// directory already knows the committee size*, so replaying acks against a restored
+    /// directory could destroy an epoch the original run had not.
+    pub fn restore(
+        snapshot: MgmtSnapshot<S>,
+        keep_generations: usize,
+    ) -> Result<Self, CommitteeError> {
+        let mut directory = EpochDirectory::new().with_keep_generations(keep_generations);
+        for e in &snapshot.epochs {
+            for g in &e.generations {
+                let _ = directory.finalize_epoch(
+                    e.epoch,
+                    g.generation,
+                    &g.sharing,
+                    &g.members,
+                    g.opens_day,
+                    g.expires_day,
+                )?;
+            }
+        }
+        Ok(Self {
+            directory,
+            acks: snapshot.acks,
+            destroyed: snapshot.destroyed,
+            dkg_agreements: snapshot.dkg_agreements,
+        })
     }
 
     /// Apply a whole ordered log, returning the index + error of any rejected
@@ -333,7 +396,7 @@ mod tests {
     type Suite = PsoFpV1;
 
     fn pk(seed: u64) -> IdentityPublic<Suite> {
-        ed25519::PrivateKey::random(&mut StdRng::seed_from_u64(seed)).public_key()
+        ed25519::PrivateKey::random(StdRng::seed_from_u64(seed)).public_key()
     }
 
     fn dealt() -> DealtKey<Suite> {

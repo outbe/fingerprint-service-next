@@ -25,6 +25,23 @@ pub const MAX_QUALIFIED: usize = 1 << 16;
 /// Max committee size bound for decoding a `Sharing` (see `Sharing::read_cfg`).
 pub const MAX_PARTICIPANTS: u32 = 1 << 16;
 
+// Decode bounds for the durable management snapshot (`management::snapshot`). These bound a
+// LOCAL store's blob rather than a peer's frame, but the discipline is the same: a corrupt
+// length must be rejected before it allocates.
+/// Decode bound on the number of epochs in a management snapshot. The directory never prunes
+/// epochs (only generations), so this must exceed the network's lifetime epoch count: `2^16`
+/// epochs at `L = 7` days is ≈ 1250 years.
+pub const MAX_SNAPSHOT_EPOCHS: usize = 1 << 16;
+/// Decode bound on the retained reshare generations of one epoch in a snapshot (the live
+/// directory keeps a handful — `DEFAULT_KEEP_GENERATIONS` — so this is pure slack).
+pub const MAX_SNAPSHOT_GENERATIONS: usize = 1 << 16;
+/// Decode bound on the number of epochs carrying destruction bookkeeping (acks / destroyed).
+pub const MAX_ACK_EPOCHS: usize = 1 << 16;
+/// Decode bound on the acking nodes of one epoch (one per committee member).
+pub const MAX_ACKS_PER_EPOCH: usize = MAX_MEMBERS;
+/// Decode bound on the number of DKG rounds with an agreed qualified-log set.
+pub const MAX_DKG_ROUNDS: usize = 1 << 16;
+
 /// `Vec<(u32, String, ed25519 pk)>` codec (commonware has no `String` codec): each entry is
 /// the node id, a `UInt`-length-prefixed UTF-8 endpoint, then the fixed 32-byte ed25519 p2p
 /// key. The one implementation both the mgmt `Command` and the unified `FsCommand` codecs

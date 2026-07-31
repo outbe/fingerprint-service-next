@@ -249,7 +249,7 @@ mod tests {
 
     /// A deterministic dummy ed25519 p2p key from a seed (the codec only carries it).
     fn pk(seed: u64) -> IdentityPublic<PsoFpV1> {
-        ed25519::PrivateKey::random(&mut StdRng::seed_from_u64(seed)).public_key()
+        ed25519::PrivateKey::random(StdRng::seed_from_u64(seed)).public_key()
     }
 
     /// `FsCommand` has no `PartialEq` (its `Sharing`/`QualifiedLogs` payloads aren't `Eq`),

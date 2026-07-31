@@ -13,9 +13,8 @@ use std::collections::BTreeMap;
 use ark_bn254::Fr;
 use commonware_math::algebra::Random;
 use commonware_utils::Participant;
-use rand::rngs::OsRng;
 
-use fp_core::{EpochStatus, FpSuite, GroupKey, PartialSignature, Point, PsoFpV1, Scalar, Sharing};
+use fp_core::{csprng, EpochStatus, FpSuite, GroupKey, PartialSignature, Point, PsoFpV1, Scalar, Sharing};
 use fp_node::FpNode;
 use fp_p2p::{OprfBackend, OprfError};
 use fp_state::management::dkg::DealtKey;
@@ -141,9 +140,13 @@ impl InProcessOprf {
 
     /// Evaluate the OPRF for a batch of canonical preimages in one epoch (each blinded
     /// with its own fresh `rho`; `F` is blind-agnostic). Synchronous (no I/O).
+    ///
+    /// One OS-seeded [`csprng`] is minted per call and its stream drives every `rho` in the
+    /// batch. Even though this backend is test-only, `rho` must stay unpredictable for it to
+    /// be a faithful reference for the deployed path — never seed it deterministically.
     fn fingerprint_batch_sync(&self, epoch: u32, preimages: &[Vec<u8>]) -> Result<Vec<Fr>, OprfError> {
         let committee = self.committees.get(&epoch).ok_or(OprfError::UnknownEpoch(epoch))?;
-        let mut rng = OsRng;
+        let mut rng = csprng();
         let mut rhos = Vec::with_capacity(preimages.len());
         let mut blinded = Vec::with_capacity(preimages.len());
         for pre in preimages {

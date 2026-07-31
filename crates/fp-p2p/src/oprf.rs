@@ -3,27 +3,38 @@
 use ark_bn254::Fr;
 use commonware_math::algebra::Random as _;
 use commonware_parallel::Strategy;
-use rand::rngs::OsRng;
 
-use fp_core::{FpSuite, Point, Scalar};
+use fp_core::{csprng, FpSuite, Point, Scalar};
 
 use crate::{OprfError, Suite};
 
 /// Parallel per-point client **blind**: preimage → (`B_j = [ρ_j]·h1(preimage_j)`, `ρ_j`),
-/// order-preserving so `B_j`/`ρ_j` stay index-aligned with `preimages[j]`. Each closure
-/// mints a fresh `OsRng` (a stateless ZST — never a shared `&mut` across workers); ρ is
-/// secret ephemeral randomness, so which core draws which ρ is immaterial. Small batches
-/// stay serial.
+/// order-preserving so `B_j`/`ρ_j` stay index-aligned with `preimages[j]`.
+///
+/// ρ is one of the three security-critical draws (see [`fp_core::rng`]): it is what hides the
+/// transaction from the committee, so it MUST come from the OS-seeded CSPRNG — never a seeded
+/// or reused generator.
+///
+/// **One generator per batch, not per point.** Every ρ is drawn from a single ChaCha20 stream
+/// seeded fresh from the OS for this call, up front and serially; the parallel half is then the
+/// expensive part (hash-to-curve + the scalar multiply). Minting per point instead costs an OS
+/// read *plus* a ChaCha20 key schedule for every one of up to `MAX_POINTS` points — measurably
+/// worse than the bare per-draw `OsRng` read this replaced, which is the trap the module doc on
+/// [`fp_core::rng`] warns about. The security property is unchanged: a fresh OS-seeded CSPRNG
+/// per batch, never reused across batches, and drawing N values from one stream is exactly what
+/// a CSPRNG is for.
 pub(crate) fn blind_batch(preimages: &[Vec<u8>]) -> (Vec<Point<Suite>>, Vec<Scalar>) {
-    let blind_one = |pre: &Vec<u8>| -> (Point<Suite>, Scalar) {
+    let mut rng = csprng();
+    let rhos: Vec<Scalar> = (0..preimages.len()).map(|_| Scalar::random(&mut rng)).collect();
+    let blind_one = |(pre, rho): (&Vec<u8>, &Scalar)| -> (Point<Suite>, Scalar) {
         let p = Suite::h1(pre);
-        let rho = Scalar::random(&mut OsRng);
-        (Suite::blind(&p, &rho), rho)
+        (Suite::blind(&p, rho), rho.clone())
     };
+    let pairs = preimages.iter().zip(rhos.iter());
     if preimages.len() < fp_core::OPRF_PARALLEL_THRESHOLD {
-        preimages.iter().map(blind_one).unzip()
+        pairs.map(blind_one).unzip()
     } else {
-        fp_core::oprf_pool().map_collect_vec(preimages.iter(), blind_one).into_iter().unzip()
+        fp_core::oprf_pool().map_collect_vec(pairs, blind_one).into_iter().unzip()
     }
 }
 

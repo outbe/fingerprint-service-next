@@ -18,8 +18,8 @@
 //!
 //! ## Resource requirement (important)
 //!
-//! This co-locates N full committee nodes — each an always-on dedup Simplex + an OPRF
-//! Evaluate plane + a gateway — as N OS processes on one host, then drives concurrent
+//! This co-locates N full committee nodes — each an always-on dedup Simplex + ONE merged
+//! OPRF Evaluate actor — as N OS processes on one host, then drives concurrent
 //! OPRF+consensus load on top. It needs a healthy, **cool, unloaded, multi-core** box
 //! (ideally ≥ N+ physical cores). On a thermally-throttled or CPU-contended host the
 //! nodes can't gather a threshold (`t`) of evaluation shards within `combine_timeout`,
@@ -47,12 +47,13 @@ const KILL: usize = N - 1; // the node we kill mid-run (4 remain = the fault lim
 const EPOCH: u32 = 2907;
 const SECS: u64 = 1_758_628_800; // a settlement instant in epoch 2907
 const SEED: u64 = 7;
-const BASE_PORT: u16 = 18_100; // node i → +i, its gateway → +N+i (below the ephemeral range)
+const BASE_PORT: u16 = 18_100; // ONE identity per host: node i → +i (below the ephemeral range)
 const GRPC_BASE: u16 = 18_000; // node i's gRPC → +i (below the ephemeral range)
 const TARGET_TX_PER_S: u64 = 100_000; // the goal: 100 batches/s × 1000 tx
 
 const OPTS: ClusterOpts = ClusterOpts {
     n: N,
+    light_nodes: 0,
     seed: SEED,
     epoch: EPOCH,
     genesis_secs: SECS,
@@ -63,6 +64,7 @@ const OPTS: ClusterOpts = ClusterOpts {
     reshare_interval_blocks: None,
     active_generations: None,
     log_to_files: true, // node logs land in the temp dir for post-mortems
+    rust_log: None,
     client_name: "fp-tp",
 };
 
@@ -230,7 +232,7 @@ async fn throughput_100_batches_1000_tx_kill_one_of_five() {
     let mut cluster = common::spawn_cluster(&dir, &OPTS);
 
     // Boot: probe ONE node until it computes (mirrors the proven multiprocess test).
-    // Probing all N nodes here keeps every gateway busy, so on a slow machine none ever
+    // Probing all N nodes here keeps every host's Evaluate actor busy, so on a slow machine none ever
     // gets a clean threshold window — one node succeeding means DKG is done cluster-wide.
     eprintln!("[boot] waiting for {N}-node distributed DKG…");
     let boot = Instant::now();

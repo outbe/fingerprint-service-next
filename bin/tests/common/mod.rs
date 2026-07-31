@@ -1,7 +1,13 @@
-//! Shared scaffolding for the multi-process e2e tests (`multiprocess.rs`, `throughput.rs`):
-//! spawn a cluster of `node-full` OS processes from per-node HOCON configs, kill it on drop,
-//! and build gRPC clients / transaction payloads against it. Each test states its own
-//! numbers via [`ClusterOpts`]; nothing here decides ports, sizes, or timeouts.
+//! Shared scaffolding for the multi-process e2e tests (`multiprocess.rs`, `throughput.rs`,
+//! `light_multiprocess.rs`): spawn a cluster of `node-full` (and optionally `node-light`) OS
+//! processes from per-node HOCON configs, kill it on drop, and build gRPC clients /
+//! transaction payloads against it. Each test states its own numbers via [`ClusterOpts`];
+//! nothing here decides ports, sizes, or timeouts.
+
+// `mod common;` compiles this file separately into EVERY test binary, so anything one of them
+// does not use (the v2 dedup client in the light-node test, the light client in the
+// committee-only tests) reads as dead code there. The scaffolding is shared on purpose.
+#![allow(dead_code)]
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -30,18 +36,69 @@ impl Drop for KillAll {
     }
 }
 
+impl KillAll {
+    /// Panic if any child has already exited, naming it and its status.
+    ///
+    /// A `node-full` that cannot complete its boot DKG does not degrade — it prints
+    /// `Error: distributed DKG failed` and exits. Checking that turns a boot failure into an
+    /// immediate, named panic instead of an N-second poll that ends in "never served a
+    /// fingerprint" and says nothing about why.
+    pub fn assert_all_running(&mut self, label: &str) {
+        for (i, c) in self.0.iter_mut().enumerate() {
+            if let Some(status) = c.try_wait().expect("try_wait") {
+                panic!("{label}: node {i} exited with {status} — see the node log for the reason");
+            }
+        }
+    }
+}
+
+/// A spawned node's log file with ANSI escapes stripped (`tracing` colourises when writing to a
+/// file too, and the codes sit between the fields an assertion wants to match).
+///
+/// Requires `ClusterOpts::log_to_files`.
+pub fn read_log(dir: &Path, name: &str) -> String {
+    let raw = std::fs::read_to_string(dir.join(format!("{name}.log")))
+        .unwrap_or_else(|e| panic!("reading {name}.log (is log_to_files set?): {e}"));
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        // A CSI sequence is `ESC [ <params> <final>`, with `<final>` in `@`..=`~`. Anything else
+        // after an ESC is left alone rather than guessed at.
+        if c != '\u{1b}' || chars.peek() != Some(&'[') {
+            out.push(c);
+            continue;
+        }
+        chars.next(); // the '['
+        for c in chars.by_ref() {
+            if ('@'..='~').contains(&c) {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// The cluster shape one e2e test asks for — [`spawn_cluster`] turns it into `n` per-node
 /// HOCON configs + `node-full` processes.
+///
+/// [`spawn_mesh_cluster`] reuses the same shape for an explicit-`mesh { }` cluster and simply
+/// ignores the seed-mode-only fields (`seed`, `light_nodes`): in mesh mode identities come from
+/// key files and the committee is the declared peer list.
 pub struct ClusterOpts {
     /// Committee size (one `node-full` process per index `0..n`).
     pub n: usize,
+    /// How many storage-less `node-light` processes to spawn alongside (slots `0..light_nodes`).
+    /// `0` (the default shape for the committee-only tests) writes no `node.light_nodes` key at
+    /// all, so those configs stay byte-identical to what they were before light slots existed.
+    pub light_nodes: usize,
     /// Deterministic identity seed shared by every node.
     pub seed: u64,
     /// Key epoch the committee serves.
     pub epoch: u32,
     /// Dedup-plane genesis instant (`dedup.genesis_secs`).
     pub genesis_secs: u64,
-    /// P2p base port: node `i` listens on `+i`, its co-located gateway on `+n+i`.
+    /// P2p base port. ONE identity per host: node `i` listens on `+i`, and light slot `i` (if
+    /// any) on `+n+i`. Port budget `n + light`, contiguous.
     pub base_port: u16,
     /// gRPC base port: node `i` serves on `+i`.
     pub grpc_base: u16,
@@ -53,8 +110,12 @@ pub struct ClusterOpts {
     pub reshare_interval_blocks: Option<u64>,
     /// `dedup.active_generations`, when the test exercises resharing.
     pub active_generations: Option<u64>,
-    /// `true` → each node's stdout/stderr goes to `dir/node{i}.log`; `false` → discarded.
+    /// `true` → each node's stdout/stderr goes to `dir/node{i}.log` / `dir/light{i}.log`;
+    /// `false` → discarded.
     pub log_to_files: bool,
+    /// `RUST_LOG` for every spawned child (`init_tracing` prefers it over `log.level`). `None`
+    /// leaves the child to inherit this process's environment, which is the default.
+    pub rust_log: Option<&'static str>,
     /// volo caller name for [`ClusterOpts::client`].
     pub client_name: &'static str,
 }
@@ -71,10 +132,226 @@ impl ClusterOpts {
         let addr: SocketAddr = ([127, 0, 0, 1], self.grpc_base + i as u16).into();
         FingerprintServiceClientBuilderV2::new(self.client_name).address(addr).build()
     }
+
+    /// v1 (compute-only — the only surface a light node serves) gRPC client for light slot `i`,
+    /// which serves on `grpc_base + n + i` (the same `+n+i` re-basing the p2p ports use).
+    pub fn light_client(&self, i: usize) -> FingerprintServiceClient {
+        let addr: SocketAddr = ([127, 0, 0, 1], self.grpc_base + (self.n + i) as u16).into();
+        FingerprintServiceClientBuilder::new(self.client_name).address(addr).build()
+    }
 }
 
-/// Spawn `opts.n` `node-full` processes (indices `0..n`), one config each.
+/// Spawn one node process: `bin` with `cfg_path`, output to `dir/{name}.log` or discarded.
+fn spawn_node(bin: &str, dir: &Path, name: &str, cfg_path: &Path, opts: &ClusterOpts) -> Child {
+    // Both binaries' tracing goes to stdout.
+    let (stdout, stderr) = if opts.log_to_files {
+        let log = std::fs::File::create(dir.join(format!("{name}.log"))).unwrap();
+        let log2 = log.try_clone().unwrap();
+        (Stdio::from(log), Stdio::from(log2))
+    } else {
+        (Stdio::null(), Stdio::null())
+    };
+    let mut cmd = Command::new(bin);
+    cmd.arg(cfg_path).stdout(stdout).stderr(stderr);
+    if let Some(filter) = opts.rust_log {
+        cmd.env("RUST_LOG", filter);
+    }
+    cmd.spawn().unwrap_or_else(|e| panic!("spawn {name}: {e}"))
+}
+
+/// Spawn `opts.n` `node-full` processes (indices `0..n`) plus `opts.light_nodes` `node-light`
+/// processes (light slots `0..light_nodes`), one config each.
 pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
+    // Only emitted when there really are light nodes, so a committee-only cluster's config is
+    // byte-identical to what it was before this field existed.
+    let light_key = if opts.light_nodes > 0 {
+        format!(", light_nodes = {}", opts.light_nodes)
+    } else {
+        String::new()
+    };
+    let mut kids = Vec::with_capacity(opts.n + opts.light_nodes);
+    for i in 0..opts.n {
+        let mut dedup = format!(
+            "enabled = true, genesis_secs = {}, block_interval_secs = 1",
+            opts.genesis_secs
+        );
+        if let Some(blocks) = opts.reshare_interval_blocks {
+            dedup.push_str(&format!(", reshare_interval_blocks = {blocks}"));
+        }
+        if let Some(generations) = opts.active_generations {
+            dedup.push_str(&format!(", active_generations = {generations}"));
+        }
+        let cfg_path = dir.join(format!("node{i}.conf"));
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "node {{ seed = {}, size = {}, index = {i}, epoch = {}, base_port = {}{light_key} }}\n\
+                 committee {{ combine_timeout_ms = {}, mesh_warmup_secs = 12 }}\n\
+                 dedup {{ {dedup} }}\n\
+                 grpc {{ listen = \"127.0.0.1:{}\" }}\n\
+                 log {{ level = \"{}\" }}\n",
+                opts.seed,
+                opts.n,
+                opts.epoch,
+                opts.base_port,
+                opts.combine_timeout_ms,
+                opts.grpc_base + i as u16,
+                opts.log_level,
+            ),
+        )
+        .unwrap();
+        kids.push(spawn_node(
+            env!("CARGO_BIN_EXE_node-full"),
+            dir,
+            &format!("node{i}"),
+            &cfg_path,
+            opts,
+        ));
+    }
+    // Light slots: `node.index` selects the light slot (p2p `base_port + n + i`), and the gRPC
+    // front door mirrors that re-basing at `grpc_base + n + i` so it never collides with a
+    // committee node's.
+    for i in 0..opts.light_nodes {
+        let cfg_path = dir.join(format!("light{i}.conf"));
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "node {{ seed = {}, size = {}, index = {i}, epoch = {}, base_port = {}{light_key} }}\n\
+                 committee {{ combine_timeout_ms = {}, mesh_warmup_secs = 12 }}\n\
+                 grpc {{ listen = \"127.0.0.1:{}\" }}\n\
+                 log {{ level = \"{}\" }}\n",
+                opts.seed,
+                opts.n,
+                opts.epoch,
+                opts.base_port,
+                opts.combine_timeout_ms,
+                opts.grpc_base + (opts.n + i) as u16,
+                opts.log_level,
+            ),
+        )
+        .unwrap();
+        kids.push(spawn_node(
+            env!("CARGO_BIN_EXE_node-light"),
+            dir,
+            &format!("light{i}"),
+            &cfg_path,
+            opts,
+        ));
+    }
+    KillAll(kids)
+}
+
+/// Mint one host's p2p identity by running the real `cli keygen` binary, and return the peer
+/// line it prints.
+///
+/// Deliberately the BINARY and not `fp_bin::keyfile` directly: `cli keygen` is the operator's
+/// only supported way to create a key, so a test that reimplemented it could pass while the
+/// documented flow was broken. The printed line is pasted verbatim into the peer list below,
+/// exactly as the runbook tells an operator to do.
+pub fn keygen(key_path: &Path, address: &str) -> String {
+    keygen_with_egress(key_path, address, None)
+}
+
+/// [`keygen`] with an explicit `--egress <ip>` — the peer's expected inbound source IP.
+///
+/// Mandatory for a DNS-addressed peer (a name carries no IP, and the listener filters inbound
+/// connections by source IP before the handshake), so this is the flow a hostname-addressed
+/// cluster is provisioned through.
+pub fn keygen_with_egress(key_path: &Path, address: &str, egress: Option<&str>) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cli"));
+    cmd.args(["keygen", "--out"]).arg(key_path).args(["--address", address]);
+    if let Some(ip) = egress {
+        cmd.args(["--egress", ip]);
+    }
+    let out = cmd.output().unwrap_or_else(|e| panic!("running cli keygen: {e}"));
+    assert!(
+        out.status.success(),
+        "cli keygen failed for {address}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = String::from_utf8(out.stdout).expect("keygen printed non-UTF8").trim().to_owned();
+    assert!(line.starts_with("{ public_key = \""), "unexpected keygen output: {line}");
+    if egress.is_some() {
+        assert!(line.contains("egress = \""), "--egress must reach the peer line: {line}");
+    }
+    line
+}
+
+/// The cluster-wide `mesh { }` knobs a mesh-mode e2e test varies. Everything else about a mesh
+/// cluster (one `cli keygen` identity per host, a byte-identical peer list, per-host `listen`)
+/// is fixed by [`spawn_mesh_cluster_with`].
+pub struct MeshOpts {
+    /// The HOST PART written into every peer's `address`. `"127.0.0.1"` produces an
+    /// `Ingress::Socket`; a NAME (`"localhost"`) produces an `Ingress::Dns` that the dialer
+    /// resolves fresh on every dial attempt.
+    pub peer_host: &'static str,
+    /// Every peer's `egress` — its expected inbound source IP. `None` is only legal for an
+    /// IP-addressed peer; a DNS-addressed one is rejected at startup without it, because a name
+    /// carries no IP and the listener filters inbound connections by source IP BEFORE the
+    /// handshake.
+    pub egress: Option<&'static str>,
+    /// `mesh.profile`: `"local"` (upstream's demo timings) or `"recommended"` (production).
+    pub profile: &'static str,
+    /// `committee.mesh_warmup_secs` — how long the p2p mesh is given to form before the
+    /// **one-shot** boot DKG runs. The DKG is not retried: a node whose mesh is still
+    /// incomplete when it fires dies with `distributed DKG failed`, so this is the knob that
+    /// absorbs a slow profile.
+    pub warmup_secs: u64,
+}
+
+impl MeshOpts {
+    /// The shape every mesh test used before any of them varied it: IP-addressed loopback peers,
+    /// upstream's demo profile, 12 s of warmup.
+    pub const LOOPBACK: Self = Self {
+        peer_host: "127.0.0.1",
+        egress: None,
+        profile: "local",
+        warmup_secs: 12,
+    };
+}
+
+/// [`spawn_mesh_cluster_with`] on [`MeshOpts::LOOPBACK`].
+pub fn spawn_mesh_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
+    spawn_mesh_cluster_with(dir, opts, &MeshOpts::LOOPBACK)
+}
+
+/// Spawn `opts.n` `node-full` processes in **explicit mesh mode** on loopback: one `cli keygen`
+/// identity per host, one cluster-wide `mesh { }` block byte-identical in every config, and
+/// per-host `listen` / `private_key_file`. No `node.seed` / `size` / `base_port` anywhere — the
+/// committee is the declared peer list.
+///
+/// `allow_private_ips = true` is REQUIRED on loopback and is not incidental: `is_global` excludes
+/// loopback, so under the default every peer would be undialable. `mesh.profile` is the caller's
+/// (`MeshOpts::profile`) because it is the one thing a loopback box makes expensive:
+/// `recommended()` admits ONE inbound handshake per source IP per 5 s and then holds a failed
+/// peer down for a 60 s cooldown, which serialises four hosts that all share `127.0.0.1` — see
+/// `mesh_recommended.rs`.
+///
+/// Writes `dir/node{i}.conf` and `dir/node{i}.key`; the configs are readable back through
+/// `fp_bin::config::Config` so a test can assert what each host resolved.
+pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) -> KillAll {
+    // One identity per host, minted by the operator-facing binary. The peer line is pasted
+    // verbatim into every host's list, exactly as the runbook says — so if `peer_host` is a name,
+    // a NAME is what the whole cluster tracks.
+    let peers: Vec<String> = (0..opts.n)
+        .map(|i| {
+            keygen_with_egress(
+                &dir.join(format!("node{i}.key")),
+                &format!("{}:{}", mesh.peer_host, opts.base_port + i as u16),
+                mesh.egress,
+            )
+        })
+        .collect();
+    // The cluster-wide half: byte-identical in every host's config, which is the property the
+    // gen-0 `Finalize` members bytes depend on.
+    let cluster_block = format!(
+        "  committee_peers = [\n    {}\n  ]\n  \
+         profile           = \"{}\"\n  \
+         allow_private_ips = true\n",
+        peers.join("\n    "),
+        mesh.profile,
+    );
+
     let mut kids = Vec::with_capacity(opts.n);
     for i in 0..opts.n {
         let mut dedup = format!(
@@ -91,37 +368,33 @@ pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
         std::fs::write(
             &cfg_path,
             format!(
-                "node {{ seed = {}, size = {}, index = {i}, epoch = {}, base_port = {} }}\n\
-                 committee {{ combine_timeout_ms = {}, mesh_warmup_secs = 12 }}\n\
+                "node {{ index = {i}, epoch = {} }}\n\
+                 mesh {{\n  \
+                   listen           = \"127.0.0.1:{}\"\n  \
+                   private_key_file = \"{}\"\n\
+                 {cluster_block}}}\n\
+                 committee {{ combine_timeout_ms = {}, mesh_warmup_secs = {} }}\n\
                  dedup {{ {dedup} }}\n\
                  fingerprint {{ financial_institution_id_schemes = [\"dbc\", \"aba\"] }}\n\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
                  log {{ level = \"{}\" }}\n",
-                opts.seed,
-                opts.n,
                 opts.epoch,
-                opts.base_port,
+                opts.base_port + i as u16,
+                dir.join(format!("node{i}.key")).display(),
                 opts.combine_timeout_ms,
+                mesh.warmup_secs,
                 opts.grpc_base + i as u16,
                 opts.log_level,
             ),
         )
         .unwrap();
-        let (stdout, stderr) = if opts.log_to_files {
-            // node-full's tracing goes to stdout.
-            let log = std::fs::File::create(dir.join(format!("node{i}.log"))).unwrap();
-            let log2 = log.try_clone().unwrap();
-            (Stdio::from(log), Stdio::from(log2))
-        } else {
-            (Stdio::null(), Stdio::null())
-        };
-        let child = Command::new(env!("CARGO_BIN_EXE_node-full"))
-            .arg(&cfg_path)
-            .stdout(stdout)
-            .stderr(stderr)
-            .spawn()
-            .expect("spawn node-full");
-        kids.push(child);
+        kids.push(spawn_node(
+            env!("CARGO_BIN_EXE_node-full"),
+            dir,
+            &format!("node{i}"),
+            &cfg_path,
+            opts,
+        ));
     }
     KillAll(kids)
 }

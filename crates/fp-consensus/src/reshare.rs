@@ -1,9 +1,9 @@
 //! # reshare — the proactive-reshare driver (Stage 5, the finale)
 //!
 //! Every generation plumbing piece already exists (slices 1–4): the directory's
-//! `(epoch, generation)` axis, the node share-ring
-//! ([`InstallGeneration`](fp_p2p::NodeControl::InstallGeneration)), the gateway pinning the
-//! latest generation ([`install_generation`](fp_p2p::GatewayInstaller::install_generation)),
+//! `(epoch, generation)` axis, the host's share-ring
+//! ([`install_generation`](fp_p2p::EvalMailbox::install_generation)), the gather pinning the
+//! latest generation ([`install_view`](fp_p2p::EvalMailbox::install_view)),
 //! [`FsCommand::Finalize`]`{generation}`, [`dkg_run`]'s reshare mode, and the config knobs
 //! `R = reshare_interval_blocks` + `N = active_generations`. **What was missing: nothing
 //! DROVE a reshare at runtime.** This module is that driver.
@@ -31,16 +31,18 @@
 //! Only ONE reshare round is ever in flight: the loop `await`s the round to completion before
 //! it will act on the next boundary. The round's [`dkg_run`] — BLS-heavy `Dealer::start` /
 //! `player.finalize` (Lagrange + pairings) — is spawned `.shared(true)` onto the runtime's
-//! blocking pool, mirroring `node_serve`, so it never starves the cooperative OPRF `gather` +
-//! Simplex timers.
+//! blocking pool, so it never starves the cooperative OPRF `gather` + Simplex timers.
 //!
 //! ## Reliable + ordered rollover
 //!
-//! The new share reaches `node_serve`'s ring **reliably** (`NodeMailbox::install_generation`, awaiting capacity —
-//! not the lossy `try_send`), and the ordering is **node-ring first, then gateway**: never pin
-//! `g+1` on the gateway before the local ring holds it and a crossover grace lets peers install
-//! theirs, or the pinned-generation `gather` would find too few `g+1` answerers. `N ≥ 2` keeps
-//! the old generation serving throughout the crossover.
+//! Both halves of the rollover now land on the host's ONE Evaluate actor
+//! ([`EvalMailbox`](fp_p2p::EvalMailbox)) — but they remain two distinct, ORDERED steps. The new
+//! share reaches the share ring **reliably** ([`install_generation`](fp_p2p::EvalMailbox::install_generation),
+//! whose `Err` means the actor is gone — not the lossy, idempotent status verdicts), and only
+//! then, after a crossover grace, does this host roll the generation its own gathers PIN
+//! ([`install_view`](fp_p2p::EvalMailbox::install_view)). Never pin `g+1` before enough hosts
+//! can answer for it, or the pinned-generation `gather` finds too few `g+1` answerers. `N ≥ 2`
+//! keeps the old generation serving throughout the crossover.
 
 use std::time::Duration;
 
@@ -52,7 +54,7 @@ use futures::channel::mpsc as fmpsc;
 use futures::{FutureExt, StreamExt};
 
 use fp_core::{FpSuite, PsoFpV1, Sharing};
-use fp_p2p::{dkg_run, DkgShare, GatewayInstaller, NodeMailbox};
+use fp_p2p::{dkg_run, DkgShare, EvalMailbox};
 use fp_state::fs::FsCommand;
 
 use crate::agreement::FsConsensusAgreement;
@@ -171,24 +173,26 @@ pub struct ReshareParams {
     pub phase_timeout: Duration,
     /// Outer bound on the agreement seam (retryable `Timeout`); margin over one real round.
     pub agreement_timeout: Duration,
-    /// After the local ring installs `g+1`, wait this long before rolling the gateway — the
-    /// crossover window in which peers install their `g+1` rings while everyone still serves `g`.
+    /// After the local ring installs `g+1`, wait this long before this host's gathers PIN
+    /// `g+1` — the crossover window in which the OTHER hosts install their `g+1` rings while
+    /// everyone still serves `g`. (Pre-merge this separated the node ring from a *separate*
+    /// co-located gateway identity; post-merge the host that pins `g+1` is the host that just
+    /// installed it, so the grace covers only peer lag — the same safety property, since a
+    /// pinned generation is only useful once ≥ `t` hosts can answer for it.)
     pub crossover_grace: Duration,
     /// The (fixed) key epoch this driver reshares within.
     pub epoch: u32,
     /// `R` — reshare cadence in blocks (`0` disables the driver).
     ///
     /// The transition buffer `N = active_generations` is NOT a driver knob: it is enforced at
-    /// construction by the three retention windows the crossover relies on — the gateway's
-    /// `active_generations` ([`LocalGateway::new`](fp_p2p::LocalGateway)), the node ring's
+    /// construction by the three retention windows the crossover relies on — the Evaluate
+    /// actor's pinned-view window ([`eval_spawn`](fp_p2p::eval_spawn)), the node ring's
     /// `GENERATIONS_RETAINED`, and the directory's `keep_generations` — which the caller must
     /// keep aligned (all default to 3). The driver only drives the cadence.
     pub reshare_interval_blocks: u64,
     /// The directory `Finalize.members` `(node_id, endpoint, ed25519 key)`, byte-identical on
     /// every node so the N `Finalize{g+1}` submissions command-id-dedup to one.
     pub finalize_members: Vec<(u32, String, PublicKey)>,
-    /// The gateway membership `(node PK, share index)` for rolling a new generation's view.
-    pub gateway_members: Vec<(PublicKey, u32)>,
     /// `[opens_day, expires_day]` for the epoch (generation-invariant window).
     pub window: (u64, u64),
 }
@@ -206,8 +210,7 @@ pub async fn run_reshare_driver<S, R, E>(
     fs_handle: FsHandle<Suite>,
     reshare_sender: S,
     reshare_receiver: R,
-    mut control_tx: NodeMailbox,
-    gateway: GatewayInstaller,
+    mailbox: EvalMailbox,
     params: ReshareParams,
     initial: DkgShare,
 ) where
@@ -241,9 +244,7 @@ pub async fn run_reshare_driver<S, R, E>(
         let generation = current_gen + 1;
 
         tracing::info!(height, generation, "reshare boundary — driving generation rollover");
-        match run_round(&ctx, &fs_handle, &mut channel, &mut control_tx, &gateway, &params, &prior, generation)
-            .await
-        {
+        match run_round(&ctx, &fs_handle, &mut channel, &mailbox, &params, &prior, generation).await {
             Some(new_share) => {
                 prior = new_share;
                 current_gen = generation;
@@ -261,14 +262,13 @@ pub async fn run_reshare_driver<S, R, E>(
 
 /// One serialized reshare round for `generation`. Returns the new [`DkgShare`] on success, or
 /// `None` (retryable) on any failure. Crypto runs on the blocking pool; the rollover is
-/// node-ring-first then gateway, with a crossover grace between.
-#[allow(clippy::too_many_arguments)] // 8 distinct long-lived resources; the per-round scalars are derived inside
+/// share-ring-first then pinned-view, with a crossover grace between.
+#[allow(clippy::too_many_arguments)] // 7 distinct long-lived resources; the per-round scalars are derived inside
 async fn run_round<S, E>(
     ctx: &E,
     fs_handle: &FsHandle<Suite>,
     channel: &mut ReshareDkgChannel<S>,
-    control_tx: &mut NodeMailbox,
-    gateway: &GatewayInstaller,
+    mailbox: &EvalMailbox,
     params: &ReshareParams,
     prior: &DkgShare,
     generation: u32,
@@ -331,20 +331,23 @@ where
         members: params.finalize_members.clone(),
     });
 
-    // 4. Node ring FIRST, RELIABLY: `send().await` (awaits capacity), NOT the lossy `try_send`
-    //    the idempotent status bridge uses — a dropped `InstallGeneration` would silently leave
-    //    this node unable to serve `g+1`.
-    if control_tx.install_generation(params.epoch, generation, new.share.clone()).await.is_err() {
-        tracing::warn!(generation, "node_serve control channel closed — cannot install reshared share");
+    // 4. Share ring FIRST, RELIABLY — an `Err` here means the Evaluate actor is gone, not that
+    //    the message was dropped for capacity, and a lost `InstallGeneration` (unlike an
+    //    idempotent, re-sent status verdict) would silently leave this host unable to serve
+    //    `g+1` for good. So it aborts the round rather than proceeding to pin a generation
+    //    this host cannot answer for.
+    if mailbox.install_generation(params.epoch, generation, new.share.clone()).await.is_err() {
+        tracing::warn!(generation, "Evaluate actor gone — cannot install reshared share");
         return None;
     }
 
-    // 5. Crossover grace, THEN roll the gateway to pin `g+1`. During the grace every node
-    //    installs its `g+1` ring while all gateways still pin `g` (still fully served); after
-    //    it, ≥ t nodes hold `g+1`, so the pinned-`g+1` gather finds its answerers. `N ≥ 2`
+    // 5. Crossover grace, THEN pin `g+1` for this host's gathers. The two steps stay ORDERED
+    //    and separated even though both now go to the same actor: during the grace every host
+    //    installs its `g+1` ring while every gather still pins `g` (still fully served); after
+    //    it, ≥ t hosts hold `g+1`, so the pinned-`g+1` gather finds its answerers. `N ≥ 2`
     //    keeps `g` live throughout, so a compute mid-crossover never sees an OPRF outage.
     ctx.sleep(params.crossover_grace).await;
-    gateway.install_generation(generation, sharing, params.gateway_members.clone());
+    mailbox.install_view(generation, sharing);
 
     Some(new)
 }

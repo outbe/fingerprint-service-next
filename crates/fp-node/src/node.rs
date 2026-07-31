@@ -183,6 +183,16 @@ impl<S: FpSuite> FpNode<S> {
         key.shares.get(&generation).ok_or(NodeError::UnknownGeneration(epoch, generation))
     }
 
+    /// An **owned** clone of the share for `(epoch, generation)`, subject to the identical
+    /// liveness/generation checks as [`live_share`](FpNode::live_share). For a caller that
+    /// must take the share *out* of the keyring's borrow — the merged Evaluate actor looks
+    /// the share up on its loop and then hands it to an offloaded task, so it cannot hold a
+    /// `&Share` across the spawn. The clone is a scalar copy; the original still zeroizes on
+    /// eviction, and the clone lives only for the one batch it evaluates.
+    pub fn live_share_cloned(&self, epoch: u32, generation: u32) -> Result<Share, NodeError> {
+        self.live_share(epoch, generation).cloned()
+    }
+
     /// Evaluate already-decoded blinded points for a `Live` epoch → shards.
     /// Callers handling untrusted wire bytes should use
     /// [`evaluate_wire`](FpNode::evaluate_wire), which decodes (and thereby
@@ -216,16 +226,33 @@ impl<S: FpSuite> FpNode<S> {
         blinded: &[B],
     ) -> Result<Shards<S>, NodeError> {
         let share = self.live_share(epoch, generation)?;
-        let eval_one = |(i, b): (usize, &B)| -> Result<Point<S>, NodeError> {
-            let p = <Point<S>>::decode(b.as_ref()).map_err(|e| NodeError::InvalidPoint(i, format!("{e:?}")))?;
-            Ok(S::node_eval(share, &p).value)
-        };
-        let results: Vec<Result<Point<S>, NodeError>> = if blinded.len() < PARALLEL_THRESHOLD {
-            blinded.iter().enumerate().map(eval_one).collect()
-        } else {
-            shard_pool().map_collect_vec(blinded.iter().enumerate(), eval_one)
-        };
-        let shards = results.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(Shards { node_id: share.index.get(), shards })
+        evaluate_wire_with(share, blinded)
     }
+}
+
+/// Evaluate **wire** blinded points with an already-resolved `share` — the body of
+/// [`FpNode::evaluate_wire`], factored out so a caller that holds only the share (having
+/// resolved it earlier, e.g. on an actor loop before offloading the CPU work) runs the
+/// *identical* code path.
+///
+/// Each point is decoded through commonware's validating reader, enforcing S2 (canonical,
+/// on-curve, **in-subgroup**, non-infinity); a single bad point fails the whole batch with
+/// its request index. Decode (the dominant cost — that S2 subgroup check) is **fused with
+/// the shard scalar-mult in one parallel pass across all cores**, so validation parallelizes
+/// too, not just the multiply. Order-preserving; small batches stay serial.
+pub fn evaluate_wire_with<S: FpSuite, B: AsRef<[u8]> + Sync>(
+    share: &Share,
+    blinded: &[B],
+) -> Result<Shards<S>, NodeError> {
+    let eval_one = |(i, b): (usize, &B)| -> Result<Point<S>, NodeError> {
+        let p = <Point<S>>::decode(b.as_ref()).map_err(|e| NodeError::InvalidPoint(i, format!("{e:?}")))?;
+        Ok(S::node_eval(share, &p).value)
+    };
+    let results: Vec<Result<Point<S>, NodeError>> = if blinded.len() < PARALLEL_THRESHOLD {
+        blinded.iter().enumerate().map(eval_one).collect()
+    } else {
+        shard_pool().map_collect_vec(blinded.iter().enumerate(), eval_one)
+    };
+    let shards = results.into_iter().collect::<Result<Vec<_>, _>>()?;
+    Ok(Shards { node_id: share.index.get(), shards })
 }

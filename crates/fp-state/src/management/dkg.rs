@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 
 use commonware_cryptography::bls12381::{
-    dkg::feldman_desmedt::{Dealer, Info, Logs, Output, Player},
+    dkg::feldman_desmedt::{Dealer, Info, Logs, Output, Player, Verdict},
     primitives::{group::Share, sharing::Mode},
 };
 use commonware_cryptography::Signer;
@@ -33,7 +33,7 @@ use commonware_math::algebra::Random;
 use commonware_parallel::Sequential;
 use commonware_utils::{ordered::Set, TryCollect};
 use fp_core::{FpSuite, IdentityPublic, Sharing};
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
 
 use super::error::CommitteeError;
 
@@ -80,7 +80,7 @@ impl<S: FpSuite> LocalCommittee<S> {
     /// Run the **initial** DKG across `n` freshly-generated identities (every
     /// participant is both dealer and player, all honest). `k_e` is random and
     /// never reconstructed (S1).
-    pub fn generate<R: CryptoRngCore>(
+    pub fn generate<R: CryptoRng>(
         rng: &mut R,
         namespace: &[u8],
         n: usize,
@@ -96,7 +96,7 @@ impl<S: FpSuite> LocalCommittee<S> {
     /// shares; [`New`](MemberSpec::New) members join with freshly-generated
     /// identities. `PK_e` is preserved, so already-issued fingerprints remain
     /// valid. `round` must increase. Requires `≥ t` continuing members.
-    pub fn reshare<R: CryptoRngCore>(
+    pub fn reshare<R: CryptoRng>(
         &self,
         rng: &mut R,
         namespace: &[u8],
@@ -136,7 +136,7 @@ impl<S: FpSuite> LocalCommittee<S> {
     /// One Feldman–Desmedt round: deal → ack → signed logs → player finalize.
     /// `dealers` carries each dealer's prior share (`Some` for a reshare, `None`
     /// for the initial DKG); `players` is the new committee.
-    fn run_round<R: CryptoRngCore>(
+    fn run_round<R: CryptoRng>(
         rng: &mut R,
         namespace: &[u8],
         round: u64,
@@ -185,7 +185,13 @@ impl<S: FpSuite> LocalCommittee<S> {
                 .map_err(|e| CommitteeError::Dkg(format!("dealer start: {e:?}")))?;
             for (player_pk, priv_msg) in priv_msgs {
                 if let Some(player) = player_map.get_mut(&player_pk) {
-                    if let Some(ack) = player.dealer_message::<S::Faults>(
+                    // `Verdict::Valid` is exactly commonware 2026.5's `Some`: that API returned
+                    // `None` for every case 2026.7 now splits into `Skip` (already have this
+                    // dealer's view) and `Fault` (unknown dealer / bad pub_msg / bad priv_msg), so
+                    // ignoring both preserves the prior behaviour precisely. This is a
+                    // single-process trusted-dealer simulation, so neither is reachable here;
+                    // penalising a `Fault` belongs to the real DKG in `fp_p2p::dkg_run`.
+                    if let Verdict::Valid(ack) = player.dealer_message::<S::Faults>(
                         dealer_key.public_key(),
                         pub_msg.clone(),
                         priv_msg,
@@ -234,7 +240,7 @@ pub struct Ceremony<S: FpSuite>(core::marker::PhantomData<S>);
 
 impl<S: FpSuite> Ceremony<S> {
     /// Run the initial DKG and return the public [`DealtKey`].
-    pub fn run_local<R: CryptoRngCore>(
+    pub fn run_local<R: CryptoRng>(
         rng: &mut R,
         namespace: &[u8],
         n: usize,

@@ -1,8 +1,13 @@
 //! One-process wiring of the full topology: the gRPC `FingerprintService` →
-//! `GatewayClient` → **gateway** (`gateway_serve`) → committee **nodes**
-//! (`node_serve`), all over commonware-p2p on one deterministic runtime. The
-//! service's async handler awaits the gateway round-trip; the resulting `F`
-//! matches a direct in-process reference.
+//! `GatewayClient` → the committee's **merged Evaluate actors** (`eval_spawn`), all over
+//! commonware-p2p on one deterministic runtime. The client sends a remote `"C"` to host 0,
+//! which gathers the round — contributing its own shard in-process — and answers `"R"`. The
+//! service's async handler awaits that round trip; the resulting `F` matches a direct
+//! in-process reference.
+//!
+//! This is the **only remaining coverage of the `"C"`/`"R"` wire path from a gRPC front door**,
+//! so it stays a remote-`"C"` test: it must not be converted to the in-process
+//! `CombineHandle`.
 #![cfg(test)]
 
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -11,7 +16,7 @@ use std::time::Duration;
 use commonware_cryptography::Signer;
 use commonware_math::algebra::Random as _;
 use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
-use commonware_runtime::{deterministic, Quota, Runner, Spawner, Supervisor};
+use commonware_runtime::{deterministic, Quota, Runner, Supervisor};
 use pilota::FastStr;
 use volo_grpc::Request;
 
@@ -19,7 +24,7 @@ use fp_canonical::{canonical, epoch_of, Direction};
 use fp_state::management::dkg::LocalCommittee;
 use fp_core::{ed25519, EpochStatus, FpSuite, PsoFpV1, N3f1};
 use fp_node::FpNode;
-use fp_p2p::{gateway_serve, node_serve, GatewayClient};
+use fp_p2p::{eval_spawn, GatewayClient};
 
 use crate::net::pso::transaction_fingerprinting::common::v1 as common;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
@@ -45,13 +50,11 @@ fn grpc_front_door_over_p2p_committee() {
         let need = dealt.sharing.required::<N3f1>() as usize;
         let pk_e = *dealt.sharing.public();
 
-        // ----- p2p identities: n nodes + 1 gateway + 1 client (the front door) -----
+        // ----- p2p identities: n hosts (ONE identity each) + 1 client (the front door) -----
         let node_pks: Vec<ed25519::PublicKey> =
             (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
-        let gateway_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let client_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let mut peers = node_pks.clone();
-        peers.push(gateway_pk.clone());
         peers.push(client_pk.clone());
 
         let (network, oracle) = Network::new_with_peers(
@@ -68,26 +71,31 @@ fn grpc_front_door_over_p2p_committee() {
 
         let quota = Quota::per_second(NonZeroU32::MAX);
         let (client_tx, client_rx) = oracle.control(client_pk.clone()).register(0, quota).await.unwrap();
-        let (gw_tx, gw_rx) = oracle.control(gateway_pk.clone()).register(0, quota).await.unwrap();
 
-        // The gateway (Combine) over the committee.
-        let g_sharing = dealt.sharing.clone();
+        // The committee: one merged Evaluate actor per host, on its ONE p2p identity. Host 0
+        // additionally serves the client's remote `"C"` — it is the aggregator AND a share
+        // holder, so its own shard comes from the in-process path, not the wire.
         let g_members: Vec<(ed25519::PublicKey, u32)> =
             node_pks.iter().cloned().zip(dealt.shares.iter().map(|s| s.index.get())).collect();
-        let g_clock = context.child("gw");
-        context.child("gateway").spawn(move |_| async move {
-            gateway_serve(gw_tx, gw_rx, g_clock, g_sharing, g_members, need, Duration::from_secs(5)).await
-        });
-
-        // The committee nodes (Evaluate).
         for (i, pk) in node_pks.iter().enumerate() {
             let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
             let mut node = FpNode::<Suite>::new();
             node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
             // Pure-OPRF wiring test: the epoch is installed Live directly, so the lifecycle
-            // control channel is left idle (its sender is dropped immediately).
-            let (_control_tx, control_rx) = fp_p2p::node_control_channel();
-            context.child("node").spawn(move |_| node_serve(tx, rx, node, control_rx));
+            // mailbox is left idle (both handles are dropped immediately — the actor must keep
+            // serving with its control channel closed).
+            drop(eval_spawn(
+                context.child("host"),
+                tx,
+                rx,
+                pk.clone(),
+                node,
+                dealt.sharing.clone(),
+                g_members.clone(),
+                need,
+                Duration::from_secs(5),
+                1, // single-generation test committee
+            ));
         }
         let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
         for a in &peers {
@@ -98,12 +106,12 @@ fn grpc_front_door_over_p2p_committee() {
             }
         }
 
-        // ----- the front door: client → gateway → nodes -----
+        // ----- the front door: client → host 0's merged actor → the committee -----
         let client = GatewayClient::start(
             context.child("client"),
             epoch,
             pk_e,
-            gateway_pk,
+            node_pks[0].clone(),
             Duration::from_secs(10),
             client_tx,
             client_rx,

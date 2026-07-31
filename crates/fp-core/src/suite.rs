@@ -23,7 +23,7 @@ use commonware_cryptography::{BatchVerifier, Signer};
 use commonware_math::algebra::{Field, HashToGroup, Space};
 use commonware_parallel::Sequential;
 use commonware_utils::Faults;
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
 use sha2::{Digest, Sha256};
 
 use crate::error::Error;
@@ -108,11 +108,15 @@ pub trait FpSuite: 'static {
     /// hold) but ~N× cheaper — 2 MSMs + 1 pairing instead of N pairings. Sound because the
     /// prover commits to `points` before `r` is drawn, so it cannot make the errors cancel
     /// (soundness error ≈ 2⁻¹²⁸). `true` on an empty batch; `false` on a length mismatch.
+    ///
+    /// **In production `rng` MUST be [`crate::csprng`]** (or another OS-seeded CSPRNG). The
+    /// unpredictability of `r` *is* the soundness argument: a seeded, fixed, predictable or
+    /// cross-call-reused `r` lets a malicious gateway or node forge a batch that verifies.
     fn verify_batch(
         pubkey: &GroupKey<Self>,
         messages: &[Point<Self>],
         points: &[Point<Self>],
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> bool
     where
         Point<Self>: Space<SmallScalar>,
@@ -137,7 +141,7 @@ pub trait FpSuite: 'static {
         pk_e: &GroupKey<Self>,
         blinded: &[Point<Self>],
         sigmas: &[Point<Self>],
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> bool
     where
         Point<Self>: Space<SmallScalar>,
@@ -160,7 +164,7 @@ pub trait FpSuite: 'static {
         y_i: &GroupKey<Self>,
         blinded: &[Point<Self>],
         shards: &[Point<Self>],
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> bool
     where
         Point<Self>: Space<SmallScalar>,

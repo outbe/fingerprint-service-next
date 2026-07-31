@@ -19,7 +19,7 @@ use commonware_runtime::{deterministic, Clock, Quota, Runner, Supervisor};
 use fp_consensus::marshal::{FsEngine, FsSubmitError};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_state::dedup::{ClaimEntry, ClaimStatus, DedupConfig, DedupError, LoaderContext, TimeAnchor};
-use fp_state::fs::{FsCommand, FsRejection, FsState};
+use fp_state::fs::{FsCommand, FsRejection, FsState, MgmtRestore};
 use fp_state::management::dkg::LocalCommittee;
 use rand::{rngs::StdRng, SeedableRng};
 
@@ -73,23 +73,27 @@ fn live_marshal_fs_converges() {
         let mut engine_handles = Vec::new();
         let mut fs_handles = Vec::new();
         for (idx, v) in participants.iter().enumerate() {
-            let state = FsState::<PsoFpV1, _>::new(
+            let state = FsState::<PsoFpV1, _>::open(
                 context.child("state").with_attribute("node", idx),
                 DedupConfig::new(TimeAnchor::new(0, 1), format!("st{idx}")),
-            );
+            )
+            .await
+            .unwrap();
             let (vote, cert, res, backfill, broadcast) = regs.remove(v).unwrap();
             let engine = FsEngine::new(
                 context.child("node").with_attribute("node", idx),
                 v.clone(),
                 schemes[idx].clone(),
                 state,
+                MgmtRestore::Restore,
                 oracle.manager(),
                 oracle.control(v.clone()),
                 NonZeroU64::new(1_000_000).unwrap(),
                 format!("fs{idx}"),
                 backfill,
             )
-            .await;
+            .await
+            .expect("assemble the FS engine (store recovery included)");
             let (handle, handles) = engine.start(vote, cert, res, broadcast);
             fs_handles.push(handle);
             engine_handles.push(handles);
@@ -208,7 +212,7 @@ fn live_marshal_fs_converges() {
                 .map(|s| {
                     use commonware_cryptography::Signer as _;
                     use commonware_math::algebra::Random as _;
-                    let key = commonware_cryptography::ed25519::PrivateKey::random(&mut StdRng::seed_from_u64(
+                    let key = commonware_cryptography::ed25519::PrivateKey::random(StdRng::seed_from_u64(
                         s.index.get() as u64,
                     ))
                     .public_key();
@@ -247,4 +251,243 @@ fn live_marshal_fs_converges() {
 
     assert_eq!(roots.len(), N as usize, "one root per validator");
     assert!(roots.iter().all(|r| *r == roots[0]), "replicas diverged on the committed root");
+}
+
+/// **A node restarted mid-run must come back able to SERVE what it served before**, and reconverge
+/// with the peers that stayed live.
+///
+/// This is the management half's durability under real consensus rather than in isolation. The
+/// `Finalize` that populated the directory is finalized and ACKED before the restart, so marshal
+/// will never deliver it again: after the reboot the epoch directory can only come from the durable
+/// snapshot that rode the same atomic commit as the dedup checkpoints. Nothing in this test
+/// re-submits a `Finalize`.
+///
+/// The dedup half is checked in the same breath (a pre-restart `F` must still lose as a duplicate),
+/// and the committed root — which covers the dedup half only — must still agree across every
+/// replica, proving the restart neither lost dedup state nor put the management half into the
+/// consensus digest.
+#[test]
+fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
+    let namespace = b"fp-fs-restart".to_vec();
+    let executor = deterministic::Runner::timed(Duration::from_secs(600));
+    executor.start(move |mut context| async move {
+        let fixture = ed_scheme::fixture(&mut context, &namespace, N);
+        let participants = fixture.participants.clone();
+        let schemes = fixture.schemes.clone();
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("network"),
+            NetConfig {
+                max_size: 1 << 20,
+                disconnect_on_block: true,
+                tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+            },
+            participants.clone(),
+        )
+        .await;
+        network.start();
+
+        // Five channels per node (Simplex vote/cert/resolver + marshal backfill/broadcast).
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let register = |v: commonware_cryptography::ed25519::PublicKey| {
+            let oracle = oracle.clone();
+            async move {
+                let c = oracle.control(v);
+                let vote = c.register(0, quota).await.unwrap();
+                let cert = c.register(1, quota).await.unwrap();
+                let res = c.register(2, quota).await.unwrap();
+                let backfill = c.register(3, quota).await.unwrap();
+                let broadcast = c.register(4, quota).await.unwrap();
+                (vote, cert, res, backfill, broadcast)
+            }
+        };
+        let mut regs = HashMap::new();
+        for v in &participants {
+            regs.insert(v.clone(), register(v.clone()).await);
+        }
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        for v1 in &participants {
+            for v2 in &participants {
+                if v1 != v2 {
+                    oracle.add_link(v1.clone(), v2.clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        let mut engine_handles = Vec::new();
+        let mut fs_handles = Vec::new();
+        for (idx, v) in participants.iter().enumerate() {
+            let state = FsState::<PsoFpV1, _>::open(
+                context.child("state").with_attribute("node", idx),
+                DedupConfig::new(TimeAnchor::new(0, 1), format!("rst{idx}")),
+            )
+            .await
+            .unwrap();
+            let (vote, cert, res, backfill, broadcast) = regs.remove(v).unwrap();
+            let engine = FsEngine::new(
+                context.child("node").with_attribute("node", idx),
+                v.clone(),
+                schemes[idx].clone(),
+                state,
+                MgmtRestore::Restore,
+                oracle.manager(),
+                oracle.control(v.clone()),
+                NonZeroU64::new(1_000_000).unwrap(),
+                format!("rfs{idx}"),
+                backfill,
+            )
+            .await
+            .expect("assemble the FS engine");
+            let (handle, handles) = engine.start(vote, cert, res, broadcast);
+            fs_handles.push(handle);
+            engine_handles.push(handles);
+        }
+
+        context.sleep(Duration::from_secs(5)).await;
+
+        // Pre-restart state, established through consensus on EVERY node: a claim (dedup half) and
+        // a generation-0 Finalize (management half).
+        let claimed = fs_handles[0]
+            .claim(0, vec![ClaimEntry::new([1; 32], LoaderContext::new([10; 32]))])
+            .await
+            .expect("claim finalized");
+        assert!(matches!(claimed[0].status, ClaimStatus::Claimed));
+
+        let dk = LocalCommittee::<PsoFpV1>::generate(&mut StdRng::seed_from_u64(11), b"fs-restart", N as usize)
+            .unwrap()
+            .dealt_key();
+        let members: Vec<(u32, String, _)> = dk
+            .shares
+            .iter()
+            .map(|s| {
+                use commonware_cryptography::Signer as _;
+                use commonware_math::algebra::Random as _;
+                let key = commonware_cryptography::ed25519::PrivateKey::random(StdRng::seed_from_u64(
+                    s.index.get() as u64,
+                ))
+                .public_key();
+                (s.index.get(), format!("n{}:9000", s.index.get()), key)
+            })
+            .collect();
+        fs_handles[0].submit(FsCommand::Finalize {
+            epoch: 0,
+            generation: 0,
+            opens_day: 0,
+            expires_day: 27,
+            sharing: dk.sharing.clone(),
+            members: members.clone(),
+        });
+        fs_handles[0].submit(FsCommand::AgreeQualifiedLogs {
+            round: 4,
+            qualified: dk.members.iter().map(|id| (id.clone(), [3u8; 32])).collect(),
+        });
+        let mut finalized = false;
+        for _ in 0..120 {
+            if fs_handles[0].epoch_status(0, 0).await.is_some() && fs_handles[0].dkg_qualified(4).await.is_some() {
+                finalized = true;
+                break;
+            }
+            context.sleep(Duration::from_millis(500)).await;
+        }
+        assert!(finalized, "the pre-restart Finalize never applied on node 0");
+        let before = fs_handles[0].directory().await.expect("node 0 serves its directory");
+        let info_before = before.get(0, 0).expect("epoch 0 served pre-restart");
+
+        // ── CRASH node 0 ─────────────────────────────────────────────────────────────────────
+        // Abort its tasks (dropping a `Handle` does not stop the task) and drop its handle, so
+        // nothing of the old process survives into the new one.
+        for h in engine_handles.remove(0) {
+            h.abort();
+        }
+        let dead = fs_handles.remove(0);
+        drop(dead);
+
+        // The surviving quorum (3 of 4) keeps making progress while node 0 is down, so the
+        // restarted node must also catch up, not just restore.
+        let dup_while_down = fs_handles[0] // formerly node 1
+            .claim(0, vec![ClaimEntry::new([2; 32], LoaderContext::new([20; 32]))])
+            .await
+            .expect("the surviving quorum keeps finalizing while node 0 is down");
+        assert!(matches!(dup_while_down[0].status, ClaimStatus::Claimed));
+
+        // ── RESTART node 0 ───────────────────────────────────────────────────────────────────
+        // Same partitions (`rst0` / `rfs0`) — a process restart, not a new node. A fresh metrics
+        // label keeps the runtime's registry unambiguous.
+        let v0 = participants[0].clone();
+        let (vote, cert, res, backfill, broadcast) = register(v0.clone()).await;
+        let state = FsState::<PsoFpV1, _>::open(
+            context.child("state_restarted"),
+            DedupConfig::new(TimeAnchor::new(0, 1), "rst0".to_string()),
+        )
+        .await
+        .unwrap();
+        let engine = FsEngine::new(
+            context.child("node_restarted"),
+            v0.clone(),
+            schemes[0].clone(),
+            state,
+            MgmtRestore::Restore,
+            oracle.manager(),
+            oracle.control(v0),
+            NonZeroU64::new(1_000_000).unwrap(),
+            "rfs0".to_string(),
+            backfill,
+        )
+        .await
+        .expect("the restarted engine recovers BOTH halves of the store");
+        let (restarted, handles) = engine.start(vote, cert, res, broadcast);
+        engine_handles.push(handles);
+
+        // It SERVES what it served before, with no new `Finalize` anywhere in this test: the
+        // directory record (PK_e, members, their Y_i, window, sharing), the derived status the
+        // lifecycle bridge polls, and the DKG agreement.
+        let after = restarted.directory().await.expect("the restarted node serves a directory");
+        let info_after = after.get(0, 0).expect("epoch 0 must still be served after the restart");
+        assert_eq!(info_after.pk_e, info_before.pk_e, "PK_e survived the restart");
+        assert_eq!(info_after.status, EpochStatus::Live, "Pending→Live is still derivable");
+        assert_eq!((info_after.opens_day, info_after.expires_day), (0, 27));
+        assert_eq!(info_after.sharing.public(), info_before.sharing.public());
+        assert_eq!(info_after.members.len(), info_before.members.len());
+        for (b, a) in info_before.members.iter().zip(&info_after.members) {
+            assert_eq!(b.node_id, a.node_id);
+            assert_eq!(b.endpoint, a.endpoint);
+            assert_eq!(b.p2p_key, a.p2p_key);
+            assert_eq!(b.verification_key, a.verification_key, "Y_i came back identical");
+        }
+        assert_eq!(
+            restarted.epoch_status(0, 0).await,
+            Some(EpochStatus::Live),
+            "the epoch-status surface the keyring bridge polls answers again"
+        );
+        assert_eq!(
+            restarted.dkg_qualified(4).await,
+            Some(dk.members.iter().map(|id| (id.clone(), [3u8; 32])).collect::<Vec<_>>()),
+            "the DKG agreement survived the restart"
+        );
+
+        // And it RECONVERGES: a claim submitted through the restarted node is finalized by the
+        // whole committee, and a pre-restart fingerprint still loses to its original cursor.
+        let dup = restarted
+            .claim(0, vec![ClaimEntry::new([1; 32], LoaderContext::new([99; 32]))])
+            .await
+            .expect("the restarted node finalizes a claim with the live committee");
+        assert!(
+            matches!(dup[0].status, ClaimStatus::Duplicate { .. }),
+            "a pre-restart F must still lose to its original cursor, got {:?}",
+            dup[0].status
+        );
+
+        // Every replica (restarted one included) agrees on the committed root — which covers the
+        // dedup half ONLY. The management half is deliberately not in the digest, so this also
+        // proves the snapshot work did not accidentally put it there.
+        let mut roots = vec![restarted.committed_root().await];
+        for h in &fs_handles {
+            roots.push(h.committed_root().await);
+        }
+        assert!(
+            roots.iter().all(|r| *r == roots[0]),
+            "a restarted node must reconverge on the committed root: {roots:?}"
+        );
+        drop(engine_handles);
+    });
 }

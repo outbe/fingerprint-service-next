@@ -37,11 +37,12 @@ const N: usize = 4;
 const EPOCH: u32 = 2907;
 const SECS: u64 = 1_758_628_800; // a settlement instant in epoch 2907
 const SEED: u64 = 7;
-const BASE_PORT: u16 = 29_000; // node i → +i, its gateway → +N+i
+const BASE_PORT: u16 = 29_000; // ONE identity per host: node i → +i (light slot i would be +N+i)
 const GRPC_BASE: u16 = 53_000; // node i's gRPC → +i
 
 const OPTS: ClusterOpts = ClusterOpts {
     n: N,
+    light_nodes: 0,
     seed: SEED,
     epoch: EPOCH,
     genesis_secs: SECS,
@@ -52,6 +53,7 @@ const OPTS: ClusterOpts = ClusterOpts {
     reshare_interval_blocks: Some(32),
     active_generations: Some(3),
     log_to_files: false,
+    rust_log: None,
     client_name: "fp-mp",
 };
 

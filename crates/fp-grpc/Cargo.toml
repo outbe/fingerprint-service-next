@@ -34,8 +34,8 @@ tracing = "0.1"
 
 [dev-dependencies]
 # One-process wiring test: gRPC front door → p2p committee on the det. runtime.
-commonware-runtime = { version = "2026.5.0", features = ["test-utils"] }
-commonware-p2p = "2026.5.0"
+commonware-runtime = { version = "2026.7.0", features = ["test-utils"] }
+commonware-p2p = "2026.7.0"
 commonware-cryptography.workspace = true
 commonware-utils.workspace = true # Participant, for the folded in-process reference gateway (tests)
 

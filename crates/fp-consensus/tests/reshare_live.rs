@@ -2,8 +2,10 @@
 //! + simulated p2p — the reliable acceptance bar (the co-located e2e is thermally saturated).
 //!
 //! It stands up a faithful slice of `node-full` for every node — the always-on unified FS
-//! engine, a real generation-0 distributed DKG, `node_serve` (Evaluate) with its control ring,
-//! and the [`run_reshare_driver`] — plus one front gateway to compute fingerprints. Then it:
+//! engine, a real generation-0 distributed DKG, the merged Evaluate actor ([`eval_spawn`]) with
+//! its control mailbox, and the [`run_reshare_driver`]. Exactly as in production there is **one
+//! p2p identity per host**: node 0 is both a share-holding committee member AND the host whose
+//! front door computes the fingerprints. Then it:
 //!
 //!   1. reaches gen-0 Live and computes a reference fingerprint `F0`;
 //!   2. starts the reshare drivers and drives the cluster past the `R`-block boundary;
@@ -14,15 +16,20 @@
 //!   4. drives `keep + 1` reshares and asserts only the **last `keep`** generations are retained,
 //!      and that `F` is still `F0` (invariant across many share refreshes).
 //!
-//! The `need = N` front gateway folds the "every node installed" assertion into the fingerprint
-//! compute: a successful gather means all N node rings hold the pinned (latest) generation.
+//! The `need = N` gather folds TWO assertions into the fingerprint compute. First, "every node
+//! installed": a successful gather means all N share rings hold the pinned (latest) generation.
+//! Second — and this is the strongest assertion in the repo for the one-identity merge — **the
+//! in-process self-shard counted**: the gatherer IS node 0, a p2p frame addressed to oneself is
+//! silently discarded, so at `need = N` only 3 of the 4 shards can possibly arrive over the
+//! wire. Every `F` below is therefore also a proof that node 0 produced and admitted its own
+//! shard in-process, across every reshare generation.
 //!
 //! The scenario is parameterized by `keep = active_generations`, the **single** retention window
 //! threaded through all THREE consumers exactly as `node-full` does: the node share-ring
-//! (`FpNode::with_generations_retained`), the FS directory (`FsState::with_keep_generations`),
-//! and the gateway (`LocalGateway`'s `active_generations`). Run at the default `keep = 3` AND at
-//! a non-default `keep = 2` — proving the crossover holds and the directory retains exactly `keep`
-//! generations when `N ≠ 3`, end-to-end.
+//! (`FpNode::with_generations_retained`), the FS directory (`FsState::open_with_keep_generations`),
+//! and the Evaluate actor's pinned-view window (`eval_spawn`'s `active_generations`). Run at the
+//! default `keep = 3` AND at a non-default `keep = 2` — proving the crossover holds and the
+//! directory retains exactly `keep` generations when `N ≠ 3`, end-to-end.
 
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
@@ -39,11 +46,10 @@ use fp_consensus::marshal::FsEngine;
 use fp_consensus::reshare::{run_reshare_driver, ReshareParams};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_p2p::{
-    dkg_run, node_control_channel, node_serve, DirectGateway, DkgShare, LocalAgreement,
-    LocalGateway, OprfBackend,
+    dkg_run, eval_spawn, DirectGateway, DkgShare, LocalAgreement, OprfBackend,
 };
 use fp_state::dedup::{DedupConfig, TimeAnchor};
-use fp_state::fs::{FsCommand, FsState};
+use fp_state::fs::{FsCommand, FsState, MgmtRestore};
 use fp_state::management::canonical_window;
 use fp_node::FpNode;
 
@@ -98,16 +104,14 @@ fn run_reshare_scenario(namespace: Vec<u8>, keep: u32) {
 }
 
 async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8>, keep: u32) {
-    // ---- identities: N node peers + 1 front-gateway peer ----
+    // ---- identities: N peers, ONE per host (no separate gateway identity: node 0's own
+    // Evaluate actor is the front door, exactly as in `node-full`) ----
     let node_keys: Vec<ed25519::PrivateKey> =
         (0..N).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
     let node_pks: Vec<ed25519::PublicKey> = node_keys.iter().map(|k| k.public_key()).collect();
-    let gw_key = ed25519::PrivateKey::random(&mut context);
-    let gw_pk = gw_key.public_key();
     let node_set: Set<ed25519::PublicKey> = Set::from_iter_dedup(node_pks.iter().cloned());
 
-    let mut all_peers = node_pks.clone();
-    all_peers.push(gw_pk.clone());
+    let all_peers = node_pks.clone();
 
     let (network, oracle) = Network::new_with_peers(
         context.child("net"),
@@ -154,9 +158,6 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         reshares.push(Some(c.register(CH_RESHARE, quota).await.unwrap()));
     }
 
-    // Front gateway peer: one eval channel.
-    let (gw_tx, gw_rx) = oracle.control(gw_pk.clone()).register(CH_EVAL, quota).await.unwrap();
-
     // ---- links: all-to-all, reliable ----
     let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
     for a in &all_peers {
@@ -190,23 +191,27 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
     let mut engine_handles = Vec::with_capacity(N);
     for (idx, pk) in node_pks.iter().enumerate() {
         // Directory retention window = `keep` (the FS-directory third of the aligned windows).
-        let state = FsState::<Suite, _>::with_keep_generations(
+        let state = FsState::<Suite, _>::open_with_keep_generations(
             context.child("state").with_attribute("node", idx),
             DedupConfig::new(TimeAnchor::new(0, 1), format!("rs{idx}")),
             keep as usize,
-        );
+        )
+        .await
+        .unwrap();
         let engine = FsEngine::new(
             context.child("node").with_attribute("node", idx),
             pk.clone(),
             schemes[idx].clone(),
             state,
+        MgmtRestore::Restore,
             oracle.manager(),
             oracle.control(pk.clone()),
             NonZeroU64::new(1_000_000).unwrap(),
             format!("rs{idx}"),
             backfills[idx].take().unwrap(),
         )
-        .await;
+        .await
+        .expect("assemble the FS engine (store recovery included)");
         let (handle, handles) = engine.start(
             votes[idx].take().unwrap(),
             certs[idx].take().unwrap(),
@@ -235,22 +240,38 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         .enumerate()
         .map(|(i, pk)| (i as u32, format!("node-{i}"), pk))
         .collect();
-    let gateway_members: Vec<(ed25519::PublicKey, u32)> =
+    let members: Vec<(ed25519::PublicKey, u32)> =
         node_set.iter().cloned().enumerate().map(|(i, pk)| (pk, i as u32)).collect();
 
-    // ---- per node: node_serve (installed Live) + own control ring ----
-    let mut control_txs = Vec::with_capacity(N);
+    // ---- per node: the ONE merged Evaluate actor (share installed Live) + its mailbox.
+    // Node 0's `CombineHandle` is kept: it is the front door that computes every `F` below,
+    // and it belongs to a host that is ALSO a share-holding committee member. ----
+    let mut mailboxes = Vec::with_capacity(N);
+    let mut node0_combine = None;
     for (idx, share) in shares.iter().enumerate() {
         let (etx, erx) = evals[idx].take().unwrap();
         // Node share-ring retention window = `keep` (the node-ring third of the aligned windows).
         let mut node = FpNode::<Suite>::with_generations_retained(keep as usize);
         node.install_epoch(EPOCH, 0, share.share.clone(), EpochStatus::Live);
-        let (control_tx, control_rx) = node_control_channel();
-        control_txs.push(control_tx);
-        context.child("serve").with_attribute("node", idx).shared(true).spawn(move |_| {
-            node_serve(etx, erx, node, control_rx)
-        });
+        // Actor pinned-generation window = `keep` (the third of the aligned windows).
+        let (mailbox, combine) = eval_spawn(
+            context.child("eval").with_attribute("node", idx),
+            etx,
+            erx,
+            node_pks[idx].clone(),
+            node,
+            gen0_sharing.clone(),
+            members.clone(),
+            N, // need = N
+            COMBINE_TIMEOUT,
+            keep as usize,
+        );
+        mailboxes.push(mailbox);
+        if idx == 0 {
+            node0_combine = Some(combine);
+        }
     }
+    let backend = DirectGateway::new(EPOCH, pk_e, node0_combine.expect("node 0 combine handle"));
 
     // Record the gen-0 directory THROUGH consensus (node 0 submits; every node applies it).
     fs_handles[0].submit(FsCommand::Finalize {
@@ -262,33 +283,20 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         members: finalize_members.clone(),
     });
 
-    // ---- front gateway (need = N: a successful gather proves ALL N nodes answered) ----
-    // Gateway pinned-generation window = `keep` (the gateway third of the aligned windows).
-    let gateway = LocalGateway::new(
-        context.child("gw"),
-        gw_tx,
-        gw_rx,
-        gen0_sharing.clone(),
-        gateway_members.clone(),
-        N, // need = N
-        COMBINE_TIMEOUT,
-        keep as usize,
-    );
-    let gw_installer = gateway.installer();
-    let backend = DirectGateway::new(EPOCH, pk_e, gateway);
-
-    // ---- F0: reference fingerprint over the gen-0 committee (drivers not started yet) ----
+    // ---- F0: reference fingerprint over the gen-0 committee (drivers not started yet).
+    // `need = N` with node 0 as the gatherer ⇒ 3 shards over the wire + node 0's own,
+    // in-process. ----
     context.sleep(Duration::from_secs(1)).await;
     let f0 = compute_fingerprint(&context, &backend)
         .await
         .expect("F0 must compute over the gen-0 committee (all N Live)");
 
-    // ---- start the proactive-reshare drivers (all N share the front gateway installer) ----
+    // ---- start the proactive-reshare drivers: each drives its OWN host's mailbox (one
+    // identity per host ⇒ one control surface, for both the ring install and the pin roll) ----
     for (idx, share) in shares.into_iter().enumerate() {
         let (rtx, rrx) = reshares[idx].take().unwrap();
         let handle = fs_handles[idx].clone();
-        let control_tx = control_txs[idx].clone();
-        let installer = gw_installer.clone();
+        let mailbox = mailboxes[idx].clone();
         let params = ReshareParams {
             my_key: node_keys[idx].clone(),
             node_set: node_set.clone(),
@@ -299,11 +307,10 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
             epoch: EPOCH,
             reshare_interval_blocks: R,
             finalize_members: finalize_members.clone(),
-            gateway_members: gateway_members.clone(),
             window: (opens_day, expires_day),
         };
         context.child("reshare").with_attribute("node", idx).spawn(move |c| {
-            run_reshare_driver(c, handle, rtx, rrx, control_tx, installer, params, share)
+            run_reshare_driver(c, handle, rtx, rrx, mailbox, params, share)
         });
     }
 
@@ -316,10 +323,11 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
     let g1 = dir.get_generation(EPOCH, 1, opens_day).expect("gen-1 record present");
     assert_eq!(g1.pk_e, pk_e, "reshare CHANGED PK_e — k_e was not preserved across the bump");
 
-    // ---- F1 == F0: F is generation-invariant. The need=N front gateway (pinned to the
-    // latest generation) gathers a shard from EVERY node, so a successful compute also
-    // proves every node installed the reshared share — and computing DURING the reshare
-    // churn (the drivers keep resharing) shows no OPRF outage across the crossover. ----
+    // ---- F1 == F0: F is generation-invariant. The need=N gather (pinned to the latest
+    // generation) takes a shard from EVERY node, so a successful compute also proves every
+    // node installed the reshared share AND that node 0's own in-process shard counted — and
+    // computing DURING the reshare churn (the drivers keep resharing) shows no OPRF outage
+    // across the crossover. ----
     let f1 = compute_fingerprint(&context, &backend)
         .await
         .expect("F1 must compute after the reshare (all N nodes serve the new generation)");
@@ -349,9 +357,9 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
     assert_eq!(f_late, f0, "fingerprint drifted across many reshares");
 }
 
-/// Compute the fingerprint for [`PROBE`] via the front gateway, retrying across the reshare
-/// crossover (the gateway may briefly pin a generation not yet held by all N nodes → gather
-/// times out; a client retries). `None` if it never succeeds within the budget.
+/// Compute the fingerprint for [`PROBE`] via node 0's front door, retrying across the reshare
+/// crossover (a host may briefly pin a generation not yet held by all N nodes → gather times
+/// out; a client retries). `None` if it never succeeds within the budget.
 async fn compute_fingerprint<S, E>(ctx: &E, backend: &DirectGateway<S, E>) -> Option<Vec<ark_bn254::Fr>>
 where
     S: commonware_p2p::Sender<PublicKey = ed25519::PublicKey>,
