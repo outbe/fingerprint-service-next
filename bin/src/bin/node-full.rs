@@ -28,7 +28,7 @@ use fp_consensus::agreement::FsConsensusAgreement;
 use fp_consensus::marshal::{FsEngine, FsHandle};
 use fp_consensus::reshare::{run_reshare_driver, ReshareParams};
 use fp_core::ed25519::{PrivateKey, PublicKey};
-use fp_core::{EpochStatus, FpSuite, GroupKey, N3f1, Share, Sharing};
+use fp_core::{EpochStatus, FpSuite, N3f1, Share, Sharing};
 use fp_grpc::{ComputeService, FingerprintService};
 use fp_node::FpNode;
 use fp_p2p::{
@@ -127,7 +127,6 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
     let my_share = run_boot_dkg(&ctx, &cfg, node_keys[me].clone(), &node_set, &fs_handle, dkg).await?;
 
     let sharing = my_share.sharing.clone();
-    let pk_e = *sharing.public();
     let need = sharing.required::<N3f1>() as usize;
     tracing::info!(n, t = need, epoch, boot_ms = boot_start.elapsed().as_millis() as u64, "DKG complete — PK_e agreed; no party held k_e (time-to-DKG-complete)");
 
@@ -145,7 +144,7 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
 
     // ----- 7. This node's co-located gateway (the gRPC OPRF backend). -----
     let GatewayFrontend { backend, installer: gateway_installer, members } =
-        build_gateway(&ctx, &cfg, &node_set, sharing, pk_e, need, gw_eval);
+        build_gateway(&ctx, &cfg, &node_set, sharing, need, gw_eval);
 
     // ----- 7b. The proactive-reshare driver (Stage 5). With `R = reshare_interval_blocks > 0`
     // it drives generation `g+1` at each `R`-block boundary — same `k_e`/`PK_e`/`F`, refreshed
@@ -418,7 +417,9 @@ async fn run_boot_dkg(
         node_set.clone(),
         node_set.clone(),
         None,
-        0,
+        // The packed round namespace (D1): a boot DKG is `(epoch, generation 0)`, so it can
+        // never collide with another epoch's rounds on the shared agreement log.
+        fp_types::key_round(cfg.node.epoch, 0),
         P2P_NAMESPACE.to_vec(),
         None,
         Duration::from_secs(cfg.committee.dkg_phase_timeout_secs),
@@ -551,12 +552,16 @@ fn spawn_node_and_lifecycle(
     // A second sender for the reshare driver: it installs each reshared `g+1` share RELIABLY
     // (awaiting capacity), unlike the idempotent, lossy status verdicts the lifecycle bridge sends.
     let reshare_control_tx = control_tx.clone();
+    // The erased-share feed: `node_serve` forwards each `(epoch, node_id)` a verdict erased.
+    // The receiver is dropped here (forwards are fire-and-forget); the DestructionAck
+    // submitter that drains it arrives with the multi-epoch lifecycle bridge.
+    let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
     // `.shared(true)`: node_serve does CPU-bound blocking work per request (the parallel
     // decode+eval), so run it on the runtime's blocking pool rather than a cooperative
     // worker — it must not park a worker that also drives consensus/gRPC. The node ACTOR
     // owns its keys and applies status verdicts from its own loop (no shared lock).
     let (ev_tx, ev_rx) = eval;
-    ctx.child("node").shared(true).spawn(move |_| node_serve(ev_tx, ev_rx, node, control_rx));
+    ctx.child("node").shared(true).spawn(move |_| node_serve(ev_tx, ev_rx, node, control_rx, erased_tx));
     // The keyring lifecycle bridge: on each finalized-height ping, read the epoch's consensus
     // directory status as of that height's day and feed the verdict to the node actor
     // (Pending→Live at window open; Expired erases the share — S4). Until the DKG Finalize
@@ -574,7 +579,7 @@ fn spawn_node_and_lifecycle(
                         tracing::info!(epoch, boot_ms = boot_start.elapsed().as_millis() as u64, "epoch went Live (time-to-Live — node now serves Evaluate)");
                         logged_live = true;
                     }
-                    control_tx.apply_status(epoch, status);
+                    control_tx.apply_statuses(std::collections::BTreeMap::from([(epoch, status)]));
                 }
             }
         });
@@ -602,7 +607,6 @@ fn build_gateway(
     cfg: &Config,
     node_set: &Set<PublicKey>,
     sharing: Sharing<Var>,
-    pk_e: GroupKey<Suite>,
     need: usize,
     gw_eval: P2pChannel,
 ) -> GatewayFrontend {
@@ -615,6 +619,7 @@ fn build_gateway(
         ctx.child("gateway"),
         gw_tx,
         gw_rx,
+        epoch, // the seed epoch's gen-0 view; further epochs arrive via the installer
         sharing,
         members.clone(), // reused by the reshare driver to roll the gateway's pinned generation
         need,
@@ -622,6 +627,8 @@ fn build_gateway(
         active_generations, // the SAME N as the FS directory + node ring (all three aligned)
     );
     let installer = gateway.installer();
-    let backend = DirectGateway::new(epoch, pk_e, gateway);
+    // Epoch-agnostic backend (D3): each round verifies against the PK_e its pinned view
+    // returns, so one backend serves every epoch the gateway holds.
+    let backend = DirectGateway::new(gateway);
     GatewayFrontend { backend, installer, members }
 }

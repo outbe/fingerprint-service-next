@@ -85,9 +85,12 @@ fn grpc_front_door_over_p2p_committee() {
             let mut node = FpNode::<Suite>::new();
             node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
             // Pure-OPRF wiring test: the epoch is installed Live directly, so the lifecycle
-            // control channel is left idle (its sender is dropped immediately).
+            // control channel is left idle (its sender is dropped immediately) and the
+            // erased feed is unused (receiver dropped, sends ignored).
             let (_control_tx, control_rx) = fp_p2p::node_control_channel();
-            context.child("node").spawn(move |_| node_serve(tx, rx, node, control_rx));
+            context.child("node").spawn(move |_| {
+                node_serve(tx, rx, node, control_rx, futures::channel::mpsc::unbounded().0)
+            });
         }
         let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
         for a in &peers {

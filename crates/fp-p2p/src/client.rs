@@ -31,6 +31,8 @@ type CombineRequest = (Vec<Point<Suite>>, futures::channel::oneshot::Sender<Resu
 /// receiver)` channel pair** and serves one round at a time (the same one-in-flight
 /// serialization the old channel `Mutex` enforced, expressed as single-owner actor +
 /// mailbox per the house rule). Blind/unblind (per-request CPU) stay on the caller's task.
+// TODO(epoch-rollover): still single-epoch pinned (`epoch`/`pk_e`). Only the test-only
+// split topology uses this client; the co-located `DirectGateway` path is multi-epoch.
 #[derive(Clone)]
 pub struct GatewayClient {
     epoch: u32,

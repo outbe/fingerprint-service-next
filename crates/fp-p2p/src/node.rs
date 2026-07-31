@@ -1,5 +1,6 @@
 //! Node-side Evaluate handler.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use commonware_codec::{DecodeExt, Encode};
@@ -20,11 +21,13 @@ use crate::Suite;
 /// A control message to a running [`node_serve`] actor — the keyring lifecycle bridge. The
 /// actor owns its keys, so it applies the verdict from its own loop with **no shared lock**.
 pub enum NodeControl {
-    /// Apply an epoch's consensus-directory status (Pending→Live at window open; `Expired`
-    /// erases the share — S4 forward secrecy).
-    ApplyStatus { epoch: u32, status: EpochStatus },
+    /// Apply the consensus directory's WHOLE-MAP status verdicts (Pending→Live at window
+    /// open; `Expired` erases the share — S4 forward secrecy). A held epoch MISSING from
+    /// the map is treated as `Pending`, never `Expired` — a just-installed rollover share
+    /// whose `Finalize` hasn't applied yet must not be erased (D4).
+    ApplyStatuses { verdicts: BTreeMap<u32, EpochStatus> },
     /// Install a freshly-resharded share for `(epoch, generation)` into the live actor (a
-    /// reshare round's output). One-shot — unlike `ApplyStatus` it is NOT re-sent per ping,
+    /// reshare round's output). One-shot — unlike `ApplyStatuses` it is NOT re-sent per ping,
     /// so the reshare driver must deliver it RELIABLY (not via the lossy status channel),
     /// else the node silently never holds that generation.
     InstallGeneration { epoch: u32, generation: u32, share: Share },
@@ -45,11 +48,11 @@ pub struct NodeMailbox {
 }
 
 impl NodeMailbox {
-    /// Apply an epoch's consensus-directory status verdict. **Lossy by design**: verdicts
-    /// are idempotent (latest wins) and re-sent on every height ping, so a full buffer just
-    /// drops this one.
-    pub fn apply_status(&mut self, epoch: u32, status: EpochStatus) {
-        let _ = self.sender.try_send(NodeControl::ApplyStatus { epoch, status });
+    /// Apply the consensus directory's whole-map status verdicts. **Lossy by design**:
+    /// verdict maps are idempotent (latest wins) and re-sent on every height ping, so a
+    /// full buffer just drops this one.
+    pub fn apply_statuses(&mut self, verdicts: BTreeMap<u32, EpochStatus>) {
+        let _ = self.sender.try_send(NodeControl::ApplyStatuses { verdicts });
     }
 
     /// Install a freshly-resharded share for `(epoch, generation)`. **Reliable** (awaits
@@ -71,16 +74,30 @@ pub fn node_control_channel() -> (NodeMailbox, mpsc::Receiver<NodeControl>) {
     (NodeMailbox { sender }, rx)
 }
 
+/// Apply a whole-map verdict to the node's keyring. The closure's default for a held epoch
+/// MISSING from `verdicts` is `Pending` — NEVER `Expired` (D4): the verdict map only covers
+/// finalized epochs, so a just-installed rollover share whose `Finalize` hasn't applied yet
+/// would otherwise be erased before it could go Live. Returns the `(epoch, node_id)` pairs
+/// erased (the `DestructionAck` feed).
+fn apply_verdicts(node: &mut FpNode<Suite>, verdicts: &BTreeMap<u32, EpochStatus>) -> Vec<(u32, u32)> {
+    node.apply_status(|e| verdicts.get(&e).copied().unwrap_or(EpochStatus::Pending))
+}
+
 /// The `Evaluate` actor: owns this node's [`FpNode`] and serves shard requests off the p2p
 /// channel, while a `control` mailbox carries keyring status verdicts. `select_biased!` with
 /// the eval branch FIRST means a ready shard request always wins the poll, so the p2p
 /// `recv()` future is only ever dropped while pending (no request lost); status updates are
 /// applied in the gaps between requests (they matter at boot, before any request flows).
+///
+/// Each `(epoch, node_id)` whose share a verdict ERASED is forwarded on `erased_tx` — the
+/// feed the `DestructionAck` submitter drains (S4 §5.4). Callers that don't ack (tests)
+/// may simply drop the receiver; the forward is fire-and-forget.
 pub async fn node_serve<S, R>(
     mut sender: S,
     mut receiver: R,
     mut node: FpNode<Suite>,
     control: mpsc::Receiver<NodeControl>,
+    erased_tx: mpsc::UnboundedSender<(u32, u32)>,
 ) where
     S: Sender<PublicKey = PublicKey>,
     R: Receiver<PublicKey = PublicKey>,
@@ -121,17 +138,57 @@ pub async fn node_serve<S, R>(
             // reshared shares directly. Once `control` closes, `select_biased!` skips it.
             ctrl = control.next() => {
                 match ctrl {
-                    Some(NodeControl::ApplyStatus { epoch, status }) => {
-                        node.apply_status(|e| if e == epoch { status } else { EpochStatus::Pending });
+                    Some(NodeControl::ApplyStatuses { verdicts }) => {
+                        for (epoch, node_id) in apply_verdicts(&mut node, &verdicts) {
+                            // Fire-and-forget: a dropped receiver (no ack consumer) is fine.
+                            let _ = erased_tx.unbounded_send((epoch, node_id));
+                        }
                     }
                     Some(NodeControl::InstallGeneration { epoch, generation, share }) => {
-                        // A reshare's new share; the epoch is already Live, so `or_insert`
-                        // preserves its status (the passed Pending is ignored).
+                        // A reshare's new share for a Live epoch keeps its status
+                        // (`or_insert` semantics — the passed Pending is ignored); a
+                        // rollover's brand-new epoch is genuinely installed Pending and
+                        // promoted Live by the next verdict at its `opens_day`.
                         node.install_epoch(epoch, generation, share, EpochStatus::Pending);
                     }
                     None => {}
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fp_state::management::dkg::LocalCommittee;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    /// D4: a held epoch MISSING from the verdict map stays Pending — it is neither promoted
+    /// nor (crucially) erased. Only an explicit `Expired` verdict erases, and the erasure
+    /// reports the pre-captured `(epoch, node_id)`.
+    #[test]
+    fn missing_verdict_is_pending_never_expired() {
+        let mut rng = StdRng::seed_from_u64(0xD4);
+        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"verdicts", 4).unwrap().dealt_key();
+        let my_id = dealt.shares[0].index.get();
+
+        let mut node = FpNode::<Suite>::new();
+        node.install_epoch(1, 0, dealt.shares[0].clone(), EpochStatus::Pending);
+        node.install_epoch(2, 0, dealt.shares[0].clone(), EpochStatus::Pending);
+
+        // Epoch 1 goes Live; epoch 2 is ABSENT from the map (e.g. its Finalize hasn't
+        // applied yet) → it must stay held (Pending), not be erased.
+        let verdicts = BTreeMap::from([(1u32, EpochStatus::Live)]);
+        assert!(apply_verdicts(&mut node, &verdicts).is_empty(), "nothing may be erased");
+        assert!(node.is_live(1));
+        assert!(!node.is_live(2), "missing verdict → Pending");
+        assert!(node.node_id(2).is_ok(), "epoch 2 still held");
+
+        // Only an explicit Expired erases — and reports the node_id captured pre-erasure.
+        let verdicts = BTreeMap::from([(1u32, EpochStatus::Expired), (2u32, EpochStatus::Live)]);
+        assert_eq!(apply_verdicts(&mut node, &verdicts), vec![(1, my_id)]);
+        assert!(node.node_id(1).is_err(), "epoch 1 erased");
+        assert!(node.is_live(2), "epoch 2 promoted Live");
     }
 }

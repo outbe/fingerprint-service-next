@@ -247,8 +247,10 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         node.install_epoch(EPOCH, 0, share.share.clone(), EpochStatus::Live);
         let (control_tx, control_rx) = node_control_channel();
         control_txs.push(control_tx);
+        // No expiry in this scenario — the erased feed is unused (receiver dropped).
+        let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
         context.child("serve").with_attribute("node", idx).shared(true).spawn(move |_| {
-            node_serve(etx, erx, node, control_rx)
+            node_serve(etx, erx, node, control_rx, erased_tx)
         });
     }
 
@@ -268,6 +270,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         context.child("gw"),
         gw_tx,
         gw_rx,
+        EPOCH,
         gen0_sharing.clone(),
         gateway_members.clone(),
         N, // need = N
@@ -275,7 +278,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         keep as usize,
     );
     let gw_installer = gateway.installer();
-    let backend = DirectGateway::new(EPOCH, pk_e, gateway);
+    let backend = DirectGateway::new(gateway);
 
     // ---- F0: reference fingerprint over the gen-0 committee (drivers not started yet) ----
     context.sleep(Duration::from_secs(1)).await;

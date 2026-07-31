@@ -117,7 +117,8 @@ where
                 context.child("node").spawn(move |_| {
                     // OPRF-only test: epoch installed Live; the lifecycle control channel is idle.
                     let (_control, control_rx) = node_control_channel();
-                    node_serve(tx, rx, node, control_rx)
+                    // The erased feed is unused here (no expiry) — receiver dropped, sends ignored.
+                    node_serve(tx, rx, node, control_rx, futures::channel::mpsc::unbounded().0)
                 });
             }
         }
@@ -1319,7 +1320,6 @@ fn direct_gateway_matches_reference() {
         let epoch = 1u32;
         let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
         let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
-        let pk_e = *dealt.sharing.public();
 
         let node_pks: Vec<ed25519::PublicKey> =
             (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
@@ -1345,7 +1345,8 @@ fn direct_gateway_matches_reference() {
             context.child("node").spawn(move |_| {
                     // OPRF-only test: epoch installed Live; the lifecycle control channel is idle.
                     let (_control, control_rx) = node_control_channel();
-                    node_serve(tx, rx, node, control_rx)
+                    // The erased feed is unused here (no expiry) — receiver dropped, sends ignored.
+                    node_serve(tx, rx, node, control_rx, futures::channel::mpsc::unbounded().0)
                 });
         }
         let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
@@ -1361,13 +1362,14 @@ fn direct_gateway_matches_reference() {
             context.child("gw"),
             gw_tx,
             gw_rx,
+            epoch,
             dealt.sharing.clone(),
             members(&node_pks, &dealt),
             need,
             Duration::from_secs(5),
             1, // single-generation test committee
         );
-        let backend = DirectGateway::new(epoch, pk_e, gw);
+        let backend = DirectGateway::new(gw);
 
         let pre = vec![b"PSO-FP-v1 direct A".to_vec(), b"PSO-FP-v1 direct B".to_vec()];
         let got = backend.fingerprint_batch(epoch, pre.clone()).await.expect("direct gateway OPRF");
@@ -1376,6 +1378,101 @@ fn direct_gateway_matches_reference() {
         assert_eq!(got[1], reference_f(&dealt, need, &pre[1]), "F mismatch (B)");
         assert_ne!(got[0], got[1]);
         assert!(backend.fingerprint_batch(2, pre).await.is_err(), "wrong epoch rejected");
+    });
+}
+
+/// Epoch axis (rollover slice 1): ONE gateway serves TWO epochs concurrently — each with its
+/// own key (`k_e`, so distinct `PK_e`) — and `combine` returns each pinned view's own `PK_e`
+/// (a cross-epoch verify would fail, so both `F`s matching their per-epoch references proves
+/// the per-epoch key plumbing). Retiring an epoch flips it to [`OprfError::UnknownEpoch`]
+/// while the other keeps serving.
+#[test]
+fn direct_gateway_serves_two_epochs_and_retires_one() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(60));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let (epoch_a, epoch_b) = (7u32, 8u32);
+        // Two INDEPENDENT keys — a fresh DKG per epoch, exactly as a rollover produces.
+        let dealt_a = LocalCommittee::<Suite>::generate(&mut context, b"dkg-a", n).unwrap().dealt_key();
+        let dealt_b = LocalCommittee::<Suite>::generate(&mut context, b"dkg-b", n).unwrap().dealt_key();
+        let need = dealt_a.sharing.required::<commonware_utils::N3f1>() as usize;
+        assert_ne!(
+            dealt_a.sharing.public().encode(),
+            dealt_b.sharing.public().encode(),
+            "distinct epochs must carry distinct PK_e"
+        );
+
+        let node_pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let gw_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let mut peers = node_pks.clone();
+        peers.push(gw_pk.clone());
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            peers.clone(),
+        )
+        .await;
+        network.start();
+
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let (gw_tx, gw_rx) = oracle.control(gw_pk.clone()).register(0, quota).await.unwrap();
+        for (i, pk) in node_pks.iter().enumerate() {
+            let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
+            let mut node = fp_node::FpNode::<Suite>::new();
+            // Every node holds BOTH epochs' shares, Live — the multi-epoch steady state.
+            node.install_epoch(epoch_a, 0, dealt_a.shares[i].clone(), EpochStatus::Live);
+            node.install_epoch(epoch_b, 0, dealt_b.shares[i].clone(), EpochStatus::Live);
+            context.child("node").spawn(move |_| {
+                let (_control, control_rx) = node_control_channel();
+                node_serve(tx, rx, node, control_rx, futures::channel::mpsc::unbounded().0)
+            });
+        }
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        for a in &peers {
+            for b in &peers {
+                if a != b {
+                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        // Seed the gateway with epoch A; epoch B arrives through the installer — exactly
+        // how the keyring driver feeds a rolled-over epoch into a running gateway.
+        let gw = LocalGateway::new(
+            context.child("gw"),
+            gw_tx,
+            gw_rx,
+            epoch_a,
+            dealt_a.sharing.clone(),
+            members(&node_pks, &dealt_a),
+            need,
+            Duration::from_secs(5),
+            3,
+        );
+        let installer = gw.installer();
+        installer.install_generation(epoch_b, 0, dealt_b.sharing.clone(), members(&node_pks, &dealt_b));
+        let backend = DirectGateway::new(gw);
+
+        // Both epochs serve concurrently, each verifying against its OWN PK_e.
+        let pre = vec![b"PSO-FP-v1 two-epoch probe".to_vec()];
+        let fa = backend.fingerprint_batch(epoch_a, pre.clone()).await.expect("epoch A serves");
+        let fb = backend.fingerprint_batch(epoch_b, pre.clone()).await.expect("epoch B serves");
+        assert_eq!(fa[0], reference_f(&dealt_a, need, &pre[0]), "epoch A F wrong");
+        assert_eq!(fb[0], reference_f(&dealt_b, need, &pre[0]), "epoch B F wrong");
+        assert_ne!(fa[0], fb[0], "distinct keys ⇒ distinct fingerprints");
+
+        // Retire epoch A: it flips to UnknownEpoch; epoch B is untouched.
+        installer.retire_epoch(epoch_a);
+        let err = backend.fingerprint_batch(epoch_a, pre.clone()).await.expect_err("A retired");
+        assert!(matches!(err, crate::OprfError::UnknownEpoch(e) if e == epoch_a), "got {err:?}");
+        let fb2 = backend.fingerprint_batch(epoch_b, pre.clone()).await.expect("B still serves");
+        assert_eq!(fb2[0], fb[0], "epoch B unaffected by A's retirement");
+
+        // An epoch never installed is UnknownEpoch too (missing entry, not a panic).
+        let err = backend.fingerprint_batch(99, pre).await.expect_err("unknown epoch");
+        assert!(matches!(err, crate::OprfError::UnknownEpoch(99)), "got {err:?}");
     });
 }
 
@@ -1422,7 +1519,8 @@ fn gateway_pins_latest_generation_after_reshare() {
             node.install_epoch(epoch, 1, gen1.shares[i].clone(), EpochStatus::Live);
             context.child("node").spawn(move |_| {
                 let (_control, control_rx) = node_control_channel();
-                node_serve(tx, rx, node, control_rx)
+                // The erased feed is unused here (no expiry) — receiver dropped, sends ignored.
+                    node_serve(tx, rx, node, control_rx, futures::channel::mpsc::unbounded().0)
             });
         }
         let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
@@ -1439,14 +1537,15 @@ fn gateway_pins_latest_generation_after_reshare() {
             context.child("gw"),
             gw_tx,
             gw_rx,
+            epoch,
             gen0.sharing.clone(),
             members(&node_pks, &gen0),
             need,
             Duration::from_secs(5),
             3,
         );
-        gw.install_generation(1, gen1.sharing.clone(), members(&node_pks, &gen1));
-        let backend = DirectGateway::new(epoch, pk_e, gw);
+        gw.install_generation(epoch, 1, gen1.sharing.clone(), members(&node_pks, &gen1));
+        let backend = DirectGateway::new(gw);
 
         let pre = vec![b"PSO-FP-v1 reshare probe".to_vec()];
         let got = backend.fingerprint_batch(epoch, pre.clone()).await.expect("gen-1 gather + combine");
@@ -1471,7 +1570,6 @@ fn concurrent_direct_gateway_rounds_dont_cross_talk() {
         let epoch = 1u32;
         let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
         let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
-        let pk_e = *dealt.sharing.public();
 
         let node_pks: Vec<ed25519::PublicKey> =
             (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
@@ -1496,7 +1594,8 @@ fn concurrent_direct_gateway_rounds_dont_cross_talk() {
             context.child("node").spawn(move |_| {
                     // OPRF-only test: epoch installed Live; the lifecycle control channel is idle.
                     let (_control, control_rx) = node_control_channel();
-                    node_serve(tx, rx, node, control_rx)
+                    // The erased feed is unused here (no expiry) — receiver dropped, sends ignored.
+                    node_serve(tx, rx, node, control_rx, futures::channel::mpsc::unbounded().0)
                 });
         }
         let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
@@ -1512,13 +1611,14 @@ fn concurrent_direct_gateway_rounds_dont_cross_talk() {
             context.child("gw"),
             gw_tx,
             gw_rx,
+            epoch,
             dealt.sharing.clone(),
             members(&node_pks, &dealt),
             need,
             Duration::from_secs(5),
             1, // single-generation test committee
         );
-        let backend = DirectGateway::new(epoch, pk_e, gw);
+        let backend = DirectGateway::new(gw);
 
         // Fire many rounds at once on the ONE shared gateway (all borrow `&backend`),
         // so their combine rounds overlap. Each must return exactly its own `F`.
@@ -1586,7 +1686,8 @@ fn concurrent_requests_do_not_cross_contaminate() {
             context.child("node").spawn(move |_| {
                     // OPRF-only test: epoch installed Live; the lifecycle control channel is idle.
                     let (_control, control_rx) = node_control_channel();
-                    node_serve(tx, rx, node, control_rx)
+                    // The erased feed is unused here (no expiry) — receiver dropped, sends ignored.
+                    node_serve(tx, rx, node, control_rx, futures::channel::mpsc::unbounded().0)
                 });
         }
         let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };

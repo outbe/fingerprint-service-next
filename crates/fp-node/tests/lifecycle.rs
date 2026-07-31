@@ -69,9 +69,11 @@ fn node_follows_directory_through_expiry() {
     sync(&mut node, &dir, expires);
     assert!(node.evaluate_wire(EPOCH, 0, &[blinded.as_slice()]).is_ok());
 
-    // Past expiry: directory says Expired → node ERASES its share (S4).
+    // Past expiry: directory says Expired → node ERASES its share (S4), reporting the
+    // participant index captured pre-erasure (the DestructionAck's `node_id`).
+    let my_id = dealt.shares[0].index.get();
     let erased = sync(&mut node, &dir, expires + 1);
-    assert_eq!(erased, vec![EPOCH], "share must be erased on expiry");
+    assert_eq!(erased, vec![(EPOCH, my_id)], "share must be erased on expiry, with its node_id");
     assert!(!node.is_live(EPOCH));
     // The secret is gone — the node no longer even holds the epoch.
     assert!(matches!(
@@ -111,7 +113,7 @@ fn sync_erases_only_expired_epochs() {
     assert!(open_next > expires_first, "windows are disjoint at this day");
 
     let erased = node.apply_status(|e| dir.status(e, open_next).unwrap_or(EpochStatus::Expired));
-    assert_eq!(erased, vec![EPOCH], "only the expired epoch erased");
+    assert_eq!(erased, vec![(EPOCH, dealt.shares[0].index.get())], "only the expired epoch erased");
     assert!(node.is_live(EPOCH + 4), "live epoch retained");
     assert!(matches!(node.node_id(EPOCH), Err(NodeError::UnknownEpoch(EPOCH))));
 }

@@ -277,9 +277,10 @@ where
     S: Sender<PublicKey = PublicKey>,
     E: Spawner + Clock + Send + Sync + 'static,
 {
-    // Per-round scalars, derived (identical on every node): the agreement round number is the
-    // generation (distinct from gen-0's round 0), and the window is generation-invariant.
-    let round = generation as u64;
+    // Per-round scalars, derived (identical on every node): the agreement round number is
+    // `key_round(epoch, generation)` — the packed namespace that keeps concurrent epochs'
+    // rounds collision-free (D1) — and the window is generation-invariant.
+    let round = fp_types::key_round(params.epoch, generation);
     let (opens_day, expires_day) = params.window;
 
     // 1. Fresh DKG channel for this round + the bounded consensus-backed agreement seam. The
@@ -344,7 +345,7 @@ where
     //    it, ≥ t nodes hold `g+1`, so the pinned-`g+1` gather finds its answerers. `N ≥ 2`
     //    keeps `g` live throughout, so a compute mid-crossover never sees an OPRF outage.
     ctx.sleep(params.crossover_grace).await;
-    gateway.install_generation(generation, sharing, params.gateway_members.clone());
+    gateway.install_generation(params.epoch, generation, sharing, params.gateway_members.clone());
 
     Some(new)
 }

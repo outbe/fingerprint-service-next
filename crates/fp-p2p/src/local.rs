@@ -21,21 +21,29 @@ use crate::gateway::{gather, Membership};
 use crate::oprf::{blind_batch, unblind_finalize};
 use crate::{OprfBackend, OprfError, Suite, Var};
 
+/// One pinned view for a combine round: the epoch's latest `(generation, sharing, membership)`.
+type PinnedView = (u32, Arc<Sharing<Var>>, Arc<Membership>);
+
 /// The [`reader_loop`]'s private protocol — the reader is the **sole owner** of both the
 /// `rid → inbox` routing map *and* the generation-view map (no lock anywhere; the house
 /// actor rule). Callers use the [`LocalGateway`] / [`GatewayInstaller`] methods.
 enum ReaderMsg {
-    /// Begin a combine round: register `(rid → inbox)` and reply with the LATEST
-    /// generation's view to pin — one message, so registration and pinning cost a single
-    /// mailbox hop on the hot path.
+    /// Begin a combine round for `epoch`: register `(rid → inbox)` and reply with that
+    /// epoch's LATEST generation's view to pin — one message, so registration and pinning
+    /// cost a single mailbox hop on the hot path. `None` when the epoch is unknown /
+    /// retired (the caller maps it to [`OprfError::UnknownEpoch`]).
     Begin {
+        epoch: u32,
         rid: u64,
         inbox: mpsc::UnboundedSender<(PublicKey, Bytes)>,
-        view: futures::channel::oneshot::Sender<(u32, Arc<Sharing<Var>>, Arc<Membership>)>,
+        view: futures::channel::oneshot::Sender<Option<PinnedView>>,
     },
-    /// Publish a freshly-resharded generation's view (from the reshare driver), keeping
-    /// only the newest `active_generations`.
-    Install { generation: u32, view: GenView },
+    /// Publish a freshly-finalized `(epoch, generation)` view (from the keyring driver),
+    /// keeping only that epoch's newest `active_generations`.
+    Install { epoch: u32, generation: u32, view: GenView },
+    /// Drop every view of `epoch` (the lifecycle bridge on expiry) — subsequent rounds for
+    /// it pin nothing and fail with [`OprfError::UnknownEpoch`].
+    RetireEpoch { epoch: u32 },
 }
 
 /// Owns the co-located gateway's node-facing `receiver` **and** the `rid → inbox`
@@ -51,7 +59,7 @@ enum ReaderMsg {
 async fn reader_loop<R>(
     mut receiver: R,
     mut control: mpsc::UnboundedReceiver<ReaderMsg>,
-    mut views: BTreeMap<u32, GenView>,
+    mut views: BTreeMap<u32, BTreeMap<u32, GenView>>,
     active_generations: usize,
 ) where
     R: Receiver<PublicKey = PublicKey>,
@@ -60,24 +68,32 @@ async fn reader_loop<R>(
     loop {
         futures::select_biased! {
             // Control first: guarantees a round is registered before its replies, and a
-            // just-installed generation is visible to the next Begin.
+            // just-installed epoch/generation is visible to the next Begin.
             msg = control.next().fuse() => {
                 match msg {
                     None => break, // gateway + installer dropped → done
-                    Some(ReaderMsg::Begin { rid, inbox, view }) => {
+                    Some(ReaderMsg::Begin { epoch, rid, inbox, view }) => {
                         pending.retain(|_, tx| !tx.is_closed()); // reap finished rounds
                         pending.insert(rid, inbox);
-                        // Pin the LATEST generation for this round (gen 0 always seeded;
-                        // pruning keeps the newest, so the map is never empty).
-                        let (&g, v) = views.iter().next_back().expect("generation 0 always seeded");
-                        let _ = view.send((g, v.sharing.clone(), v.membership.clone()));
+                        // Pin the epoch's LATEST generation for this round. The epoch key
+                        // may be absent (never installed / retired) → `None`; a PRESENT
+                        // epoch's generation map is non-empty by construction (installs
+                        // insert before pruning; retire removes the whole epoch).
+                        let pinned = views.get(&epoch).and_then(|gens| gens.iter().next_back());
+                        let _ = view.send(pinned.map(|(&g, v)| (g, v.sharing.clone(), v.membership.clone())));
                     }
-                    Some(ReaderMsg::Install { generation, view }) => {
-                        views.insert(generation, view);
-                        if let Some(&newest) = views.keys().next_back() {
+                    Some(ReaderMsg::Install { epoch, generation, view }) => {
+                        let gens = views.entry(epoch).or_default();
+                        gens.insert(generation, view);
+                        // Generation pruning is PER EPOCH — concurrent epochs each keep
+                        // their own `active_generations` window.
+                        if let Some(&newest) = gens.keys().next_back() {
                             let floor = newest.saturating_sub(active_generations as u32 - 1);
-                            views.retain(|&g, _| g >= floor);
+                            gens.retain(|&g, _| g >= floor);
                         }
+                    }
+                    Some(ReaderMsg::RetireEpoch { epoch }) => {
+                        views.remove(&epoch);
                     }
                 }
             }
@@ -128,16 +144,19 @@ where
     S: Sender<PublicKey = PublicKey>,
     E: Spawner + Clock,
 {
-    /// A gateway over the node-facing `(sender, receiver)` for a committee whose public
-    /// `sharing` + `members` (`(node PK, share index)`) it knows for generation 0; `need` =
-    /// `t` verified shards; `timeout` bounds each round; `active_generations` = how many
-    /// reshare generations' views to keep. Spawns the demux [`reader_loop`] that owns
-    /// `receiver` + the generation views (detached — runs until the channel closes).
+    /// A gateway over the node-facing `(sender, receiver)`, seeded with ONE epoch's
+    /// generation-0 view — the committee's public `sharing` + `members` (`(node PK, share
+    /// index)`) for `epoch`; further epochs are fed through the [`GatewayInstaller`].
+    /// `need` = `t` verified shards; `timeout` bounds each round; `active_generations` =
+    /// how many reshare generations' views to keep **per epoch**. Spawns the demux
+    /// [`reader_loop`] that owns `receiver` + the epoch/generation views (detached — runs
+    /// until the channel closes).
     #[allow(clippy::too_many_arguments)]
     pub fn new<R>(
         clock: E,
         sender: S,
         receiver: R,
+        epoch: u32,
         sharing: Sharing<Var>,
         members: Vec<(PublicKey, u32)>,
         need: usize,
@@ -151,7 +170,7 @@ where
             membership: Arc::new(Membership::new(&sharing, &members)),
             sharing: Arc::new(sharing),
         };
-        let views = BTreeMap::from([(0u32, view)]);
+        let views = BTreeMap::from([(epoch, BTreeMap::from([(0u32, view)]))]);
         let (to_reader, control_rx) = mpsc::unbounded();
         // Detach the reader: `Handle` has no `Drop` (dropping it doesn't abort), so the
         // task runs until a channel closes. `drop` (not `let _`) to state intent.
@@ -163,13 +182,18 @@ where
         Self { sender, need, timeout, clock, to_reader, rid: AtomicU64::new(1) }
     }
 
-    /// Publish a freshly-resharded generation's view (fed by the reshare driver). Keeps the
-    /// last `active_generations` views so an in-flight round pinned to a prior generation
-    /// still resolves; older views are dropped. Delegates to a [`GatewayInstaller`] so the
-    /// reshare driver (which doesn't own the moved-away gateway) can roll the pinned
-    /// generation through the identical path — see [`LocalGateway::installer`].
-    pub fn install_generation(&self, generation: u32, sharing: Sharing<Var>, members: Vec<(PublicKey, u32)>) {
-        self.installer().install_generation(generation, sharing, members);
+    /// Publish a freshly-finalized `(epoch, generation)` view (fed by the keyring driver).
+    /// Keeps the epoch's last `active_generations` views so an in-flight round pinned to a
+    /// prior generation still resolves; older views are dropped. Delegates to a
+    /// [`GatewayInstaller`] so the keyring driver (which doesn't own the moved-away
+    /// gateway) can roll through the identical path — see [`LocalGateway::installer`].
+    pub fn install_generation(&self, epoch: u32, generation: u32, sharing: Sharing<Var>, members: Vec<(PublicKey, u32)>) {
+        self.installer().install_generation(epoch, generation, sharing, members);
+    }
+
+    /// Drop every view of `epoch` (post-expiry) — see [`GatewayInstaller::retire_epoch`].
+    pub fn retire_epoch(&self, epoch: u32) {
+        self.installer().retire_epoch(epoch);
     }
 
     /// A cloneable handle that publishes new reshare generations into this **running**
@@ -182,28 +206,39 @@ where
         GatewayInstaller { to_reader: self.to_reader.clone() }
     }
 
-    /// Fan `blinded` out to the nodes (for `epoch`), gather `t` verified shards of the
-    /// LATEST reshare generation, and Lagrange-combine to `[k_e]B_j`. **Concurrent-safe**:
+    /// Fan `blinded` out to the nodes (for `epoch`), gather `t` verified shards of that
+    /// epoch's LATEST reshare generation, and Lagrange-combine to `[k_e]B_j`; returns the
+    /// combined points **plus the pinned view's `PK_e`** (`sharing.public()`), so the
+    /// caller can verify σ per epoch without pinning any epoch state of its own (D3).
+    /// An unknown/retired epoch fails [`OprfError::UnknownEpoch`]. **Concurrent-safe**:
     /// one `Begin` message registers this round's inbox under a fresh `rid` AND pins the
-    /// latest generation (before fanning out, so no reply can be missed), then gathers from
-    /// that private inbox while the reader routes shards by `rid`.
-    pub async fn combine(&self, epoch: u32, blinded: &[Point<Suite>]) -> Result<Vec<Point<Suite>>, OprfError> {
+    /// epoch's latest generation (before fanning out, so no reply can be missed), then
+    /// gathers from that private inbox while the reader routes shards by `rid`.
+    pub async fn combine(
+        &self,
+        epoch: u32,
+        blinded: &[Point<Suite>],
+    ) -> Result<(Vec<Point<Suite>>, GroupKey<Suite>), OprfError> {
         let rid = self.rid.fetch_add(1, Ordering::Relaxed);
         let (tx, mut inbox) = mpsc::unbounded();
         let (view_tx, view_rx) = futures::channel::oneshot::channel();
         // Begin the round BEFORE gather fans out "Q": the reader registers the inbox (so
         // shard replies are routable on arrival) and replies with the pinned view.
         self.to_reader
-            .unbounded_send(ReaderMsg::Begin { rid, inbox: tx, view: view_tx })
+            .unbounded_send(ReaderMsg::Begin { epoch, rid, inbox: tx, view: view_tx })
             .map_err(|_| OprfError::Transport("gateway reader closed".into()))?;
-        let (generation, sharing, membership) =
-            view_rx.await.map_err(|_| OprfError::Transport("gateway reader closed".into()))?;
+        let (generation, sharing, membership) = view_rx
+            .await
+            .map_err(|_| OprfError::Transport("gateway reader closed".into()))?
+            .ok_or(OprfError::UnknownEpoch(epoch))?;
+        let pk_e = *sharing.public();
         let mut sender = self.sender.clone();
-        gather(
+        let combined = gather(
             &mut sender, &mut inbox, &membership, &sharing, self.need, &self.clock, self.timeout, rid, epoch,
             generation, blinded,
         )
-        .await
+        .await?;
+        Ok((combined, pk_e))
     }
 }
 
@@ -218,17 +253,25 @@ pub struct GatewayInstaller {
 }
 
 impl GatewayInstaller {
-    /// Publish a freshly-resharded generation's view; the reader keeps the last
-    /// `active_generations` (so an in-flight round pinned to a prior generation still
+    /// Publish a freshly-finalized `(epoch, generation)` view; the reader keeps the epoch's
+    /// last `active_generations` (so an in-flight round pinned to a prior generation still
     /// resolves during the crossover) and drops older views. Identical to
     /// [`LocalGateway::install_generation`], which delegates here. Fire-and-forget: if the
     /// reader is gone the gateway is dead anyway (every round then fails loudly).
-    pub fn install_generation(&self, generation: u32, sharing: Sharing<Var>, members: Vec<(PublicKey, u32)>) {
+    pub fn install_generation(&self, epoch: u32, generation: u32, sharing: Sharing<Var>, members: Vec<(PublicKey, u32)>) {
         let view = GenView {
             membership: Arc::new(Membership::new(&sharing, &members)),
             sharing: Arc::new(sharing),
         };
-        let _ = self.to_reader.unbounded_send(ReaderMsg::Install { generation, view });
+        let _ = self.to_reader.unbounded_send(ReaderMsg::Install { epoch, generation, view });
+    }
+
+    /// Drop every view of `epoch` (the lifecycle bridge, once the directory reports it
+    /// Expired) — subsequent combine rounds for it fail [`OprfError::UnknownEpoch`], the
+    /// gateway half of S4 (the node ring erases the share; this stops the serving).
+    /// Fire-and-forget, same as [`GatewayInstaller::install_generation`].
+    pub fn retire_epoch(&self, epoch: u32) {
+        let _ = self.to_reader.unbounded_send(ReaderMsg::RetireEpoch { epoch });
     }
 }
 
@@ -236,9 +279,12 @@ impl GatewayInstaller {
 /// [`LocalGateway::combine`] (p2p to nodes) → **verify σ vs `PK_e`** → unblind →
 /// finalize. Implements [`OprfBackend`], so the gRPC service is identical to the
 /// in-process and through-a-gateway paths.
+///
+/// Epoch-agnostic (D3): it holds no `epoch`/`PK_e` pin — each round's `PK_e` is the one
+/// `combine` returns from the pinned view, so a multi-epoch gateway serves every held
+/// epoch through this one backend. An epoch the gateway doesn't hold fails
+/// [`OprfError::UnknownEpoch`] inside `combine`.
 pub struct DirectGateway<S, E> {
-    epoch: u32,
-    pk_e: GroupKey<Suite>,
     gateway: LocalGateway<S, E>,
 }
 
@@ -247,10 +293,9 @@ where
     S: Sender<PublicKey = PublicKey>,
     E: Spawner + Clock,
 {
-    /// Build the backend for `epoch`, verifying combined points against `pk_e`,
-    /// over a `gateway` that fans out to the committee nodes.
-    pub fn new(epoch: u32, pk_e: GroupKey<Suite>, gateway: LocalGateway<S, E>) -> Self {
-        Self { epoch, pk_e, gateway }
+    /// Build the backend over a `gateway` that fans out to the committee nodes.
+    pub fn new(gateway: LocalGateway<S, E>) -> Self {
+        Self { gateway }
     }
 }
 
@@ -262,16 +307,15 @@ where
     E: Spawner + Clock + Send + Sync + 'static,
 {
     async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfError> {
-        if epoch != self.epoch {
-            return Err(OprfError::UnknownEpoch(epoch));
-        }
         let batch_start = Instant::now();
         let (blinded, rhos) = blind_batch(&preimages);
         let blind_ms = batch_start.elapsed().as_millis() as u64;
         // The gather round (fan-out + collect `t` verified shards + Lagrange) — its own detailed
-        // breakdown is logged inside `gather`; here we bound the whole combine step.
+        // breakdown is logged inside `gather`; here we bound the whole combine step. The
+        // pinned view's `PK_e` rides back with the combined points (per-epoch keys, D3);
+        // an unheld epoch fails UnknownEpoch here.
         let combine_t0 = Instant::now();
-        let combined = self.gateway.combine(epoch, &blinded).await?;
+        let (combined, pk_e) = self.gateway.combine(epoch, &blinded).await?;
         let combine_ms = combine_t0.elapsed().as_millis() as u64;
         // Trust anchor: every σ_j MUST verify e(σ_j,g₂)==e(B_j,PK_e) — batched into one
         // pairing. Preserved even though the gateway is co-located, so the model still holds
@@ -279,7 +323,6 @@ where
         // CPU-bound MSM must not starve the Simplex timers / gRPC handler on a cooperative
         // worker); the verify LOGIC is unchanged. A spawn failure is treated as verify-fail
         // (reject) — the safe default.
-        let pk_e = self.pk_e;
         let verify_t0 = Instant::now();
         let (verified, combined) = self
             .gateway

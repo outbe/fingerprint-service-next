@@ -124,19 +124,21 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
     // ----- 4. Build a co-located gateway over the fetched committee: each member's ed25519
     // p2p key addresses/authenticates it over the mesh (share index = node_id), and the
     // fetched public `Sharing` drives the Lagrange combine + per-shard verify. -----
-    let pk_e = fetched.pk_e;
     let members: Vec<(PublicKey, u32)> = fetched.members.iter().map(|m| (m.p2p_key.clone(), m.node_id)).collect();
     let gateway = LocalGateway::new(
         ctx.child("gateway"),
         ev_tx,
         ev_rx,
+        epoch,
         fetched.sharing.clone(),
         members,
         need,
         Duration::from_millis(cfg.committee.combine_timeout_ms),
         cfg.dedup.active_generations as usize,
     );
-    let backend = DirectGateway::new(epoch, pk_e, gateway);
+    // Epoch-agnostic backend (D3): each round verifies against the PK_e its pinned view
+    // returns (`combine` re-derives it from the installed sharing).
+    let backend = DirectGateway::new(gateway);
 
     // ----- 5. Serve the gRPC front door (v1 compute-only). -----
     let schemes = cfg.fingerprint.scheme_policy()?;

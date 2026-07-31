@@ -103,7 +103,9 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
             let mut node = FpNode::<Suite>::new();
             node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
             let (_control_tx, control_rx) = node_control_channel();
-            context.child("node").spawn(move |_| node_serve(tx, rx, node, control_rx));
+            // No expiry in this test — the erased feed is unused (receiver dropped).
+            let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
+            context.child("node").spawn(move |_| node_serve(tx, rx, node, control_rx, erased_tx));
         }
 
         // ----- the light node's two channels: Evaluate (to the nodes) + directory (to the server). -----
@@ -147,13 +149,14 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
             context.child("gateway"),
             light_ev_tx,
             light_ev_rx,
+            epoch,
             fetched.sharing.clone(),
             members,
             fetched_need,
             Duration::from_secs(5),
             1, // active generations
         );
-        let backend = DirectGateway::new(epoch, fetched.pk_e, gateway);
+        let backend = DirectGateway::new(gateway);
         let service = ComputeService::new(backend);
 
         // ----- a `dbc` transaction settling in epoch 1 -----

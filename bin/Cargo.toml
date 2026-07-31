@@ -41,6 +41,7 @@ commonware-math.workspace = true
 commonware-utils.workspace = true
 # Binary glue.
 tokio = { version = "1", features = ["full"] }
+futures = "0.3" # the node_serve erased-share feed + lifecycle-bridge channels
 serde = { version = "1", features = ["derive"] }
 anyhow = "1"
 tracing = "0.1"
