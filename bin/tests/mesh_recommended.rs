@@ -62,7 +62,8 @@
 //!     pinning any timing.
 //!
 //! Slow by construction (a >300 s warmup, then a DKG), so `#[ignore]`d — run with
-//! `cargo test -p fp-bin --test mesh_recommended --release -- --ignored`.
+//! `cargo test -p fp-bin --test mesh_recommended --profile ci -- --ignored` (the profile CI builds
+//! the gates with — see `[profile.ci]` in the root `Cargo.toml`).
 
 mod common;
 

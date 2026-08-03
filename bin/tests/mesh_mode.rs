@@ -21,7 +21,9 @@
 //!
 //! Heavy (spawns 4 binaries + p2p warmup + live DKG + dedup finalization), so `#[ignore]`d like
 //! the other multi-process tests — run with
-//! `cargo test -p fp-bin --test mesh_mode --release -- --ignored`.
+//! `cargo test -p fp-bin --test mesh_mode --profile ci -- --ignored` (the profile CI builds the
+//! gates with: `release` optimisation without its fat-LTO link — see `[profile.ci]` in the root
+//! `Cargo.toml`).
 //!
 //! The startup-rejection test at the bottom is NOT ignored: it is fast, and it is the one that
 //! proves a half-configured mesh dies at boot with a message naming the offending key rather than
