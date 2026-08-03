@@ -16,7 +16,7 @@ use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
 use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
 use commonware_runtime::{deterministic, Clock, Quota, Runner, Supervisor};
 
-use fp_consensus::{FsEngine, FsSubmitError};
+use fp_consensus::{FsEngine, FsEngineConfig, FsSubmitError};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_state::dedup::{ClaimEntry, ClaimStatus, DedupConfig, DedupError, LoaderContext, TimeAnchor};
 use fp_state::fs::{FsCommand, FsRejection, FsState, MgmtRestore};
@@ -82,14 +82,16 @@ fn live_marshal_fs_converges() {
             let (vote, cert, res, backfill, broadcast) = regs.remove(v).unwrap();
             let engine = FsEngine::new(
                 context.child("node").with_attribute("node", idx),
-                v.clone(),
                 schemes[idx].clone(),
                 state,
-                MgmtRestore::Restore,
                 oracle.manager(),
                 oracle.control(v.clone()),
-                NonZeroU64::new(1_000_000).unwrap(),
-                format!("fs{idx}"),
+                FsEngineConfig::new(
+                    v.clone(),
+                    MgmtRestore::Restore,
+                    NonZeroU64::new(1_000_000).unwrap(),
+                    format!("fs{idx}"),
+                ),
                 backfill,
             )
             .await
@@ -326,14 +328,16 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
             let (vote, cert, res, backfill, broadcast) = regs.remove(v).unwrap();
             let engine = FsEngine::new(
                 context.child("node").with_attribute("node", idx),
-                v.clone(),
                 schemes[idx].clone(),
                 state,
-                MgmtRestore::Restore,
                 oracle.manager(),
                 oracle.control(v.clone()),
-                NonZeroU64::new(1_000_000).unwrap(),
-                format!("rfs{idx}"),
+                FsEngineConfig::new(
+                    v.clone(),
+                    MgmtRestore::Restore,
+                    NonZeroU64::new(1_000_000).unwrap(),
+                    format!("rfs{idx}"),
+                ),
                 backfill,
             )
             .await
@@ -423,14 +427,16 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         .unwrap();
         let engine = FsEngine::new(
             context.child("node_restarted"),
-            v0.clone(),
             schemes[0].clone(),
             state,
-            MgmtRestore::Restore,
             oracle.manager(),
-            oracle.control(v0),
-            NonZeroU64::new(1_000_000).unwrap(),
-            "rfs0".to_string(),
+            oracle.control(v0.clone()),
+            FsEngineConfig::new(
+                v0,
+                MgmtRestore::Restore,
+                NonZeroU64::new(1_000_000).unwrap(),
+                "rfs0".to_string(),
+            ),
             backfill,
         )
         .await

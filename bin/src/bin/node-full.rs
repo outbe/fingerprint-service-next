@@ -38,13 +38,14 @@ use commonware_utils::ordered::{Map, Set};
 
 use fp_consensus::agreement::FsConsensusAgreement;
 use fp_consensus::keyring::{KeyringDkgChannel, KeyringDriver, KeyringParams};
-use fp_consensus::{FsEngine, FsMailbox};
+use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
 use fp_core::ed25519::{PrivateKey, PublicKey};
 use fp_core::{EpochStatus, FpSuite, N3f1, Sharing};
 use fp_grpc::{ComputeService, FingerprintService};
 use fp_node::FpNode;
 use fp_p2p::{
-    directory_refresh_channel, Ceremony, DirectGateway, DirectoryServer, DkgShare, EvalActor, EvalMailbox,
+    directory_refresh_channel, Ceremony, DirectGateway, DirectoryServer, DkgShare, EvalActor, EvalConfig,
+    EvalMailbox,
 };
 use fp_state::dedup::{DedupConfig as DedupStoreConfig, TimeAnchor};
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
@@ -411,14 +412,13 @@ async fn start_fs_engine(
     .map_err(|e| anyhow::anyhow!("open FS dedup store: {e:?}"))?;
     let fs_engine = FsEngine::new(
         ctx.child("fs"),
-        node_pk,
         scheme_fs,
         fs_state,
-        MgmtRestore::Restore, // see the doc comment above: the D5 boot depends on this
         oracle.clone(), // Provider — marshal peer discovery / broadcast recipients
         oracle,         // Blocker — resolver
-        blocks_per_epoch,
-        format!("fs-{me}"),
+        // Default tuning = the production values; `MgmtRestore::Restore` — see the doc
+        // comment above: the D5 boot depends on this.
+        FsEngineConfig::new(node_pk, MgmtRestore::Restore, blocks_per_epoch, format!("fs-{me}")),
         dedup.backfill, // marshal backfill resolver channel (consumed at assembly)
     )
     .await
@@ -727,30 +727,30 @@ fn spawn_eval_plane(
     }
     let members: Vec<(PublicKey, u32)> =
         node_set.iter().cloned().enumerate().map(|(i, pk)| (pk, i as u32)).collect();
-    // The erased-share feed: the Evaluate actor forwards each `(epoch, node_id)` a verdict erases;
-    // the ack task below turns each into a consensus `DestructionAck`. Unbounded is safe:
-    // erasure is one-shot, so at most 1 event per (epoch, node) ever crosses it in a
-    // process lifetime.
-    let (erased_tx, mut erased_rx) = futures::channel::mpsc::unbounded();
     let (ev_tx, ev_rx) = eval;
     // The actor owns the receiver, the share ring, the epoch/generation views and the round
     // table — no lock, no `Arc<Mutex>`. It runs on a cooperative worker and offloads every
     // CPU-bound step (`"Q"` decode+eval, shard verifies, the combined-σ verify) to the
     // blocking pool, so it stays free to route the `"S"` frames its own in-flight rounds are
     // waiting on. Seeded with `seed_epoch`'s view; every other boot epoch is installed below.
-    let (mailbox, combine) = EvalActor::start(
+    // The returned `erased_rx` is the erased-share feed (constructed inside the actor): each
+    // `(epoch, node_id)` a verdict erases; the ack task below turns each into a consensus
+    // `DestructionAck`.
+    let (mailbox, combine, mut erased_rx) = EvalActor::start(
         ctx.child("eval"),
-        ev_tx,
-        ev_rx,
-        me,
-        node,
-        seed_epoch,
-        seed_sharing,
-        members,
-        need,
-        Duration::from_millis(cfg.committee.combine_timeout_ms),
-        active_generations, // the SAME N as the FS directory + node ring (all three aligned)
-        erased_tx,
+        EvalConfig {
+            sender: ev_tx,
+            receiver: ev_rx,
+            me,
+            node,
+            epoch: seed_epoch,
+            sharing: seed_sharing,
+            members,
+            need,
+            timeout: Duration::from_millis(cfg.committee.combine_timeout_ms),
+            // the SAME N as the FS directory + node ring (all three aligned)
+            active_generations,
+        },
     );
     for (&e, &(generation, ref sharing)) in &boot.epoch_sharing {
         if e != seed_epoch {

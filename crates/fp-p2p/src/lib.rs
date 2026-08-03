@@ -60,7 +60,7 @@ pub use dkg::{Ceremony, DkgError, DkgOutput, DkgShare};
 pub use fp_state::management::{DkgAgreement, LocalAgreement};
 
 pub mod eval;
-pub use eval::{CombineHandle, EvalActor, EvalMailbox, EvalMessage};
+pub use eval::{CombineHandle, EvalActor, EvalConfig, EvalMailbox, EvalMessage};
 
 pub use client::{FrontdoorMessage, GatewayClient};
 pub use frame::POINT_LEN;

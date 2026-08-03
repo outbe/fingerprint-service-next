@@ -24,7 +24,7 @@ use fp_state::management::{DkgAgreement, QualifiedLogs};
 use fp_core::csprng;
 
 use super::ceremony::{DkgError, DkgOutput};
-use super::frame::{digest32, frame};
+use super::frame::{digest32, DkgFrame};
 use super::{Faults, IdBatch};
 use crate::{Suite, Var};
 
@@ -97,7 +97,7 @@ fn serve_fetch<S>(
     S: Sender<PublicKey = PublicKey>,
 {
     if let Some(bytes) = signed_by_digest.get(&digest) {
-        sender.send(Recipients::One(from), frame(b'R', bytes.as_ref()), false);
+        sender.send(Recipients::One(from), DkgFrame::fetch_resp_raw(bytes.as_ref()), false);
     }
 }
 
@@ -124,7 +124,6 @@ where
     let (mut dealer, pub_msg, priv_msgs) =
         Dealer::<Var, PrivateKey>::start::<Faults>(csprng(), ctx.info.clone(), my_key.clone(), prior_share)
             .map_err(|e| DkgError::Protocol(format!("dealer start: {e:?}")))?;
-    let pub_bytes = pub_msg.encode();
     let mut others = Vec::with_capacity(ctx.player_set.len());
     for (player_pk, priv_msg) in priv_msgs {
         if player_pk == ctx.my_pk {
@@ -138,11 +137,11 @@ where
                 let _ = dealer.receive_player_ack(ctx.my_pk.clone(), ack);
             }
         } else {
-            ctx.sender.send(Recipients::One(player_pk.clone()), frame(b'V', &priv_msg.encode()), false);
+            ctx.sender.send(Recipients::One(player_pk.clone()), DkgFrame::DealerPriv(priv_msg).encode(), false);
             others.push(player_pk);
         }
     }
-    ctx.sender.send(Recipients::Some(others), frame(b'P', &pub_bytes), false);
+    ctx.sender.send(Recipients::Some(others), DkgFrame::DealerPub(pub_msg).encode(), false);
     Ok(dealer)
 }
 
@@ -200,7 +199,7 @@ where
             // retires it either way, and with no ack from us its log cannot reach the
             // ack threshold needed to enter the qualified set.
             if let Verdict::Valid(ack) = player.dealer_message::<Faults>(dpk.clone(), p.unwrap(), v.unwrap()) {
-                ctx.sender.send(Recipients::One(dpk.clone()), frame(b'A', &ack.encode()), false);
+                ctx.sender.send(Recipients::One(dpk.clone()), DkgFrame::PlayerAck(ack).encode(), false);
             }
             done.insert(dpk);
         }
@@ -243,7 +242,7 @@ where
     let (dealer, _) = st;
     let signed = dealer.finalize::<Faults>();
     let others: Vec<PublicKey> = ctx.player_set.iter().filter(|p| **p != ctx.my_pk).cloned().collect();
-    ctx.sender.send(Recipients::Some(others), frame(b'L', &signed.encode()), false);
+    ctx.sender.send(Recipients::Some(others), DkgFrame::DealerLog(signed.clone()).encode(), false);
     signed
 }
 
@@ -368,7 +367,7 @@ where
     futures::pin_mut!(deadline);
     'fetch: loop {
         for d in &pending {
-            ctx.sender.send(Recipients::Some(peers.clone()), frame(b'Q', d), false);
+            ctx.sender.send(Recipients::Some(peers.clone()), DkgFrame::FetchReq(*d).encode(), false);
         }
         let retry = ctx.context.sleep(FETCH_RETRY_INTERVAL).fuse();
         futures::pin_mut!(retry);

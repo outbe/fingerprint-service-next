@@ -28,10 +28,10 @@ pub struct DedupConfig {
     #[serde(default)]
     pub genesis_secs: u64,
     /// Fixed seconds per FS block (the Simplex cadence), for the height→day mapping.
-    #[serde(default = "default_block_interval_secs")]
+    #[serde(default = "DedupConfig::default_block_interval_secs")]
     pub block_interval_secs: u64,
     /// Marshal/cert epoch length in blocks (the `FixedEpocher` window).
-    #[serde(default = "default_blocks_per_epoch")]
+    #[serde(default = "DedupConfig::default_blocks_per_epoch")]
     pub blocks_per_epoch: u64,
     /// Proactive-reshare cadence in blocks (`0` = disabled). Every `R` blocks the committee
     /// reshares (same `k_e` / `PK_e`, refreshed `Y_i`) → a new generation.
@@ -42,12 +42,31 @@ pub struct DedupConfig {
     /// at the boundary). `0` = **kill switch**: no automatic rollover, the pre-rollover
     /// single-epoch behavior. The trigger is a pure function of finalized height via the
     /// `TimeAnchor` — never wall clock.
-    #[serde(default = "default_rollover_lead_days")]
+    #[serde(default = "DedupConfig::default_rollover_lead_days")]
     pub rollover_lead_days: u64,
     /// How many reshare generations to keep live concurrently (`≥ 1`). Aligns the directory
     /// (`keep_generations`), the node share-ring, and the gateway's pinned-generation window.
-    #[serde(default = "default_active_generations")]
+    #[serde(default = "DedupConfig::default_active_generations")]
     pub active_generations: u32,
+}
+
+impl DedupConfig {
+    /// Seconds per FS block (default `1`).
+    fn default_block_interval_secs() -> u64 {
+        1
+    }
+    /// Blocks per marshal epoch (default `1_000_000`).
+    fn default_blocks_per_epoch() -> u64 {
+        1_000_000
+    }
+    /// Live reshare generations retained (default `3`).
+    fn default_active_generations() -> u32 {
+        3
+    }
+    /// Days of rollover lead before an epoch opens (default `2`; `0` disables rollover).
+    fn default_rollover_lead_days() -> u64 {
+        2
+    }
 }
 
 impl Default for DedupConfig {
@@ -55,11 +74,11 @@ impl Default for DedupConfig {
         Self {
             enabled: false,
             genesis_secs: 0,
-            block_interval_secs: default_block_interval_secs(),
-            blocks_per_epoch: default_blocks_per_epoch(),
+            block_interval_secs: Self::default_block_interval_secs(),
+            blocks_per_epoch: Self::default_blocks_per_epoch(),
             reshare_interval_blocks: 0,
-            rollover_lead_days: default_rollover_lead_days(),
-            active_generations: default_active_generations(),
+            rollover_lead_days: Self::default_rollover_lead_days(),
+            active_generations: Self::default_active_generations(),
         }
     }
 }
@@ -76,17 +95,23 @@ pub struct FingerprintConfig {
     /// **Every node on a network MUST carry the same list**: it gates what enters
     /// `canonical(tx)`, so a mismatch silently splits one bank across dedup buckets
     /// rather than failing loudly.
-    #[serde(default = "default_financial_institution_id_schemes")]
+    #[serde(default = "FingerprintConfig::default_financial_institution_id_schemes")]
     pub financial_institution_id_schemes: Vec<String>,
 }
 
 impl Default for FingerprintConfig {
     fn default() -> Self {
-        Self { financial_institution_id_schemes: default_financial_institution_id_schemes() }
+        Self { financial_institution_id_schemes: Self::default_financial_institution_id_schemes() }
     }
 }
 
 impl FingerprintConfig {
+    /// Default accepted financial-institution identifier schemes ([`DEFAULT_SCHEMES`] —
+    /// `dbc`, `aba`).
+    fn default_financial_institution_id_schemes() -> Vec<String> {
+        DEFAULT_SCHEMES.iter().map(|s| s.to_string()).collect()
+    }
+
     /// The validated [`SchemePolicy`] — errors on an empty list or a malformed entry, so
     /// a mistyped config fails at startup instead of rejecting every transaction.
     pub fn scheme_policy(&self) -> anyhow::Result<SchemePolicy> {
@@ -108,47 +133,21 @@ pub struct GrpcConfig {
 #[serde(deny_unknown_fields)]
 pub struct LogConfig {
     /// `error` | `warn` | `info` | `debug` | `trace`.
-    #[serde(default = "default_log_level")]
+    #[serde(default = "LogConfig::default_level")]
     pub level: String,
+}
+
+impl LogConfig {
+    /// Default log level (`info`).
+    fn default_level() -> String {
+        "info".to_string()
+    }
 }
 
 impl Default for LogConfig {
     fn default() -> Self {
-        Self { level: default_log_level() }
+        Self { level: Self::default_level() }
     }
-}
-
-/// Seconds per FS block (default `1`).
-pub fn default_block_interval_secs() -> u64 {
-    1
-}
-/// Blocks per marshal epoch (default `1_000_000`).
-pub fn default_blocks_per_epoch() -> u64 {
-    1_000_000
-}
-/// Live reshare generations retained (default `3`).
-pub fn default_active_generations() -> u32 {
-    3
-}
-/// Days of rollover lead before an epoch opens (default `2`; `0` disables rollover).
-pub fn default_rollover_lead_days() -> u64 {
-    2
-}
-/// Default accepted financial-institution identifier schemes ([`DEFAULT_SCHEMES`] — `dbc`, `aba`).
-pub fn default_financial_institution_id_schemes() -> Vec<String> {
-    DEFAULT_SCHEMES.iter().map(|s| s.to_string()).collect()
-}
-/// Default log level (`info`).
-pub fn default_log_level() -> String {
-    "info".to_string()
-}
-/// Default gateway combine deadline in ms (`5_000`).
-pub fn default_combine_timeout_ms() -> u64 {
-    5_000
-}
-/// Default p2p mesh warmup in seconds (`10`).
-pub fn default_mesh_warmup_secs() -> u64 {
-    10
 }
 
 /// Parse the HOCON config file at `path` into `T` (any serde `Deserialize`). HOCON is a
@@ -238,6 +237,22 @@ mod tests {
             .unwrap();
         let err = s.fingerprint.scheme_policy().unwrap_err().to_string();
         assert!(err.contains("fingerprint.financial_institution_id_schemes"), "error should name the key, got: {err}");
+    }
+
+    /// Every default VALUE pinned on a default-constructed section — the config-default
+    /// packing (free fns → associated fns) must not move a single number.
+    #[test]
+    fn default_constructed_sections_pin_every_value() {
+        let dedup = DedupConfig::default();
+        assert!(!dedup.enabled);
+        assert_eq!(dedup.genesis_secs, 0);
+        assert_eq!(dedup.block_interval_secs, 1);
+        assert_eq!(dedup.blocks_per_epoch, 1_000_000);
+        assert_eq!(dedup.reshare_interval_blocks, 0);
+        assert_eq!(dedup.rollover_lead_days, 2);
+        assert_eq!(dedup.active_generations, 3);
+        assert_eq!(FingerprintConfig::default().financial_institution_id_schemes, ["dbc", "aba"]);
+        assert_eq!(LogConfig::default().level, "info");
     }
 
     /// An omitted `[dedup]` section falls back to `DedupConfig::default()` (dedup off, R off).

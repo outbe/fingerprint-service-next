@@ -36,14 +36,13 @@ use commonware_math::algebra::Random as _;
 use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
 use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Supervisor};
 use commonware_utils::ordered::Set;
-use futures::channel::mpsc as fmpsc;
 use futures::StreamExt as _;
 
 use fp_consensus::keyring::{KeyringDkgChannel, KeyringDriver, KeyringParams};
-use fp_consensus::{FsEngine, FsMailbox};
+use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_node::FpNode;
-use fp_p2p::{Ceremony, EvalActor, DirectGateway, DkgShare, LocalAgreement, OprfBackend, OprfError};
+use fp_p2p::{Ceremony, DirectGateway, DkgShare, EvalActor, EvalConfig, LocalAgreement, OprfBackend, OprfError};
 use fp_state::dedup::{DedupConfig, TimeAnchor};
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
 use fp_state::management::canonical_window;
@@ -242,14 +241,16 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         .unwrap();
         let engine = FsEngine::new(
             context.child("node").with_attribute("node", idx),
-            pk.clone(),
             schemes[idx].clone(),
             state,
-            MgmtRestore::Restore,
             oracle.manager(),
             oracle.control(pk.clone()),
-            NonZeroU64::new(1_000_000).unwrap(),
-            format!("ro{idx}"),
+            FsEngineConfig::new(
+                pk.clone(),
+                MgmtRestore::Restore,
+                NonZeroU64::new(1_000_000).unwrap(),
+                format!("ro{idx}"),
+            ),
             backfills[idx].take().unwrap(),
         )
         .await
@@ -291,20 +292,20 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         for (&e, s) in shares {
             node.install_epoch(e, 0, s.share.clone(), EpochStatus::Pending);
         }
-        let (erased_tx, mut erased_rx) = fmpsc::unbounded();
-        let (mailbox, combine) = EvalActor::start(
+        let (mailbox, combine, mut erased_rx) = EvalActor::start(
             context.child("eval").with_attribute("node", idx),
-            etx,
-            erx,
-            node_pks[idx].clone(),
-            node,
-            EPOCH_CUR,
-            shares[&EPOCH_CUR].sharing.clone(),
-            members.clone(),
-            N, // need = N
-            COMBINE_TIMEOUT,
-            3, // active_generations (default; aligned with the FS directory above)
-            erased_tx,
+            EvalConfig {
+                sender: etx,
+                receiver: erx,
+                me: node_pks[idx].clone(),
+                node,
+                epoch: EPOCH_CUR,
+                sharing: shares[&EPOCH_CUR].sharing.clone(),
+                members: members.clone(),
+                need: N,
+                timeout: COMBINE_TIMEOUT,
+                active_generations: 3, // default; aligned with the FS directory above
+            },
         );
         if idx == 0 {
             for &e in &boot_epochs {

@@ -1,6 +1,7 @@
-//! The Evaluate actor's ingress: the mailbox protocol ([`EvalMessage`]) and the two typed
-//! handles onto a running actor — [`EvalMailbox`] (keyring + reshare lifecycle) and
-//! [`CombineHandle`] (the front door's gather seam).
+//! The Evaluate actor's ingress: the start-up configuration ([`EvalConfig`]), the mailbox
+//! protocol ([`EvalMessage`]) and the two typed handles onto a running actor —
+//! [`EvalMailbox`] (keyring + reshare lifecycle) and [`CombineHandle`] (the front door's
+//! gather seam).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -12,9 +13,44 @@ use commonware_p2p::Sender;
 use commonware_runtime::{Clock, Spawner};
 use futures::channel::{mpsc, oneshot};
 use fp_core::{EpochStatus, GroupKey, Point, Share, Sharing};
+use fp_node::FpNode;
 
 use crate::gather::{GatherRound, Membership};
 use crate::{OprfError, Suite, Var};
+
+/// Everything [`EvalActor::start`](crate::EvalActor::start) needs besides the runtime
+/// context: the host's single `EVAL` channel pair, its identity and share ring, the seed
+/// epoch's generation-0 public view, and the round parameters. `S`/`R` are the p2p
+/// sender/receiver types (the actor's only network generics).
+pub struct EvalConfig<S, R> {
+    /// The `EVAL` channel's sender (cloneable — the returned [`CombineHandle`] keeps a copy).
+    pub sender: S,
+    /// The `EVAL` channel's receiver. `commonware_p2p::Receiver` is not `Clone`, so handing
+    /// it over here is what makes this the host's ONE actor on the channel.
+    pub receiver: R,
+    /// This host's single p2p identity, used for self-exclusion from the fan-out and to
+    /// authenticate its own in-process shard.
+    pub me: PublicKey,
+    /// The share ring. `FpNode::new()` (empty) on a share-less light host, which then
+    /// answers no `"Q"` at all but still gathers normally.
+    pub node: FpNode<Suite>,
+    /// The SEED epoch — further epochs arrive via [`EvalMailbox::install_view`].
+    pub epoch: u32,
+    /// The seed epoch's generation-0 public view (`PK_e` + each `Y_{e,i}`).
+    pub sharing: Sharing<Var>,
+    /// The committee (`node PK`, share index), stable across generations AND epochs — the
+    /// same committee reshares its key weekly, it does not change membership — so it is
+    /// retained once and reused for every later [`EvalMailbox::install_view`], which need
+    /// only carry the new `sharing`.
+    pub members: Vec<(PublicKey, u32)>,
+    /// `t` — how many verified shards a round must gather.
+    pub need: usize,
+    /// Bounds each gather round.
+    pub timeout: Duration,
+    /// The pinned-view retention window, kept **per epoch** (equal to the node ring's and
+    /// the directory's). The actor clamps it to ≥ 1.
+    pub active_generations: usize,
+}
 
 /// The actor's protocol: the keyring lifecycle AND the round/view bookkeeping, in one
 /// enum, because one actor owns both halves of the state. Callers never send it directly —

@@ -35,10 +35,11 @@
 //!
 //! Layout (the house `<name>/{actor.rs, ingress.rs}` convention): [`actor`] holds the
 //! [`EvalActor`] struct (the loop and its helpers as methods); [`ingress`] holds the
-//! [`EvalMessage`] protocol and the two typed handles, [`EvalMailbox`] and [`CombineHandle`].
+//! [`EvalConfig`] start-up configuration, the [`EvalMessage`] protocol and the two typed
+//! handles, [`EvalMailbox`] and [`CombineHandle`].
 
 pub mod actor;
 pub mod ingress;
 
 pub use actor::EvalActor;
-pub use ingress::{CombineHandle, EvalMailbox, EvalMessage, RoundStart};
+pub use ingress::{CombineHandle, EvalConfig, EvalMailbox, EvalMessage, RoundStart};

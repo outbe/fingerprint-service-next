@@ -2,7 +2,7 @@
 //! waiters and routes every state touch to the [`FsApplier`](super::applier::FsApplier)
 //! task — the sole owner of the unified [`FsState`](fp_state::fs::FsState). No `Arc<Mutex>`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Instant, SystemTime};
 
 use commonware_consensus::types::Height;
@@ -109,6 +109,18 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
         self.pending.push((id, command));
     }
 
+    /// Prune a finalized `block`'s commands from the mempool (every pending entry whose
+    /// command-id appears in the block — duplicates included). The block's ids are hashed
+    /// into one `HashSet` first so the prune is `O(pending + cmds)` rather than the old
+    /// `retain(contains)`'s `O(pending × cmds)`; `pending` itself stays a `Vec` because
+    /// block building depends on its FIFO submit order
+    /// ([`select_block_commands`](Self::select_block_commands) takes whole commands from the
+    /// head), and `retain` preserves the survivors' relative order.
+    pub(crate) fn prune_committed(&mut self, block: &FsBlk<S>) {
+        let ids: HashSet<Digest> = block.commands.iter().map(command_id).collect();
+        self.pending.retain(|(id, _)| !ids.contains(id));
+    }
+
     /// Build a block extending `parent` from the pending mempool (leader propose), embedding
     /// the leader's consensus `context`.
     pub(crate) fn build(&self, parent: Option<(Digest, u64)>, context: FsContext) -> FsBlk<S> {
@@ -179,8 +191,7 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
                         // committed — must not be re-proposed while the apply is in flight), then
                         // hand the heavy apply to the applier off this loop. Waiters are replied +
                         // subscribers pinged when the applier reports back (`from_applier`).
-                        let ids: Vec<Digest> = block.commands.iter().map(|c| command_id(c)).collect();
-                        self.pending.retain(|(id, _)| !ids.contains(id));
+                        self.prune_committed(&block);
                         self.applier.apply(block, ack);
                     }
                     FsStoreMessage::Submit { command } => self.push(command),
@@ -285,6 +296,47 @@ mod tests {
         let applier = FsApplier::new(context.child("fs_applier"), state, applier_rx, to_front);
         let (store, handle) = FsStore::new(context, applier_mailbox, from_applier, genesis);
         (store, handle, applier)
+    }
+
+    /// Mempool pruning on `Apply`: [`FsStore::prune_committed`] removes exactly the finalized
+    /// block's commands — duplicates of a finalized id included — and preserves the FIFO
+    /// submit order of the survivors (block building takes from the head). Pins the behavior
+    /// across the Phase 3 `retain(contains)` → hashed-id-set swap.
+    #[test]
+    fn prune_committed_removes_finalized_ids_and_keeps_order() {
+        deterministic::Runner::default().start(|context| async move {
+            // No state needed: pruning touches only the front actor's mempool.
+            let (applier_mailbox, _applier_rx) = ApplierMailbox::channel();
+            let (_to_front, from_applier) = mpsc::unbounded_channel();
+            let genesis = fs_genesis_block::<PsoFpV1>().digest();
+            let (mut store, _handle) =
+                FsStore::<PsoFpV1, _>::new(context.child("store"), applier_mailbox, from_applier, genesis);
+
+            // Distinct commands with distinct ids; `ack` is a closure so we can mint the same
+            // command bytes (⇒ the same command-id) again for the finalized block.
+            let ack = |node_id: u32| FsCommand::<PsoFpV1>::DestructionAck { epoch: 0, node_id };
+            for node_id in [0, 1, 2, 3] {
+                store.push(ack(node_id));
+            }
+            // A duplicate of node 0's ack: same bytes ⇒ same id, pruned together with it.
+            store.push(ack(0));
+            assert_eq!(store.pending.len(), 5);
+
+            // Finalize a block carrying acks 0 and 2 (as if another leader proposed them).
+            let block: FsBlk<PsoFpV1> =
+                FsBlock::new::<Sha256>(fs_genesis_context(), genesis, Height::new(1), vec![ack(0), ack(2)]);
+            store.prune_committed(&block);
+
+            // Exactly the finalized ids are gone (0 twice, 2 once); survivors keep submit order.
+            let expect: Vec<Digest> = [ack(1), ack(3)].iter().map(command_id).collect();
+            let left: Vec<Digest> = store.pending.iter().map(|(id, _)| *id).collect();
+            assert_eq!(left, expect, "acks 1 and 3 survive, in FIFO submit order");
+
+            // Re-pruning the same block is a no-op (marshal never redelivers, but the prune
+            // itself must be idempotent).
+            store.prune_committed(&block);
+            assert_eq!(store.pending.len(), 2);
+        });
     }
 
     /// The actor's core (build a block from the mempool, apply it through the unified state)

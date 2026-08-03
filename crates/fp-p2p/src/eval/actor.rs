@@ -23,7 +23,7 @@ use crate::frame::{
 use crate::gather::{GatherRound, Membership};
 use crate::{Suite, Var};
 
-use super::ingress::{CombineHandle, EvalMailbox, EvalMessage, RoundStart};
+use super::ingress::{CombineHandle, EvalConfig, EvalMailbox, EvalMessage, RoundStart};
 
 /// One reshare generation's public view: its `sharing` (`PK_e` + each `Y_{e,i}`) and the
 /// committee's authenticated `membership` (share index + endpoint per node PK).
@@ -56,6 +56,24 @@ pub struct EvalActor<S, R, E> {
     timeout: Duration,
     active_generations: usize,
     erased_tx: mpsc::UnboundedSender<(u32, u32)>,
+}
+
+/// One remote-`"C"` round's state and wiring, packed for the hand-off from the actor loop to
+/// the round's own task ([`EvalActor::combine_round`], which destructures it immediately —
+/// pure argument packing, no behavior). The round owns its `inbox` receiver, so dropping this
+/// struct on any exit path is what deregisters the round.
+struct RemoteRound<S> {
+    sender: S,
+    inbox: mpsc::UnboundedReceiver<(PublicKey, Bytes)>,
+    inbox_tx: mpsc::UnboundedSender<(PublicKey, Bytes)>,
+    start: RoundStart,
+    need: usize,
+    timeout: Duration,
+    epoch: u32,
+    /// The still-encoded `"C"` frame — decoded on the round's task, never on the actor loop.
+    raw: Bytes,
+    client: PublicKey,
+    client_req_id: u64,
 }
 
 /// The generic-bound-free helpers (pure bookkeeping over the actor's state, no I/O), kept in
@@ -119,42 +137,28 @@ where
     R: Receiver<PublicKey = PublicKey>,
     E: Spawner + Clock,
 {
-    /// Start this host's ONE Evaluate actor and return its two handles: the [`EvalMailbox`]
-    /// (keyring + reshare lifecycle) and the [`CombineHandle`] (the front door's gather seam).
-    ///
-    /// * `me` — this host's single p2p identity, used for self-exclusion from the fan-out and to
-    ///   authenticate its own in-process shard.
-    /// * `node` — the share ring. `FpNode::new()` (empty) on a share-less light host, which then
-    ///   answers no `"Q"` at all but still gathers normally.
-    /// * `epoch` / `sharing` / `members` — the SEED epoch's generation-0 public view (further
-    ///   epochs arrive via [`EvalMailbox::install_view`]) and the committee (`node PK`, share
-    ///   index), stable across generations AND epochs — the same committee reshares its key
-    ///   weekly, it does not change membership — so `members` is retained once and reused for
-    ///   every later [`EvalMailbox::install_view`], which need only carry the new `sharing`.
-    /// * `need` — `t` verified shards; `timeout` bounds each round; `active_generations` is the
-    ///   pinned-view retention window, kept **per epoch** (equal to the node ring's and the
-    ///   directory's).
-    /// * `erased_tx` — forwards each `(epoch, node_id)` a verdict ERASES (S4); the caller wires a
-    ///   `DestructionAck` submitter to its receiver, or drops the receiver to ignore it.
+    /// Start this host's ONE Evaluate actor and return its two handles — the [`EvalMailbox`]
+    /// (keyring + reshare lifecycle) and the [`CombineHandle`] (the front door's gather seam)
+    /// — plus the erased-share feed's receiver: each `(epoch, node_id)` a status verdict
+    /// ERASES (S4) is delivered there. The caller wires a `DestructionAck` submitter to it,
+    /// or drops it to ignore the feed. Everything else the actor needs arrives packed in
+    /// [`EvalConfig`] (each field documented there).
     ///
     /// The actor is detached and runs until the p2p channel closes; it deliberately does NOT stop
     /// when the mailbox handles are dropped.
-    #[allow(clippy::too_many_arguments)]
     pub fn start(
         context: E,
-        sender: S,
-        receiver: R,
-        me: PublicKey,
-        node: FpNode<Suite>,
-        epoch: u32,
-        sharing: Sharing<Var>,
-        members: Vec<(PublicKey, u32)>,
-        need: usize,
-        timeout: Duration,
-        active_generations: usize,
-        erased_tx: mpsc::UnboundedSender<(u32, u32)>,
-    ) -> (EvalMailbox, CombineHandle<S, E>) {
+        config: EvalConfig<S, R>,
+    ) -> (EvalMailbox, CombineHandle<S, E>, mpsc::UnboundedReceiver<(u32, u32)>) {
+        let EvalConfig { sender, receiver, me, node, epoch, sharing, members, need, timeout, active_generations } =
+            config;
         let views = BTreeMap::from([(epoch, BTreeMap::from([(0u32, GenView::new(sharing, &members))]))]);
+        // Erased-share feed — UNBOUNDED by contract: it carries at most ONE event per
+        // (epoch, node) per process life (a share is erased exactly once), so depth is bounded
+        // by the number of epochs the process ever holds. The receiver may be dropped (tests, a
+        // light host with no `DestructionAck` submitter) — sends into a closed channel are
+        // ignored; the forward in the actor loop is fire-and-forget.
+        let (erased_tx, erased_rx) = mpsc::unbounded();
         // Control mailbox — UNBOUNDED by contract, for all five [`EvalMessage`] kinds:
         // - `BeginRound`: one per front-door round, and the caller awaits the oneshot reply, so
         //   the number of in-flight rounds — not the mailbox — is the effective bound.
@@ -191,7 +195,7 @@ where
         }));
         let mailbox = EvalMailbox { tx: to_actor.clone() };
         let handle = CombineHandle { sender, clock: context, need, timeout, to_actor };
-        (mailbox, handle)
+        (mailbox, handle, erased_rx)
     }
 
     /// The one loop. Owns the host's `EVAL` receiver, share ring, epoch/generation views and
@@ -358,9 +362,20 @@ where
                             let (tx, rx) = mpsc::unbounded();
                             match Self::begin_round(&mut pending, &mut next_rid, &views, &node, &me, epoch, tx.clone()) {
                                 Some(start) => {
-                                    let sender_c = sender.clone();
+                                    let round = RemoteRound {
+                                        sender: sender.clone(),
+                                        inbox: rx,
+                                        inbox_tx: tx,
+                                        start,
+                                        need,
+                                        timeout,
+                                        epoch,
+                                        raw: bytes,
+                                        client: from,
+                                        client_req_id,
+                                    };
                                     drop(context.child("combine").spawn(move |ctx| {
-                                        Self::combine_round(sender_c, rx, tx, ctx, start, need, timeout, epoch, bytes, from, client_req_id)
+                                        Self::combine_round(ctx, round)
                                     }));
                                 }
                                 // Unknown/retired epoch: no view to gather against — fail fast
@@ -380,23 +395,25 @@ where
 
     /// One remote-`"C"` round, on its own task: gather (fanning out `"Q"`, contributing this
     /// host's own shard in-process) and reply `"R"`/`"E"` to the client. It owns the round's
-    /// receiver; when this future ends — return, error, *or cancellation* — the receiver drops,
-    /// closing the actor's matching sender, and the actor reaps the round. No explicit
-    /// deregistration, so cleanup cannot be skipped on any exit path.
-    #[allow(clippy::too_many_arguments)]
-    async fn combine_round(
-        mut sender: S,
-        mut inbox: mpsc::UnboundedReceiver<(PublicKey, Bytes)>,
-        inbox_tx: mpsc::UnboundedSender<(PublicKey, Bytes)>,
-        clock: E,
-        start: RoundStart,
-        need: usize,
-        timeout: Duration,
-        epoch: u32,
-        raw: Bytes,
-        client: PublicKey,
-        client_req_id: u64,
-    ) {
+    /// receiver (inside `round`); when this future ends — return, error, *or cancellation* —
+    /// the receiver drops, closing the actor's matching sender, and the actor reaps the round.
+    /// No explicit deregistration, so cleanup cannot be skipped on any exit path.
+    ///
+    /// `clock` arrives separately because it is the spawned task's own context, produced by
+    /// the spawn closure after [`RemoteRound`] is built.
+    async fn combine_round(clock: E, round: RemoteRound<S>) {
+        let RemoteRound {
+            mut sender,
+            mut inbox,
+            inbox_tx,
+            start,
+            need,
+            timeout,
+            epoch,
+            raw,
+            client,
+            client_req_id,
+        } = round;
         let RoundStart { rid, generation, sharing, membership, local, me } = start;
         // Decode HERE, not on the actor loop. `Frame::Combine.points` is a `Vec<Point<Suite>>`,
         // so the codec decompresses and S2-subgroup-checks every point serially — and a peer

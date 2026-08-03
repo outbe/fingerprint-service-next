@@ -111,8 +111,22 @@ async fn start_merged(
 ) -> (crate::EvalMailbox, Handle) {
     let quota = Quota::per_second(NonZeroU32::MAX);
     let (tx, rx) = oracle.control(me.clone()).register(0, quota).await.unwrap();
-    let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
-    crate::EvalActor::start(context.child("host"), tx, rx, me, node, epoch, sharing, members, need, timeout, 3, erased_tx)
+    let (mailbox, handle, _erased_rx) = crate::EvalActor::start(
+        context.child("host"),
+        crate::EvalConfig {
+            sender: tx,
+            receiver: rx,
+            me,
+            node,
+            epoch,
+            sharing,
+            members,
+            need,
+            timeout,
+            active_generations: 3,
+        },
+    );
+    (mailbox, handle)
 }
 
 /// A share ring holding exactly one `(epoch, generation)` share, installed `Live`.

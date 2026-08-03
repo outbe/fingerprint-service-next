@@ -45,10 +45,10 @@ use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Superviso
 use commonware_utils::ordered::Set;
 
 use fp_consensus::keyring::{KeyringDriver, KeyringParams};
-use fp_consensus::FsEngine;
+use fp_consensus::{FsEngine, FsEngineConfig};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_p2p::{
-    Ceremony, EvalActor, DirectGateway, DkgShare, LocalAgreement, OprfBackend,
+    Ceremony, DirectGateway, DkgShare, EvalActor, EvalConfig, LocalAgreement, OprfBackend,
 };
 use fp_state::dedup::{DedupConfig, TimeAnchor};
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
@@ -216,14 +216,16 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         .unwrap();
         let engine = FsEngine::new(
             context.child("node").with_attribute("node", idx),
-            pk.clone(),
             schemes[idx].clone(),
             state,
-        MgmtRestore::Restore,
             oracle.manager(),
             oracle.control(pk.clone()),
-            NonZeroU64::new(1_000_000).unwrap(),
-            format!("rs{idx}"),
+            FsEngineConfig::new(
+                pk.clone(),
+                MgmtRestore::Restore,
+                NonZeroU64::new(1_000_000).unwrap(),
+                format!("rs{idx}"),
+            ),
             backfills[idx].take().unwrap(),
         )
         .await
@@ -270,21 +272,21 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         let mut node = FpNode::<Suite>::with_generations_retained(keep as usize);
         node.install_epoch(EPOCH, 0, share.share.clone(), EpochStatus::Live);
         // Actor pinned-generation window = `keep` (the third of the aligned windows). The
-        // erased-share feed is unused here (no expiry) — receiver dropped, sends ignored.
-        let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
-        let (mailbox, combine) = EvalActor::start(
+        // erased-share feed is unused here (no expiry) — its receiver is dropped, sends ignored.
+        let (mailbox, combine, _erased_rx) = EvalActor::start(
             context.child("eval").with_attribute("node", idx),
-            etx,
-            erx,
-            node_pks[idx].clone(),
-            node,
-            EPOCH,
-            gen0_sharing.clone(),
-            members.clone(),
-            N, // need = N
-            COMBINE_TIMEOUT,
-            keep as usize,
-            erased_tx,
+            EvalConfig {
+                sender: etx,
+                receiver: erx,
+                me: node_pks[idx].clone(),
+                node,
+                epoch: EPOCH,
+                sharing: gen0_sharing.clone(),
+                members: members.clone(),
+                need: N,
+                timeout: COMBINE_TIMEOUT,
+                active_generations: keep as usize,
+            },
         );
         mailboxes.push(mailbox);
         if idx == 0 {

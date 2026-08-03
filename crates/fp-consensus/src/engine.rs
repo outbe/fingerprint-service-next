@@ -4,9 +4,10 @@
 //! `chain/src/engine.rs`. The automaton wraps our
 //! [`FsMailbox`](crate::fs_store::ingress::FsMailbox) in `Deferred`, so `verify()` is a fast
 //! `true` and marshal parks-on-miss + backfills the parent/height ancestry instead of
-//! verifying inline. Also home to the engine's tuning constants (mailbox depths, Simplex
-//! timeouts, freezer/archive sizing) — grouped so the cross-constraints are visible in one
-//! place.
+//! verifying inline. Also home to the engine's assembly config: [`FsEngineConfig`] (the
+//! per-deployment inputs) and [`FsEngineTuning`] (mailbox depths, Simplex timeouts,
+//! freezer/archive sizing — defaults carry the production values) — grouped so the
+//! cross-constraints are visible in one place.
 
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
@@ -93,46 +94,147 @@ impl Reporter for NoopReporter {
     }
 }
 
-// ----- FsEngine tuning (production defaults; per-deployment overrides would lift these into
-// an `FsEngineConfig`). Grouped here so the cross-constraints are visible in one place. -----
-
-/// Actor mailbox depth for every engine component (buffer / resolver / marshal / Simplex).
-const ENGINE_MAILBOX_SIZE: usize = 1024;
-/// Simplex leader timeout. MUST stay **greater than**
-/// [`IDLE_PACE_INTERVAL`](crate::fs_store::policy::IDLE_PACE_INTERVAL) (the residual
-/// idle pace can never be allowed to eat a whole leader turn) and `≤` the certification
-/// timeout (the alto pairing).
-const LEADER_TIMEOUT: Duration = Duration::from_secs(2);
-/// Simplex certification timeout (`≥ LEADER_TIMEOUT`).
-const CERTIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
-/// Simplex per-view retry after a timed-out round.
-const TIMEOUT_RETRY: Duration = Duration::from_secs(10);
-/// Simplex resolver fetch timeout.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(1);
-/// Simplex activity window (views) before a validator is considered inactive.
-const ACTIVITY_TIMEOUT_VIEWS: u64 = 10;
-/// Simplex skip window (views) for a persistently-silent leader.
-const SKIP_TIMEOUT_VIEWS: u64 = 5;
-/// Concurrent Simplex resolver fetches.
-const FETCH_CONCURRENT: usize = 4;
-/// Marshal backfill resolver pacing: initial delay / per-request timeout / retry interval.
-const RESOLVER_INITIAL: Duration = Duration::from_millis(500);
-const RESOLVER_TIMEOUT: Duration = Duration::from_secs(1);
-const RESOLVER_FETCH_RETRY: Duration = Duration::from_secs(2);
-/// Marshal repair batch bound.
-const MAX_REPAIR: usize = 50;
 /// Outstanding un-acked block dispatches marshal allows the application. `1` is what makes
 /// the applier's serial one-block-at-a-time apply the natural bound (no separate applier
 /// backpressure needed): marshal never dispatches block `H+1` before `H` is acked durable.
+///
+/// Deliberately a `const`, not an [`FsEngineTuning`] knob: the whole `fs_store` ack protocol
+/// (and its channel-bound rustdoc) is written against `1`.
 const MAX_PENDING_ACKS: usize = 1;
 
-/// Value-blob target size for the two immutable archives (`-fbh-*`, `-fb-*`). The freezer opens a
-/// fresh section — a *pair* of blobs, index + value — once a section reaches this, and neither
-/// archive is prunable, so every section ever opened is a file that stays for the life of the data
-/// directory. At the 1 KiB lifted from upstream's doctest a finalization certificate rotated on
-/// nearly every block: ~10^5 inodes/node/day, which exhausted a 10 GiB ext4 volume's 655,360-inode
-/// table at a quarter of its bytes. This is upstream's own `DEFAULT_VALUE_TARGET_SIZE`.
-const FREEZER_VALUE_TARGET_SIZE: u64 = 10 * 1024 * 1024;
+/// Per-deployment assembly inputs to [`FsEngine::new`] — the values that differ per node /
+/// per deployment. The long-lived *resources* (runtime context, signing scheme, the opened
+/// state, peer provider, blocker, and the backfill p2p channel pair) stay explicit
+/// parameters; this struct packs only data.
+pub struct FsEngineConfig {
+    /// This node's public identity (buffered broadcast + backfill resolver).
+    pub me: PublicKey,
+    /// Whether to read the management half's durable snapshot back. Not a tuning knob — see
+    /// `UnrecoveredFsState::recover_with`: restoring the directory while the DKG share is
+    /// still non-durable leaves a node stuck rather than served, so the binaries pass `Skip`
+    /// until that lands, and the state tests pass `Restore` to keep the path honest.
+    pub mgmt: MgmtRestore,
+    /// Blocks per Simplex epoch (the `FixedEpocher` period).
+    pub blocks_per_epoch: NonZeroU64,
+    /// Storage partition prefix — namespaces every durable artifact of this engine
+    /// (archives, marshal, Simplex journal).
+    pub partition_prefix: String,
+    /// Engine tuning; [`FsEngineTuning::default`] carries the production values.
+    pub tuning: FsEngineTuning,
+}
+
+impl FsEngineConfig {
+    /// Pack the per-deployment inputs with the default (production) [`FsEngineTuning`].
+    pub fn new(me: PublicKey, mgmt: MgmtRestore, blocks_per_epoch: NonZeroU64, partition_prefix: String) -> Self {
+        Self { me, mgmt, blocks_per_epoch, partition_prefix, tuning: FsEngineTuning::default() }
+    }
+}
+
+/// [`FsEngine`] tuning (mailbox depths, Simplex timeouts, resolver pacing, freezer/archive
+/// sizing). [`Default`] carries the production values; grouped as one struct so the
+/// cross-constraints stay visible in one place.
+#[derive(Clone, Debug)]
+pub struct FsEngineTuning {
+    /// Actor mailbox depth for every engine component (buffer / resolver / marshal / Simplex).
+    pub mailbox_size: NonZeroUsize,
+    /// Simplex leader timeout. MUST stay **greater than**
+    /// [`IDLE_PACE_INTERVAL`](crate::fs_store::policy::IDLE_PACE_INTERVAL) (the residual
+    /// idle pace can never be allowed to eat a whole leader turn) and `≤` the certification
+    /// timeout (the alto pairing).
+    pub leader_timeout: Duration,
+    /// Simplex certification timeout (`≥ leader_timeout`).
+    pub certification_timeout: Duration,
+    /// Simplex per-view retry after a timed-out round.
+    pub timeout_retry: Duration,
+    /// Simplex resolver fetch timeout.
+    pub fetch_timeout: Duration,
+    /// Simplex activity window (views) before a validator is considered inactive.
+    pub activity_timeout_views: u64,
+    /// Simplex skip window (views) for a persistently-silent leader.
+    pub skip_timeout_views: u64,
+    /// Concurrent Simplex resolver fetches.
+    pub fetch_concurrent: NonZeroUsize,
+    /// Marshal backfill resolver pacing: initial delay before the first request.
+    pub resolver_initial: Duration,
+    /// Marshal backfill resolver pacing: per-request timeout.
+    pub resolver_timeout: Duration,
+    /// Marshal backfill resolver pacing: retry interval after a failed fetch.
+    pub resolver_fetch_retry: Duration,
+    /// Marshal repair batch bound.
+    pub max_repair: NonZeroUsize,
+    /// Value-blob target size for the two immutable archives (`-fbh-*`, `-fb-*`). The freezer
+    /// opens a fresh section — a *pair* of blobs, index + value — once a section reaches this,
+    /// and neither archive is prunable, so every section ever opened is a file that stays for
+    /// the life of the data directory. At the 1 KiB lifted from upstream's doctest a
+    /// finalization certificate rotated on nearly every block: ~10^5 inodes/node/day, which
+    /// exhausted a 10 GiB ext4 volume's 655,360-inode table at a quarter of its bytes. The
+    /// default is upstream's own `DEFAULT_VALUE_TARGET_SIZE` (10 MiB).
+    pub freezer_value_target_size: u64,
+    /// Write-buffer size for the archive/marshal journals. The default (64 KiB) sits above
+    /// the Append floor (`page_size * 2` = 2048): 1024 was under it, so the runtime bumped it
+    /// on every blob-open (the recurring "buffer capacity too low" WARN) and flushed pages far
+    /// more often — extra `spawn_blocking` write syscalls per block on the shared runtime.
+    pub write_buffer: NonZeroUsize,
+    /// Replay-buffer size for the archive/marshal journals.
+    pub replay_buffer: NonZeroUsize,
+    /// Items per archive section (immutable archives + marshal's prunable ones).
+    pub items_per_section: NonZeroU64,
+}
+
+impl Default for FsEngineTuning {
+    /// The production values (byte-for-byte the constants this struct replaced).
+    fn default() -> Self {
+        Self {
+            mailbox_size: NonZeroUsize::new(1024).unwrap(),
+            leader_timeout: Duration::from_secs(2),
+            certification_timeout: Duration::from_secs(2),
+            timeout_retry: Duration::from_secs(10),
+            fetch_timeout: Duration::from_secs(1),
+            activity_timeout_views: 10,
+            skip_timeout_views: 5,
+            fetch_concurrent: NonZeroUsize::new(4).unwrap(),
+            resolver_initial: Duration::from_millis(500),
+            resolver_timeout: Duration::from_secs(1),
+            resolver_fetch_retry: Duration::from_secs(2),
+            max_repair: NonZeroUsize::new(50).unwrap(),
+            freezer_value_target_size: 10 * 1024 * 1024,
+            write_buffer: NonZeroUsize::new(64 * 1024).unwrap(),
+            replay_buffer: NonZeroUsize::new(64 * 1024).unwrap(),
+            items_per_section: NonZeroU64::new(4096).unwrap(),
+        }
+    }
+}
+
+/// Build one immutable-archive [`immutable::Config`]. The two archives differ ONLY in their
+/// partition infix (`fbh` = finalizations-by-height, `fb` = finalized blocks) and their value
+/// codec config; every other knob is shared engine tuning.
+fn archive_config<C>(
+    partition_prefix: &str,
+    infix: &str,
+    codec_config: C,
+    page_cache: &CacheRef,
+    tuning: &FsEngineTuning,
+) -> immutable::Config<C> {
+    immutable::Config {
+        metadata_partition: format!("{partition_prefix}-{infix}-meta"),
+        freezer_table_partition: format!("{partition_prefix}-{infix}-tbl"),
+        freezer_table_initial_size: 64,
+        freezer_table_resize_frequency: 10,
+        freezer_table_resize_chunk_size: 10,
+        freezer_key_partition: format!("{partition_prefix}-{infix}-key"),
+        freezer_key_page_cache: page_cache.clone(),
+        freezer_value_partition: format!("{partition_prefix}-{infix}-val"),
+        freezer_value_target_size: tuning.freezer_value_target_size,
+        freezer_value_compression: None,
+        ordinal_partition: format!("{partition_prefix}-{infix}-ord"),
+        items_per_section: tuning.items_per_section,
+        codec_config,
+        replay_buffer: tuning.replay_buffer,
+        freezer_key_write_buffer: tuning.write_buffer,
+        freezer_value_write_buffer: tuning.write_buffer,
+        ordinal_write_buffer: tuning.write_buffer,
+    }
+}
 
 /// One always-on **unified FS** validator: the [`FsStore`] actor + the marshal subsystem +
 /// the Simplex `Engine`, assembled by [`FsEngine::new`] and spawned by [`FsEngine::start`]
@@ -174,49 +276,38 @@ where
     /// and the Simplex engine) without spawning any of them. The marshal block-backfill
     /// resolver is built here from `backfill` (its `init` yields the receiver + mailbox tuple
     /// at construction), so only the four runtime channels remain for [`FsEngine::start`].
+    /// The per-deployment data (identity, epoch period, partitions, tuning) rides in
+    /// [`FsEngineConfig`]; the long-lived resources stay explicit parameters.
     ///
     /// It also **recovers** `state` — the one step that must sit between marshal's `init` and
     /// the application actor, because it needs marshal's durable cursor (step `(5b)`). The
     /// `Err` is that recovery's: a local store fault, including the deliberate halt when the
     /// dedup store finds acked data no checkpoint vouches for. Do not boot past it.
-    #[allow(clippy::too_many_arguments)]
     pub async fn new<PS, PR>(
         context: E,
-        me: PublicKey,
         scheme: Sch,
         state: UnrecoveredFsState<S, E>,
-        // Whether to read the management half's durable snapshot back. Not a tuning knob — see
-        // `UnrecoveredFsState::recover_with`: restoring the directory while the DKG share is
-        // still non-durable leaves a node stuck rather than served, so the binaries pass `Skip`
-        // until that lands, and the state tests pass `Restore` to keep the path honest.
-        mgmt: MgmtRestore,
         peer_provider: NP,
         blocker: BL,
-        blocks_per_epoch: NonZeroU64,
-        partition_prefix: String,
+        config: FsEngineConfig,
         backfill: (PS, PR),
     ) -> Result<Self, ApplyError>
     where
         PS: P2pSender<PublicKey = PublicKey>,
         PR: P2pReceiver<PublicKey = PublicKey>,
     {
+        let FsEngineConfig { me, mgmt, blocks_per_epoch, partition_prefix, tuning } = config;
         let genesis_block = fs_genesis_block::<S>();
         let genesis_digest = genesis_block.digest();
 
         let page_cache = CacheRef::from_pooler(&context, NonZeroU16::new(1024).unwrap(), NonZeroUsize::new(10).unwrap());
-        // Above the Append floor (page_size*2 = 2048): 1024 was under it, so the runtime bumped
-        // it on every blob-open (the recurring "buffer capacity too low" WARN) and flushed pages
-        // far more often — extra spawn_blocking write syscalls per block on the shared runtime.
-        let write_buffer = NonZeroUsize::new(64 * 1024).unwrap();
-        let replay_buffer = NonZeroUsize::new(64 * 1024).unwrap();
-        let items_per_section = NonZeroU64::new(4096).unwrap();
 
         // (2) buffered block-gossip engine.
         let (buffer, buffer_mailbox) = buffered::Engine::<_, PublicKey, FsBlk<S>, _>::new(
             context.child("broadcast"),
             buffered::Config {
                 public_key: me.clone(),
-                mailbox_size: NonZeroUsize::new(ENGINE_MAILBOX_SIZE).unwrap(),
+                mailbox_size: tuning.mailbox_size,
                 deque_size: 10,
                 priority: false,
                 codec_config: (),
@@ -232,63 +323,28 @@ where
                 public_key: me.clone(),
                 peer_provider: peer_provider.clone(),
                 blocker: blocker.clone(),
-                mailbox_size: NonZeroUsize::new(ENGINE_MAILBOX_SIZE).unwrap(),
-                initial: RESOLVER_INITIAL,
-                timeout: RESOLVER_TIMEOUT,
-                fetch_retry_timeout: RESOLVER_FETCH_RETRY,
+                mailbox_size: tuning.mailbox_size,
+                initial: tuning.resolver_initial,
+                timeout: tuning.resolver_timeout,
+                fetch_retry_timeout: tuning.resolver_fetch_retry,
                 priority_requests: false,
                 priority_responses: false,
             },
             backfill,
         );
 
-        // (4) durable archives: finalizations-by-height + finalized-blocks.
+        // (4) durable archives: finalizations-by-height + finalized-blocks — the same
+        // [`archive_config`] tuning, differing only in partition infix + value codec.
         let finalizations: immutable::Archive<E, Digest, Finalization<Sch, Digest>> = immutable::Archive::init(
             context.child("finalizations"),
-            immutable::Config {
-                metadata_partition: format!("{partition_prefix}-fbh-meta"),
-                freezer_table_partition: format!("{partition_prefix}-fbh-tbl"),
-                freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
-                freezer_key_partition: format!("{partition_prefix}-fbh-key"),
-                freezer_key_page_cache: page_cache.clone(),
-                freezer_value_partition: format!("{partition_prefix}-fbh-val"),
-                freezer_value_target_size: FREEZER_VALUE_TARGET_SIZE,
-                freezer_value_compression: None,
-                ordinal_partition: format!("{partition_prefix}-fbh-ord"),
-                items_per_section,
-                codec_config: Sch::certificate_codec_config_unbounded(),
-                replay_buffer,
-                freezer_key_write_buffer: write_buffer,
-                freezer_value_write_buffer: write_buffer,
-                ordinal_write_buffer: write_buffer,
-            },
+            archive_config(&partition_prefix, "fbh", Sch::certificate_codec_config_unbounded(), &page_cache, &tuning),
         )
         .await
         .expect("init finalizations archive");
 
         let blocks: immutable::Archive<E, Digest, FsBlk<S>> = immutable::Archive::init(
             context.child("blocks"),
-            immutable::Config {
-                metadata_partition: format!("{partition_prefix}-fb-meta"),
-                freezer_table_partition: format!("{partition_prefix}-fb-tbl"),
-                freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
-                freezer_key_partition: format!("{partition_prefix}-fb-key"),
-                freezer_key_page_cache: page_cache.clone(),
-                freezer_value_partition: format!("{partition_prefix}-fb-val"),
-                freezer_value_target_size: FREEZER_VALUE_TARGET_SIZE,
-                freezer_value_compression: None,
-                ordinal_partition: format!("{partition_prefix}-fb-ord"),
-                items_per_section,
-                codec_config: (),
-                replay_buffer,
-                freezer_key_write_buffer: write_buffer,
-                freezer_value_write_buffer: write_buffer,
-                ordinal_write_buffer: write_buffer,
-            },
+            archive_config(&partition_prefix, "fb", (), &page_cache, &tuning),
         )
         .await
         .expect("init blocks archive");
@@ -305,15 +361,15 @@ where
                     epocher: FixedEpocher::new(blocks_per_epoch),
                     start: Start::Genesis(genesis_block),
                     partition_prefix: partition_prefix.clone(),
-                    mailbox_size: NonZeroUsize::new(ENGINE_MAILBOX_SIZE).unwrap(),
+                    mailbox_size: tuning.mailbox_size,
                     view_retention_timeout: ViewDelta::new(10),
-                    prunable_items_per_section: NonZeroU64::new(4096).unwrap(),
+                    prunable_items_per_section: tuning.items_per_section,
                     page_cache: page_cache.clone(),
-                    replay_buffer,
-                    key_write_buffer: write_buffer,
-                    value_write_buffer: write_buffer,
+                    replay_buffer: tuning.replay_buffer,
+                    key_write_buffer: tuning.write_buffer,
+                    value_write_buffer: tuning.write_buffer,
                     block_codec_config: (),
-                    max_repair: NonZeroUsize::new(MAX_REPAIR).unwrap(),
+                    max_repair: tuning.max_repair,
                     max_pending_acks: NonZeroUsize::new(MAX_PENDING_ACKS).unwrap(),
                     strategy: Sequential,
                 },
@@ -328,8 +384,8 @@ where
         // opened by the caller, recovered HERE (after marshal, before the applier exists), and
         // only then handed to the actor that applies blocks to it.
         let resume_height = last_processed.map_or(0, |h| h.get().saturating_add(1));
-        // Whether the management snapshot is read back is the CALLER's call (see the `mgmt`
-        // parameter): it is always written, but restoring it while the DKG share is
+        // Whether the management snapshot is read back is the CALLER's call (see
+        // `FsEngineConfig::mgmt`): it is always written, but restoring it while the DKG share is
         // non-durable makes a restarted node stuck rather than served.
         let state = state.recover_with(resume_height, mgmt).await?;
         // The applier owns `state` and runs on its own task — spawned explicitly by
@@ -369,19 +425,19 @@ where
                 reporter,
                 strategy: Sequential,
                 partition: format!("{partition_prefix}-simplex"),
-                mailbox_size: NonZeroUsize::new(ENGINE_MAILBOX_SIZE).unwrap(),
+                mailbox_size: tuning.mailbox_size,
                 epoch: Epoch::new(0),
                 floor: Floor::Genesis(genesis_digest),
                 replay_buffer: NonZeroUsize::new(1024 * 1024).unwrap(),
                 write_buffer: NonZeroUsize::new(1024 * 1024).unwrap(),
                 page_cache,
-                leader_timeout: LEADER_TIMEOUT,
-                certification_timeout: CERTIFICATION_TIMEOUT,
-                timeout_retry: TIMEOUT_RETRY,
-                activity_timeout: ViewDelta::new(ACTIVITY_TIMEOUT_VIEWS),
-                skip_timeout: ViewDelta::new(SKIP_TIMEOUT_VIEWS),
-                fetch_timeout: FETCH_TIMEOUT,
-                fetch_concurrent: NonZeroUsize::new(FETCH_CONCURRENT).unwrap(),
+                leader_timeout: tuning.leader_timeout,
+                certification_timeout: tuning.certification_timeout,
+                timeout_retry: tuning.timeout_retry,
+                activity_timeout: ViewDelta::new(tuning.activity_timeout_views),
+                skip_timeout: ViewDelta::new(tuning.skip_timeout_views),
+                fetch_timeout: tuning.fetch_timeout,
+                fetch_concurrent: tuning.fetch_concurrent,
                 forwarding: ForwardingPolicy::Disabled,
             },
         );

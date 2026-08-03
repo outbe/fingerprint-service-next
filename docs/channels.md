@@ -4,7 +4,7 @@ Every channel in the system: the nine registered p2p channels, every internal
 mailbox construction site (bound + overflow policy), and the three
 communication flows they compose. Companion to `docs/actors.md` (the actor
 convention and inventory). Line references are a snapshot of branch
-`refactor/phase-2-actor-convention` (2026-08-03); symbols are the stable
+`refactor/phase-3-channel-config-hygiene` (2026-08-03); symbols are the stable
 anchor if lines drift.
 
 Registry rule: **no new p2p channels.** A new wire payload is a new frame kind
@@ -15,20 +15,20 @@ on an existing channel, documented here.
 Constants, quotas, `MAX_MSG` (1 MiB) and `BACKLOG` (256) all live in one block
 in `crates/fp-types/src/lib.rs` (ids `:27-47`, framing `:50-58`, quotas
 `:69-83`). Registration happens exactly twice: `node-full.rs`
-(`start_node_peer`, `:345-357` — all nine) and `node-light.rs` (`:121-122`
+(`start_node_peer`, `:346-358` — all nine) and `node-light.rs` (`:121-122`
 Evaluate + directory, `:136-147` the five FS-plane drain sinks).
 
 | id | const (`fp-types`) | purpose | payload / frame codec | quota (msgs/s/peer) | backlog | producer → consumer | registered |
 |---|---|---|---|---|---|---|---|
-| 0 | `DKG_CHANNEL` | Gen-0 boot DKG ceremonies (one serialized round per in-window epoch, D5) | DKG tag frames `P`/`V`/`A`/`L`/`Q`/`R` (`fp-p2p/src/dkg/ceremony.rs:111-155` reader; 1-byte tag + commonware-codec payload, `frame()` at `dkg/frame.rs:23`) | 1,024 (`DKG_QUOTA_PER_S`) | 256 | committee full nodes ↔ each other (dealers and players); the boot path owns the single registration through a `KeyringDkgChannel` (`node-full.rs:530`) handing each `Ceremony` a fresh receiver per round | `node-full.rs:345` |
-| 1 | `EVAL_CHANNEL` | OPRF `Evaluate` — the hot data plane | OPRF `Frame` `Q`/`S`/`C`/`R`/`E` (`fp-p2p/src/frame.rs:36-40`, commonware-codec; `C`/`R`/`E` remote-combine sub-protocol is test-support topology) | 10,000 (`EVAL_QUOTA_PER_S`) | 256 | every host's one Evaluate actor ↔ committee peers (`Q` fan-out, `S` shard replies) | `node-full.rs:350`, `node-light.rs:121` |
-| 2 | `DIRECTORY_CHANNEL` | `GetEpoch` directory serve/fetch (light-node bootstrap) | `DirFrame` `G`/`F`/`N` (`fp-p2p/src/directory/ingress.rs:148`, commonware-codec) | 128 (`DIRECTORY_QUOTA_PER_S`) | 256 | light `DirectoryClient` → full node's refreshing `DirectoryServer` (replies `Recipients::One`) | `node-full.rs:351`, `node-light.rs:122` |
-| 5 | `FS_VOTE_CHANNEL` | Simplex votes — unified FS plane | commonware-internal (Simplex vote types) | 128 (`VOTE_QUOTA_PER_S`) | 256 | Simplex engine ↔ Simplex engine on every full node (`Recipients::All`) | `node-full.rs:353`; drained `node-light.rs:143` |
-| 6 | `FS_CERT_CHANNEL` | Simplex certificates | commonware-internal | 128 (`CERT_QUOTA_PER_S`) | 256 | same | `node-full.rs:354`; drained on light |
-| 7 | `FS_RESOLVER_CHANNEL` | Simplex resolver (catch-up fetch) | commonware-internal | 128 (`RESOLVER_QUOTA_PER_S`) | 256 | Simplex resolver ↔ peers drawn from the p2p oracle `Provider` | `node-full.rs:355`; drained on light |
-| 8 | `FS_BACKFILL_CHANNEL` | Marshal block backfill (ancestry repair) | commonware-internal (marshal resolver) | 32 (`BACKFILL_QUOTA_PER_S`) | 256 | marshal resolver ↔ peers (consumed at `FsEngine::new` assembly, `node-full.rs:422`) | `node-full.rs:356`; drained on light |
-| 9 | `FS_BROADCAST_CHANNEL` | Buffered block broadcast (~1/block) | commonware-internal (buffered broadcast of `FsBlk`) | 16 (`BROADCAST_QUOTA_PER_S`) | 256 | leader's buffered-broadcast engine → all connected peers | `node-full.rs:357`; drained on light |
-| 10 | `DKG_RESHARE_CHANNEL` | Recurring keyring rounds: epoch rollover + proactive reshare | DKG tag frames `P`/`V`/`A`/`L`/`Q`/`R` (same codec as channel 0) | 1,024 (`DKG_QUOTA_PER_S`) | 256 | committee ↔ committee; owned for the process lifetime by the keyring driver's `KeyringDkgChannel` (`node-full.rs:226-239`, `keyring/driver.rs:136`) | `node-full.rs:349` |
+| 0 | `DKG_CHANNEL` | Gen-0 boot DKG ceremonies (one serialized round per in-window epoch, D5) | DKG tag frames `P`/`V`/`A`/`L`/`Q`/`R` — the `DkgFrame` enum codec (`dkg/frame.rs:57`; 1-byte tag + commonware-codec payload, byte-identical to the retired hand framing, pinned by that module's golden-vector tests), demuxed by `dkg_reader` (`dkg/ceremony.rs:113-142`) | 1,024 (`DKG_QUOTA_PER_S`) | 256 | committee full nodes ↔ each other (dealers and players); the boot path owns the single registration through a `KeyringDkgChannel` (`node-full.rs:530`) handing each `Ceremony` a fresh receiver per round | `node-full.rs:346` |
+| 1 | `EVAL_CHANNEL` | OPRF `Evaluate` — the hot data plane | OPRF `Frame` `Q`/`S`/`C`/`R`/`E` (`fp-p2p/src/frame.rs:36-40`, commonware-codec; `C`/`R`/`E` remote-combine sub-protocol is test-support topology) | 10,000 (`EVAL_QUOTA_PER_S`) | 256 | every host's one Evaluate actor ↔ committee peers (`Q` fan-out, `S` shard replies) | `node-full.rs:351`, `node-light.rs:121` |
+| 2 | `DIRECTORY_CHANNEL` | `GetEpoch` directory serve/fetch (light-node bootstrap) | `DirFrame` `G`/`F`/`N` (`fp-p2p/src/directory/ingress.rs:148`, commonware-codec) | 128 (`DIRECTORY_QUOTA_PER_S`) | 256 | light `DirectoryClient` → full node's refreshing `DirectoryServer` (replies `Recipients::One`) | `node-full.rs:352`, `node-light.rs:122` |
+| 5 | `FS_VOTE_CHANNEL` | Simplex votes — unified FS plane | commonware-internal (Simplex vote types) | 128 (`VOTE_QUOTA_PER_S`) | 256 | Simplex engine ↔ Simplex engine on every full node (`Recipients::All`) | `node-full.rs:354`; drained `node-light.rs:143` |
+| 6 | `FS_CERT_CHANNEL` | Simplex certificates | commonware-internal | 128 (`CERT_QUOTA_PER_S`) | 256 | same | `node-full.rs:355`; drained on light |
+| 7 | `FS_RESOLVER_CHANNEL` | Simplex resolver (catch-up fetch) | commonware-internal | 128 (`RESOLVER_QUOTA_PER_S`) | 256 | Simplex resolver ↔ peers drawn from the p2p oracle `Provider` | `node-full.rs:356`; drained on light |
+| 8 | `FS_BACKFILL_CHANNEL` | Marshal block backfill (ancestry repair) | commonware-internal (marshal resolver) | 32 (`BACKFILL_QUOTA_PER_S`) | 256 | marshal resolver ↔ peers (consumed at `FsEngine::new` assembly, `node-full.rs:422`) | `node-full.rs:357`; drained on light |
+| 9 | `FS_BROADCAST_CHANNEL` | Buffered block broadcast (~1/block) | commonware-internal (buffered broadcast of `FsBlk`) | 16 (`BROADCAST_QUOTA_PER_S`) | 256 | leader's buffered-broadcast engine → all connected peers | `node-full.rs:358`; drained on light |
+| 10 | `DKG_RESHARE_CHANNEL` | Recurring keyring rounds: epoch rollover + proactive reshare | DKG tag frames `P`/`V`/`A`/`L`/`Q`/`R` (same `DkgFrame` codec as channel 0) | 1,024 (`DKG_QUOTA_PER_S`) | 256 | committee ↔ committee; owned for the process lifetime by the keyring driver's `KeyringDkgChannel` (`node-full.rs:227-238`, `keyring/driver.rs:136`) | `node-full.rs:350` |
 
 Ids 3–4 are a historical gap: the pre-unification management plane used them;
 they were retired by the unified-plane migration and never reused.
@@ -92,35 +92,43 @@ the bound is enforced elsewhere; the parenthetical is the real cap.
 
 | construction site | message type | bound | overflow policy | producer | consumer |
 |---|---|---|---|---|---|
-| `fp-p2p/src/eval/actor.rs:169` (`EvalActor::start`) | `EvalMessage` (`eval/ingress.rs:22`) | unbounded | Deliberate: `install_generation` is one-shot and reliable — it must never be refused for capacity (`EvalMailbox::install_generation`, `eval/ingress.rs:102`); all other arms are idempotent/re-sent. Send to a dead actor is dropped. | `EvalMailbox` clones (lifecycle bridge, keyring driver) + `CombineHandle::combine` (`BeginRound`) | `EvalActor::run` (`eval/actor.rs:203`) |
-| `fp-p2p/src/eval/ingress.rs:159` (`CombineHandle::combine`, per round) | `(PublicKey, Bytes)` shard frames | unbounded | Deliberate DoS stance: a bounded inbox would let one flooding peer evict honest shards below `need` — a liveness DoS. Growth is bounded by the round `timeout` and per-peer p2p quotas; junk dies at per-shard verify. Drop-based cleanup: round ends ⇒ receiver drops ⇒ actor reaps. | eval actor forwards inbound `S` by rid | `GatherRound::run` (`gather.rs`) on the caller's task |
-| `fp-p2p/src/eval/actor.rs:358` (remote-`C` arm, per round) | `(PublicKey, Bytes)` | unbounded | Same rationale (the comment is written at this twin). | eval actor | `EvalActor::combine_round` task |
-| `bin/src/bin/node-full.rs:734`, `bin/src/bin/node-light.rs:196` (erased-share feed) | `(epoch, node_id)` | unbounded | Fire-and-forget; volume is ≤ 1 event per `(epoch, node)` per process life. Light node drops the receiver (nothing to ack). | eval actor (`apply_verdicts` erasures) | `destruction_ack` forwarder (`node-full.rs:769`) / dropped (light) |
+| `fp-p2p/src/eval/actor.rs:173` (`EvalActor::start`) | `EvalMessage` (`eval/ingress.rs:58`) | unbounded | Deliberate: `install_generation` is one-shot and reliable — it must never be refused for capacity (`EvalMailbox::install_generation`, `eval/ingress.rs:138`); all other arms are idempotent/re-sent. Send to a dead actor is dropped. | `EvalMailbox` clones (lifecycle bridge, keyring driver) + `CombineHandle::combine` (`BeginRound`) | `EvalActor::run` (`eval/actor.rs:207`) |
+| `fp-p2p/src/eval/ingress.rs:195` (`CombineHandle::combine`, per round) | `(PublicKey, Bytes)` shard frames | unbounded | Deliberate DoS stance: a bounded inbox would let one flooding peer evict honest shards below `need` — a liveness DoS. Growth is bounded by the round `timeout` and per-peer p2p quotas; junk dies at per-shard verify. Drop-based cleanup: round ends ⇒ receiver drops ⇒ actor reaps. | eval actor forwards inbound `S` by rid | `GatherRound::run` (`gather.rs`) on the caller's task |
+| `fp-p2p/src/eval/actor.rs:362` (remote-`C` arm, per round) | `(PublicKey, Bytes)` | unbounded | Same rationale (the comment is written at this twin). | eval actor | `EvalActor::combine_round` task |
+| `fp-p2p/src/eval/actor.rs:161` (erased-share feed, inside `EvalActor::start`; receiver returned to the caller) | `(epoch, node_id)` | unbounded | Fire-and-forget; volume is ≤ 1 event per `(epoch, node)` per process life. `node-light` and the tests drop the returned receiver (nothing to ack — sends into a closed channel are ignored). | eval actor (`apply_verdicts` erasures) | `destruction_ack` forwarder (`node-full.rs:770`) / dropped (light, tests) |
 | `fp-p2p/src/client.rs:73` (`GatewayClient::start`) | `FrontdoorMessage::Combine` (`client.rs:25`) | unbounded | The serial actor is the effective bound: one round in flight, callers await their oneshot. | `GatewayClient::fingerprint_batch` | `gateway_client_actor` (`client.rs:86`) |
 | `fp-p2p/src/directory/ingress.rs:319` (`DirectoryClient::start`) | `DirectoryMessage::Fetch` (`directory/ingress.rs:285`) | unbounded | Same: serial actor, one lookup at a time. | `DirectoryClient::fetch` | `DirectoryClient::client_actor` (`directory/ingress.rs:343`) |
 | `fp-p2p/src/directory/ingress.rs:278` (`directory_refresh_channel`) | `EpochDirectory` snapshot | **bounded 4** (`REFRESH_CAPACITY`, `:255`) | `try_send`; on full the offer is refused and the caller re-offers on its next height ping (refreshes are idempotent-latest). The template mailbox. | node-full's refresh feed (`node-full.rs:663`) | `DirectoryServer::run` (`directory/actor.rs:79`) |
-| `fp-p2p/src/dkg/ceremony.rs:96-101` (`dkg_channels`, ×6) | typed `(PublicKey, msg)` per DKG message kind | unbounded | Out-of-phase buffering is the point: a phase-3 frame arriving during phase 2 waits in its channel instead of being dropped. Real cap lives upstream: p2p quota 1,024/s on channels 0/10 × the per-phase deadlines. | `dkg_reader` (`dkg/ceremony.rs:111`) demuxes by tag | the `Ceremony`'s phases (`dkg/phases.rs`) drain per phase |
+| `fp-p2p/src/dkg/ceremony.rs:96-107` (`dkg_channels`, ×6) | typed `(PublicKey, msg)` per DKG message kind | unbounded | Out-of-phase buffering is the point: a phase-3 frame arriving during phase 2 waits in its channel instead of being dropped. Real cap lives upstream: p2p quota 1,024/s on channels 0/10 × the per-phase deadlines. | `dkg_reader` (`dkg/ceremony.rs:113`) demuxes on the decoded `DkgFrame` variant | the `Ceremony`'s phases (`dkg/phases.rs`) drain per phase |
 | `fp-consensus/src/keyring/channel.rs:96` (set-inbox) | `UnboundedSender<ChannelMessage>` (round-inbox installs) | unbounded | ~1 message per round; rounds are strictly serialized by the driver. | `KeyringDkgChannel::round` (`keyring/channel.rs:104`) | `keyring_reader` (`keyring/channel.rs:47`) |
 | `fp-consensus/src/keyring/channel.rs:108` (per-round inbox) | `ChannelMessage = (PublicKey, IoBuf)` | unbounded | Quota-bounded upstream (1,024/s); between rounds `current` is `None` and stray traffic is dropped at the reader. | `keyring_reader` forwards the live round's frames | `RoundReceiver` → the `Ceremony`'s inner reader |
-| `fp-consensus/src/fs_store/ingress.rs:142` (`FsMailbox::channel`, from `FsStore::new`, `fs_store/actor.rs:79`) | `FsStoreMessage` (`fs_store/ingress.rs:67`) | unbounded (contract below) | Per-arm contract: client-facing `Claim`/`Seal` shed at `MAX_PENDING_COMMANDS = 4096` (`ingress.rs:59`) — the mempool is the real queue, `Busy` → `ResourceExhausted` at the gRPC seam; `Apply` is capped at 1 in flight by marshal's `MAX_PENDING_ACKS = 1` (`engine.rs:127`); internal `Submit`s are low-rate and never shed; queries are uncapped (each carries its own oneshot). | `FsMailbox` clones (gRPC `FsBackendAdapter`, keyring driver, lifecycle/directory bridges, agreement seam) + Simplex `Application` + marshal `Reporter` | `FsStore::run` (`fs_store/actor.rs:151`) |
+| `fp-consensus/src/fs_store/ingress.rs:142` (`FsMailbox::channel`, from `FsStore::new`, `fs_store/actor.rs:79`) | `FsStoreMessage` (`fs_store/ingress.rs:67`) | unbounded (contract below) | Per-arm contract: client-facing `Claim`/`Seal` shed at `MAX_PENDING_COMMANDS = 4096` (`ingress.rs:59`) — the mempool is the real queue, `Busy` → `ResourceExhausted` at the gRPC seam; `Apply` is capped at 1 in flight by marshal's `MAX_PENDING_ACKS = 1` (`engine.rs:103`); internal `Submit`s are low-rate and never shed; queries are uncapped (each carries its own oneshot). | `FsMailbox` clones (gRPC `FsBackendAdapter`, keyring driver, lifecycle/directory bridges, agreement seam) + Simplex `Application` + marshal `Reporter` | `FsStore::run` (`fs_store/actor.rs:163`) |
 | `fp-consensus/src/fs_store/applier.rs:71` (`ApplierMailbox::channel`) | `ApplierMessage` (`fs_store/applier.rs:30`) | unbounded | `Apply` is bound-1 by the marshal ack protocol (block `H+1` is never dispatched before `H` is acked durable); reads drain FIFO behind the in-flight apply. | `FsStore` front actor routes | `FsApplier::run` (`fs_store/applier.rs:143`) |
-| `fp-consensus/src/engine.rs:343` (`to_front`/`from_applier`, built in `FsEngine::new`, handed to `FsStore::new`) | `ApplyDone` (`fs_store/applier.rs:48`) | unbounded | ≤ 1 outstanding, by the same ack protocol. | `FsApplier` after each durable block | `FsStore::run` (waiter replies + subscriber pings) |
-| `fp-consensus/src/fs_store/actor.rs:227` (`FsStoreMessage::Subscribe` arm) | `u64` applied-height pings | **bounded 256** (`SUBSCRIBER_BUFFER`, `ingress.rs:64`) | `try_send_lossy`; a subscriber a full buffer behind is dropped from the list (`fs_store/actor.rs:249`) — lag ⇒ unsubscribe, never blocking the front actor. | `FsStore` on each `ApplyDone` | keyring driver, lifecycle bridge, directory refresh feed, DKG agreement poller |
+| `fp-consensus/src/engine.rs:399` (`to_front`/`from_applier`, built in `FsEngine::new`, handed to `FsStore::new`) | `ApplyDone` (`fs_store/applier.rs:48`) | unbounded | ≤ 1 outstanding, by the same ack protocol. | `FsApplier` after each durable block | `FsStore::run` (waiter replies + subscriber pings) |
+| `fp-consensus/src/fs_store/actor.rs:238` (`FsStoreMessage::Subscribe` arm) | `u64` applied-height pings | **bounded 256** (`SUBSCRIBER_BUFFER`, `ingress.rs:64`) | `try_send_lossy`; a subscriber a full buffer behind is dropped from the list (`fs_store/actor.rs:260`) — lag ⇒ unsubscribe, never blocking the front actor. | `FsStore` on each `ApplyDone` | keyring driver, lifecycle bridge, directory refresh feed, DKG agreement poller |
 
 Not in the table:
 
 - **Oneshot reply slots** (~15 sites) — every request/response arm above
   carries a `oneshot::Sender` built at the call site (`FsMailbox` methods
-  `fs_store/ingress.rs:149-261`, `EvalMessage::BeginRound` `eval/ingress.rs:160`,
+  `fs_store/ingress.rs:149-261`, `EvalMessage::BeginRound` `eval/ingress.rs:196`,
   `GatewayClient` `client.rs:175`, `DirectoryClient` `directory/ingress.rs:334`).
   Bound 1 by construction; a dropped receiver means the caller cancelled and
   the reply is discarded (`send_lossy` / `let _ =`). The claim/seal waiter
   maps fan one result out to N waiters of the same command-id
   (`drain_waiters`, `fs_store/actor.rs:34`).
-- **Commonware engine mailboxes** — `FsEngine::new` (`engine.rs:183`)
+- **Commonware engine mailboxes** — `FsEngine::new` (`engine.rs:286`)
   configures the buffer/resolver/marshal/Simplex component mailboxes at
-  `ENGINE_MAILBOX_SIZE = 1024` (`engine.rs:100`); their overflow behavior is
-  commonware-internal.
+  `FsEngineTuning::mailbox_size` (default 1024, `engine.rs:139`); their
+  overflow behavior is commonware-internal.
+
+Phase 3 note — the one construction-site change in this registry: the
+erased-share feed's `mpsc::unbounded()` moved from its former caller-side
+sites (`node-full.rs` / `node-light.rs` / the fp-grpc wiring test) to a single
+site inside `EvalActor::start`, which now returns the receiver as its third
+tuple element. The construction site IS that row's identity, so its key
+changed; every other cell of the row (payload, bound, policy,
+producer/consumer roles) is unchanged.
 
 ## 3. The three flows
 

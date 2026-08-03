@@ -22,6 +22,7 @@ use thiserror::Error;
 use fp_state::management::DkgAgreement;
 use fp_core::Sharing;
 
+use super::frame::DkgFrame;
 use super::phases::{
     phase_ack, phase_agree, phase_deal, phase_fetch_missing, phase_finalize, phase_gather_logs,
     phase_log, phase_serve_grace, RoundCtx,
@@ -105,7 +106,8 @@ fn dkg_channels() -> (DkgDemux, DkgChannels) {
     )
 }
 
-/// The demux reader: owns the p2p receiver, decodes each frame by its prefix, and
+/// The demux reader: owns the p2p receiver, decodes each [`DkgFrame`] (a frame that
+/// fails to decode — unknown tag, malformed payload — is dropped, as before), and
 /// routes the typed message (tagged with its authenticated p2p sender) to the
 /// matching phase channel. Runs until the receiver closes.
 async fn dkg_reader<R>(mut receiver: R, n_players: NonZeroU32, demux: DkgDemux)
@@ -114,42 +116,28 @@ where
 {
     let DkgDemux { pub_tx, priv_tx, ack_tx, log_tx, req_tx, resp_tx } = demux;
     while let Ok((from, buf)) = receiver.recv().await {
-        let b = buf.as_ref();
-        let Some((&tag, payload)) = b.split_first() else { continue };
-        match tag {
-            b'P' => {
-                if let Ok(m) = <DealerPubMsg<Var>>::decode_cfg(payload, &n_players) {
-                    let _ = pub_tx.unbounded_send((from, m));
-                }
+        let Ok(frame) = DkgFrame::decode_cfg(buf, &n_players) else { continue };
+        match frame {
+            DkgFrame::DealerPub(m) => {
+                let _ = pub_tx.unbounded_send((from, m));
             }
-            b'V' => {
-                if let Ok(m) = <DealerPrivMsg>::decode_cfg(payload, &()) {
-                    let _ = priv_tx.unbounded_send((from, m));
-                }
+            DkgFrame::DealerPriv(m) => {
+                let _ = priv_tx.unbounded_send((from, m));
             }
-            b'A' => {
-                if let Ok(m) = <PlayerAck<PublicKey>>::decode_cfg(payload, &()) {
-                    let _ = ack_tx.unbounded_send((from, m));
-                }
+            DkgFrame::PlayerAck(m) => {
+                let _ = ack_tx.unbounded_send((from, m));
             }
-            b'L' => {
-                if let Ok(m) = <SignedDealerLog<Var, PrivateKey>>::decode_cfg(payload, &n_players) {
-                    let _ = log_tx.unbounded_send((from, m));
-                }
+            DkgFrame::DealerLog(m) => {
+                let _ = log_tx.unbounded_send((from, m));
             }
-            // Fetch-by-digest (spec-0004 §5): `Q` = a 32-byte log digest requested by
-            // `from`; `R` = a signed log served in reply (decoded like `L`).
-            b'Q' => {
-                if let Ok(digest) = <[u8; 32]>::try_from(payload) {
-                    let _ = req_tx.unbounded_send((from, digest));
-                }
+            // Fetch-by-digest (spec-0004 §5): `FetchReq` = a 32-byte log digest requested
+            // by `from`; `FetchResp` = a signed log served in reply.
+            DkgFrame::FetchReq(digest) => {
+                let _ = req_tx.unbounded_send((from, digest));
             }
-            b'R' => {
-                if let Ok(m) = <SignedDealerLog<Var, PrivateKey>>::decode_cfg(payload, &n_players) {
-                    let _ = resp_tx.unbounded_send((from, m));
-                }
+            DkgFrame::FetchResp(m) => {
+                let _ = resp_tx.unbounded_send((from, m));
             }
-            _ => {}
         }
     }
 }

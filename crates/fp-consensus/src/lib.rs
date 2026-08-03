@@ -26,7 +26,7 @@ pub mod fs_store;
 pub mod genesis;
 pub mod keyring;
 
-pub use engine::{FsBlk, FsEngine};
+pub use engine::{FsBlk, FsEngine, FsEngineConfig, FsEngineTuning};
 pub use fs_store::{FsMailbox, FsStore, FsStoreMessage, FsSubmitError};
 pub use genesis::fs_genesis_block;
 pub use keyring::{KeyringDkgChannel, KeyringDriver, KeyringParams};

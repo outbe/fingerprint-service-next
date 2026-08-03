@@ -226,7 +226,13 @@ where
     /// `k_e` is new, no party ever holds it). Returns the new [`DkgShare`] on success, or `None`
     /// (retryable) on any failure. Crypto runs on the blocking pool; the rollout is share-ring
     /// first then pinned-view, with a crossover grace between.
-    #[allow(clippy::too_many_arguments)] // 7 distinct long-lived resources; the per-round scalars are derived inside
+    // KEPT (evaluated for the Phase 3 config sweep): of the 8 parameters, 5 are long-lived
+    // resources or already-packed config — `ctx`, `fs_handle`, `channel`, `mailbox`, and the
+    // static [`KeyringParams`] — and the other 3 (`epoch`, `generation`, `prior`) are the
+    // round's identity, different on every call. House rule: configs pack scalars, resources
+    // stay explicit — there is no static scalar left to fold into `KeyringParams`, so a
+    // per-round args struct would be pure indirection.
+    #[allow(clippy::too_many_arguments)]
     async fn run_round(
         ctx: &E,
         fs_handle: &FsMailbox<Suite>,

@@ -66,7 +66,8 @@
 //!
 //! Layout: [`ceremony`] holds the [`Ceremony`] round type (the former `dkg_run` free fn,
 //! packed) plus the demux reader it owns; `phases` holds the per-phase fns; `frame` holds
-//! the byte-frozen wire helpers (the typed `DkgFrame` codec is Phase 3 work).
+//! the typed `DkgFrame` wire codec (byte-frozen `tag ‖ payload` layout — identical to the
+//! original hand-rolled framing, pinned by golden-vector tests) and the log digest.
 
 pub mod ceremony;
 mod frame;

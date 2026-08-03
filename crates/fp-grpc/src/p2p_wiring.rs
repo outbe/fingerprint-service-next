@@ -24,7 +24,7 @@ use fp_canonical::{canonical, epoch_of, Direction};
 use fp_state::management::dkg::LocalCommittee;
 use fp_core::{ed25519, EpochStatus, FpSuite, PsoFpV1, N3f1};
 use fp_node::FpNode;
-use fp_p2p::{EvalActor, GatewayClient};
+use fp_p2p::{EvalActor, EvalConfig, GatewayClient};
 
 use crate::net::pso::transaction_fingerprinting::common::v1 as common;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
@@ -84,21 +84,21 @@ fn grpc_front_door_over_p2p_committee() {
             // Pure-OPRF wiring test: the epoch is installed Live directly, so the lifecycle
             // mailbox is left idle (both handles are dropped immediately — the actor must keep
             // serving with its control channel closed). The erased-share feed is likewise
-            // unused (receiver dropped, sends ignored).
-            let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
+            // unused (the returned receiver is dropped with the rest, sends ignored).
             drop(EvalActor::start(
                 context.child("host"),
-                tx,
-                rx,
-                pk.clone(),
-                node,
-                epoch,
-                dealt.sharing.clone(),
-                g_members.clone(),
-                need,
-                Duration::from_secs(5),
-                1, // single-generation test committee
-                erased_tx,
+                EvalConfig {
+                    sender: tx,
+                    receiver: rx,
+                    me: pk.clone(),
+                    node,
+                    epoch,
+                    sharing: dealt.sharing.clone(),
+                    members: g_members.clone(),
+                    need,
+                    timeout: Duration::from_secs(5),
+                    active_generations: 1, // single-generation test committee
+                },
             ));
         }
         let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };

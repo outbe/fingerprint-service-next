@@ -42,7 +42,7 @@ use commonware_runtime::{Clock, Handle, Quota, Spawner, Supervisor};
 use fp_core::{ed25519::PublicKey, N3f1};
 use fp_grpc::ComputeService;
 use fp_node::FpNode;
-use fp_p2p::{DirectGateway, DirectoryClient, EvalActor};
+use fp_p2p::{DirectGateway, DirectoryClient, EvalActor, EvalConfig};
 use fp_state::management::canonical_window;
 use fp_types::Suite;
 
@@ -189,24 +189,24 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
     // in-process shard; only the gather half is exercised. The config epoch seeds the actor's
     // view; every other fetched epoch rides `install_view` below. -----
     let members: Vec<(PublicKey, u32)> = fetched.members.iter().map(|m| (m.p2p_key.clone(), m.node_id)).collect();
-    // The erased-share feed is unused (this host holds no shares to erase) — the receiver is
-    // dropped DELIBERATELY: the eval actor sends with `let _ = unbounded_send(..)`, so a send
-    // into the closed channel is ignored. Unbounded (were it live): at most 1 event per
-    // (epoch, node) per process lifetime.
-    let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
-    let (mailbox, combine) = EvalActor::start(
+    // The erased-share feed is unused (this host holds no shares to erase) — the returned
+    // receiver is dropped DELIBERATELY: the eval actor sends with `let _ = unbounded_send(..)`,
+    // so a send into the closed channel is ignored. Unbounded (were it live): at most 1 event
+    // per (epoch, node) per process lifetime.
+    let (mailbox, combine, _erased_rx) = EvalActor::start(
         ctx.child("eval"),
-        ev_tx,
-        ev_rx,
-        my_pk,
-        FpNode::<Suite>::new(),
-        epoch,
-        fetched.sharing.clone(),
-        members,
-        need,
-        Duration::from_millis(cfg.committee.combine_timeout_ms),
-        cfg.dedup.active_generations as usize,
-        erased_tx,
+        EvalConfig {
+            sender: ev_tx,
+            receiver: ev_rx,
+            me: my_pk,
+            node: FpNode::<Suite>::new(),
+            epoch,
+            sharing: fetched.sharing.clone(),
+            members,
+            need,
+            timeout: Duration::from_millis(cfg.committee.combine_timeout_ms),
+            active_generations: cfg.dedup.active_generations as usize,
+        },
     );
     // Epoch-agnostic backend (D3): each round verifies against the PK_e its pinned view
     // returns (`combine` re-derives it from the installed sharing).
