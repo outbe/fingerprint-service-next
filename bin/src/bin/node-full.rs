@@ -135,7 +135,8 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
     // so nothing downstream reads a seed-mode scalar.
     let n = node_set.len();
 
-    // ----- 2. This node's ONE p2p peer (DKG 0 / Evaluate 1 / management 2-4 / dedup 5-9). -----
+    // ----- 2. This node's ONE p2p peer (DKG 0 / Evaluate 1 / directory 2 / FS plane 5-9 /
+    // reshare 10 — see docs/channels.md). -----
     let NodePeer { oracle, dkg, reshare, eval, directory, dedup, handle: node_net_handle } =
         start_node_peer(&ctx, my_key.clone(), listen, p2p, mesh, &quotas);
     let net_handles: Vec<Handle<()>> = vec![node_net_handle];
@@ -312,8 +313,9 @@ struct NodePeer {
     handle: Handle<()>,
 }
 
-/// Phase 2: bring up this host's ONE p2p peer (DKG 0 / Evaluate 1 / management 2-4 / dedup
-/// 5-9) and register every channel it owns, then start the network.
+/// Phase 2: bring up this host's ONE p2p peer (DKG 0 / Evaluate 1 / directory 2 / FS plane
+/// 5-9 / reshare 10 — see docs/channels.md) and register every channel it owns, then start
+/// the network.
 ///
 /// Every channel this identity can receive on is registered here and really consumed —
 /// including the three the always-on Simplex emits with `Recipients::All` (votes 5, certs 6,
@@ -629,7 +631,11 @@ fn spawn_directory_server(
     let (dir_tx, dir_rx) = directory;
     ctx.child("directory").spawn(move |c| async move {
         // Poll until EVERY boot epoch's Finalize is visible (fresh this boot, or already
-        // recovered), then snapshot the directory as the initial served record.
+        // recovered), then snapshot the directory as the initial served record. Polling
+        // (not the `subscribe()` used for refresh below) because pings fire only per NEWLY
+        // applied height: a Finalize recovered from a prior run never pings, so a
+        // subscription alone could wait forever on a quiet log. Boot-only, so the 200ms
+        // cadence costs nothing steady-state.
         'wait: loop {
             for &e in &boot_epochs {
                 if handle.epoch_status(e, canonical_window(e).0).await.is_none() {
@@ -713,7 +719,9 @@ fn spawn_eval_plane(
     let members: Vec<(PublicKey, u32)> =
         node_set.iter().cloned().enumerate().map(|(i, pk)| (pk, i as u32)).collect();
     // The erased-share feed: `eval_serve` forwards each `(epoch, node_id)` a verdict erases;
-    // the ack task below turns each into a consensus `DestructionAck`.
+    // the ack task below turns each into a consensus `DestructionAck`. Unbounded is safe:
+    // erasure is one-shot, so at most 1 event per (epoch, node) ever crosses it in a
+    // process lifetime.
     let (erased_tx, mut erased_rx) = futures::channel::mpsc::unbounded();
     let (ev_tx, ev_rx) = eval;
     // The actor owns the receiver, the share ring, the epoch/generation views and the round

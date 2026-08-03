@@ -26,13 +26,9 @@ use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt};
 
 use fp_state::management::{EpochDirectory, EpochInfo};
-use fp_core::{EpochStatus, FpSuite, GroupKey, Sharing};
+use fp_core::{EpochStatus, GroupKey, Sharing};
 
-use crate::{OprfError, Suite};
-
-/// The suite's BLS variant — `Sharing<Var>` is the finalized public sharing served in a
-/// directory reply so a light node can reconstruct a gateway (Lagrange combine).
-type Var = <Suite as FpSuite>::Variant;
+use crate::{OprfError, Suite, Var};
 
 // Decode bounds come from `fp_state::wire` — the single source of truth shared with the
 // mgmt `Command` and unified `FsCommand` codecs, so the three frames can never diverge.
@@ -300,6 +296,9 @@ pub fn directory_refresh_channel() -> (DirectoryRefresher, mpsc::Receiver<EpochD
 ///
 /// This is the static-snapshot form; [`directory_serve_refreshing`] adds a refresh feed so
 /// the served record advances as reshare generations are finalized.
+///
+/// Test-support: production servers run [`directory_serve_refreshing`] (fed by the marshal's
+/// directory snapshots); this static-snapshot wrapper is called from tests only.
 pub async fn directory_serve<S, R>(sender: S, receiver: R, directory: EpochDirectory<Suite>)
 where
     S: Sender<PublicKey = PublicKey>,
@@ -388,6 +387,9 @@ impl DirectoryClient {
         R: Receiver<PublicKey = PublicKey>,
         E: commonware_runtime::Spawner + Clock,
     {
+        // Request mailbox — unbounded; the serial actor is the effective bound: lookups are
+        // served one at a time and every caller awaits its oneshot reply, so depth tracks
+        // the number of concurrent callers, not an unconsumed queue.
         let (requests, requests_rx) = futures::channel::mpsc::unbounded();
         // Detached (`Handle` has no abort-on-drop): the actor exits when the request stream
         // closes (all handles dropped) or the p2p channel dies.

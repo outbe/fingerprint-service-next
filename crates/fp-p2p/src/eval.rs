@@ -321,6 +321,10 @@ async fn eval_serve<S, R, E>(
                     // `BeginRound`, then an independent task — so a slow round never blocks
                     // this loop, which is the only thing that can deliver the shards it
                     // awaits.
+                    //
+                    // Test-support: only the remote [`GatewayClient`](crate::GatewayClient)
+                    // sends `"C"` — production front doors gather in-process via
+                    // [`DirectGateway`]. Coverage is kept by fp-grpc's `p2p_wiring` test.
                     Some((TAG_COMBINE, client_req_id)) => {
                         // Peek the epoch only (fixed offset, no allocation): decoding the point
                         // vector subgroup-checks every point serially and its length is chosen
@@ -447,6 +451,17 @@ where
     E: Spawner + Clock,
 {
     let views = BTreeMap::from([(epoch, BTreeMap::from([(0u32, GenView::new(sharing, &members))]))]);
+    // Control mailbox — UNBOUNDED by contract, for all five `EvalControl` kinds:
+    // - `BeginRound`: one per front-door round, and the caller awaits the oneshot reply, so
+    //   the number of in-flight rounds — not the mailbox — is the effective bound.
+    // - `ApplyStatuses`: idempotent, re-sent on every height ping; a drop would self-heal.
+    // - `InstallGeneration`: ONE-SHOT, never re-sent — the reason the mailbox must stay
+    //   unbounded: an install refused for capacity would silently leave the host without
+    //   that generation (see [`EvalMailbox::install_generation`]).
+    // - `InstallView` / `RetireEpoch`: rare lifecycle rolls, fire-and-forget.
+    // Every arm is O(1) on the actor loop, so depth stays ~#concurrent-rounds plus a few
+    // lifecycle messages; there is no overflow policy because refusal is the failure mode
+    // being excluded.
     let (to_actor, control_rx) = mpsc::unbounded();
     // The actor runs on a COOPERATIVE worker (not `.shared(true)`): it must stay responsive
     // to route frames, and every CPU-bound step it triggers is offloaded individually.
@@ -484,8 +499,9 @@ impl EvalMailbox {
 
     /// Install a freshly-resharded share for `(epoch, generation)`. **Reliable**: unlike a
     /// status verdict this is one-shot, and a drop would silently leave the host without that
-    /// generation. The mailbox is unbounded, so delivery cannot be refused for capacity —
-    /// `Err` means only that the actor is gone (the reshare round must then fail loudly).
+    /// generation. The mailbox is unbounded precisely so this cannot be refused for capacity
+    /// (the channel contract at the construction site in [`eval_spawn`]) — `Err` means only
+    /// that the actor is gone (the reshare round must then fail loudly).
     /// `async` is kept so the caller's await point is preserved if the mailbox is ever bounded.
     pub async fn install_generation(&self, epoch: u32, generation: u32, share: Share) -> Result<(), ()> {
         self.tx.unbounded_send(EvalControl::InstallGeneration { epoch, generation, share }).map_err(|_| ())
@@ -540,6 +556,10 @@ where
         epoch: u32,
         blinded: &[Point<Suite>],
     ) -> Result<(Vec<Point<Suite>>, GroupKey<Suite>), OprfError> {
+        // Round inbox — unbounded on purpose, same liveness-DoS rationale as the remote-`"C"`
+        // twin in `eval_serve`'s `TAG_COMBINE` arm: a bounded inbox would let one flooding
+        // node evict honest shards below `need`. Growth is bounded by the round `timeout` and
+        // per-peer p2p quotas; junk is dropped by `gather`'s per-shard verify.
         let (tx, mut inbox) = mpsc::unbounded();
         let (reply_tx, reply_rx) = oneshot::channel();
         self.to_actor

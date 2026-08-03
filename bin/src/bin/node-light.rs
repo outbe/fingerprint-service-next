@@ -190,7 +190,10 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
     // in-process shard; only the gather half is exercised. The config epoch seeds the actor's
     // view; every other fetched epoch rides `install_view` below. -----
     let members: Vec<(PublicKey, u32)> = fetched.members.iter().map(|m| (m.p2p_key.clone(), m.node_id)).collect();
-    // The erased-share feed is unused (this host holds no shares to erase) — receiver dropped.
+    // The erased-share feed is unused (this host holds no shares to erase) — the receiver is
+    // dropped DELIBERATELY: the eval actor sends with `let _ = unbounded_send(..)`, so a send
+    // into the closed channel is ignored. Unbounded (were it live): at most 1 event per
+    // (epoch, node) per process lifetime.
     let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
     let (mailbox, combine) = eval_spawn(
         ctx.child("eval"),

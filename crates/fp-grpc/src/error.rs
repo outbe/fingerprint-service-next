@@ -4,8 +4,8 @@
 //! The shape: one domain error enum ([`FpError`]) with no transport knowledge; one
 //! central mapping function ([`fp_error_to_status`]) that is the *only* place a
 //! `(Code, message, typed-detail)` triple is chosen; `From` funnels from the
-//! backend error types ([`OprfError`], [`DedupBackendError`]); and thin
-//! [`invalid_argument`]/[`internal`] constructors for the transport layer's own
+//! backend error types ([`OprfError`], [`DedupBackendError`]); and a thin
+//! [`invalid_argument`] constructor for the transport layer's own
 //! input validation. There is deliberately **no** `From<FpError> for Status` and no
 //! interceptor — handlers call [`fp_error_to_status`] explicitly inside `.map_err`,
 //! logging at the boundary first.
@@ -158,11 +158,6 @@ pub fn fp_error_to_status(err: FpError) -> Status {
 /// layer's own request-validation shortcut.
 pub fn invalid_argument(message: impl Into<String>) -> Status {
     fp_error_to_status(FpError::InvalidArgument(message.into()))
-}
-
-/// `INTERNAL` with an `InternalError` typed detail.
-pub fn internal(message: impl Into<String>) -> Status {
-    fp_error_to_status(FpError::Internal(message.into()))
 }
 
 #[cfg(test)]

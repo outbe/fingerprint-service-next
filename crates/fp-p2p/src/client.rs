@@ -1,4 +1,9 @@
 //! Client tier (the OPRF client / gRPC front door's backend).
+//!
+//! **Test-support.** The remote-`"C"` topology this client drives (a share-less front door
+//! sending its blinded batch to one serving host's `Combine`) is exercised only by tests
+//! (`tests.rs` here, fp-grpc's `p2p_wiring`); production front doors gather in-process via
+//! [`DirectGateway`](crate::DirectGateway).
 
 use std::time::Duration;
 
@@ -56,6 +61,9 @@ impl GatewayClient {
         R: Receiver<PublicKey = PublicKey>,
         E: Spawner + Clock,
     {
+        // Request mailbox — unbounded; the serial actor is the effective bound: rounds are
+        // served one at a time and every caller awaits its oneshot reply, so depth tracks
+        // the number of concurrent callers, not an unconsumed queue.
         let (requests, requests_rx) = mpsc::unbounded();
         // Detached (`Handle` has no abort-on-drop): the actor exits when the request
         // stream closes (all handles dropped) or the p2p channel dies.

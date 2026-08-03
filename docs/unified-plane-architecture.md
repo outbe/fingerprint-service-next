@@ -1,78 +1,43 @@
 # Unified FS Consensus Plane — Design
 
-**Status:** accepted · **Scope:** the FS node (Simplex instance #2) · **Supersedes:** the two-engine (mgmt + dedup) split
+**Status:** implemented (as-built reference; §5 step 7 open) · **Scope:** the FS node (Simplex instance #2) · **Supersedes:** the two-engine (mgmt + dedup) split
 
 ## 1. Summary
 
-The FS node runs **two** ed25519 Simplex consensus instances today — a **management** plane (DKG
-agreement + epoch/committee lifecycle) and a **dedup** plane (Claim/Seal/Evict) — over the *same*
-committee, the *same* identities, and the *same* p2p mesh, differing only by channel, namespace, and
-genesis. The mgmt plane is **transient**: it is started only to run DKG agreement and then aborted, so
-in practice only its `AgreeQualifiedLogs` command is exercised; the dedup plane is **always-on** and
-already backed by the robust commonware **marshal** (ordering, durability, dissemination, backfill).
-
-This document proposes collapsing them into **one always-on Simplex log** carrying a union command
-set. The DKG's *dealing* (secret, interactive) and the *OPRF evaluation* stay off-log; only the DKG
-*agreement* + the epoch/dedup control state ride the one log. The key lifecycle gains **proactive
+The FS node runs **one always-on ed25519 Simplex log** carrying a union command set: the DKG
+*agreement* + epoch/committee lifecycle (formerly a transient management plane) and the dedup
+Claim/Seal/Evict, over one committee, one set of identities, one p2p mesh. The DKG's *dealing*
+(secret, interactive) and the *OPRF evaluation* stay off-log. The key lifecycle includes **proactive
 resharing every `R` blocks** (refresh shares, keep `k_e`/`F` stable), which adds a per-generation
-dimension (§3.7). Net: **11 p2p channels → 7**, **two engines → one**, **two apply loops → one**, and
-the mgmt plane's known nullification-recovery gap disappears (it inherits the marshal path).
+dimension (§3.7). The merge took the p2p channel ids in use from 11 to 9 (§5), two engines and two
+apply loops to one, and removed the mgmt plane's nullification-recovery gap — the one log rides the
+commonware **marshal** (ordering, durability, dissemination, backfill).
 
-## 2. Current architecture
+## 2. As-built architecture
 
-```mermaid
-flowchart TB
-  subgraph offlog["OFF-LOG (no ordering)"]
-    DKG["dkg_run — ch 0<br/>no-dealer Feldman–Desmedt<br/>mints secret s_e,i"]
-    EVAL["OPRF Evaluate/Combine — ch 1<br/>FpNode reads keyring"]
-  end
+One always-on FS plane; DKG dealing and OPRF evaluation off-log.
 
-  subgraph mgmt["MGMT plane — TRANSIENT (aborted after DKG)"]
-    MENG["start_mgmt_engine<br/>Simplex + hand-rolled body relay + Finalizer"]
-    MCH["ch 2 vote · 3 cert · 4 resolver · 10 body"]
-    MSTATE["ManagementState<br/>directory · acks · destroyed · dkg_agreements"]
-    MENG --- MCH
-    MENG --> MSTATE
-  end
-
-  subgraph dedup["DEDUP plane — ALWAYS-ON"]
-    DENG["start_dedup_engine<br/>Simplex + commonware marshal"]
-    DCH["ch 5 vote · 6 cert · 7 resolver · 8 backfill · 9 broadcast"]
-    DSTATE["DedupState<br/>freezer buckets · SumAccumulator · committed_root"]
-    DENG --- DCH
-    DENG --> DSTATE
-  end
-
-  DKG -- "agree(): submit AgreeQualifiedLogs" --> MENG
-  MSTATE -. "canonical qualified set" .-> DKG
-  DKG -- "install_epoch(secret share)" --> EVAL
-  MSTATE -. "PUBLIC only: PK_e, Y_i — NOT wired to keyring" .-x EVAL
-```
-
-**The two command sets, states, blocks, and engines (verbatim from the code):**
-
-| | MGMT plane | DEDUP plane |
-|---|---|---|
-| command | `Command<S>` = `Finalize` · `DestructionAck` · `AgreeQualifiedLogs` (`management.rs:52`) | `DedupCommand` = `ClaimBatch` · `Seal` · `Evict` (`command.rs:73`) |
-| state | `ManagementState<S>` = `directory` · `acks` · `destroyed` · `dkg_agreements` (`management.rs:235`) | `DedupState<S,E>` = `claim_buckets` · `seal_buckets` · `applied_height` · `live_entries` (`state.rs:158`) |
-| block | `CmdBlock<D,C>` — **off-chain body** + `commands_digest` (`lib.rs:53`) | `DedupBlock<D,C>` — **inline** `commands` (`dedup.rs:26`) |
-| engine | `start_mgmt_engine` — Simplex + hand-rolled body relay + `Finalizer` (`mgmt.rs:382`) | `start_dedup_engine` — Simplex + full **marshal** (`dedup_marshal.rs:379`) |
-| storage | in-memory `BTreeMap`/`BTreeSet` | commonware **freezer** (disk), one per fs-epoch · `SumAccumulator` (Poseidon2) · 2× `immutable::Archive` (WAL) |
-| lifecycle | **transient** — aborted after `dkg_run` (`main.rs:186`) | **always-on** for process lifetime |
-
-**Why it wants to collapse:**
-
-- **Same substrate.** One ed25519 identity per node, one `node_set: Set<PublicKey>`, one p2p mesh; both
-  planes build `ed_scheme::Scheme` over the same set, differing only by namespace/genesis. This is the
-  reuse lever.
-- **mgmt is barely alive.** Only `AgreeQualifiedLogs` runs at runtime; `Finalize`/`DestructionAck`/
-  directory finalization are **not driven** in `fp-validator` main today, and `install_epoch` is fed
-  *directly* from the local DKG share — the consensus-derived directory read-view is **disconnected**
-  from the OPRF keyring (`main.rs:194-202`; the `apply_status` bridge exists at `node.rs:106` but is
-  unwired).
-- **Duplicated machinery.** mgmt hand-rolls a body-relay task + `Finalizer` ordering; dedup delegates
-  the same concerns to the marshal. The mgmt path is the weaker of the two (the nullification-recovery
-  gap).
+- **Engine** — the `FsStore` actor + commonware marshal + Simplex
+  (`crates/fp-consensus/src/marshal.rs`), driven through the cloneable `FsHandle`; booted *before*
+  the boot DKG and never aborted (`bin/src/bin/node-full.rs:154`). Signs under `DEDUP_NAMESPACE`
+  (`crates/fp-types/src/lib.rs:22`).
+- **Command** — `FsCommand` (`crates/fp-state/src/fs/command.rs:35`): dedup `ClaimBatch`/`Seal`/
+  `Evict` (tags 0–2, byte-identical to the old `DedupCommand`) + committee `Finalize`/
+  `DestructionAck`/`AgreeQualifiedLogs` (tags 3–5).
+- **Block** — `FsBlock` with inline `commands` (`crates/fp-consensus/src/block.rs:27`); the digest
+  binds the full payload.
+- **State** — `FsState` (`crates/fp-state/src/fs/state.rs:36`) composes the two halves as fields:
+  `ManagementState` (directory · acks · destroyed · dkg_agreements; in-memory, snapshotted into the
+  dedup checkpoint sidecar on change and restored at boot) + `DedupState` (freezer bucket per
+  fs-epoch · `SumAccumulator` · `committed_root`; on disk). One `apply(FsCommand, height)`
+  dispatches by tag.
+- **Off-log channels** — DKG dealing ch 0 (boot) / ch 10 (reshare), OPRF Evaluate ch 1, directory
+  serving to light nodes ch 2; the FS Simplex + marshal uses ch 5–9 (§5).
+- **Lifecycle wiring** — `dkg_run` agrees via `FsConsensusAgreement` over the `FsHandle`
+  (`crates/fp-consensus/src/agreement.rs`); the keyring driver
+  (`crates/fp-consensus/src/keyring.rs`) schedules rollover/reshare off finalized-height pings; the
+  lifecycle bridge feeds whole-map directory verdicts to the eval keyring per ping
+  (`bin/src/bin/node-full.rs:776`).
 
 ## 3. Unified design
 
@@ -82,13 +47,13 @@ set. The mgmt engine, its body-relay, its `Finalizer`, and its 4 channels are de
 ```mermaid
 flowchart TB
   subgraph offlog["OFF-LOG"]
-    DKG["dkg_run — ch 0 (dealing + reshare, secret shares)"]
+    DKG["dkg_run — ch 0 boot / ch 10 reshare (dealing, secret shares)"]
     EVAL["OPRF Evaluate/Combine — ch 1 (pure compute)"]
   end
 
   subgraph fs["ONE FS plane — ALWAYS-ON"]
     ENG["start_fs_engine<br/>Simplex + commonware marshal<br/>(leader per view, quorum-certified)"]
-    FCH["ch 2 vote · 3 cert · 4 resolver · 5 backfill · 6 broadcast"]
+    FCH["ch 5 vote · 6 cert · 7 resolver · 8 backfill · 9 broadcast"]
     BLK["FsBlock { parent, height, commands: Vec&lt;FsCommand&gt; }"]
     APPLY["apply(FsState, cmd, height) — deterministic reducer"]
     STATE["FsState<br/>directory + dkg_agreements (per-gen Y_i)<br/>freezer buckets + accumulator + committed_root"]
@@ -117,7 +82,8 @@ enum FsCommand<S: FpSuite> {
     /// with the NEW generation's Y_i (idempotent PK_e — no split-brain); a *different*
     /// PK_e for an existing epoch → SplitBrain. Never a secret share.
     Finalize { epoch: u32, generation: u32, opens_day: u64, expires_day: u64,
-               sharing: Sharing<S::Variant>, members: Vec<(u32, String)> },
+               sharing: Sharing<S::Variant>,
+               members: Vec<(u32, String, IdentityPublic<S>)> }, // (node_id, endpoint, p2p key)
     /// S4 key-erasure quorum: node_id confirms it destroyed s_e,i.
     DestructionAck { epoch: u32, node_id: u32 },
     // ── dedup  (from DedupCommand, semantics unchanged) ──────────────────────────
@@ -143,26 +109,19 @@ binds the full inline payload, so no digest/relay change.
 ### 3.3 One state — `FsState` (merge the two reducers)
 
 ```rust
+// crates/fp-state/src/fs/state.rs:36 — the two halves stay whole, composed as fields ("lenses"):
 struct FsState<S: FpSuite, E: StoreContext> {
-    // from ManagementState<S>
-    directory: EpochDirectory<S>,                    // (epoch,gen) → PK_e, Y_i, members, window
-    acks: BTreeMap<u32, BTreeSet<u32>>,              // epoch → confirming node_ids
-    destroyed: BTreeSet<u32>,
-    dkg_agreements: BTreeMap<u64, QualifiedLogs<S>>, // round → canonical set
-    // from DedupState<S,E>
-    claim_buckets: BTreeMap<u32, ClaimBucket<S,E>>,  // fs_epoch → bucket (freezer + SumAccumulator)
-    seal_buckets: BTreeMap<u32, SealFreezer<E>>,
-    seal_epochs: BTreeSet<u32>,
-    applied_height: u64,
-    live_entries: u64,
-    cfg: DedupConfig,                                 // TimeAnchor (height-driven days) + reshare knobs
+    mgmt: ManagementState<S>,   // directory (epoch,gen → PK_e, Y_i, members, window) · acks · destroyed · dkg_agreements
+    dedup: DedupState<S, E>,    // freezer claim/seal buckets (each with its SumAccumulator) · checkpoint metadata · applied_height
+    mgmt_dirty: bool,           // mgmt half mutated since last commit → snapshot it (sidecar id 0)
+    mgmt_written: bool,         // first sync always writes one, so a missing snapshot = lost partition
 }
 ```
 
-The `directory` grows a generation axis: for a given `epoch`, `PK_e` is stable but each reshare
+The `directory` has a generation axis: for a given `epoch`, `PK_e` is stable but each reshare
 generation has its own `Y_i` set — it keeps the last **N** generations (§3.7). `apply(&mut self,
-FsCommand, height) -> Result<Outcome, ApplyError>` is the two existing reducers pasted into one match —
-both already deterministic, `BTreeMap`-based, and height-driven:
+FsCommand, height)` is one match dispatching each tag to its half's reducer — both deterministic,
+`BTreeMap`-based, and height-driven:
 
 ```mermaid
 flowchart LR
@@ -188,18 +147,16 @@ park-on-miss `claim`/`seal` waiters, and the `verify()`-structural-only hook are
 also carry the epoch/DKG commands. Delete `start_mgmt_engine`, `MgmtStore`, the body-relay task, and
 `Finalizer` (the marshal supersedes it).
 
-> **Caveat (trait bounds):** the reused mempool `contains` + waiter correlation key commands by value —
-> `ClaimWaiters`/`SealWaiters` are `HashMap<DedupCommand, …>` and the mempool does `pending.retain(|c|
-> !cmds.contains(c))` (`dedup_marshal.rs:63,65,323`), needing `PartialEq/Eq/Hash`. `DedupCommand` derives
-> them; `Command<S>` hand-writes `Clone` only (`management.rs:91`) — its `Sharing`/`QualifiedLogs`
-> payloads aren't `Eq/Hash`. So **restrict pending/waiter keying to the dedup variants** (or key on a
-> cheap command-id), don't paste the whole-command keying onto `FsCommand`.
+> **Trait bounds (as built):** the mempool and the claim/seal waiters key commands by a
+> **command-id** = `sha256(encode(cmd))` rather than by the command value
+> (`crates/fp-consensus/src/marshal.rs:120-122`), so `FsCommand` never needed `PartialEq/Eq/Hash`
+> and the mgmt payloads (`Sharing`/`QualifiedLogs`) did not have to grow them.
 
 ### 3.5 The DKG dance (dealing off-log ↔ agreement on-log)
 
-The only subtle part. `dkg_run`'s `DkgAgreement::agree()` is rewired from the transient `MgmtHandle`
-to the always-on `FsHandle` — it submits `AgreeQualifiedLogs` to the unified log and waits for it to
-finalize. The secret share never enters the log. **The FS log is booted before dealing begins and stays
+The only subtle part. `dkg_run`'s `DkgAgreement::agree()` submits through the always-on `FsHandle`
+(`FsConsensusAgreement`, `crates/fp-consensus/src/agreement.rs`) — it submits `AgreeQualifiedLogs`
+to the unified log and waits for it to finalize. The secret share never enters the log. **The FS log is booted before dealing begins and stays
 up for the process lifetime** (see §5 step 2 — `agree()` blocks on finalization, so the engine must
 already be live). The same dance runs for the initial DKG (`generation 0`) and for each proactive
 reshare (`previous = Some(prior_output)`, `generation+1`, §3.7).
@@ -236,13 +193,12 @@ with unification:
 
 1. **Secret share** still flows *off-log* from `dkg_run`'s output → `install_epoch(epoch, gen, share,
    Live)`.
-2. **Public status** now flows *from the log*: wire `FpNode::apply_status` (today `[NOT-WIRED]`,
-   `node.rs:106`) to the unified `directory`, so an epoch marked `Expired` erases its shares (S4) and
-   emits the `DestructionAck`. The directory becomes a read-view of `FsState`. Note: `directory_serve`
-   (`fp-p2p/src/directory.rs:156`) today takes an **owned, immutable** `EpochDirectory` by value and has
-   **no non-test caller** — so unification must add a live `FsState.directory → snapshot` bridge, wire
-   the handler for the first time, and repoint the gateway/front-door off the local DKG values onto that
-   read-view (it reads `PK_e`/`Y_i` from the in-process `sharing` today, not the directory).
+2. **Public status** flows *from the log*: the lifecycle bridge (`bin/src/bin/node-full.rs:776`)
+   reads every finalized epoch's directory verdict per height ping and drives
+   `FpNode::apply_status` (`crates/fp-node/src/node.rs:148`) — an epoch marked `Expired` erases its
+   shares (S4) and feeds the `DestructionAck` submitter. The directory is a read-view of `FsState`:
+   `directory_serve_refreshing` (`crates/fp-p2p/src/directory.rs:325`) serves a snapshot on ch 2,
+   re-snapshotted whenever the applied directory changes, and light nodes sync from it.
 
 ### 3.7 Key lifecycle: three cadences + the generation model
 
@@ -304,11 +260,13 @@ backstop), and thereafter the `fp-consensus::keyring` driver rolls forward autom
   (never Expired), so a just-installed rollover share can't be erased pre-Finalize. Expired
   verdicts erase shares (S4), retire the epoch from the gateway (→ `UnknownEpoch`), and feed
   the `DestructionAck` submitter — quorum acks flip `is_destroyed`.
-- **Restart gap (owned by P1/P2 hardening).** ManagementState and the DKG shares are in-memory:
-  a whole-committee restart today re-runs boot DKGs and CANNOT recover previously-keyed epochs
-  (SplitBrain rejects the re-DKG — safe, but those epochs stop serving). Durable mgmt snapshots
-  (P1) + sealed per-node share stores (P2) close this; until then the weekly-restart deployment
-  model must not be retired.
+- **Restart gap (P1 closed; P2 in flight).** The management half is durable: `FsState` snapshots
+  it into the dedup checkpoint sidecar on change and restores it at boot
+  (`MgmtRestore::Restore`, `bin/src/bin/node-full.rs`), so a restarted node's directory reflects
+  every previously finalized epoch and the boot partition never re-DKGs one (SplitBrain stays the
+  backstop). DKG shares are still memory-only; sealed per-node share stores (P2) are in flight.
+  Until P2 lands, a whole-committee restart leaves recovered epochs unservable by this process
+  (loudly logged) and the weekly-restart deployment model must not be retired.
 - **Known liveness edge.** A round whose `AgreeQualifiedLogs` SETTLED but whose DKG then failed
   locally wedges that `(epoch, generation)` round number (the agreement is accept-first and
   conflict-rejecting; retries re-derive the same round). The pre-install + settle idiom in
@@ -332,26 +290,34 @@ backstop), and thereafter the `fp-consensus::keyring` driver rolls forward autom
 - **Order across control + dedup.** A `Finalize` and a `ClaimBatch` sit in one sequence, so "which key
   was live when this claim landed" is unambiguous — no cross-plane coordination.
 
-## 5. Reuse map + migration order
+## 5. Migration order + status ledger
 
-Almost all *merge*, little *new*:
+Steps 1–6 and 8 are DONE; step 7 is the one OPEN item.
 
-| step | action | touches |
-|---|---|---|
-| 1 | `FsCommand` = union of `DedupCommand` + `Command<S>`; **one unified codec** over tags `0–5` (dedup `0–2` unchanged; mgmt renumbered `0–2 → 3–5`, safe — no persisted mgmt log); add `Finalize.generation` | new `command.rs` (fold both) |
-| 2 | `start_fs_engine` = generalize `start_dedup_engine` to `FsCommand`/`FsState`; rename `DedupBlock → FsBlock` (inline). **Relocate the engine boot to *before* `dkg_run`** (it needs only identities + genesis + namespace, all available pre-DKG) and keep the `FsHandle` alive process-wide — else `agree()` blocks forever | `dedup_marshal.rs`, `dedup.rs`, `main.rs` |
-| 3 | `FsState` = merge `ManagementState` + `DedupState`; one `apply` match; directory grows the `(epoch,gen)` axis; restrict waiter/mempool keying to dedup variants (§3.4) | fold `management.rs` + `state.rs` |
-| 4 | rewire `ConsensusAgreement` to hold the pre-booted `FsHandle` (submit `AgreeQualifiedLogs`, inspect `dkg_qualified`) | `fp-consensus/agreement.rs`, `main.rs` |
-| 5 | drive the epoch lifecycle: propose `Finalize` at the epoch boundary AND at each `height % R == 0` reshare; wire `apply_status` (Expired-erase + `DestructionAck`) from `FsState.directory` → `FpNode` keyring; tag shards with `generation` + gateway version-match | `fp-validator/main.rs`, `node.rs`, `fp-p2p` gather |
-| 6 | unified plane inherits `DEDUP_NAMESPACE` + `dedup_genesis_block`; delete `MGMT_NAMESPACE` + `mgmt_genesis`; confirm the DKG agreement now signs/orders under the dedup namespace | `main.rs:46-48` |
-| 7 | wire real per-epoch **consensus** rotation (today hardcoded `Epoch::new(0)` + `Floor::Genesis`, `dedup_marshal.rs:541`) — `Start::Floor` sync for long-run liveness/catch-up | `dedup_marshal.rs` |
-| 8 | delete `start_mgmt_engine`, `MgmtStore`, body-relay task, `Finalizer`, `CmdBlock`; drop channels 2/3/4/10, renumber FS to 2–6. OPRF (ch 0,1) untouched; keep `LocalAgreement` for tests | `mgmt.rs`, `lib.rs`, `main.rs` |
+| step | status | action | landed in |
+|---|---|---|---|
+| 1 | DONE | `FsCommand` = union of `DedupCommand` + `Command<S>`; **one unified codec** over tags `0–5` (dedup `0–2` byte-identical; mgmt renumbered `0–2 → 3–5`, safe — no persisted mgmt log); `Finalize.generation` added | `crates/fp-state/src/fs/command.rs` |
+| 2 | DONE | one FS engine over `FsCommand`/`FsState`/`FsBlock` (inline commands); the engine boots *before* the boot DKG (`agree()` blocks on finalization) and the `FsHandle` stays alive process-wide | `crates/fp-consensus/src/marshal.rs`, `crates/fp-consensus/src/block.rs`, `bin/src/bin/node-full.rs:154` |
+| 3 | DONE | `FsState` composes `ManagementState` + `DedupState` (two lenses, one `apply` match); directory has the `(epoch, gen)` axis; waiters/mempool key by command-id (§3.4) | `crates/fp-state/src/fs/state.rs` |
+| 4 | DONE | the DKG agreement holds the pre-booted `FsHandle` (submit `AgreeQualifiedLogs`, inspect `dkg_qualified`) | `crates/fp-consensus/src/agreement.rs` |
+| 5 | DONE | epoch lifecycle driven: the keyring driver proposes `Finalize` at rollover boundaries and each reshare; `apply_status` wired via the lifecycle bridge (Expired-erase + `DestructionAck`); shards generation-tagged, gateway version-matches | `crates/fp-consensus/src/keyring.rs`, `bin/src/bin/node-full.rs`, `crates/fp-p2p/src/eval.rs` |
+| 6 | DONE | unified plane inherits `DEDUP_NAMESPACE` + the dedup genesis; `MGMT_NAMESPACE`/`mgmt_genesis` deleted; the DKG agreement signs/orders under the dedup namespace | `crates/fp-types/src/lib.rs:22` |
+| 7 | **OPEN** | wire real per-epoch **consensus** rotation — today hardcoded `Epoch::new(0)` + `Floor::Genesis` (`crates/fp-consensus/src/marshal.rs:1230-1231`); `Start::Floor` sync for long-run liveness/catch-up | `crates/fp-consensus/src/marshal.rs` |
+| 8 | DONE | `start_mgmt_engine`, `MgmtStore`, body-relay task, `Finalizer`, `CmdBlock` deleted; the mgmt channel ids freed (2 reused for DIRECTORY, 10 for DKG_RESHARE, 3/4 unused); OPRF (ch 0, 1) untouched; `LocalAgreement` kept for tests | — |
 
-**Channels: 11 → 7**
+**Channels: 11 ids → 9 in use (as built)**
 
-| today | unified |
+| id | channel |
 |---|---|
-| 0 DKG · 1 EVAL · 2/3/4 mgmt-simplex · 10 mgmt-body · 5/6/7 dedup-simplex · 8/9 dedup-marshal | 0 DKG · 1 EVAL · 2 vote · 3 cert · 4 resolver · 5 backfill · 6 broadcast |
+| 0 | DKG dealing (boot) |
+| 1 | OPRF Evaluate |
+| 2 | directory serve (`GetEpoch`, light-node sync — the freed mgmt-vote id, reused) |
+| 5–9 | FS Simplex + marshal: vote · cert · resolver · backfill · broadcast |
+| 10 | DKG dealing (recurring reshare/rollover — the freed mgmt-body id, reused) |
+
+Ids 3/4 are unused gaps; the design-time "renumber FS to 2–6, 7 channels" end-state was not built.
+A planned follow-up merges the registry to 8 contiguous ids (see `docs/refactoring-plan.md`,
+Phase 6).
 
 ## 6. Settled decisions
 
@@ -360,12 +326,13 @@ Almost all *merge*, little *new*:
 2. **Proactive reshare** — enabled, every `R` blocks (tunable), keeping `k_e`/`F` stable; adds the
    `(epoch, generation)` model of §3.7 with an `N`-generation buffer.
 3. **`Finalize`** — kept as-is (carries the full `Sharing` inline; now with a `generation` field).
-4. **`verify()`** — stays **structural-only** (`dedup_marshal.rs:196`); semantic validity is decided
-   deterministically at apply. Correct — keep.
-5. **Consensus-epoch rotation** — to be **wired** (step 7); today `[NOT-WIRED]` (`dedup_marshal.rs:541`).
+4. **`verify()`** — stays **structural-only** (`crates/fp-consensus/src/marshal.rs:474`); semantic
+   validity is decided deterministically at apply. Correct — keep.
+5. **Consensus-epoch rotation** — to be **wired** (step 7, the one open item); today hardcoded
+   `Epoch::new(0)` + `Floor::Genesis` (`crates/fp-consensus/src/marshal.rs:1230-1231`).
 
 ---
 
 *Anchors are `file:line` into the current tree (they point at the item or its immediately preceding
-doc-comment/attribute). Diagrams are Mermaid. This doc is the implementation reference; build in the
-step order of §5, keeping the workspace green at each step.*
+doc-comment/attribute). Diagrams are Mermaid. This doc is the implementation reference; §5 records
+each step's status (step 7 remains open).*

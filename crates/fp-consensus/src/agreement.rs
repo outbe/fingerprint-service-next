@@ -84,6 +84,8 @@ impl<E: Clock> DkgAgreement for FsConsensusAgreement<E> {
             }
             let next_ping = pings.recv().fuse();
             futures::pin_mut!(next_ping);
+            // Unbiased `select!` (not the house `select_biased!`): a 2-way deadline-vs-ping
+            // race where either winner is re-checked next iteration, so bias is immaterial.
             futures::select! {
                 _ = deadline => return Err(AgreementError::Timeout(round)),
                 ping = next_ping => {

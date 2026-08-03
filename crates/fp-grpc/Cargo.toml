@@ -14,21 +14,12 @@ tls = ["volo-grpc/rustls", "volo/rustls"]
 volo = "0.12"
 volo-grpc = "0.12"
 pilota = "0.13"
-tokio = { version = "1", features = ["full"] }
-tokio-stream = "0.1"
-futures = "0.3"
 bs58 = "0.5"
 # OPRF stack — the front door drives the in-process committee (increment A).
 fp-core = { path = "../fp-core" }
 fp-canonical = { path = "../fp-canonical" }
-fp-node = { path = "../fp-node" }
 fp-state = { path = "../fp-state" }
 fp-p2p = { path = "../fp-p2p" }
-commonware-math.workspace = true
-ark-bn254.workspace = true
-ark-ff.workspace = true
-rand.workspace = true
-rand_core.workspace = true
 thiserror.workspace = true
 tracing = "0.1"
 
@@ -38,6 +29,14 @@ commonware-runtime = { version = "2026.7.0", features = ["test-utils"] }
 commonware-p2p = "2026.7.0"
 commonware-cryptography.workspace = true
 commonware-utils.workspace = true # Participant, for the folded in-process reference gateway (tests)
+# In-process committee tests (`oprf.rs`, `p2p_wiring.rs`) + `#[tokio::test]` servers.
+fp-node = { path = "../fp-node" }
+commonware-math.workspace = true
+ark-bn254.workspace = true
+rand.workspace = true
+futures = "0.3"
+tokio = { version = "1", features = ["full"] }
+sha2.workspace = true # proto-freeze check (tests/proto_freeze.rs)
 
 [build-dependencies]
 volo-build = "0.12"

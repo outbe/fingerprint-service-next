@@ -16,6 +16,9 @@ pub const P2P_NAMESPACE: &[u8] = b"pso-fp-fs-p2p-v1";
 
 /// The Simplex/marshal certificate namespace for the always-on unified FS consensus plane.
 /// Only full nodes (which run consensus) use this.
+///
+/// NOT frozen: the bytes rename to an FS-plane namespace in Phase 2 of the refactoring
+/// plan (fresh genesis each deployment — no compatibility constraint on the value).
 pub const DEDUP_NAMESPACE: &[u8] = b"pso-fp-fs-dedup-v1";
 
 // ----- Multiplexed p2p channel ids (shared across the binaries; MUST match) -----
@@ -45,7 +48,13 @@ pub const DEDUP_BROADCAST_CHANNEL: u64 = 9;
 
 /// Maximum authenticated-p2p frame size (1 MiB).
 pub const MAX_MSG: u32 = 1 << 20;
-/// Per-channel inbound message backlog before backpressure.
+/// Per-channel inbound mailbox capacity — a DROP threshold, not backpressure (verified
+/// against commonware-p2p 2026.7, `authenticated/lookup`): each registered channel gets a
+/// bounded mailbox of this size; the peer actor enqueues inbound frames non-blocking and
+/// the channel's overflow policy rejects at capacity (`Inbound::handle` returns `false`),
+/// so a frame arriving at a full mailbox is silently discarded — deliberate upstream, as
+/// blocking would stall the same read loop that services keep-alive pings. The per-channel
+/// quota (below) is the actual backpressure: exceeding it sleeps that peer's read loop.
 pub const BACKLOG: usize = 256;
 
 // ----- Per-channel inbound quotas, messages/second (shared across the binaries; MUST match).

@@ -5,7 +5,9 @@
 //! Defined as a trait here (like `fp_p2p::OprfBackend`) so this transport crate has
 //! no dependency on the consensus engine: the binary adapts a
 //! `fp_consensus::FsHandle` to this trait (avoiding an `fp-grpc → fp-consensus`
-//! cycle). The outcome types come from the lightweight state crate.
+//! cycle). The outcome types come from `fp_state` — which is NOT lightweight (it pulls
+//! commonware-storage/runtime); these plain-data types are slated to move to `fp-types`
+//! in Phase 6 of the refactoring plan, dropping that weight from this crate's tree.
 
 use std::future::Future;
 

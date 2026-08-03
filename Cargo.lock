@@ -1838,7 +1838,6 @@ name = "fp-grpc"
 version = "0.4.2"
 dependencies = [
  "ark-bn254",
- "ark-ff",
  "bs58",
  "commonware-cryptography",
  "commonware-math",
@@ -1853,10 +1852,9 @@ dependencies = [
  "futures",
  "pilota",
  "rand 0.10.2",
- "rand_core 0.10.1",
+ "sha2",
  "thiserror 2.0.18",
  "tokio",
- "tokio-stream",
  "tracing",
  "volo",
  "volo-build",

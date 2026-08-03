@@ -86,15 +86,15 @@ use futures::{FutureExt, StreamExt};
 use thiserror::Error;
 
 use fp_state::management::{DkgAgreement, QualifiedLogs};
-use fp_core::{csprng, FpSuite, PsoFpV1, Sharing};
+use fp_core::{csprng, FpSuite, Sharing};
+
+use crate::{Suite, Var};
 
 /// Re-broadcast interval for still-pending fetch-by-digest requests in phase 5a (an agreed
 /// log this node lacks): short enough to beat the phase deadline comfortably, long enough
 /// not to spam peers that are still decoding.
 const FETCH_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 
-type Suite = PsoFpV1;
-type Var = <Suite as FpSuite>::Variant;
 type Faults = <Suite as FpSuite>::Faults;
 type IdBatch = <Suite as FpSuite>::IdentityBatch;
 /// The Feldman–Desmedt output for our suite (carries `PK_e` + the players).
@@ -164,7 +164,10 @@ struct DkgDemux {
 
 /// The receiver half of the demux, drained phase-by-phase by [`dkg_run`]:
 /// messages that arrive out of phase sit buffered in their (unbounded) channel,
-/// not dropped.
+/// not dropped. The effective cap lives upstream: the p2p DKG channel admits at
+/// most `DKG_QUOTA_PER_S` (1024 msg/s, `fp-types/src/lib.rs:60`) per peer, and
+/// every phase is bounded by its `phase_timeout` deadline — so buffered depth is
+/// quota × deadline per peer, never open-ended.
 struct DkgChannels {
     pub_rx: mpsc::UnboundedReceiver<(PublicKey, DealerPubMsg<Var>)>,
     priv_rx: mpsc::UnboundedReceiver<(PublicKey, DealerPrivMsg)>,
@@ -175,7 +178,8 @@ struct DkgChannels {
 }
 
 /// Create the six demux channels: the sender half for [`dkg_reader`], the
-/// receiver half for [`dkg_run`].
+/// receiver half for [`dkg_run`]. All six are unbounded (buffered-not-dropped
+/// is the point); [`DkgChannels`] documents the effective cap.
 fn dkg_channels() -> (DkgDemux, DkgChannels) {
     let (pub_tx, pub_rx) = mpsc::unbounded();
     let (priv_tx, priv_rx) = mpsc::unbounded();
@@ -277,6 +281,9 @@ async fn gather_until<E, T, St>(
     let deadline = context.sleep(phase_timeout).fuse();
     futures::pin_mut!(deadline);
     while !is_done(&*state) {
+        // Plain `select!` (deviating from the house `select_biased!` rule) here and in the
+        // other phase loops: 2-way-ish races between a deadline and message stream(s), where
+        // polling order is immaterial — no branch can starve another.
         futures::select! {
             _ = deadline => break,
             m = rx.next() => match m {
@@ -683,6 +690,13 @@ async fn phase_serve_grace<S, E>(
 /// `phase_timeout` bounds each of the four phases. `agreement` settles the
 /// canonical qualified-dealer-log set (pass [`LocalAgreement`](crate::LocalAgreement) for the legacy
 /// trust-your-own-set behavior, or a consensus-backed impl to prevent forks).
+///
+/// **Precondition — the mesh must already be connected.** Real p2p DROPS a send to a
+/// not-yet-connected peer (no buffering), so the caller must warm the node mesh before
+/// invoking this (the all-in-one server does so with a warmup exchange). A robust
+/// in-protocol readiness barrier needs a global ready-signal exchange (a per-node
+/// "am I connected" probe doesn't guarantee every *peer* is ready when I deal) — a
+/// follow-up, ideally coordinated by the mgmt consensus.
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, fields(round = round, n = player_set.len()))]
 pub async fn dkg_run<S, R, E, A>(
@@ -737,13 +751,6 @@ where
     // or `finalize` (the Feldman–Desmedt share recovery CPU). `mark` is reset after each phase.
     let dkg_start = Instant::now();
     let mut mark = dkg_start;
-
-    // NOTE on readiness: real p2p DROPS a send to a not-yet-connected peer (no
-    // buffering), so the caller must ensure the node mesh is connected before
-    // invoking `dkg_run` (the all-in-one server does this with a warmup). A robust
-    // in-protocol readiness barrier needs a global ready-signal exchange (a
-    // per-node "am I connected" probe doesn't guarantee every *peer* is ready when
-    // I deal) — a follow-up, ideally coordinated by the mgmt consensus.
 
     // ----- Phase 1 (deal): only if I'm a dealer -----
     let mut my_dealer = None;

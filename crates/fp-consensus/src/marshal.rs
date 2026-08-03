@@ -3,8 +3,9 @@
 //! `marshal` subsystem over the union command set, carrying [`FsCommand`](fp_state::fs::FsCommand)
 //! / [`FsState`](fp_state::fs::FsState) / [`FsBlock`](crate::block::FsBlock).
 //!
-//! - [`FsStore`] is the single **actor** owning the unified [`FsState`] (the mgmt directory
-//!   + the dedup freezer store) + the pending mempool. No `Arc<Mutex>`.
+//! - [`FsStore`] is the **front actor**: it owns the pending mempool + the sync claim/seal
+//!   waiters and routes every state touch to the `FsApplier` task — the sole owner of the
+//!   unified [`FsState`] (the mgmt directory + the dedup freezer store). No `Arc<Mutex>`.
 //! - [`FsHandle`] is the cloneable mailbox: the Simplex [`Application`] + the marshal
 //!   [`Reporter`], plus submit/claim/seal/agree/query for the gRPC backend and the DKG
 //!   agreement seam.
@@ -17,6 +18,20 @@
 //! `FsCommand` is not `Eq`/`Hash`/`PartialEq` (its `Sharing`/`QualifiedLogs` payloads
 //! aren't), so — unlike the dedup store — the mempool and the sync-reply waiters are keyed
 //! by a **command-id** = `sha256(encode(cmd))` rather than by the command value.
+//!
+//! ## Finalized-block fan-out
+//!
+//! Everything downstream of finalization rides one chain: Simplex reports activity into the
+//! `Reporters` fan-out (the marshal mailbox is the one real sink; wired in [`FsEngine::new`])
+//! → marshal delivers each finalized block as `Update::Block` → [`FsHandle`]'s `Reporter`
+//! impl forwards it as `StoreMessage::Apply` → the [`FsStore`] front actor prunes the block's
+//! commands from the mempool and hands the block to the `ApplierMailbox` → the `FsApplier`
+//! applies it through [`FsState`], acks marshal once durable, and reports `ApplyDone` back →
+//! the front resolves the sync claim/seal waiters and pings the applied-height subscribers.
+//! Four external subscriber classes ride those pings: the DKG-agreement poller
+//! ([`FsConsensusAgreement`](crate::agreement::FsConsensusAgreement)`::agree`), the keyring
+//! driver ([`run_keyring_driver`](crate::keyring::run_keyring_driver)), and node-full's
+//! directory-refresh feed + keyring lifecycle bridge (`bin/src/bin/node-full.rs`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
@@ -288,6 +303,16 @@ enum StoreMessage<S: FpSuite> {
 
 /// A cloneable handle to the FS actor: the Simplex `Application`, the marshal `Reporter`,
 /// and the submit/agree/query surface.
+///
+/// ## Channel contract
+///
+/// The mailbox channel itself is UNBOUNDED (constructed in [`FsStore::new`]); each message
+/// class carries its own bound. Client-facing `Claim`/`Seal` shed at the mempool cap
+/// `MAX_PENDING_COMMANDS` (4096) — the actor replies [`FsSubmitError::Busy`] instead of
+/// queueing. `Apply` is capped at ONE in flight by marshal's ack protocol
+/// (`MAX_PENDING_ACKS` = 1: block `H+1` is never dispatched before `H` is acked durable).
+/// Queries and internal `Submit`s are uncapped — low-rate by construction, and every query
+/// caller awaits its own oneshot reply, so query occupancy is bounded by caller concurrency.
 pub struct FsHandle<S: FpSuite> {
     sender: mpsc::UnboundedSender<StoreMessage<S>>,
 }
@@ -471,7 +496,6 @@ impl<S: FpSuite> Reporter for FsHandle<S> {
     }
 }
 
-/// The FS actor: owns [`FsState`] + the pending mempool, driven by messages.
 /// A request to the ordered [`FsApplier`] task — the sole owner of [`FsState`]. Block applies and
 /// state reads are drained FIFO on the applier's own task, so a heavy per-block claim insert no
 /// longer stalls the front [`FsStore`] actor: the leader keeps proposing (`Build`) and clients keep
@@ -502,73 +526,59 @@ struct ApplyDone {
     outcomes: Vec<(Digest, Result<FsOutcome, FsRejection>)>,
 }
 
-/// The front actor's typed interface to the state-owning [`FsApplier`] — an `apply` command plus
-/// the state reads. Swappable behind this trait (a mock for testing the front's routing/waiter
-/// logic in isolation, or an alternate state backend), exactly as [`fp_state::dedup`]'s
-/// `BucketAccumulator` abstracts the accumulator; the default transport is [`ApplierMailbox`].
-/// Reads take the caller's oneshot, so the front *routes* a query to the applier without blocking.
-trait StateMailbox<S: FpSuite> {
-    /// Apply a finalized block in order (the applier acks marshal on durability and reports back).
-    fn apply(&self, block: FsBlk<S>, ack: Exact);
-    /// Route the committed state-root query.
-    fn committed_root(&self, response: oneshot::Sender<[u8; 32]>);
-    /// Route the `(fs_epoch, f)` claimed-lookup.
-    fn is_claimed(&self, fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>>);
-    /// Route the seal-by-cursor lookup.
-    fn seal_of(&self, ctx: LoaderContext, response: oneshot::Sender<Option<SealRecord>>);
-    /// Route the DKG qualified-log-set query for `round`.
-    fn dkg_qualified(&self, round: u64, response: oneshot::Sender<Option<QualifiedLogs<S>>>);
-    /// Route the finalized epoch-status query.
-    fn epoch_status(&self, epoch: u32, day: u64, response: oneshot::Sender<Option<EpochStatus>>);
-    /// Route the whole-map epoch-statuses query (one verdict per finalized epoch).
-    fn epoch_statuses(&self, day: u64, response: oneshot::Sender<BTreeMap<u32, EpochStatus>>);
-    /// Route the destruction-quorum query.
-    fn is_destroyed(&self, epoch: u32, response: oneshot::Sender<bool>);
-    /// Route the epoch-directory snapshot query.
-    fn directory(&self, response: oneshot::Sender<EpochDirectory<S>>);
-}
-
-/// A handle to the [`FsApplier`] task — the default [`StateMailbox`], mirroring [`FsHandle`]: the
-/// front actor calls typed methods instead of hand-building [`ApplierMsg`]s (which stay private to
-/// this handle). Pair it with its receiver via [`ApplierMailbox::channel`].
+/// A handle to the [`FsApplier`] task, mirroring [`FsHandle`]: the front actor calls typed
+/// methods — an `apply` command plus the state reads — instead of hand-building
+/// [`ApplierMsg`]s (which stay private to this handle). Reads take the caller's oneshot, so
+/// the front *routes* a query to the applier without blocking. Pair it with its receiver via
+/// [`ApplierMailbox::channel`].
 struct ApplierMailbox<S: FpSuite> {
     sender: mpsc::UnboundedSender<ApplierMsg<S>>,
 }
 
 impl<S: FpSuite> ApplierMailbox<S> {
-    /// The handle plus the applier task's receiver end.
+    /// The handle plus the applier task's receiver end. The channel is UNBOUNDED, nothing is
+    /// shed: `Apply` traffic is already capped at ONE in flight by marshal's ack protocol
+    /// (`MAX_PENDING_ACKS` = 1), and every read arrives with its caller's awaited oneshot,
+    /// so occupancy is bounded by the front's caller concurrency, not by this channel.
     fn channel() -> (Self, mpsc::UnboundedReceiver<ApplierMsg<S>>) {
         let (sender, rx) = mpsc::unbounded_channel();
         (Self { sender }, rx)
     }
-}
 
-impl<S: FpSuite> StateMailbox<S> for ApplierMailbox<S> {
+    /// Apply a finalized block in order (the applier acks marshal on durability and reports back).
     fn apply(&self, block: FsBlk<S>, ack: Exact) {
         // Boxed to keep the (mostly tiny, oneshot-only) `ApplierMsg` small on the channel.
         self.sender.send_lossy(ApplierMsg::Apply { block: Box::new(block), ack });
     }
+    /// Route the committed state-root query.
     fn committed_root(&self, response: oneshot::Sender<[u8; 32]>) {
         self.sender.send_lossy(ApplierMsg::CommittedRoot { response });
     }
+    /// Route the `(fs_epoch, f)` claimed-lookup.
     fn is_claimed(&self, fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>>) {
         self.sender.send_lossy(ApplierMsg::IsClaimed { fs_epoch, f, response });
     }
+    /// Route the seal-by-cursor lookup.
     fn seal_of(&self, ctx: LoaderContext, response: oneshot::Sender<Option<SealRecord>>) {
         self.sender.send_lossy(ApplierMsg::SealOf { ctx, response });
     }
+    /// Route the DKG qualified-log-set query for `round`.
     fn dkg_qualified(&self, round: u64, response: oneshot::Sender<Option<QualifiedLogs<S>>>) {
         self.sender.send_lossy(ApplierMsg::DkgQualified { round, response });
     }
+    /// Route the finalized epoch-status query.
     fn epoch_status(&self, epoch: u32, day: u64, response: oneshot::Sender<Option<EpochStatus>>) {
         self.sender.send_lossy(ApplierMsg::EpochStatus { epoch, day, response });
     }
+    /// Route the whole-map epoch-statuses query (one verdict per finalized epoch).
     fn epoch_statuses(&self, day: u64, response: oneshot::Sender<BTreeMap<u32, EpochStatus>>) {
         self.sender.send_lossy(ApplierMsg::EpochStatuses { day, response });
     }
+    /// Route the destruction-quorum query.
     fn is_destroyed(&self, epoch: u32, response: oneshot::Sender<bool>) {
         self.sender.send_lossy(ApplierMsg::IsDestroyed { epoch, response });
     }
+    /// Route the epoch-directory snapshot query.
     fn directory(&self, response: oneshot::Sender<EpochDirectory<S>>) {
         self.sender.send_lossy(ApplierMsg::Directory { response });
     }
@@ -740,8 +750,13 @@ pub struct FsStore<S: FpSuite, E: StoreContext + Spawner> {
 impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
     /// Build the actor over `state`, plus the cloneable [`FsHandle`].
     pub fn new(context: E, state: FsState<S, E>, genesis: Digest) -> (Self, FsHandle<S>) {
+        // UNBOUNDED: the per-message-class bounds (Claim/Seal shed at the mempool cap, Apply
+        // capped by the ack protocol) live in the handlers — see [`FsHandle`]'s channel contract.
         let (sender, mailbox) = mpsc::unbounded_channel();
         let (applier, applier_rx) = ApplierMailbox::channel();
+        // UNBOUNDED: carries one `ApplyDone` per applied block, and applies are serialized
+        // one-at-a-time by marshal's ack protocol (`MAX_PENDING_ACKS` = 1), so occupancy never
+        // exceeds the front actor's drain lag (~1).
         let (to_front, from_applier) = mpsc::unbounded_channel();
         let clock = context.child("fs_pace");
         let last_finalized_at = clock.current();
@@ -867,6 +882,11 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
         // Spawn the ordered applier and hold its handle for the loop's lifetime, so it lives
         // exactly as long as this front actor (and is torn down with it as a child task).
         let _applier = self.applier_task.take().expect("applier present").start();
+        // Branch order is declaration-order biased (`select_loop!` polls arms in written order):
+        // when both inboxes are ready, the mailbox (new submissions / Build / Apply routing) is
+        // served before `from_applier` (apply-completion reports). A deferred completion only
+        // delays waiter replies + height pings, and at most one is ever outstanding
+        // (`MAX_PENDING_ACKS` = 1), so the bias cannot back the applier up.
         select_loop! {
             self.context,
             on_stopped => {},
@@ -1231,6 +1251,15 @@ where
     /// can always be handled (the application is live before consensus produces activity),
     /// avoiding a startup deadlock (alto `engine.rs:428-444`). Returns the [`FsHandle`] and
     /// the spawned handles (keep alive; never abort).
+    ///
+    /// The four `(sender, receiver)` pairs are the FS-plane p2p channels the caller registered
+    /// (node-full's channel-registration site), ids + quotas from `fp_types`:
+    /// `vote` = `DEDUP_VOTE_CHANNEL` (5, `VOTE_QUOTA_PER_S`), `certificate` =
+    /// `DEDUP_CERT_CHANNEL` (6, `CERT_QUOTA_PER_S`), `resolver_simplex` =
+    /// `DEDUP_RESOLVER_CHANNEL` (7, `RESOLVER_QUOTA_PER_S`), `broadcast` =
+    /// `DEDUP_BROADCAST_CHANNEL` (9, `BROADCAST_QUOTA_PER_S`). The fifth FS channel —
+    /// `DEDUP_BACKFILL_CHANNEL` (8, `BACKFILL_QUOTA_PER_S`) — was already consumed by
+    /// [`FsEngine::new`] as `backfill` (the marshal block-backfill resolver).
     pub fn start(
         self,
         vote: (impl P2pSender<PublicKey = PublicKey>, impl P2pReceiver<PublicKey = PublicKey>),

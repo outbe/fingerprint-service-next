@@ -10,14 +10,15 @@ Implementation of the privacy-preserving threshold-OPRF fingerprint service
 ## Repo
 
 `~/Documents/dev/psonet/pso-transaction-fingerprinting-research` — a Cargo
-workspace, git-init'd, **not yet committed**. Rust 1.95, commonware `2026.5.0`
-(crates.io, same pin as `pso-chain-research`), `pso-poseidon` via path
-(`../pso-poseidon`).
+workspace at **v0.4.2**, with CI + tagged releases
+(`.github/workflows/{ci,release,version}.yml`; container image
+`ghcr.io/psonet/fingerprint-service-next`). Rust 1.95 (mise-pinned), commonware
+`2026.7.0` (crates.io), `pso-poseidon` via git tag.
 
 ```
-cargo test --workspace        # 57 tests green (+1 #[ignore] real-network e2e)
-cargo test -p fp-server -- --ignored     # spawns the real binary end-to-end
-cargo clippy --workspace --all-targets   # clean
+cargo test --workspace                                   # unit + deterministic-runtime tests
+cargo test -p fp-bin --test multiprocess -- --ignored    # real-process e2e (thermally cool host)
+cargo clippy --workspace --all-targets                   # clean
 ```
 
 ## Hard constraints (do not violate)
@@ -29,24 +30,26 @@ cargo clippy --workspace --all-targets   # clean
   types; stateful roles are their own crates. Pure math helpers (e.g.
   `canonical_window`) as module fns are OK (like pso-protocol's `codec` helpers).
 - **Stateless suite-generic primitive → `fp-core`; stateful role/actor → its own
-  crate.** (This is why `fp-node`/`fp-gateway`/`fp-committee`/`fp-consensus` are
+  crate.** (This is why `fp-node`/`fp-p2p`/`fp-state`/`fp-consensus` are
   separate.)
 - commonware's `Variant` (MinSig) is the threshold-BLS swap point; its `G1`
   decoder already enforces all of S2 (canonical/on-curve/subgroup/non-inf).
 
-## Crate map (9 crates)
+## Crate map (10 crates + `bin`)
 
 | Crate | Role | Key items |
 |---|---|---|
 | `fp-core` | crypto library (pure, stateless) | `FpSuite` trait (h1/blind/node_eval/combine/verify_*/unblind/finalize as default methods) · `PsoFpV1` (MinSig/N3f1/BN254-Fr/Poseidon2/ed25519) · `primitive::hash` (FieldHasher+Poseidon2) · `epoch::EpochStatus` |
-| `fp-canonical` | dedup preimage (spec-0001, crypto-free) | `canonical(tx)`/`canonical_with_policy` byte-exact to the (regenerated) spec-0002 vectors · **date = `settlement_date` u64 Unix seconds** (full precision, not day-truncated) · `epoch_of` = ⌊secs/604800⌋ (key selection, unlinked from the preimage) · **configurable accepted schemes** (`SchemePolicy`, default `dbc` + `aba` — `fingerprint.financial_institution_id_schemes`) · `normalize_bank_id` (16 schemes) · `Direction`. The `H1` input. |
-| `fp-p2p` | distributed OPRF data plane (commonware-p2p) | **ONE p2p identity per host**: `eval_spawn` — the merged Evaluate actor on the host's single channel. It answers a peer's `"Q"` (its own share, offloaded to the blocking pool), demuxes inbound `"S"` → round inbox by `rid`, runs a peer's remote `"C"` as an independent task, and gathers this host's own rounds — **contributing its own shard IN-PROCESS**, since a self-addressed p2p send is silently discarded. Aggregation stays untrusted: **authenticate sender + per-shard verify vs `Y_i`**, deadline-bounded, σ re-checked vs `PK_e` by the caller. Handles: `EvalMailbox` (keyring status verdicts / reshared-share installs / generation rolls) and `CombineHandle` (the front door's gather seam) · `DirectGateway` (in-process `OprfBackend` over `CombineHandle`) · `GatewayClient` (remote `OprfBackend`: blind→`"C"`→**verify σ vs `PK_e`**→unblind→finalize) · `directory_serve`/`DirectoryClient` (**`GetEpoch`** over p2p: serves the canonical `EpochInfo`) · **`dkg_run`** (**real distributed DKG + resharing**, spec-0004 §4: each node is both Dealer + Player of commonware Feldman–Desmedt over p2p, finalizing **only its own share** — `k_e` never assembled; returns `DkgShare {sharing, share, output}`, so `output`+`share` feed a **reshare** that carries the same `k_e` to a new committee with `PK_e` unchanged; tested: convergence, absent-node tolerance, **reshare preserves the key**. Reviewed: fixed the Phase-4 `recorded` bug; **agreement** holds on the happy path and a fork is *detected* by the caller, but Byzantine-equivocation/timing-robust agreement needs the mgmt consensus — documented). Hardened per adversarial review: Byzantine-drop + liveness-timeout + identity-auth + concurrent-isolation (all tested), plus a **lock-free** round table (the reader owns `rid → inbox` alone — no `Mutex`; a finished/aborted round drops its receiver and the reader reaps it via the channel's disconnect, so cleanup can't be skipped on any exit incl. abort) + **`checked_mul` length decode** (no 32-bit overflow from malicious frames) + endpoint-length clamp. |
-| `fp-grpc` | SRA-facing transport (volo gRPC) | mirrors `pso-transaction-fingerprinting`'s **volo + pilota + buf** approach (no `protoc`); wire-compatible `FingerprintService<B: OprfBackend>` (generic over backend) · `ComputeBatchFingerprint` **unary** (one round/batch) · proto fields `bank_identifier`(accepted-scheme set, default `dbc` + `aba`)/`settlement_date`(u64 secs)/`direction`. Both `oprf::InProcessOprf` (in-process `Gateway`) and `fp_p2p::GatewayClient` implement `OprfBackend`; `p2p_wiring` test runs the gRPC service **over the full distributed topology** (front door → gateway → nodes) in one process and matches a direct reference. **`serve`/`serve_mtls`** (volo `Server`; `tls` feature) bind the public edge — a TCP round-trip smoke test confirms the wire path. |
-| `fp-server` | **all-in-one binary** (one process, one TOML) | Boots on `commonware_runtime::tokio` (one runtime): **N committee nodes as real `authenticated::lookup` p2p peers** on loopback ports → **births `k_e` via the distributed DKG** (`dkg_run` over p2p channel 0; no dealer) → each node installs its own share and serves **Evaluate** (channel 1) → a **gateway** reaches them over p2p → the **volo gRPC front door** calls the gateway by a **direct in-process call** (topology `gRPC →direct→ gateway →p2p→ nodes`). `config.example.toml` drives committee size/epoch/p2p-seed/ports/listen/warmup. Validated by `tests/e2e.rs` (`#[ignore]`): spawns the real binary, drives it with the generated volo client, asserts deterministic + distinct `F` (no precomputed reference — `k_e` is random). The volo server runs on the commonware tokio runtime (the bridge works). |
-| `fp-node` | `Evaluate` data-plane role | `FpNode<S>` keyring (install/set_status/forget/`apply_status` S4-erase) · `evaluate_wire` (decodes=validates S2) |
-| `fp-gateway` | untrusted `Combine` aggregator | `Gateway<S,B>` · `NodeBackend` trait (`BackendError`=boxed) · fan-out→t→Lagrange→`CombineResponse{combined,shards}`; correctness rides BDP's PK_e pairing, NOT the gateway |
-| `fp-committee` | mgmt/committee tier | `dkg` (`LocalCommittee::generate`+`reshare(MemberSpec)`, `Ceremony::run_local`, `DealtKey`) · `EpochDirectory` (`finalize_epoch` S6 split-brain reject, day-derived status) · `ManagementState`+`Command` (replicated state machine) |
-| `fp-consensus` | Simplex mgmt-plane engine | `CmdBlock` (impls commonware `Block`/`CertifiableBlock`) · `CommandStore` · `Finalizer` (ordered-apply→ManagementState, `applied_height`). **Reusable engine** (`mgmt` module): `Shared` (block/command availability), `FpApp` (Automaton/Relay), `FpReporter` (Reporter→Finalizer, subscribe/inspect), and **`start_mgmt_engine`** — the per-validator Simplex `Engine` bootstrap, **generic over the runtime context + p2p blocker + channels**, so the same wiring runs on the deterministic test *and* tokio (`fp-server`). `tests/engine.rs` drives N=4 validators through it; all replicas converge (S6) + a conflicting `PK_e` is rejected identically (split-brain). |
+| `fp-canonical` | dedup preimage (spec-0001, crypto-free) | `canonical(tx)`/`canonical_with_policy` byte-exact to the spec-0002 vectors · date = `settlement_date` u64 Unix seconds · `epoch_of` = ⌊secs/604800⌋ · `SchemePolicy` (configurable accepted schemes, default `dbc` + `aba`) · `normalize_bank_id` · `Direction`. The `H1` input. |
+| `fp-types` | shared constants | `P2P_NAMESPACE`/`DEDUP_NAMESPACE` · channel ids (0 DKG · 1 EVAL · 2 DIRECTORY · 5–9 FS · 10 DKG_RESHARE) · quotas/`BACKLOG` · `key_round(epoch, gen)` · suite/scheme aliases |
+| `fp-config` | shared HOCON config sections (`deny_unknown_fields`) | `dedup { }` FS-plane knobs (`reshare_interval_blocks`, `rollover_lead_days`, `active_generations`, …) · `fingerprint { }` scheme policy · `grpc { }` · `log { }` · `load` — the binary-only sections (`node`/`committee`/`mesh`) live in `bin/src/config.rs` |
+| `fp-node` | `Evaluate` data-plane role | `FpNode<S>` per-`(epoch, generation)` share ring (install/set_status/forget/`apply_status` S4-erase) · `evaluate_wire` (decodes=validates S2) |
+| `fp-state` | replicated state machines (passive — no I/O loops) | `management/` (`ManagementState` + `Command`, `EpochDirectory` with the `(epoch, gen)` axis + SplitBrain guard, `MgmtSnapshot`, the `DkgAgreement` seam) · `dedup/` (`DedupState` on freezer buckets + `SumAccumulator`, `TimeAnchor`, `DedupConfig`) · `fs/` (`FsCommand` tags 0–5 + `FsState` composing both halves — the unified plane) |
+| `fp-consensus` | the always-on unified FS log | `marshal.rs` (the `FsStore` actor + `FsHandle`: Simplex + commonware marshal, claim/seal waiters keyed by command-id) · `block.rs` (`FsBlock`, inline commands) · `agreement.rs` (`FsConsensusAgreement`) · `keyring.rs` (rollover/reshare driver) |
+| `fp-p2p` | authenticated transport, ONE p2p identity per host | `eval.rs` merged Evaluate actor (`eval_spawn`; handles `EvalMailbox` + `CombineHandle`; per-shard verify vs `Y_i`, σ re-checked vs `PK_e` by the caller) · `dkg.rs` `dkg_run` (dealerless Feldman–Desmedt + reshare, equivocation exclusion, fetch-by-digest) · `directory.rs` (`directory_serve_refreshing`/`DirectoryClient`, `GetEpoch`) · `DirectGateway`/`GatewayClient` (`OprfBackend` impls) |
+| `fp-grpc` | SRA-facing transport (volo + pilota + buf, no `protoc`) | one socket, two services: v1 `ComputeService` (compute-only) + v2 `FingerprintService` (dedup claim/seal, TEE-sig fields) · `OprfBackend`/`DedupBackend` seams · `serve`/`serve_mtls` |
+| `fp-client` | typed client for the gRPC API | used by `cli` and the e2e tests |
+| `bin` (`fp-bin`) | the three binaries + wiring | `node-full` (committee member: FS engine, DKG, eval, directory server, gRPC) · `node-light` (storage-less front-end: directory sync + compute-only gRPC) · `cli` (compute/batch client, `keygen`) · `mesh.rs`, `light_sync.rs`, `fs_adapter.rs`, `config.rs` |
 
 Pipeline proven end-to-end (in simulation): DKG birth → reshare (same k_e/PK_e)
 → directory publish → node serve-while-Live → erase-on-Expiry (S4) → mgmt
@@ -81,7 +84,7 @@ out-of-order finalization delivery — the resolver can backfill a higher view
 first; `voter/state.rs` jumps `last_finalized` without replay — is tolerated
 rather than silently dropped by the `Finalizer`'s strict height gate.
 
-**As-built design (diverged from the actor sketch below — simpler and the
+**As-built design (diverged from the original actor sketch — simpler and the
 handoff's blessed "shared-memory = perfect dissemination" model):** the
 application is **not** an actor. `FpApp` is a cloneable handle that implements
 `Automaton`/`CertifiableAutomaton`/`Relay` directly; `propose`/`verify`
@@ -99,63 +102,6 @@ NOT required to be an actor; `Relay::broadcast`/`Reporter::report` return
 8-generic order `<S,L,B,D,A,R,F,T>`; engine.start takes (vote=ch0, cert=ch1,
 resolver=ch2); `RoundRobin::<Sha256>::default()` elector pairs with the ed25519
 scheme.
-
-### Original architecture sketch (superseded by the as-built design above)
-
-The application is an **ACTOR**: a struct with a mailbox + `run()` loop;
-`Automaton`/`Relay` are implemented on a `Mailbox` that message-passes to it.
-Full block bytes are disseminated via a **relay actor** (`verify` receives
-`contents: Bytes`). Mirror `simplex/mocks/application.rs` (~482 lines) and
-`simplex/mocks/reporter.rs`.
-
-What to build in `fp-consensus`:
-1. **App actor** (`Automaton` + `Relay`): `propose(context)` builds a `CmdBlock`
-   from a mempool of pending commands (insert the batch into `CommandStore`,
-   height = parent height + 1 via `context.parent.1` lookup), returns its digest;
-   `verify` decodes/accepts the relayed block; `certify` = Always; `broadcast`
-   relays full block bytes. Context = `simplex::types::Context{round,leader,parent:(View,D)}`.
-2. **Reporter**: `report(Activity::Finalization(f))` → `f.proposal.payload` is the
-   finalized block digest → look up the `CmdBlock` (store the proposed/verified
-   blocks by digest) → `Finalizer::apply_finalized`. Ignore other `Activity` variants.
-3. **Harness** (deterministic test):
-   - `let fixture = commonware_consensus::simplex::mocks::scheme::fixture(&mut rng, namespace, n);`
-     → `{participants, private_keys, schemes, verifier}` (ed25519, needs feat `mocks`, already on).
-   - deterministic runtime: `commonware_runtime::deterministic::Runner::timed(Duration::from_secs(300))`,
-     `executor.start(|ctx| async move {...})`.
-   - simulated p2p: `commonware_p2p::simulated::Network::new_with_peers(...)` →
-     `Oracle`; per validator `oracle.control(v).register(channel, quota)` for
-     channels 0/1/2 (vote/certificate/resolver); `link_validators` (latency link,
-     success_rate 1.0). Copy the `register_validators`/`start_test_network_with_peers`/
-     `link_validators` helpers from `simplex/mod.rs` (~561–733).
-   - per validator: build `simplex::config::Config{ scheme, elector, blocker:
-     oracle.control(v), automaton: app, relay: app, reporter, strategy: Sequential,
-     partition, mailbox_size, epoch, floor: Floor::Genesis(<our genesis digest>),
-     leader_timeout, certification_timeout, timeout_retry, fetch_timeout,
-     activity_timeout, skip_timeout, fetch_concurrent, replay_buffer, write_buffer,
-     page_cache: CacheRef::from_pooler(&ctx,…), forwarding: Disabled }`. Copy the
-     exact field values from `all_online` in `simplex/mod.rs` (~735–860).
-   - `Engine::new(ctx, cfg).start(pending, recovered, resolver)` per validator.
-   - feed the leader's mempool with the command batches; await finalization via
-     `reporter.subscribe()` until height N; assert every validator's
-     `Finalizer.state()` directory agrees (PK_e/destroyed) and matches direct apply.
-
-### Reference source (commonware 2026.5.0, in cargo registry src)
-
-`…/commonware-consensus-2026.5.0/src/`:
-- `lib.rs` — `Automaton`/`CertifiableAutomaton`/`Relay`/`Reporter`/`Block`/`CertifiableBlock` traits.
-- `simplex/mod.rs` — the `all_online` test harness (~735) is the template; helpers ~561–733; module doc example ~195–300.
-- `simplex/config.rs` — `Config` (8 generics, ~25 fields) + `Floor`.
-- `simplex/engine.rs` — `Engine::new`/`start` (3 networks: vote/cert/resolver).
-- `simplex/types.rs` — `Context`(~20), `Proposal`(~730), `Activity`/`Finalization`(~1441, `.proposal` field, `.round()`).
-- `simplex/mocks/{application,reporter,relay,scheme}.rs` — copy/adapt these.
-- `marshal/mocks/block.rs` — the `Block` impl template `CmdBlock` is based on.
-
-Pitfalls: the app is an actor (don't impl the traits synchronously); `verify`
-gets relayed `contents: Bytes` to decode; height isn't in `Context` (derive from
-parent); `CacheRef`/page-cache + storage params are required; the scheme is a
-certificate-mock (ed25519) via the macro-generated `fixture`. Avoid `marshal`
-entirely — the shared `CommandStore` models perfect dissemination for an
-all-connected committee.
 
 ## DONE: distributed transport (in progress → mostly built)
 
@@ -383,7 +329,8 @@ green (82 tests, clippy clean):**
 3. **DONE — `crates/fp-validator` (NEW, 11th crate): one FS node per OS process, working end-to-end.**
    `run()` is fp-server's per-node slice for a single `index`: derive all identities from a shared seed
    (draws `0..n` = node keys, `n..2n` = co-located-gateway keys), bring up this node's p2p peer (DKG 0 /
-   Evaluate 1 / mgmt 2-4 / mgmt-body 10 / dedup 5-9) + its own gateway peer, mesh-warmup, mgmt engine,
+   Evaluate 1 / dedup 5-9 — the mgmt ids 2-4/10 it also registered were deleted by the plane
+   unification; today 2 is DIRECTORY and 10 is DKG_RESHARE) + its own gateway peer, mesh-warmup, mgmt engine,
    `dkg_run` (agreed via mgmt consensus, then stopped), Evaluate with this node's share, the **always-on
    dedup engine** (default on — one engine/process, no contention), a co-located gateway, and the single
    `FingerprintService`. Verified fact: a node's DKG **share index = the sorted position of its pubkey in
@@ -406,103 +353,6 @@ green (82 tests, clippy clean):**
 4. Marshal-recovery test (restart → replay from archives); backpressure/soak.
 5. Per-epoch `Provider` for real validator rotation (see Epoch management above); production per-node
    key files + explicit peer address book (fp-validator currently derives identities from a shared seed).
-
-## DONE + tested (earlier increments; see the refactor note above for current state)
-
-**`crates/fp-dedup` (NEW, 10th crate) — the dedup state machine + scalable store:**
-- `context.rs` `LoaderContext([u8;32])` opaque discriminator (codec/Ord).
-- `command.rs` `DedupCommand` = `ClaimBatch{fs_epoch, claims:Vec<ClaimEntry>}` /
-  `Seal{ctx,cfold,total_c,count}` / `Evict{fs_epoch}`, deterministic BE codec,
-  bounded `Vec` decode. **Not** suite-generic (payloads are plain bytes).
-- `accumulator.rs` `SumAccumulator` — commutative field-sum of `Poseidon2(DOMAIN_LEAF,
-  f_hi,f_lo,ctx_hi,ctx_lo)` leaves; order-independent (`FR-15`), O(1), set-recomputable
-  (`FR-13`). `committed_root` = Poseidon2 fold over fs-epoch-sorted bucket roots
-  (`FR-12`/`NFR-4`). Swappable `BucketAccumulator` trait.
-- `value.rs` `DedupValue{ctx,submit_height,flags}` (41B) / `SealRecord` — no `C`/`ρ`
-  (`SEC-2`/`T-9`, structurally enforced).
-- `window.rs` `TimeAnchor` (height→day, genesis-anchored, no wall-clock) +
-  `bucket_expires_day = 7e+27` / `is_expired` (`ST-6`/`NFR-5`); matches
-  `fp_committee::canonical_window`.
-- `store.rs` `DedupBackingStore` trait (`impl Future + Send` methods) + `MemStore`.
-- `state.rs` `DedupState<S,B>` — deterministic async `apply(cmd,height)` (dedup rule
-  = accept-first/idempotent/duplicate-outcome; seal idempotent+conflict; evict), the
-  `ManagementState` discipline (all `BTreeMap`/`BTreeSet`). `ApplyError` splits
-  **deterministic `Rejected`** from **local `Storage`** faults (do not fork on I/O).
-  `evict_expired(height)` = height-driven auto-eviction. `committed_root`/`is_claimed`/
-  `seal_of` reads (`FR-16`).
-- `freezer_store.rs` `FreezerStore<E>` — **production store on commonware `freezer`**
-  (disk-resident, bounded RAM), ONE freezer per fs-epoch claim bucket + per seal-epoch
-  bucket; write-once claims; `Freezer::destroy()` eviction; recovery via
-  `Freezer::init` (scans). `StoreContext` = the runtime bundle (no `Clone` needed;
-  buckets open on `child` contexts).
-- Tests (`fp-dedup`, 27): dedup rule T-1/T-2, determinism/convergence T-4/T-5,
-  height-eviction T-8, seal idempotent/conflict, claim-into-expired reject; freezer
-  integration: dedup over real freezer, **durable recovery across reopen (T-6)**,
-  storage-privacy (T-9).
-
-**`crates/fp-consensus::dedup` (NEW module) — consensus application layer:**
-- `DedupBlock<D,C>` — commands **inline** (real dissemination; vs mgmt's shared-memory
-  `CmdBlock`), impls `Block`/`CertifiableBlock`/codec.
-- `DedupWal<E>` — authoritative op-log on `journal::segmented::variable` (section =
-  height); `append_height`+fsync (`WAL-1`/`WAL-3`), `replay_from`, `prune` (`WAL-5`).
-- `DedupApplier<S,B,E>` — strict height-ordered apply; per height **WAL-append+fsync →
-  apply → auto-evict → store-sync** (crash-consistent `WAL-2`); buffers out-of-order /
-  skips at-least-once redelivery; `recover(from_height)` rebuilds state from the WAL
-  (`WAL-4`).
-- Tests (`fp-consensus`, 2): independent appliers over the same log **converge to a
-  byte-identical committed root** with out-of-order+at-least-once delivery (T-4),
-  a divergent log mismatches (T-5), and **restart recovers state from the WAL** (T-6).
-
-**`crates/fp-consensus::dedup_engine` (NEW module) — LIVE Simplex engine + real relay:**
-- `DedupDissemination` — **per-node** digest→block map (not shared); `build` (leader),
-  `receive` (relay), `verify` (park-on-miss, never `false`).
-- `DedupApp<LS>` — `Automaton` (propose/verify) + `Relay`: `broadcast` **sends
-  `DedupBlock` bytes to all peers** over a dedicated relay channel (`Sender::send` is
-  sync, so no background sender task). `CertifiableAutomaton`.
-- `DedupReporter` — `Reporter`: on `Activity::Finalization`, forwards the block's commands
-  to an **async applier task** (shared height-buffer + wake signal), exposing
-  `applied_height`/`committed_root`/`subscribe`.
-- `start_dedup_engine` — mirrors `start_mgmt_engine` (same `simplex::Config` tuning) but
-  spawns the Engine + a **relay-receiver task** (decode incoming block bytes → `receive`)
-  + the **async applier task**; distinct dedup genesis; **never abort**. Channels:
-  vote/certificate/resolver (Simplex) + **relay** (block bytes).
-- Test (`fp-consensus/tests/dedup_live.rs`, 1): **N=4 validators, real over-the-wire
-  dissemination** (inline commands, relay channel, park-on-miss verify), each driving its
-  own async applier over its own store + WAL, all converge to a **byte-identical committed
-  root (T-4)** — the pre-production multi-node proof. Mirrors `engine.rs` (deterministic
-  runtime + `commonware_p2p::simulated`) with a 4th relay channel.
-- **KEY FACT** (verified in code): Simplex moves only digests/certs — block-byte
-  dissemination is 100% the app's job on its own channel.
-
-## REMAINING (edge + per-node binary — not yet built)
-
-The dedup **application + storage + live multi-node consensus** above is complete and
-convergent; what's left is the gRPC edge, per-node binary, and a couple of enhancements:
-
-1. **Block backfill + snap-sync (T-7)**: request/response over a dedicated channel
-   (mirror `fp-p2p` `directory_serve`), serve blocks by height from the WAL; a joining
-   node backfills+replays then verifies vs the committed root.
-2. **Checkpoint fast-recovery (scale)**: persist per-bucket acc scalars + `applied_height`
-   + committed_root in `metadata::Metadata`; recover without full WAL replay (current
-   `recover` replays the whole retained log — correct but O(window)). Owns the
-   two-durable-store atomicity edge (freezer-ahead reconciliation).
-3. **`fp-grpc` DedupService**: `dedup_service.proto` (page-batched `Claim`, `Seal`) +
-   `DedupService<D>` + `trait DedupBackend` (submit op → await finalized outcome) +
-   backpressure (`Code::ResourceExhausted`, `NFR-6`) + an `AttestationVerifier` seam for
-   BDP page-attestation of `F` (`FR-2`) + `serve_all` (both services one port). The
-   backend submits to `DedupDissemination::submit` and awaits via `DedupReporter::subscribe`.
-4. **`fp-node` (NEW) per-node binary** + refactor `fp-server` wiring: one FS validator
-   per process (own identity/storage/addr, config-driven validator set + genesis params),
-   always-on `start_dedup_engine` + `FreezerStore` + `serve_all`. `fp-server` stays dev/CI.
-5. **Multi-node e2e** (`fp-node/tests`, `#[ignore]`): N real processes, cross-node
-   Claim/Seal, first-vs-dup/idempotent/seal-replay, restart recovery, fresh-node
-   catch-up, backpressure.
-
-**Scale follow-ups (documented in the plan):** large-block dissemination
-chunking/`MAX_MSG` tuning (or adopt commonware `marshal`); enabling attestation;
-gateway/front-door HA; the idle-engine-vs-Eval starvation (HANDOFF caveat i) now the FS
-engine is always-on; consensus sharding only if replication proves insufficient.
-
 
 # EPOCH ROLLOVER (2026-07) — multi-epoch keyring, automatic weekly rollover
 

@@ -5,6 +5,9 @@
 //! ([`crate::eval_spawn`]), which calls [`gather`] both for its own in-process rounds and for a
 //! peer's remote `"C"`. The aggregator holds no key material beyond its own committee share,
 //! and every combined `σ` is re-verified against `PK_e` by whoever asked for it.
+//!
+//! The filename is historical: this file is slated to be renamed `gather.rs` in Phase 2 of the
+//! refactoring plan (doc-only note for now, no rename).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
