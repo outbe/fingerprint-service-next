@@ -44,7 +44,8 @@ use fp_core::{EpochStatus, FpSuite, N3f1, Sharing};
 use fp_grpc::{ComputeService, FingerprintService};
 use fp_node::FpNode;
 use fp_p2p::{
-    directory_refresh_channel, directory_serve_refreshing, dkg_run, eval_spawn, DirectGateway, DkgShare, EvalMailbox,
+    await_mesh_ready, directory_refresh_channel, directory_serve_refreshing, dkg_run, eval_spawn, DirectGateway,
+    DkgShare, EvalMailbox,
 };
 use fp_state::dedup::{DedupConfig as DedupStoreConfig, TimeAnchor};
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
@@ -61,7 +62,7 @@ use fp_bin::mesh::{resolve, P2pPolicy, Resolved, Role};
 use fp_types::{
     Suite, BACKLOG, DEDUP_BACKFILL_CHANNEL, DEDUP_BROADCAST_CHANNEL, DEDUP_CERT_CHANNEL,
     DEDUP_NAMESPACE, DEDUP_RESOLVER_CHANNEL, DEDUP_VOTE_CHANNEL, DIRECTORY_CHANNEL, DKG_CHANNEL,
-    DKG_RESHARE_CHANNEL, EVAL_CHANNEL, MAX_MSG, P2P_NAMESPACE,
+    DKG_RESHARE_CHANNEL, EVAL_CHANNEL, MAX_MSG, MESH_BARRIER_CHANNEL, P2P_NAMESPACE,
 };
 
 // The DKG/agreement timing knobs live in `committee { … }` config (serde defaults preserve
@@ -136,7 +137,7 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
     let n = node_set.len();
 
     // ----- 2. This node's ONE p2p peer (DKG 0 / Evaluate 1 / management 2-4 / dedup 5-9). -----
-    let NodePeer { oracle, dkg, reshare, eval, directory, dedup, handle: node_net_handle } =
+    let NodePeer { oracle, dkg, reshare, eval, directory, dedup, barrier, handle: node_net_handle } =
         start_node_peer(&ctx, my_key.clone(), listen, p2p, mesh, &quotas);
     let net_handles: Vec<Handle<()>> = vec![node_net_handle];
     // `pk` is what identifies this process in mesh mode: `node` is only its storage index there,
@@ -148,7 +149,23 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
     // weeks — so settlements up to 21 days back are servable from first deployment (each
     // agreed through the always-on FS Simplex). Restored management state (if any) is
     // consulted FIRST: an epoch already finalized by a PRIOR run is never re-DKG'd. -----
-    ctx.sleep(Duration::from_secs(cfg.committee.mesh_warmup_secs)).await;
+    //
+    // The wait is a readiness BARRIER, not a sleep: it returns as soon as every peer confirms it
+    // can hear the whole committee, and `mesh_warmup_secs` degrades from "how long to hope for"
+    // to an upper bound we fail against. A timer alone loses the race on a simultaneous cold
+    // boot — every first dial is refused because no listener is accepting yet, and the links then
+    // settle after it expires, which the one-shot DKG reports as `dealers_processed = 1`.
+    let (barrier_sender, barrier_receiver) = barrier;
+    await_mesh_ready(
+        barrier_sender,
+        barrier_receiver,
+        ctx.child("mesh_barrier"),
+        my_pk.clone(),
+        node_set.clone(),
+        fp_types::MESH_BARRIER_HEARTBEAT,
+        Duration::from_secs(cfg.committee.mesh_warmup_secs),
+    )
+    .await?;
     let FsRuntime { handle: fs_handle, engine_handles: fs_engine_handles } =
         start_fs_engine(&ctx, &cfg, my_key.clone(), my_pk.clone(), &node_set, oracle, dedup).await?;
     let boot = run_boot_dkg(&ctx, &cfg, my_key.clone(), &node_set, &fs_handle, dkg).await?;
@@ -261,6 +278,8 @@ struct ChannelQuotas {
     backfill: Quota,
     /// Buffered-block broadcast.
     broadcast: Quota,
+    /// Boot-time mesh readiness barrier.
+    barrier: Quota,
 }
 
 impl ChannelQuotas {
@@ -274,6 +293,7 @@ impl ChannelQuotas {
             resolver: Quota::per_second(fp_types::RESOLVER_QUOTA_PER_S),
             backfill: Quota::per_second(fp_types::BACKFILL_QUOTA_PER_S),
             broadcast: Quota::per_second(fp_types::BROADCAST_QUOTA_PER_S),
+            barrier: Quota::per_second(fp_types::MESH_BARRIER_QUOTA_PER_S),
         }
     }
 }
@@ -308,6 +328,8 @@ struct NodePeer {
     directory: P2pChannel,
     /// The dedup-plane channels for the unified FS engine.
     dedup: DedupChannels,
+    /// Boot-only readiness barrier channel, consumed once before the gen-0 DKG.
+    barrier: P2pChannel,
     /// The running network task (keep alive until shutdown).
     handle: Handle<()>,
 }
@@ -332,6 +354,7 @@ fn start_node_peer(
     let (mut node_net, mut node_oracle) = Network::new(ctx.child("node_net"), node_cfg);
     let _ = node_oracle.track(0, mesh);
     let dkg = node_net.register(DKG_CHANNEL, quotas.dkg, BACKLOG);
+    let barrier = node_net.register(MESH_BARRIER_CHANNEL, quotas.barrier, BACKLOG);
     // Dedicated, persistent channel for the recurring keyring driver (the gen-0 `DKG_CHANNEL`
     // receiver is consumed once per boot epoch). The keyring driver owns these for the
     // process lifetime.
@@ -346,7 +369,7 @@ fn start_node_peer(
         broadcast: node_net.register(DEDUP_BROADCAST_CHANNEL, quotas.broadcast, BACKLOG),
     };
     let handle = node_net.start();
-    NodePeer { oracle: node_oracle, dkg, reshare, eval, directory, dedup, handle }
+    NodePeer { oracle: node_oracle, dkg, reshare, eval, directory, dedup, barrier, handle }
 }
 
 /// The always-on unified FS runtime (phase 3 output).

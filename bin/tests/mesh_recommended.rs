@@ -48,6 +48,13 @@
 //! rounds. A future flake here means a fourth round was needed, not that the profile is broken —
 //! raise the warmup.
 //!
+//! The table above measures the **pre-barrier** boot, where the warmup was a blind sleep and the
+//! run at 150 s lost by dealing into a mesh that was not up yet. `mesh_warmup_secs` is now the
+//! upper bound on a readiness barrier instead: the node deals as soon as every peer confirms it
+//! can hear the committee, and a mesh that never converges fails the bound rather than dealing
+//! into the dark. That is why this test now asserts the boot tracks mesh FORMATION and not the
+//! constant — the numbers in the table are the cost of the profile, not of the timer.
+//!
 //! # Why this test cannot pass vacuously
 //!
 //! A `profile` typo, or a harness that quietly fell back to `local`, would make this test *faster*
@@ -298,10 +305,8 @@ async fn the_production_handshake_profile_boots_on_shared_loopback_given_enough_
         let fp_i = fp_until(&mut cluster, &ci, 12, SERVE_BUDGET, &format!("node{i} (recommended)")).await;
         assert_eq!(fp_i, fp_a, "node {i} computed a different F — the committee did not agree");
     }
-    assert!(
-        boot >= Duration::from_secs(WARMUP_SECS),
-        "serving before the warmup elapsed ({boot:?}) means the warmup was not applied"
-    );
+    // The boot timing is asserted against measured mesh formation in step 4, where the per-node
+    // `peer ready` timestamps are available.
 
     // 2. Cross-process dedup over the production profile: only possible if all four agreed on one
     // log, i.e. the whole clique authenticated despite the per-IP handshake quota.
@@ -356,8 +361,23 @@ async fn the_production_handshake_profile_boots_on_shared_loopback_given_enough_
     );
     assert!(
         slowest < WARMUP_SECS as f64,
-        "the mesh completed at {slowest:.1}s, after the {WARMUP_SECS}s warmup — the boot DKG only \
-         survived by luck; raise committee.mesh_warmup_secs"
+        "the mesh completed at {slowest:.1}s, after the {WARMUP_SECS}s bound — the readiness \
+         barrier would have timed out; raise committee.mesh_warmup_secs"
+    );
+    // 5. The barrier's two halves. Serving cannot begin before the mesh was complete — that
+    // ordering is the bug this replaced, where a blind timer let a node deal into links that were
+    // still coming up. And it must not wait out the bound either: the boot cost is formation plus
+    // the DKG, so a boot at `WARMUP_SECS` or later would mean the barrier had degraded back into a
+    // sleep.
+    assert!(
+        boot >= Duration::from_secs_f64(slowest),
+        "served at {boot:?}, before the mesh was complete at {slowest:.1}s — the readiness \
+         barrier released early and the DKG dealt into an unformed mesh"
+    );
+    assert!(
+        boot < Duration::from_secs(WARMUP_SECS),
+        "served at {boot:?} with the mesh complete at {slowest:.1}s, at or past the \
+         {WARMUP_SECS}s bound — the barrier is behaving like the blind warmup it replaced"
     );
     // Not an assertion, a record: this is the number the constant above was chosen from, so a
     // future flake can be read against it.

@@ -52,6 +52,9 @@ pub use directory::{
     DirectoryClient, FetchedEpoch,
 };
 
+pub mod barrier;
+pub use barrier::{await_mesh_ready, BarrierError};
+
 pub mod dkg;
 pub use dkg::{dkg_run, DkgError, DkgOutput, DkgShare};
 // The agreement seam lives in `fp-state-management` (a management-plane concept); re-export

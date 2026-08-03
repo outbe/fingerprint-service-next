@@ -42,6 +42,9 @@ pub const DEDUP_RESOLVER_CHANNEL: u64 = 7;
 pub const DEDUP_BACKFILL_CHANNEL: u64 = 8;
 /// Unified FS buffered block-broadcast channel.
 pub const DEDUP_BROADCAST_CHANNEL: u64 = 9;
+/// Boot-time mesh readiness barrier — the ready-signal exchange every full node completes
+/// before the one-shot gen-0 DKG, so no deal is broadcast into a mesh that would drop it.
+pub const MESH_BARRIER_CHANNEL: u64 = 11;
 
 /// Maximum authenticated-p2p frame size (1 MiB).
 pub const MAX_MSG: u32 = 1 << 20;
@@ -72,6 +75,13 @@ pub const RESOLVER_QUOTA_PER_S: NonZeroU32 = NonZeroU32::new(128).unwrap();
 pub const BACKFILL_QUOTA_PER_S: NonZeroU32 = NonZeroU32::new(32).unwrap();
 /// Buffered block broadcast (~1 per block).
 pub const BROADCAST_QUOTA_PER_S: NonZeroU32 = NonZeroU32::new(16).unwrap();
+/// Mesh readiness barrier — one small signal per peer per heartbeat, boot only.
+pub const MESH_BARRIER_QUOTA_PER_S: NonZeroU32 = NonZeroU32::new(64).unwrap();
+
+/// How often each node re-announces its barrier signal. Sends to a not-yet-connected peer are
+/// dropped rather than queued, so the signal repeats until the mesh converges; this is the
+/// granularity of that retry, not a delay the happy path pays in full.
+pub const MESH_BARRIER_HEARTBEAT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The DKG/agreement round for `(epoch, generation)`: `(epoch << 32) | generation`.
 ///
