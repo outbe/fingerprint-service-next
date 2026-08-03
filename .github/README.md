@@ -16,9 +16,12 @@ Together `test` + `e2e-gate` are the milestone exit criterion: *the unchanged TP
 The repo has one 10GB Actions cache budget shared by every ref, evicted repo-wide LRU. Two rules
 keep PR runs warm without that coming out of main's entries:
 
-- Entries are keyed by dependency graph, not by job (`shared-key`): `dev-profile` for `lint` +
-  `test`, `ci-profile` for the three `[profile.ci]` gates, `release-profile` for `throughput`.
-  Jobs that compile the same graph store it once.
+- Jobs whose artifacts are interchangeable share one entry (`shared-key`): the three
+  `[profile.ci]` gates all run `cargo test --profile ci`, so they share `ci-profile` instead of
+  storing the same dependency build once per job. `lint` and `test` keep separate entries on
+  purpose — they walk the same graph, but clippy stores dependencies as check-mode `.rmeta` while
+  a test build needs their `.rlib`, so a shared key leaves whichever job finishes first defining
+  an entry the other cannot use.
 - [`workflows/cleanup-pr-caches.yml`](workflows/cleanup-pr-caches.yml) deletes a PR's entries when
   it closes, so a merged PR's cache stops competing with main's instead of waiting to be evicted.
 

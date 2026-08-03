@@ -35,9 +35,12 @@ env:
 # repo-wide LRU — so a PR that stores its own entries stops restoring main's, main's entry goes
 # cold, and the next cold run rebuilds from scratch. Two things keep PR caching without that cost:
 #
-#   1. Entries are keyed by *dependency graph*, not by job. The six jobs compile three graphs
-#      (dev, `ci` profile, `release`), so they share three `shared-key`s instead of holding six
-#      near-duplicate entries — a PR's footprint is two entries, not four.
+#   1. Jobs whose artifacts are interchangeable share one entry. The three `[profile.ci]` gates
+#      all run `cargo test --profile ci` over the same dependency graph, so they share
+#      `ci-profile` rather than storing it once per job — a PR's footprint is three entries, not
+#      four. `lint` and `test` deliberately do NOT share: same graph, but clippy stores
+#      dependencies as check-mode `.rmeta` and a test build needs their `.rlib`. Sharing a key
+#      means whichever finishes first defines the entry, and a clippy entry cannot serve a link.
 #   2. `cleanup-pr-caches.yml` deletes a PR's entries when it closes, so the space comes back at
 #      merge rather than waiting to be evicted — and what it evicted would have been main's.
 #
@@ -55,13 +58,12 @@ jobs:
           cache: true
       # clippy: the lint; rustfmt: fp-grpc's volo-build protobuf codegen runs it.
       - run: rustup component add clippy rustfmt
+      # Deliberately its own entry, NOT shared with `test`. The two walk the same dependency
+      # graph, but `cargo clippy` is a check: it stores dependencies as `.rmeta` only, while
+      # `cargo test` needs their full `.rlib` codegen. Sharing one key was measured and reverted
+      # — clippy finishes first, wins the save race, and `test` then restores a 472MB entry that
+      # cannot satisfy a link, rebuilding all 371 dependencies (8.2min vs 6.5min).
       - uses: Swatinem/rust-cache@v2
-        with:
-          # `dev-profile` is one entry shared with `test`. Both compile the whole workspace
-          # unoptimised with dev-dependencies (`--all-targets` here, `--workspace` there), so the
-          # dependency graph rust-cache actually stores is the same one — keying it per job just
-          # held two copies of it.
-          shared-key: dev-profile
       - name: clippy (all targets, warnings = errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -76,9 +78,8 @@ jobs:
           install: true
           cache: true
       - run: rustup component add rustfmt
+      # Own entry — see the note in `lint`: a clippy cache cannot serve a test build.
       - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: dev-profile
       # The workspace unit/integration suite. Includes the deterministic live-consensus
       # test (fp-consensus `marshal_live`: claim -> seal -> replay -> ClaimAfterSeal freeze
       # over a 4-node simulated network) — the CI-speed half of the I0 gate.
