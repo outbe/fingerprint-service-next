@@ -31,6 +31,18 @@ env:
   # every cache upload.
   CARGO_INCREMENTAL: 0
 
+# Cache policy. The repo shares one 10GB Actions cache budget across every ref, and eviction is
+# repo-wide LRU — so a PR that stores its own entries stops restoring main's, main's entry goes
+# cold, and the next cold run rebuilds from scratch. Two things keep PR caching without that cost:
+#
+#   1. Entries are keyed by *dependency graph*, not by job. The six jobs compile three graphs
+#      (dev, `ci` profile, `release`), so they share three `shared-key`s instead of holding six
+#      near-duplicate entries — a PR's footprint is two entries, not four.
+#   2. `cleanup-pr-caches.yml` deletes a PR's entries when it closes, so the space comes back at
+#      merge rather than waiting to be evicted — and what it evicted would have been main's.
+#
+# `throughput` is the exception: it is `workflow_dispatch`-only and the sole `release` build, so
+# no PR ever restores it and there is nothing to gain from letting one store it.
 jobs:
   lint:
     name: lint (clippy)
@@ -45,10 +57,11 @@ jobs:
       - run: rustup component add clippy rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          # Only `main` writes cache entries; PR runs restore and never save. The repo
-          # shares a single 10GB Actions cache budget, and at ~0.6-1GB per job per PR the
-          # branch entries were evicting main's — leaving the next run to build cold.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # `dev-profile` is one entry shared with `test`. Both compile the whole workspace
+          # unoptimised with dev-dependencies (`--all-targets` here, `--workspace` there), so the
+          # dependency graph rust-cache actually stores is the same one — keying it per job just
+          # held two copies of it.
+          shared-key: dev-profile
       - name: clippy (all targets, warnings = errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -65,7 +78,7 @@ jobs:
       - run: rustup component add rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: dev-profile
       # The workspace unit/integration suite. Includes the deterministic live-consensus
       # test (fp-consensus `marshal_live`: claim -> seal -> replay -> ClaimAfterSeal freeze
       # over a 4-node simulated network) — the CI-speed half of the I0 gate.
@@ -89,7 +102,6 @@ jobs:
           # (this one, mesh-gate, recommended-profile). They compile the same dependency
           # graph, so keying per job just built it twice into two entries.
           shared-key: ci-profile
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The cross-process e2e (`bin/tests/multiprocess.rs`, #[ignore]d by default): spawns
       # a real multi-node `node-full` committee, boots the distributed DKG, then drives the
       # unchanged TP compute path (v1 ComputeSingle/Batch) AND the hardened dedup/seal path
@@ -116,7 +128,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-profile
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: mesh_mode + mesh_dns (--ignored, ci profile)
         run: |
           cargo test -p fp-bin --test mesh_mode --profile ci --locked -- --ignored --nocapture
@@ -141,7 +152,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-profile
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: mesh_recommended (--ignored, ci profile)
         run: cargo test -p fp-bin --test mesh_recommended --profile ci --locked -- --ignored --nocapture
 
@@ -164,8 +174,11 @@ jobs:
       - run: rustup component add rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          # Stays on its own entry: this is the one job still building `release`, so it
-          # shares no artifacts with the `ci`-profile gates.
+          # Stays on its own entry: this is the one job still building `release`, so it shares
+          # no artifacts with the `ci`-profile gates. It is also the one entry PRs never write —
+          # a manual measurement dispatched from a branch would store ~1GB that no other run can
+          # restore, which is exactly the budget pressure the rest of this policy removes.
+          shared-key: release-profile
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: throughput e2e (--ignored, release)
         run: cargo test -p fp-bin --test throughput --release --locked -- --ignored --nocapture

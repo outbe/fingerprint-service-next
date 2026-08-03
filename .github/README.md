@@ -11,6 +11,20 @@
 
 Together `test` + `e2e-gate` are the milestone exit criterion: *the unchanged TP flow runs entirely against the new FS, with the hardened seal accounting exercised on a multi-node deployment.*
 
+## Build caching
+
+The repo has one 10GB Actions cache budget shared by every ref, evicted repo-wide LRU. Two rules
+keep PR runs warm without that coming out of main's entries:
+
+- Entries are keyed by dependency graph, not by job (`shared-key`): `dev-profile` for `lint` +
+  `test`, `ci-profile` for the three `[profile.ci]` gates, `release-profile` for `throughput`.
+  Jobs that compile the same graph store it once.
+- [`workflows/cleanup-pr-caches.yml`](workflows/cleanup-pr-caches.yml) deletes a PR's entries when
+  it closes, so a merged PR's cache stops competing with main's instead of waiting to be evicted.
+
+`throughput` is the one entry PRs never write: it is `workflow_dispatch`-only and the only
+`release` build, so no other run could restore it.
+
 ## Making the gate required (the "required on merges" step)
 
 The workflow runs automatically, but a repo admin must mark the checks **required** in
