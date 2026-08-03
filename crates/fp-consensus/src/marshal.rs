@@ -219,6 +219,14 @@ const MAX_REPAIR: usize = 50;
 /// backpressure needed): marshal never dispatches block `H+1` before `H` is acked durable.
 const MAX_PENDING_ACKS: usize = 1;
 
+/// Value-blob target size for the two immutable archives (`-fbh-*`, `-fb-*`). The freezer opens a
+/// fresh section — a *pair* of blobs, index + value — once a section reaches this, and neither
+/// archive is prunable, so every section ever opened is a file that stays for the life of the data
+/// directory. At the 1 KiB lifted from upstream's doctest a finalization certificate rotated on
+/// nearly every block: ~10^5 inodes/node/day, which exhausted a 10 GiB ext4 volume's 655,360-inode
+/// table at a quarter of its bytes. This is upstream's own `DEFAULT_VALUE_TARGET_SIZE`.
+const FREEZER_VALUE_TARGET_SIZE: u64 = 10 * 1024 * 1024;
+
 /// Reserve for the block header (embedded context + parent/digest + height) and the commands
 /// `Vec` length prefix — everything a block encodes on top of the command bytes (actual ≈ 200 B;
 /// rounded up generously). Subtracted from [`MAX_BLOCK_BYTES`] when budgeting commands.
@@ -1094,7 +1102,7 @@ where
                 freezer_key_partition: format!("{partition_prefix}-fbh-key"),
                 freezer_key_page_cache: page_cache.clone(),
                 freezer_value_partition: format!("{partition_prefix}-fbh-val"),
-                freezer_value_target_size: 1024,
+                freezer_value_target_size: FREEZER_VALUE_TARGET_SIZE,
                 freezer_value_compression: None,
                 ordinal_partition: format!("{partition_prefix}-fbh-ord"),
                 items_per_section,
@@ -1119,7 +1127,7 @@ where
                 freezer_key_partition: format!("{partition_prefix}-fb-key"),
                 freezer_key_page_cache: page_cache.clone(),
                 freezer_value_partition: format!("{partition_prefix}-fb-val"),
-                freezer_value_target_size: 1024,
+                freezer_value_target_size: FREEZER_VALUE_TARGET_SIZE,
                 freezer_value_compression: None,
                 ordinal_partition: format!("{partition_prefix}-fb-ord"),
                 items_per_section,
