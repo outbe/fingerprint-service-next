@@ -21,7 +21,9 @@
 //!
 //! Heavy (spawns 4 binaries + p2p warmup + live DKG + dedup finalization), so `#[ignore]`d like
 //! the other multi-process tests — run with
-//! `cargo test -p fp-bin --test mesh_mode --release -- --ignored`.
+//! `cargo test -p fp-bin --test mesh_mode --profile ci -- --ignored` (the profile CI builds the
+//! gates with: `release` optimisation without its fat-LTO link — see `[profile.ci]` in the root
+//! `Cargo.toml`).
 //!
 //! The startup-rejection test at the bottom is NOT ignored: it is fast, and it is the one that
 //! proves a half-configured mesh dies at boot with a message naming the offending key rather than
@@ -163,7 +165,13 @@ async fn a_declared_mesh_committee_boots_and_dedups_across_processes() {
     // 1. The committee boots over DECLARED addresses: four processes that know each other only
     // through `mesh.committee_peers` complete the distributed DKG.
     let c0 = OPTS.client(0);
-    let fp_a = fp_until(&c0, 12, 400, "node0 (mesh mode)").await;
+    // 1200 attempts = 240 s, against a boot that costs ~65 s here (12 s fixed mesh warmup, then
+    // the DKG). The old 400 (80 s) left ~15 s of margin and CI spent it: the gate failed having
+    // burned the budget exactly (80.60 s), on a runner with a fraction of the cores. The boot is
+    // not CPU-bound — measured at 65.05 s on `[profile.ci]` against 63.20 s on `release`, so the
+    // margin is what was wrong, not the profile. A budget only costs wall clock when the test is
+    // already failing; on success this returns as soon as the committee serves.
+    let fp_a = fp_until(&c0, 12, 1200, "node0 (mesh mode)").await;
     assert_eq!(fp_a.len(), 32, "F is a 32-byte field element");
     assert_eq!(fp_a, try_fp(&c0, 12).await.expect("second"), "same tx ⇒ same F");
     assert_ne!(fp_a, try_fp(&c0, 99).await.expect("third"), "different tx ⇒ different F");

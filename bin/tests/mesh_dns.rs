@@ -41,7 +41,8 @@
 //!     handshakes that are refused pre-handshake.
 //!
 //! Heavy (spawns 4 binaries per case), so `#[ignore]`d like the other multi-process tests — run
-//! with `cargo test -p fp-bin --test mesh_dns --release -- --ignored`.
+//! with `cargo test -p fp-bin --test mesh_dns --profile ci -- --ignored` (the profile CI builds
+//! the gates with — see `[profile.ci]` in the root `Cargo.toml`).
 
 mod common;
 
