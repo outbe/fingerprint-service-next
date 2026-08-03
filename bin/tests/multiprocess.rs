@@ -205,6 +205,18 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     assert_eq!(fp_a, try_fp(&c0, 12).await.expect("second"), "same tx ⇒ same F");
     assert_ne!(fp_a, try_fp(&c0, 99).await.expect("third"), "different tx ⇒ different F");
 
+    // The cold boot keys the WHOLE in-window epoch set, not just genesis' own week: a
+    // settlement dated 20 days back (epoch 2904) must fingerprint too. This is the production
+    // defect multi-epoch boot exists to fix — previously a FAILED_PRECONDITION "no key for
+    // epoch 2904". It is asserted on THIS cluster because the rollover kill switch
+    // (`rollover_lead_days = 0`) and uncompressed day math mean no epoch expires mid-test, so
+    // the assertion cannot race a window boundary — which is what made it flaky inside
+    // `multiprocess_epoch_rollover`, whose compressed clock retires 2904 seconds after boot.
+    let settle_old = SECS - 20 * 86_400;
+    assert_eq!(settle_old / 604_800, 2904, "20 days before genesis lands in epoch 2904");
+    let fp_old = fp_until(&c0, settle_old, 100).await.expect("a 20-day-old settlement must serve at boot");
+    assert_ne!(fp_a, fp_old, "distinct epochs carry distinct keys");
+
     // Cross-process dedup: claim F under ctx_a on NODE 0, then claim the same F under a
     // different cursor on NODE 1 (a different OS process) → duplicate, resolved by the
     // finalized consensus order over the replicated log.
@@ -317,17 +329,18 @@ async fn multiprocess_epoch_rollover() {
     let c0 = RO_OPTS.client(0);
     const DAY: u64 = 86_400;
     let settle_cur = SECS; // epoch 2907
-    let settle_old = SECS - 20 * DAY; // 20-day-old settlement → epoch 2904 (in-window at genesis)
+    let settle_old = SECS - 20 * DAY; // 20-day-old settlement → epoch 2904 (expires at the boundary)
+    let settle_mid = SECS - 14 * DAY; // 14-day-old settlement → epoch 2905 (survives the boundary)
     let settle_next = SECS + 7 * DAY; // next week → epoch 2908 (the rollover target)
     assert_eq!(settle_old / 604_800, 2904);
+    assert_eq!(settle_mid / 604_800, 2905);
     assert_eq!(settle_next / 604_800, 2908);
 
-    // Boot (D5): the current epoch serves…
+    // Boot (D5): the current epoch serves. That the boot also keys the older in-window epochs
+    // is asserted by `multiprocess_dkg_and_cross_node_dedup`, on a cluster with no imminent
+    // boundary — here 2904 retires only ~16s after the ~60s boot completes, so an assertion
+    // that it is still alive races the compressed clock on slower hardware.
     let f_cur = fp_until(&c0, settle_cur, 400).await.expect("cluster never booted (multi-epoch DKGs)");
-    // …and so does a settlement dated 20 days before genesis — the production defect this
-    // feature exists to fix (previously: FAILED_PRECONDITION "no key for epoch 2904").
-    let f_old = fp_until(&c0, settle_old, 100).await.expect("a 20-day-old settlement must serve at boot");
-    assert_ne!(f_cur, f_old, "distinct epochs carry distinct keys");
 
     // Rollover: epoch 2908 goes Live at its boundary (day 20356 = height 8 compressed) with
     // NO restart and NO config bump — the whole point.
@@ -355,6 +368,13 @@ async fn multiprocess_epoch_rollover() {
         }
     }
     assert_eq!(consecutive_rejects, 3, "epoch 2904 must stop serving after its window closes");
+
+    // The rejection above must be 2904's EXPIRY, not the committee having stopped serving old
+    // epochs altogether: 2905 is also older than genesis' week but its window runs to day
+    // 20362, well past this boundary, so it must still serve at this very moment. Without this
+    // control the expiry assertion passes just as happily against a wholly broken gateway.
+    let f_mid = fp_until(&c0, settle_mid, 100).await.expect("epoch 2905 is still in-window and must serve");
+    assert_ne!(f_mid, f_cur, "distinct epochs carry distinct keys");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
