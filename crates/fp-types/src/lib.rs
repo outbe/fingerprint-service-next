@@ -17,9 +17,9 @@ pub const P2P_NAMESPACE: &[u8] = b"pso-fp-fs-p2p-v1";
 /// The Simplex/marshal certificate namespace for the always-on unified FS consensus plane.
 /// Only full nodes (which run consensus) use this.
 ///
-/// NOT frozen: the bytes rename to an FS-plane namespace in Phase 2 of the refactoring
-/// plan (fresh genesis each deployment — no compatibility constraint on the value).
-pub const DEDUP_NAMESPACE: &[u8] = b"pso-fp-fs-dedup-v1";
+/// Renamed (`DEDUP_NAMESPACE`) + rebyted (`b"pso-fp-fs-dedup-v1"`) 2026-08-03 under the
+/// no-fleet freedom; the value is frozen at first production deployment.
+pub const FS_NAMESPACE: &[u8] = b"pso-fp-fs-v1";
 
 // ----- Multiplexed p2p channel ids (shared across the binaries; MUST match) -----
 
@@ -36,15 +36,15 @@ pub const DKG_RESHARE_CHANNEL: u64 = 10;
 /// `(PK_e, committee incl. ed25519 keys, window, sharing)` record here.
 pub const DIRECTORY_CHANNEL: u64 = 2;
 /// Unified FS Simplex vote channel.
-pub const DEDUP_VOTE_CHANNEL: u64 = 5;
+pub const FS_VOTE_CHANNEL: u64 = 5;
 /// Unified FS Simplex certificate channel.
-pub const DEDUP_CERT_CHANNEL: u64 = 6;
+pub const FS_CERT_CHANNEL: u64 = 6;
 /// Unified FS Simplex resolver channel.
-pub const DEDUP_RESOLVER_CHANNEL: u64 = 7;
+pub const FS_RESOLVER_CHANNEL: u64 = 7;
 /// Unified FS marshal block-backfill channel.
-pub const DEDUP_BACKFILL_CHANNEL: u64 = 8;
+pub const FS_BACKFILL_CHANNEL: u64 = 8;
 /// Unified FS buffered block-broadcast channel.
-pub const DEDUP_BROADCAST_CHANNEL: u64 = 9;
+pub const FS_BROADCAST_CHANNEL: u64 = 9;
 
 /// Maximum authenticated-p2p frame size (1 MiB).
 pub const MAX_MSG: u32 = 1 << 20;

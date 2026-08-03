@@ -18,7 +18,7 @@
 //! **[`LocalCommittee`], [`Ceremony`], and [`MemberSpec`] are a single-process,
 //! trusted-dealer SIMULATION** — every dealer and player runs in one process, all
 //! honest, with secrets co-located — used by tests and fixtures. Production key
-//! birth is the distributed path: `fp_p2p::dkg_run` over the real p2p mesh, with
+//! birth is the distributed path: `fp_p2p::Ceremony` over the real p2p mesh, with
 //! the qualified set settled by fp-consensus' `FsConsensusAgreement` on the
 //! unified FS log — no party ever holds `k_e`.
 
@@ -190,7 +190,7 @@ impl<S: FpSuite> LocalCommittee<S> {
                     // dealer's view) and `Fault` (unknown dealer / bad pub_msg / bad priv_msg), so
                     // ignoring both preserves the prior behaviour precisely. This is a
                     // single-process trusted-dealer simulation, so neither is reachable here;
-                    // penalising a `Fault` belongs to the real DKG in `fp_p2p::dkg_run`.
+                    // penalising a `Fault` belongs to the real DKG in `fp_p2p::Ceremony`.
                     if let Verdict::Valid(ack) = player.dealer_message::<S::Faults>(
                         dealer_key.public_key(),
                         pub_msg.clone(),

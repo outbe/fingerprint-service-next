@@ -2,8 +2,8 @@
 //! + simulated p2p — the reliable acceptance bar (the co-located e2e is thermally saturated).
 //!
 //! It stands up a faithful slice of `node-full` for every node — the always-on unified FS
-//! engine, a real generation-0 distributed DKG, the merged Evaluate actor ([`eval_spawn`]) with
-//! its control mailbox, and the [`run_keyring_driver`] (whose ROLLOVER half stays inert here —
+//! engine, a real generation-0 distributed DKG, the merged Evaluate actor ([`EvalActor`]) with
+//! its control mailbox, and the [`KeyringDriver`] (whose ROLLOVER half stays inert here —
 //! `rollover_lead_days: 0`, the kill switch — so this scenario exercises exactly the reshare
 //! path). Exactly as in production there is **one p2p identity per host**: node 0 is both a
 //! share-holding committee member AND the host whose front door computes the fingerprints.
@@ -29,7 +29,7 @@
 //! The scenario is parameterized by `keep = active_generations`, the **single** retention window
 //! threaded through all THREE consumers exactly as `node-full` does: the node share-ring
 //! (`FpNode::with_generations_retained`), the FS directory (`FsState::open_with_keep_generations`),
-//! and the Evaluate actor's pinned-view window (`eval_spawn`'s `active_generations`). Run at the
+//! and the Evaluate actor's pinned-view window (`EvalActor::start`'s `active_generations`). Run at the
 //! default `keep = 3` AND at a non-default `keep = 2` — proving the crossover holds and the
 //! directory retains exactly `keep` generations when `N ≠ 3`, end-to-end.
 
@@ -44,11 +44,11 @@ use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
 use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Supervisor};
 use commonware_utils::ordered::Set;
 
-use fp_consensus::keyring::{run_keyring_driver, KeyringParams};
-use fp_consensus::marshal::FsEngine;
+use fp_consensus::keyring::{KeyringDriver, KeyringParams};
+use fp_consensus::FsEngine;
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_p2p::{
-    dkg_run, eval_spawn, DirectGateway, DkgShare, LocalAgreement, OprfBackend,
+    Ceremony, EvalActor, DirectGateway, DkgShare, LocalAgreement, OprfBackend,
 };
 use fp_state::dedup::{DedupConfig, TimeAnchor};
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
@@ -180,7 +180,21 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         let (dtx, drx) = dkgs[idx].take().unwrap();
         let (k, dset, pset, nsc) = (key.clone(), node_set.clone(), node_set.clone(), dkg_ns.clone());
         dkg_handles.push(context.child("dkg").with_attribute("node", idx).spawn(move |c| {
-            dkg_run(dtx, drx, c, k, dset, pset, None, 0, nsc, None, PHASE_TIMEOUT, LocalAgreement)
+            Ceremony {
+                sender: dtx,
+                receiver: drx,
+                context: c,
+                my_key: k,
+                dealer_set: dset,
+                player_set: pset,
+                prior_share: None,
+                round: 0,
+                namespace: nsc,
+                previous: None,
+                phase_timeout: PHASE_TIMEOUT,
+                agreement: LocalAgreement,
+            }
+            .run()
         }));
     }
     let mut shares: Vec<DkgShare> = Vec::with_capacity(N);
@@ -258,7 +272,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         // Actor pinned-generation window = `keep` (the third of the aligned windows). The
         // erased-share feed is unused here (no expiry) — receiver dropped, sends ignored.
         let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
-        let (mailbox, combine) = eval_spawn(
+        let (mailbox, combine) = EvalActor::start(
             context.child("eval").with_attribute("node", idx),
             etx,
             erx,
@@ -321,7 +335,16 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         };
         let initial = std::collections::BTreeMap::from([(EPOCH, share)]);
         context.child("keyring").with_attribute("node", idx).spawn(move |c| {
-            run_keyring_driver(c, handle, rtx, rrx, mailbox, params, initial)
+            KeyringDriver {
+                ctx: c,
+                fs_handle: handle,
+                keyring_sender: rtx,
+                keyring_receiver: rrx,
+                mailbox,
+                params,
+                initial,
+            }
+            .run()
         });
     }
 
@@ -388,7 +411,7 @@ where
 /// Poll the directory until its latest finalized generation reaches `target` (or the budget runs
 /// out). Sleeps between polls so the deterministic runtime advances virtual time (letting the
 /// engines produce blocks and the drivers run their reshare rounds).
-async fn wait_for_generation<E>(ctx: &E, handle: &fp_consensus::marshal::FsHandle<Suite>, target: u32) -> bool
+async fn wait_for_generation<E>(ctx: &E, handle: &fp_consensus::FsMailbox<Suite>, target: u32) -> bool
 where
     E: Clock,
 {

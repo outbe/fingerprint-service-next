@@ -1,0 +1,414 @@
+//! The [`FsStore`] **front actor**: it owns the pending mempool + the sync claim/seal
+//! waiters and routes every state touch to the [`FsApplier`](super::applier::FsApplier)
+//! task — the sole owner of the unified [`FsState`](fp_state::fs::FsState). No `Arc<Mutex>`.
+
+use std::collections::HashMap;
+use std::time::{Instant, SystemTime};
+
+use commonware_consensus::types::Height;
+use commonware_consensus::Heightable as _;
+use commonware_cryptography::sha256::Digest;
+use commonware_cryptography::Sha256;
+use commonware_macros::select_loop;
+use commonware_runtime::{spawn_cell, ContextCell, Handle, Spawner};
+use commonware_utils::channel::fallible::{AsyncFallibleExt, OneshotExt};
+use commonware_utils::channel::{mpsc, oneshot};
+
+use fp_core::FpSuite;
+use fp_state::dedup::{ApplyResult, ClaimOutcome, SealHandle, StoreContext};
+use fp_state::fs::{FsCommand, FsOutcome, FsRejection};
+
+use super::applier::{ApplierMailbox, ApplyDone};
+use super::command_id;
+use super::ingress::{FsMailbox, FsStoreMessage, FsSubmitError, MAX_PENDING_COMMANDS, SUBSCRIBER_BUFFER};
+use crate::block::FsBlock;
+use crate::engine::{FsBlk, FsContext};
+
+/// Sync-claim reply waiters keyed by command-id.
+type ClaimWaiters = HashMap<Digest, Vec<oneshot::Sender<Result<Vec<ClaimOutcome>, FsSubmitError>>>>;
+/// Sync-seal reply waiters keyed by command-id.
+type SealWaiters = HashMap<Digest, Vec<oneshot::Sender<Result<SealHandle, FsSubmitError>>>>;
+
+/// Drain every sync waiter registered under `id` in `map`, sending each a clone of `result`
+/// (the one waiter-fan-out shape, shared by the claim/seal maps and the Ok/Err arms).
+fn drain_waiters<T: Clone>(
+    map: &mut HashMap<Digest, Vec<oneshot::Sender<Result<T, FsSubmitError>>>>,
+    id: &Digest,
+    result: &Result<T, FsSubmitError>,
+) {
+    if let Some(waiters) = map.remove(id) {
+        for w in waiters {
+            w.send_lossy(result.clone());
+        }
+    }
+}
+
+pub struct FsStore<S: FpSuite, E: StoreContext + Spawner> {
+    context: ContextCell<E>,
+    /// A cheap child context used only to read the clock ([`Clock::current`]) for the idle
+    /// residual pace — kept separate from `context` (which `spawn_cell!`/`select_loop!` own) so
+    /// timestamping never depends on the cell being present.
+    pub(crate) clock: E,
+    mailbox: mpsc::UnboundedReceiver<FsStoreMessage<S>>,
+    /// Typed handle to the ordered applier (block applies + state reads run off this loop).
+    applier: ApplierMailbox<S>,
+    /// Completion reports from the applier (new applied height + per-command outcomes).
+    from_applier: mpsc::UnboundedReceiver<ApplyDone>,
+    /// Pending commands keyed by id, in submit order.
+    pub(crate) pending: Vec<(Digest, FsCommand<S>)>,
+    genesis: Digest,
+    /// When the most recent finalized block was applied (post-commit state) — the reference the
+    /// idle residual pace is measured from (see
+    /// [`IDLE_PACE_INTERVAL`](super::policy::IDLE_PACE_INTERVAL)).
+    pub(crate) last_finalized_at: SystemTime,
+    subscriptions: Vec<mpsc::Sender<u64>>,
+    /// Sync-claim waiters keyed by command-id.
+    pending_claims: ClaimWaiters,
+    /// Sync-seal waiters keyed by command-id.
+    pending_seals: SealWaiters,
+}
+
+impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
+    /// Build the actor over the applier plumbing, plus the cloneable [`FsMailbox`].
+    ///
+    /// The applier — the sole owner of [`FsState`](fp_state::fs::FsState) — is constructed
+    /// and spawned by [`FsEngine`](crate::engine::FsEngine) (`new` builds it, `start` spawns
+    /// it as the fifth listed handle); this front actor takes its typed [`ApplierMailbox`]
+    /// plus the completion-report receiver so heavy applies never block the propose/submit
+    /// path.
+    pub fn new(
+        context: E,
+        applier: ApplierMailbox<S>,
+        from_applier: mpsc::UnboundedReceiver<ApplyDone>,
+        genesis: Digest,
+    ) -> (Self, FsMailbox<S>) {
+        let (handle, mailbox) = FsMailbox::channel();
+        let clock = context.child("fs_pace");
+        let last_finalized_at = clock.current();
+        (
+            Self {
+                context: ContextCell::new(context),
+                clock,
+                mailbox,
+                applier,
+                from_applier,
+                pending: Vec::new(),
+                genesis,
+                last_finalized_at,
+                subscriptions: Vec::new(),
+                pending_claims: HashMap::new(),
+                pending_seals: HashMap::new(),
+            },
+            handle,
+        )
+    }
+
+    /// Queue a command for a future block.
+    pub(crate) fn push(&mut self, command: FsCommand<S>) {
+        let id = command_id(&command);
+        self.pending.push((id, command));
+    }
+
+    /// Build a block extending `parent` from the pending mempool (leader propose), embedding
+    /// the leader's consensus `context`.
+    pub(crate) fn build(&self, parent: Option<(Digest, u64)>, context: FsContext) -> FsBlk<S> {
+        let (parent_digest, height) = match parent {
+            Some((d, h)) => (d, h + 1),
+            None => (self.genesis, 1),
+        };
+        // Bound the block to the p2p frame limit (see `select_block_commands`): take as many
+        // whole pending commands as fit, leaving any remainder for the next block.
+        let commands = self.select_block_commands();
+        FsBlock::new::<Sha256>(context, parent_digest, Height::new(height), commands)
+    }
+
+    /// Reply to any sync claim/seal request waiting on command-id `id`, now applied. A
+    /// deterministic rejection replies `Err`. A storage fault never reaches here — it aborts the
+    /// whole block apply and halts the applier (see [`ApplyDone::outcomes`]), tearing this front
+    /// actor down with it, so parked waiters fail fast ("fs consensus closed") instead of hanging.
+    fn reply_to_waiters(&mut self, id: Digest, result: Result<FsOutcome, FsRejection>) {
+        match result {
+            Ok(FsOutcome::Dedup(ApplyResult::Claims(outcomes))) => {
+                drain_waiters(&mut self.pending_claims, &id, &Ok(outcomes));
+            }
+            Ok(FsOutcome::Dedup(ApplyResult::Sealed(handle))) => {
+                drain_waiters(&mut self.pending_seals, &id, &Ok(handle));
+            }
+            Ok(_) => {} // Evicted / Committee — no sync waiters
+            Err(r) => {
+                let err = FsSubmitError::Rejected(r);
+                drain_waiters(&mut self.pending_claims, &id, &Err(err.clone()));
+                drain_waiters(&mut self.pending_seals, &id, &Err(err));
+            }
+        }
+    }
+
+    /// Spawn the actor's `run` loop.
+    pub fn start(mut self) -> Handle<()> {
+        spawn_cell!(self.context, self.run())
+    }
+
+    async fn run(mut self) {
+        // Branch order is declaration-order biased (`select_loop!` polls arms in written order):
+        // when both inboxes are ready, the mailbox (new submissions / Build / Apply routing) is
+        // served before `from_applier` (apply-completion reports). A deferred completion only
+        // delays waiter replies + height pings, and at most one is ever outstanding
+        // (`MAX_PENDING_ACKS` = 1), so the bias cannot back the applier up.
+        select_loop! {
+            self.context,
+            on_stopped => {},
+            Some(message) = self.mailbox.recv() else break => {
+                match message {
+                    FsStoreMessage::Build { parent, context, response } => {
+                        // Leader propose/Build: assemble a block from the mempool. Never blocked by
+                        // an in-flight apply (that runs on the applier task) — the point of the split.
+                        let build_t0 = Instant::now();
+                        let block = self.build(parent, context);
+                        let build_ms = build_t0.elapsed().as_millis() as u64;
+                        let cmds = block.commands.len();
+                        if cmds > 0 {
+                            tracing::info!(height = block.height().get(), cmds, build_ms, "fs propose/Build (commands)");
+                        } else {
+                            tracing::debug!(height = block.height().get(), cmds = 0, build_ms, "fs propose/Build (heartbeat)");
+                        }
+                        let pace = self.idle_pace(&block);
+                        response.send_lossy(Some((block, pace)));
+                    }
+                    FsStoreMessage::Apply { block, ack } => {
+                        // Prune the finalized block's commands from the mempool now (they're
+                        // committed — must not be re-proposed while the apply is in flight), then
+                        // hand the heavy apply to the applier off this loop. Waiters are replied +
+                        // subscribers pinged when the applier reports back (`from_applier`).
+                        let ids: Vec<Digest> = block.commands.iter().map(|c| command_id(c)).collect();
+                        self.pending.retain(|(id, _)| !ids.contains(id));
+                        self.applier.apply(block, ack);
+                    }
+                    FsStoreMessage::Submit { command } => self.push(command),
+                    // Client-facing submissions shed load when the mempool is at capacity
+                    // (`Busy` → `ResourceExhausted` at the gRPC seam, NFR-6): the mempool is
+                    // the real queue, so bounding it here is the backpressure point. Internal
+                    // `Submit`s (mgmt lifecycle / evictions) are low-rate and never shed.
+                    FsStoreMessage::Claim { command, response } => {
+                        if self.pending.len() >= MAX_PENDING_COMMANDS {
+                            response.send_lossy(Err(FsSubmitError::Busy));
+                        } else {
+                            let id = command_id(&command);
+                            self.push(command);
+                            self.pending_claims.entry(id).or_default().push(response);
+                        }
+                    }
+                    FsStoreMessage::Seal { command, response } => {
+                        if self.pending.len() >= MAX_PENDING_COMMANDS {
+                            response.send_lossy(Err(FsSubmitError::Busy));
+                        } else {
+                            let id = command_id(&command);
+                            self.push(command);
+                            self.pending_seals.entry(id).or_default().push(response);
+                        }
+                    }
+                    // State reads are answered by the applier (the state owner), in order behind any
+                    // in-flight apply — off this loop so a read never blocks propose/submit either.
+                    FsStoreMessage::DkgQualified { round, response } => {
+                        self.applier.dkg_qualified(round, response);
+                    }
+                    FsStoreMessage::EpochStatus { epoch, day, response } => {
+                        self.applier.epoch_status(epoch, day, response);
+                    }
+                    FsStoreMessage::EpochStatuses { day, response } => {
+                        self.applier.epoch_statuses(day, response);
+                    }
+                    FsStoreMessage::IsDestroyed { epoch, response } => {
+                        self.applier.is_destroyed(epoch, response);
+                    }
+                    FsStoreMessage::Directory { response } => {
+                        self.applier.directory(response);
+                    }
+                    FsStoreMessage::Subscribe { response } => {
+                        let (tx, rx) = mpsc::channel(SUBSCRIBER_BUFFER);
+                        self.subscriptions.push(tx);
+                        response.send_lossy(rx);
+                    }
+                    FsStoreMessage::CommittedRoot { response } => {
+                        self.applier.committed_root(response);
+                    }
+                    FsStoreMessage::IsClaimed { fs_epoch, f, response } => {
+                        self.applier.is_claimed(fs_epoch, f, response);
+                    }
+                    FsStoreMessage::SealOf { ctx, response } => {
+                        self.applier.seal_of(ctx, response);
+                    }
+                }
+            },
+            Some(done) = self.from_applier.recv() else break => {
+                // A finalized block finished applying durably: reply to any sync claim/seal waiters,
+                // advance the commit clock (idle pacing reference), and ping subscribers.
+                for (id, result) in done.outcomes {
+                    self.reply_to_waiters(id, result);
+                }
+                self.last_finalized_at = self.clock.current();
+                self.subscriptions.retain(|s| s.try_send_lossy(done.applied_height));
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::applier::FsApplier;
+    use super::*;
+    use crate::genesis::{fs_genesis_block, fs_genesis_context};
+    use commonware_cryptography::ed25519::PrivateKey;
+    use commonware_cryptography::{Digestible, Signer as _};
+    use commonware_math::algebra::Random as _;
+    use commonware_runtime::{deterministic, Runner, Supervisor};
+    use fp_core::{EpochStatus, PsoFpV1};
+    use fp_state::dedup::{ClaimEntry, DedupConfig, LoaderContext, TimeAnchor};
+    use fp_state::fs::FsState;
+    use fp_state::management::dkg::{DealtKey, LocalCommittee};
+    use rand::{rngs::StdRng, SeedableRng};
+
+    fn dealt(seed: u64) -> DealtKey<PsoFpV1> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fs-marshal", 5).unwrap().dealt_key()
+    }
+
+    /// Build the front actor + the (unstarted) applier the way [`FsEngine::new`]
+    /// (crate::engine::FsEngine::new) wires them, so unit tests can drive the applier
+    /// directly on the test task.
+    fn store_with_applier(
+        context: deterministic::Context,
+        state: FsState<PsoFpV1, deterministic::Context>,
+        genesis: Digest,
+    ) -> (FsStore<PsoFpV1, deterministic::Context>, FsMailbox<PsoFpV1>, FsApplier<PsoFpV1, deterministic::Context>) {
+        let (applier_mailbox, applier_rx) = ApplierMailbox::channel();
+        let (to_front, from_applier) = mpsc::unbounded_channel();
+        let applier = FsApplier::new(context.child("fs_applier"), state, applier_rx, to_front);
+        let (store, handle) = FsStore::new(context, applier_mailbox, from_applier, genesis);
+        (store, handle, applier)
+    }
+
+    /// The actor's core (build a block from the mempool, apply it through the unified state)
+    /// works end-to-end without the full Simplex engine: a mixed block touches BOTH halves.
+    #[test]
+    fn store_build_apply_touches_both_halves() {
+        deterministic::Runner::default().start(|context| async move {
+            let d = dealt(0xC0);
+            let state = FsState::<PsoFpV1, deterministic::Context>::open(
+                context.child("state"),
+                DedupConfig::new(TimeAnchor::new(0, 1), "fsm"),
+            )
+            .await
+            .unwrap()
+            .recover(0)
+            .await
+            .unwrap();
+            let genesis = fs_genesis_block::<PsoFpV1>().digest();
+            let (mut store, _handle, mut applier) = store_with_applier(context.child("store"), state, genesis);
+
+            // Queue a mgmt Finalize + a dedup ClaimBatch, propose a block, apply it.
+            store.push(FsCommand::Finalize {
+                epoch: 0,
+                generation: 0,
+                opens_day: 0,
+                expires_day: 27,
+                sharing: d.sharing.clone(),
+                members: d
+                    .shares
+                    .iter()
+                    .map(|s| {
+                        let key = PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                        (s.index.get(), format!("n{}:0", s.index.get()), key)
+                    })
+                    .collect(),
+            });
+            store.push(FsCommand::ClaimBatch {
+                fs_epoch: 0,
+                claims: vec![ClaimEntry::new([1; 32], LoaderContext::new([9; 32]))],
+            });
+            store.push(FsCommand::AgreeQualifiedLogs {
+                round: 3,
+                qualified: d.members.iter().map(|id| (id.clone(), [7u8; 32])).collect(),
+            });
+
+            let block = store.build(None, fs_genesis_context());
+            assert_eq!(block.commands.len(), 3, "block carries all pending commands");
+            assert_eq!(block.height, Height::new(1));
+
+            // State lives in the applier (split off the front actor so heavy applies don't
+            // stall propose/submit); drive it directly for this unit test.
+            let done = applier.apply_block(block).await.expect("no storage fault on a healthy store");
+            assert_eq!(done.applied_height, 1);
+            assert_eq!(done.outcomes.len(), 3, "one outcome per applied command");
+            // All three command families mutated their half.
+            assert!(applier.state.dedup.is_claimed(0, &[1; 32]).await.unwrap().is_some());
+            assert_eq!(applier.state.mgmt.directory().get(0, 0).unwrap().pk_e, *d.sharing.public());
+            // The Finalize populated the directory through consensus — the new epoch-status
+            // read surface (what the keyring bridge polls) sees day 0 inside window [0,27].
+            assert_eq!(
+                applier.state.mgmt.directory().status(0, 0),
+                Some(EpochStatus::Live),
+                "finalized epoch 0, day 0 in window [0,27] → Live"
+            );
+            // The query `FsConsensusAgreement::agree` polls now returns the finalized set.
+            assert!(applier.state.mgmt.dkg_qualified(3).is_some(), "AgreeQualifiedLogs applied → dkg_qualified");
+            assert_ne!(applier.state.dedup.committed_root(), [0u8; 32]);
+            // (Mempool pruning moved to the live loop's `Apply` handler — covered by the live tests.)
+        });
+    }
+
+    /// `DestructionAck`s from ≥ quorum DISTINCT node_ids flip `is_destroyed` (the S4
+    /// destruction loop), applied through the same finalized-block path as every other
+    /// command — and a duplicate ack from one node never double-counts.
+    #[test]
+    fn destruction_ack_quorum_flips_is_destroyed() {
+        deterministic::Runner::default().start(|context| async move {
+            let d = dealt(0xDA);
+            let state = FsState::<PsoFpV1, deterministic::Context>::open(
+                context.child("state"),
+                DedupConfig::new(TimeAnchor::new(0, 1), "fsm-ack"),
+            )
+            .await
+            .unwrap()
+            .recover(0)
+            .await
+            .unwrap();
+            let genesis = fs_genesis_block::<PsoFpV1>().digest();
+            let (mut store, _handle, mut applier) = store_with_applier(context.child("store"), state, genesis);
+
+            // Finalize epoch 0 first — `committee_size` (5) is what the quorum derives from.
+            store.push(FsCommand::Finalize {
+                epoch: 0,
+                generation: 0,
+                opens_day: 0,
+                expires_day: 27,
+                sharing: d.sharing.clone(),
+                members: d
+                    .shares
+                    .iter()
+                    .map(|s| {
+                        let key = PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                        (s.index.get(), format!("n{}:0", s.index.get()), key)
+                    })
+                    .collect(),
+            });
+            // Three DISTINCT acks + one duplicate: below quorum(5) = 4 (N3f1, f = 1).
+            for node_id in [0u32, 1, 2, 2] {
+                store.push(FsCommand::DestructionAck { epoch: 0, node_id });
+            }
+            let block = store.build(None, fs_genesis_context());
+            let parent = (block.digest(), block.height().get());
+            applier.apply_block(block).await.expect("apply block 1");
+            assert_eq!(applier.state.mgmt.ack_count(0), 3, "duplicate ack must not double-count");
+            assert!(!applier.state.mgmt.is_destroyed(0), "3 distinct acks < quorum(5) = 4");
+
+            // The 4th distinct ack crosses quorum → provably destroyed. (The mempool still
+            // holds block 1's commands — live-loop pruning is out of scope here — and
+            // re-applying them is idempotent, exactly as a marshal redelivery would be.)
+            store.push(FsCommand::DestructionAck { epoch: 0, node_id: 3 });
+            let block2 = store.build(Some(parent), fs_genesis_context());
+            applier.apply_block(block2).await.expect("apply block 2");
+            assert_eq!(applier.state.mgmt.ack_count(0), 4);
+            assert!(applier.state.mgmt.is_destroyed(0), "quorum acks ⇒ is_destroyed");
+        });
+    }
+}

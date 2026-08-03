@@ -1,0 +1,261 @@
+//! The ordered [`FsApplier`] task — the sole owner of [`FsState`] — plus its typed
+//! [`ApplierMailbox`] / [`ApplierMessage`] protocol and the [`ApplyDone`] completion report.
+//! Constructed and spawned explicitly by [`FsEngine`](crate::engine::FsEngine) (`new` builds
+//! it beside the front actor; `start` spawns it as the fifth listed handle).
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use commonware_consensus::Heightable as _;
+use commonware_cryptography::sha256::Digest;
+use commonware_macros::select_loop;
+use commonware_runtime::{spawn_cell, ContextCell, Handle, Spawner};
+use commonware_utils::acknowledgement::Exact;
+use commonware_utils::channel::fallible::{FallibleExt, OneshotExt};
+use commonware_utils::channel::{mpsc, oneshot};
+use commonware_utils::Acknowledgement;
+
+use fp_core::{EpochStatus, FpSuite};
+use fp_state::dedup::{DedupValue, LoaderContext, SealRecord, StoreContext};
+use fp_state::fs::{FsApplyError, FsOutcome, FsRejection, FsState};
+use fp_state::management::{EpochDirectory, QualifiedLogs};
+
+use super::command_id;
+use crate::engine::FsBlk;
+
+/// A request to the ordered [`FsApplier`] task — the sole owner of [`FsState`]. Block applies and
+/// state reads are drained FIFO on the applier's own task, so a heavy per-block claim insert no
+/// longer stalls the front [`FsStore`](super::actor::FsStore) actor: the leader keeps proposing
+/// (`Build`) and clients keep submitting while a block applies.
+pub(crate) enum ApplierMessage<S: FpSuite> {
+    /// Apply a finalized block in finalization order; ack marshal once durable, then report the
+    /// per-command outcomes + new applied height back to the front actor. Boxed so this large
+    /// variant doesn't bloat every (mostly tiny, oneshot-only) `ApplierMessage` on the channel.
+    Apply { block: Box<FsBlk<S>>, ack: Exact },
+    DkgQualified { round: u64, response: oneshot::Sender<Option<QualifiedLogs<S>>> },
+    EpochStatus { epoch: u32, day: u64, response: oneshot::Sender<Option<EpochStatus>> },
+    EpochStatuses { day: u64, response: oneshot::Sender<BTreeMap<u32, EpochStatus>> },
+    IsDestroyed { epoch: u32, response: oneshot::Sender<bool> },
+    Directory { response: oneshot::Sender<EpochDirectory<S>> },
+    CommittedRoot { response: oneshot::Sender<[u8; 32]> },
+    IsClaimed { fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>> },
+    SealOf { ctx: LoaderContext, response: oneshot::Sender<Option<SealRecord>> },
+}
+
+/// The applier's report to the front actor once a finalized block is durably applied: the new
+/// applied height (for subscribers + idle pacing) and the per-command results (for the sync
+/// claim/seal waiters the front owns).
+pub struct ApplyDone {
+    pub(crate) applied_height: u64,
+    /// Per-command results: an applied outcome or a **deterministic** rejection. A local
+    /// `Storage` fault never appears here — it aborts the whole block apply instead (the
+    /// applier halts un-acked; see the `ApplierMessage::Apply` arm), so the type rules it out.
+    pub(crate) outcomes: Vec<(Digest, Result<FsOutcome, FsRejection>)>,
+}
+
+/// A handle to the [`FsApplier`] task, mirroring [`FsMailbox`](super::ingress::FsMailbox): the
+/// front actor calls typed methods — an `apply` command plus the state reads — instead of
+/// hand-building [`ApplierMessage`]s (which stay private to this handle). Reads take the
+/// caller's oneshot, so the front *routes* a query to the applier without blocking. Pair it
+/// with its receiver via [`ApplierMailbox::channel`].
+pub struct ApplierMailbox<S: FpSuite> {
+    sender: mpsc::UnboundedSender<ApplierMessage<S>>,
+}
+
+impl<S: FpSuite> ApplierMailbox<S> {
+    /// The handle plus the applier task's receiver end. The channel is UNBOUNDED, nothing is
+    /// shed: `Apply` traffic is already capped at ONE in flight by marshal's ack protocol
+    /// (`MAX_PENDING_ACKS` = 1), and every read arrives with its caller's awaited oneshot,
+    /// so occupancy is bounded by the front's caller concurrency, not by this channel.
+    pub(crate) fn channel() -> (Self, mpsc::UnboundedReceiver<ApplierMessage<S>>) {
+        let (sender, rx) = mpsc::unbounded_channel();
+        (Self { sender }, rx)
+    }
+
+    /// Apply a finalized block in order (the applier acks marshal on durability and reports back).
+    pub(crate) fn apply(&self, block: FsBlk<S>, ack: Exact) {
+        // Boxed to keep the (mostly tiny, oneshot-only) `ApplierMessage` small on the channel.
+        self.sender.send_lossy(ApplierMessage::Apply { block: Box::new(block), ack });
+    }
+    /// Route the committed state-root query.
+    pub(crate) fn committed_root(&self, response: oneshot::Sender<[u8; 32]>) {
+        self.sender.send_lossy(ApplierMessage::CommittedRoot { response });
+    }
+    /// Route the `(fs_epoch, f)` claimed-lookup.
+    pub(crate) fn is_claimed(&self, fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>>) {
+        self.sender.send_lossy(ApplierMessage::IsClaimed { fs_epoch, f, response });
+    }
+    /// Route the seal-by-cursor lookup.
+    pub(crate) fn seal_of(&self, ctx: LoaderContext, response: oneshot::Sender<Option<SealRecord>>) {
+        self.sender.send_lossy(ApplierMessage::SealOf { ctx, response });
+    }
+    /// Route the DKG qualified-log-set query for `round`.
+    pub(crate) fn dkg_qualified(&self, round: u64, response: oneshot::Sender<Option<QualifiedLogs<S>>>) {
+        self.sender.send_lossy(ApplierMessage::DkgQualified { round, response });
+    }
+    /// Route the finalized epoch-status query.
+    pub(crate) fn epoch_status(&self, epoch: u32, day: u64, response: oneshot::Sender<Option<EpochStatus>>) {
+        self.sender.send_lossy(ApplierMessage::EpochStatus { epoch, day, response });
+    }
+    /// Route the whole-map epoch-statuses query (one verdict per finalized epoch).
+    pub(crate) fn epoch_statuses(&self, day: u64, response: oneshot::Sender<BTreeMap<u32, EpochStatus>>) {
+        self.sender.send_lossy(ApplierMessage::EpochStatuses { day, response });
+    }
+    /// Route the destruction-quorum query.
+    pub(crate) fn is_destroyed(&self, epoch: u32, response: oneshot::Sender<bool>) {
+        self.sender.send_lossy(ApplierMessage::IsDestroyed { epoch, response });
+    }
+    /// Route the epoch-directory snapshot query.
+    pub(crate) fn directory(&self, response: oneshot::Sender<EpochDirectory<S>>) {
+        self.sender.send_lossy(ApplierMessage::Directory { response });
+    }
+}
+
+/// The ordered applier task: the **sole** owner of [`FsState`]. Drains [`ApplierMessage`]s FIFO,
+/// so block applies stay in finalization order and reads see a consistent post-apply snapshot.
+/// Split out from [`FsStore`](super::actor::FsStore) so the heavy per-block claim inserts run off
+/// the front actor's mailbox — `Build`/`Submit`/`Claim` never wait behind an apply. Determinism is
+/// unchanged: the same commands apply in the same order; only *where* the work runs moved.
+pub struct FsApplier<S: FpSuite, E: StoreContext + Spawner> {
+    context: ContextCell<E>,
+    pub(crate) state: FsState<S, E>,
+    mailbox: mpsc::UnboundedReceiver<ApplierMessage<S>>,
+    to_front: mpsc::UnboundedSender<ApplyDone>,
+}
+
+impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
+    /// Build the applier over the recovered `state` (which it solely owns from here on), its
+    /// mailbox receiver, and the completion-report sender back to the front actor.
+    pub(crate) fn new(
+        context: E,
+        state: FsState<S, E>,
+        mailbox: mpsc::UnboundedReceiver<ApplierMessage<S>>,
+        to_front: mpsc::UnboundedSender<ApplyDone>,
+    ) -> Self {
+        Self { context: ContextCell::new(context), state, mailbox, to_front }
+    }
+
+    /// Spawn the applier's `run` loop.
+    pub(crate) fn start(mut self) -> Handle<()> {
+        spawn_cell!(self.context, self.run())
+    }
+
+    async fn run(mut self) {
+        select_loop! {
+            self.context,
+            on_stopped => {},
+            Some(msg) = self.mailbox.recv() else break => {
+                match msg {
+                    ApplierMessage::Apply { block, ack } => {
+                        let height = block.height().get();
+                        match self.apply_block(*block).await {
+                            Ok(done) => {
+                                // Ack marshal only once the block is durably applied (post-`sync`).
+                                ack.acknowledge();
+                                self.to_front.send_lossy(done);
+                            }
+                            Err(e) => {
+                                // A local storage fault: **halt, never fork.** Dropping `ack`
+                                // un-acknowledged is fatal to marshal by design (it panics —
+                                // "ack failures are fatal for marshal/application coordination"),
+                                // halting this node before it can diverge; marshal's processed
+                                // height was not advanced past this block, so a restart replays
+                                // it (`FsState::apply` is idempotent under redelivery). The front
+                                // actor tears down when this loop exits, so sync claim/seal
+                                // waiters fail fast ("fs consensus closed") instead of hanging.
+                                tracing::error!(
+                                    height,
+                                    err = ?e,
+                                    "storage fault applying finalized block; halting applier (un-acked → marshal halts; restart replays)"
+                                );
+                                drop(ack);
+                                break;
+                            }
+                        }
+                    }
+                    ApplierMessage::DkgQualified { round, response } => {
+                        response.send_lossy(self.state.mgmt.dkg_qualified(round).cloned());
+                    }
+                    ApplierMessage::EpochStatus { epoch, day, response } => {
+                        response.send_lossy(self.state.mgmt.directory().status(epoch, day));
+                    }
+                    ApplierMessage::EpochStatuses { day, response } => {
+                        response.send_lossy(self.state.mgmt.directory().statuses(day));
+                    }
+                    ApplierMessage::IsDestroyed { epoch, response } => {
+                        response.send_lossy(self.state.mgmt.is_destroyed(epoch));
+                    }
+                    ApplierMessage::Directory { response } => {
+                        response.send_lossy(self.state.mgmt.directory().clone());
+                    }
+                    ApplierMessage::CommittedRoot { response } => {
+                        response.send_lossy(self.state.dedup.committed_root());
+                    }
+                    ApplierMessage::IsClaimed { fs_epoch, f, response } => {
+                        let v = self.state.dedup.is_claimed(fs_epoch, &f).await.ok().flatten();
+                        response.send_lossy(v);
+                    }
+                    ApplierMessage::SealOf { ctx, response } => {
+                        let v = self.state.dedup.seal_of(&ctx).await.ok().flatten();
+                        response.send_lossy(v);
+                    }
+                }
+            },
+        }
+    }
+
+    /// Apply a finalized block through [`FsState`] in order, returning the per-command outcomes +
+    /// new applied height. The front owns the mempool/waiters, so this touches neither.
+    ///
+    /// The two-tier error discipline (mirrors [`FsState::apply_block`]): a **deterministic**
+    /// rejection is a *value* (recorded per command, the fold continues — every node computes it
+    /// identically); a **`Storage`** fault — from a command apply, the auto-eviction, or the
+    /// durability `sync()` — aborts the whole block with `Err`, so the caller can halt un-acked
+    /// rather than ack a block that is not durably applied.
+    pub(crate) async fn apply_block(&mut self, block: FsBlk<S>) -> Result<ApplyDone, FsApplyError> {
+        let apply_start = Instant::now();
+        let height = block.height().get();
+        let cmds = block.commands;
+        let n_cmds = cmds.len();
+        let mut outcomes = Vec::with_capacity(n_cmds);
+        for cmd in cmds {
+            let id = command_id(&cmd);
+            match self.state.apply(cmd, height).await {
+                Ok(o) => outcomes.push((id, Ok(o))),
+                Err(FsApplyError::Rejected(r)) => outcomes.push((id, Err(r))),
+                // A storage fault mid-block: abort (the block is not fully applied). Commands
+                // already applied re-apply idempotently when the restarted node replays.
+                Err(e @ FsApplyError::Storage(_)) => return Err(e),
+            }
+        }
+        let cmds_ms = apply_start.elapsed().as_millis() as u64;
+        let evict_t0 = Instant::now();
+        self.state.dedup.evict_expired(height).await.map_err(FsApplyError::from)?;
+        let evict_ms = evict_t0.elapsed().as_millis() as u64;
+        // The dedup store flush — every finalized block awaits this storage `sync()` before the
+        // NEXT block applies; this is the durability point the marshal ack asserts, so a failed
+        // sync MUST propagate (acking it would let marshal advance past a non-durable block).
+        //
+        // `FsState::sync` is NOT a bare fsync: it commits the freezer checkpoint set that makes
+        // those buckets re-openable at all, plus — in the SAME atomic metadata commit — the
+        // management half's snapshot when that half moved in this block. Marshal's recovery point
+        // is its own durable cursor and it resumes at cursor+1, so a block acked while its
+        // checkpoint is stale is never re-delivered: its claims would be silently, permanently
+        // lost, and its `Finalize` / `AgreeQualifiedLogs` / ack would leave the restarted node
+        // unable to serve the epoch it had already committed to. Nothing here may be made lazy or
+        // moved after the ack. (A block that changed neither half still costs only the bucket
+        // commit — the management snapshot is written on change, never per block.)
+        let sync_t0 = Instant::now();
+        self.state.sync().await.map_err(FsApplyError::from)?;
+        let sync_ms = sync_t0.elapsed().as_millis() as u64;
+        let total_ms = apply_start.elapsed().as_millis() as u64;
+        // Empty heartbeat blocks (the idle plane's ~1/interval pace) are common — `debug`; only
+        // command-carrying (claim/seal/mgmt) blocks — on a claim's critical path — at `info`.
+        if n_cmds > 0 {
+            tracing::info!(height, cmds = n_cmds, cmds_ms, evict_ms, sync_ms, total_ms, "fs apply_block (commands)");
+        } else {
+            tracing::debug!(height, cmds = 0, cmds_ms, evict_ms, sync_ms, total_ms, "fs apply_block (heartbeat)");
+        }
+        Ok(ApplyDone { applied_height: self.state.dedup.applied_height(), outcomes })
+    }
+}

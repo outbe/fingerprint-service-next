@@ -18,9 +18,9 @@ commonware **marshal** (ordering, durability, dissemination, backfill).
 One always-on FS plane; DKG dealing and OPRF evaluation off-log.
 
 - **Engine** — the `FsStore` actor + commonware marshal + Simplex
-  (`crates/fp-consensus/src/marshal.rs`), driven through the cloneable `FsHandle`; booted *before*
-  the boot DKG and never aborted (`bin/src/bin/node-full.rs:154`). Signs under `DEDUP_NAMESPACE`
-  (`crates/fp-types/src/lib.rs:22`).
+  (`crates/fp-consensus/src/fs_store/` + `engine.rs`), driven through the cloneable `FsMailbox`;
+  booted *before* the boot DKG and never aborted (`bin/src/bin/node-full.rs:154`). Signs under
+  `FS_NAMESPACE` (`crates/fp-types/src/lib.rs:22`).
 - **Command** — `FsCommand` (`crates/fp-state/src/fs/command.rs:35`): dedup `ClaimBatch`/`Seal`/
   `Evict` (tags 0–2, byte-identical to the old `DedupCommand`) + committee `Finalize`/
   `DestructionAck`/`AgreeQualifiedLogs` (tags 3–5).
@@ -33,11 +33,11 @@ One always-on FS plane; DKG dealing and OPRF evaluation off-log.
   dispatches by tag.
 - **Off-log channels** — DKG dealing ch 0 (boot) / ch 10 (reshare), OPRF Evaluate ch 1, directory
   serving to light nodes ch 2; the FS Simplex + marshal uses ch 5–9 (§5).
-- **Lifecycle wiring** — `dkg_run` agrees via `FsConsensusAgreement` over the `FsHandle`
+- **Lifecycle wiring** — the DKG `Ceremony` agrees via `FsConsensusAgreement` over the `FsMailbox`
   (`crates/fp-consensus/src/agreement.rs`); the keyring driver
-  (`crates/fp-consensus/src/keyring.rs`) schedules rollover/reshare off finalized-height pings; the
+  (`crates/fp-consensus/src/keyring/`) schedules rollover/reshare off finalized-height pings; the
   lifecycle bridge feeds whole-map directory verdicts to the eval keyring per ping
-  (`bin/src/bin/node-full.rs:776`).
+  (`bin/src/bin/node-full.rs:785`).
 
 ## 3. Unified design
 
@@ -47,7 +47,7 @@ set. The mgmt engine, its body-relay, its `Finalizer`, and its 4 channels are de
 ```mermaid
 flowchart TB
   subgraph offlog["OFF-LOG"]
-    DKG["dkg_run — ch 0 boot / ch 10 reshare (dealing, secret shares)"]
+    DKG["dkg Ceremony — ch 0 boot / ch 10 reshare (dealing, secret shares)"]
     EVAL["OPRF Evaluate/Combine — ch 1 (pure compute)"]
   end
 
@@ -75,7 +75,7 @@ enum FsCommand<S: FpSuite> {
     // ── committee / key lifecycle  (from mgmt Command<S>) ────────────────────────
     /// DKG *agreement* half: the canonical qualified-dealer-log set for a round.
     /// First finalized per round wins; a differing later one → DkgAgreementConflict.
-    /// This is exactly what dkg_run's DkgAgreement seam submits (initial DKG AND reshare).
+    /// This is exactly what the Ceremony's DkgAgreement seam submits (initial DKG AND reshare).
     AgreeQualifiedLogs { round: u64, qualified: QualifiedLogs<S> },
     /// Publish an epoch/generation's PUBLIC key material once its round is agreed:
     /// PK_e + each Y_e,i + members + window. A reshare Finalize carries the SAME PK_e
@@ -149,12 +149,12 @@ also carry the epoch/DKG commands. Delete `start_mgmt_engine`, `MgmtStore`, the 
 
 > **Trait bounds (as built):** the mempool and the claim/seal waiters key commands by a
 > **command-id** = `sha256(encode(cmd))` rather than by the command value
-> (`crates/fp-consensus/src/marshal.rs:120-122`), so `FsCommand` never needed `PartialEq/Eq/Hash`
+> (`crates/fp-consensus/src/fs_store/mod.rs:55`), so `FsCommand` never needed `PartialEq/Eq/Hash`
 > and the mgmt payloads (`Sharing`/`QualifiedLogs`) did not have to grow them.
 
 ### 3.5 The DKG dance (dealing off-log ↔ agreement on-log)
 
-The only subtle part. `dkg_run`'s `DkgAgreement::agree()` submits through the always-on `FsHandle`
+The only subtle part. The `Ceremony`'s `DkgAgreement::agree()` submits through the always-on `FsMailbox`
 (`FsConsensusAgreement`, `crates/fp-consensus/src/agreement.rs`) — it submits `AgreeQualifiedLogs`
 to the unified log and waits for it to finalize. The secret share never enters the log. **The FS log is booted before dealing begins and stays
 up for the process lifetime** (see §5 step 2 — `agree()` blocks on finalization, so the engine must
@@ -163,7 +163,7 @@ reshare (`previous = Some(prior_output)`, `generation+1`, §3.7).
 
 ```mermaid
 sequenceDiagram
-  participant N as Node i (dkg_run, ch 0)
+  participant N as Node i (dkg Ceremony, ch 0)
   participant P as Peers (ch 0)
   participant L as FS Simplex log (marshal, already live)
   participant St as FsState.apply
@@ -191,13 +191,13 @@ The OPRF hot path is untouched: `FpNode.evaluate_wire` still reads its keyring a
 generation tag so the gateway gathers `t` shards **of one generation** (§3.7). Two wiring fixes come
 with unification:
 
-1. **Secret share** still flows *off-log* from `dkg_run`'s output → `install_epoch(epoch, gen, share,
-   Live)`.
-2. **Public status** flows *from the log*: the lifecycle bridge (`bin/src/bin/node-full.rs:776`)
+1. **Secret share** still flows *off-log* from the `Ceremony`'s output → `install_epoch(epoch, gen,
+   share, Live)`.
+2. **Public status** flows *from the log*: the lifecycle bridge (`bin/src/bin/node-full.rs:785`)
    reads every finalized epoch's directory verdict per height ping and drives
    `FpNode::apply_status` (`crates/fp-node/src/node.rs:148`) — an epoch marked `Expired` erases its
    shares (S4) and feeds the `DestructionAck` submitter. The directory is a read-view of `FsState`:
-   `directory_serve_refreshing` (`crates/fp-p2p/src/directory.rs:325`) serves a snapshot on ch 2,
+   the `DirectoryServer` (`crates/fp-p2p/src/directory/actor.rs:27`) serves a snapshot on ch 2,
    re-snapshotted whenever the applied directory changes, and light nodes sync from it.
 
 ### 3.7 Key lifecycle: three cadences + the generation model
@@ -297,12 +297,12 @@ Steps 1–6 and 8 are DONE; step 7 is the one OPEN item.
 | step | status | action | landed in |
 |---|---|---|---|
 | 1 | DONE | `FsCommand` = union of `DedupCommand` + `Command<S>`; **one unified codec** over tags `0–5` (dedup `0–2` byte-identical; mgmt renumbered `0–2 → 3–5`, safe — no persisted mgmt log); `Finalize.generation` added | `crates/fp-state/src/fs/command.rs` |
-| 2 | DONE | one FS engine over `FsCommand`/`FsState`/`FsBlock` (inline commands); the engine boots *before* the boot DKG (`agree()` blocks on finalization) and the `FsHandle` stays alive process-wide | `crates/fp-consensus/src/marshal.rs`, `crates/fp-consensus/src/block.rs`, `bin/src/bin/node-full.rs:154` |
+| 2 | DONE | one FS engine over `FsCommand`/`FsState`/`FsBlock` (inline commands); the engine boots *before* the boot DKG (`agree()` blocks on finalization) and the `FsMailbox` stays alive process-wide | `crates/fp-consensus/src/fs_store/`, `crates/fp-consensus/src/engine.rs`, `crates/fp-consensus/src/block.rs`, `bin/src/bin/node-full.rs:154` |
 | 3 | DONE | `FsState` composes `ManagementState` + `DedupState` (two lenses, one `apply` match); directory has the `(epoch, gen)` axis; waiters/mempool key by command-id (§3.4) | `crates/fp-state/src/fs/state.rs` |
-| 4 | DONE | the DKG agreement holds the pre-booted `FsHandle` (submit `AgreeQualifiedLogs`, inspect `dkg_qualified`) | `crates/fp-consensus/src/agreement.rs` |
-| 5 | DONE | epoch lifecycle driven: the keyring driver proposes `Finalize` at rollover boundaries and each reshare; `apply_status` wired via the lifecycle bridge (Expired-erase + `DestructionAck`); shards generation-tagged, gateway version-matches | `crates/fp-consensus/src/keyring.rs`, `bin/src/bin/node-full.rs`, `crates/fp-p2p/src/eval.rs` |
-| 6 | DONE | unified plane inherits `DEDUP_NAMESPACE` + the dedup genesis; `MGMT_NAMESPACE`/`mgmt_genesis` deleted; the DKG agreement signs/orders under the dedup namespace | `crates/fp-types/src/lib.rs:22` |
-| 7 | **OPEN** | wire real per-epoch **consensus** rotation — today hardcoded `Epoch::new(0)` + `Floor::Genesis` (`crates/fp-consensus/src/marshal.rs:1230-1231`); `Start::Floor` sync for long-run liveness/catch-up | `crates/fp-consensus/src/marshal.rs` |
+| 4 | DONE | the DKG agreement holds the pre-booted `FsMailbox` (submit `AgreeQualifiedLogs`, inspect `dkg_qualified`) | `crates/fp-consensus/src/agreement.rs` |
+| 5 | DONE | epoch lifecycle driven: the keyring driver proposes `Finalize` at rollover boundaries and each reshare; `apply_status` wired via the lifecycle bridge (Expired-erase + `DestructionAck`); shards generation-tagged, gateway version-matches | `crates/fp-consensus/src/keyring/`, `bin/src/bin/node-full.rs`, `crates/fp-p2p/src/eval/` |
+| 6 | DONE | unified plane inherits the dedup namespace (renamed `FS_NAMESPACE` in refactor Phase 2) + the dedup genesis; `MGMT_NAMESPACE`/`mgmt_genesis` deleted; the DKG agreement signs/orders under the FS namespace | `crates/fp-types/src/lib.rs:22` |
+| 7 | **OPEN** | wire real per-epoch **consensus** rotation — today hardcoded `Epoch::new(0)` + `Floor::Genesis` (`crates/fp-consensus/src/engine.rs:373-374`); `Start::Floor` sync for long-run liveness/catch-up | `crates/fp-consensus/src/engine.rs` |
 | 8 | DONE | `start_mgmt_engine`, `MgmtStore`, body-relay task, `Finalizer`, `CmdBlock` deleted; the mgmt channel ids freed (2 reused for DIRECTORY, 10 for DKG_RESHARE, 3/4 unused); OPRF (ch 0, 1) untouched; `LocalAgreement` kept for tests | — |
 
 **Channels: 11 ids → 9 in use (as built)**
@@ -326,10 +326,10 @@ Phase 6).
 2. **Proactive reshare** — enabled, every `R` blocks (tunable), keeping `k_e`/`F` stable; adds the
    `(epoch, generation)` model of §3.7 with an `N`-generation buffer.
 3. **`Finalize`** — kept as-is (carries the full `Sharing` inline; now with a `generation` field).
-4. **`verify()`** — stays **structural-only** (`crates/fp-consensus/src/marshal.rs:474`); semantic
-   validity is decided deterministically at apply. Correct — keep.
+4. **`verify()`** — stays **structural-only** (`crates/fp-consensus/src/fs_store/ingress.rs:292`);
+   semantic validity is decided deterministically at apply. Correct — keep.
 5. **Consensus-epoch rotation** — to be **wired** (step 7, the one open item); today hardcoded
-   `Epoch::new(0)` + `Floor::Genesis` (`crates/fp-consensus/src/marshal.rs:1230-1231`).
+   `Epoch::new(0)` + `Floor::Genesis` (`crates/fp-consensus/src/engine.rs:373-374`).
 
 ---
 

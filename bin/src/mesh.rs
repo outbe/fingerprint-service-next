@@ -10,7 +10,7 @@
 //! which is why it is one function here rather than a hand-synced copy in each binary.
 //!
 //! **One host, one identity.** There is exactly one key and one address per host: a committee
-//! node's `Evaluate` plane and its gRPC front door are the same peer (see `fp_p2p::eval_spawn`),
+//! node's `Evaluate` plane and its gRPC front door are the same peer (see `fp_p2p::EvalActor`),
 //! so the port budget is `n + light`, not `2n + light`.
 //!
 //! # Two modes, one [`Resolved`]

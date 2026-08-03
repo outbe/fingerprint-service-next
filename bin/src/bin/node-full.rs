@@ -7,7 +7,7 @@
 //! runtime contention**.
 //!
 //! **One host, one identity.** This process runs exactly ONE p2p peer. Its single
-//! `Evaluate` channel is owned by the merged actor ([`eval_spawn`]), which answers
+//! `Evaluate` channel is owned by the merged actor ([`EvalActor::start`]), which answers
 //! peers' `"Q"`, routes `"S"` for its own rounds, and gathers the rounds its gRPC front
 //! door opens — contributing this host's own shard **in-process**, because a p2p send
 //! addressed to oneself is silently discarded.
@@ -37,14 +37,14 @@ use commonware_runtime::{Clock, Handle, Quota, Spawner, Supervisor};
 use commonware_utils::ordered::{Map, Set};
 
 use fp_consensus::agreement::FsConsensusAgreement;
-use fp_consensus::keyring::{run_keyring_driver, KeyringDkgChannel, KeyringParams};
-use fp_consensus::marshal::{FsEngine, FsHandle};
+use fp_consensus::keyring::{KeyringDkgChannel, KeyringDriver, KeyringParams};
+use fp_consensus::{FsEngine, FsMailbox};
 use fp_core::ed25519::{PrivateKey, PublicKey};
 use fp_core::{EpochStatus, FpSuite, N3f1, Sharing};
 use fp_grpc::{ComputeService, FingerprintService};
 use fp_node::FpNode;
 use fp_p2p::{
-    directory_refresh_channel, directory_serve_refreshing, dkg_run, eval_spawn, DirectGateway, DkgShare, EvalMailbox,
+    directory_refresh_channel, Ceremony, DirectGateway, DirectoryServer, DkgShare, EvalActor, EvalMailbox,
 };
 use fp_state::dedup::{DedupConfig as DedupStoreConfig, TimeAnchor};
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
@@ -59,9 +59,9 @@ use fp_bin::mesh::{resolve, P2pPolicy, Resolved, Role};
 // now live in `fp-types` (single source of truth). The "must match `node-light`" invariant
 // on the shared channels is now a compile-time fact instead of a hand-kept comment.
 use fp_types::{
-    Suite, BACKLOG, DEDUP_BACKFILL_CHANNEL, DEDUP_BROADCAST_CHANNEL, DEDUP_CERT_CHANNEL,
-    DEDUP_NAMESPACE, DEDUP_RESOLVER_CHANNEL, DEDUP_VOTE_CHANNEL, DIRECTORY_CHANNEL, DKG_CHANNEL,
-    DKG_RESHARE_CHANNEL, EVAL_CHANNEL, MAX_MSG, P2P_NAMESPACE,
+    Suite, BACKLOG, DIRECTORY_CHANNEL, DKG_CHANNEL, DKG_RESHARE_CHANNEL, EVAL_CHANNEL,
+    FS_BACKFILL_CHANNEL, FS_BROADCAST_CHANNEL, FS_CERT_CHANNEL, FS_NAMESPACE,
+    FS_RESOLVER_CHANNEL, FS_VOTE_CHANNEL, MAX_MSG, P2P_NAMESPACE,
 };
 
 // The DKG/agreement timing knobs live in `committee { … }` config (serde defaults preserve
@@ -224,7 +224,16 @@ async fn run(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
         let handle = fs_handle.clone();
         let (keyring_tx, keyring_rx) = reshare;
         ctx.child("keyring").spawn(move |c| {
-            run_keyring_driver(c, handle, keyring_tx, keyring_rx, mailbox, params, boot.shares)
+            KeyringDriver {
+                ctx: c,
+                fs_handle: handle,
+                keyring_sender: keyring_tx,
+                keyring_receiver: keyring_rx,
+                mailbox,
+                params,
+                initial: boot.shares,
+            }
+            .run()
         });
     }
 
@@ -298,8 +307,8 @@ struct DedupChannels {
 struct NodePeer {
     /// Peer-authorization oracle — reused as the FS engine's peer Provider + resolver Blocker.
     oracle: lookup::Oracle<PublicKey>,
-    /// Gen-0 DKG channel (consumed once per boot epoch by `dkg_run`, via the keyring channel
-    /// helper's fresh-receiver-per-round idiom).
+    /// Gen-0 DKG channel (consumed once per boot epoch by a [`Ceremony`] round, via the
+    /// keyring channel helper's fresh-receiver-per-round idiom).
     dkg: P2pChannel,
     /// Persistent keyring channel — owned by the keyring driver for the process lifetime.
     reshare: P2pChannel,
@@ -341,11 +350,11 @@ fn start_node_peer(
     let eval = node_net.register(EVAL_CHANNEL, quotas.eval, BACKLOG);
     let directory = node_net.register(DIRECTORY_CHANNEL, quotas.directory, BACKLOG);
     let dedup = DedupChannels {
-        vote: node_net.register(DEDUP_VOTE_CHANNEL, quotas.vote, BACKLOG),
-        cert: node_net.register(DEDUP_CERT_CHANNEL, quotas.cert, BACKLOG),
-        resolver: node_net.register(DEDUP_RESOLVER_CHANNEL, quotas.resolver, BACKLOG),
-        backfill: node_net.register(DEDUP_BACKFILL_CHANNEL, quotas.backfill, BACKLOG),
-        broadcast: node_net.register(DEDUP_BROADCAST_CHANNEL, quotas.broadcast, BACKLOG),
+        vote: node_net.register(FS_VOTE_CHANNEL, quotas.vote, BACKLOG),
+        cert: node_net.register(FS_CERT_CHANNEL, quotas.cert, BACKLOG),
+        resolver: node_net.register(FS_RESOLVER_CHANNEL, quotas.resolver, BACKLOG),
+        backfill: node_net.register(FS_BACKFILL_CHANNEL, quotas.backfill, BACKLOG),
+        broadcast: node_net.register(FS_BROADCAST_CHANNEL, quotas.broadcast, BACKLOG),
     };
     let handle = node_net.start();
     NodePeer { oracle: node_oracle, dkg, reshare, eval, directory, dedup, handle }
@@ -354,14 +363,14 @@ fn start_node_peer(
 /// The always-on unified FS runtime (phase 3 output).
 struct FsRuntime {
     /// Mailbox to the running engine (submit / subscribe / epoch_status / directory).
-    handle: FsHandle<Suite>,
+    handle: FsMailbox<Suite>,
     /// The engine's spawned tasks (keep alive; never abort).
     engine_handles: Vec<Handle<()>>,
 }
 
 /// Start the always-on UNIFIED FS engine BEFORE the DKG — the agreement seam blocks on
 /// it — replacing BOTH the transient mgmt engine and the separate dedup engine (one
-/// plane on channels 5-9 / DEDUP_NAMESPACE). Never aborted.
+/// plane on channels 5-9 / FS_NAMESPACE). Never aborted.
 ///
 /// `MgmtRestore::Restore`: the management snapshot IS read back, so a restarted node's
 /// directory reflects every epoch a prior run finalized — the prerequisite for the D5 cold
@@ -387,9 +396,9 @@ async fn start_fs_engine(
     // `N = active_generations` — the single retention window driven end-to-end through ALL THREE
     // consumers so a non-default N is consistent: the FS directory (`keep_generations`, below),
     // the node share-ring (`FpNode::with_generations_retained`, §4), and the Evaluate actor's
-    // pinned-view window (`eval_spawn`, §4). Kept aligned so the reshare crossover holds.
+    // pinned-view window (`EvalActor::start`, §4). Kept aligned so the reshare crossover holds.
     let active_generations = cfg.dedup.active_generations as usize;
-    let scheme_fs = ed_scheme::Scheme::signer(DEDUP_NAMESPACE, node_set.clone(), node_key)
+    let scheme_fs = ed_scheme::Scheme::signer(FS_NAMESPACE, node_set.clone(), node_key)
         .ok_or_else(|| anyhow::anyhow!("node {me} is not in the FS participant set"))?;
     // Opened here, RECOVERED inside `FsEngine::new` — recovery needs marshal's durable resume
     // height, which only exists once marshal has been initialized (see the `(5b)` step there).
@@ -477,7 +486,7 @@ struct BootKeys {
 /// is NOT already there — each agreed through the always-on FS consensus — while an
 /// already-finalized epoch is logged loudly and skipped (never re-DKG'd: D5 fork guard, the
 /// directory's SplitBrain guard is the backstop). Every fresh epoch gets its own fresh
-/// random `k_e` (distinct `PK_e` per week). Serialization matters twice: `dkg_run` consumes
+/// random `k_e` (distinct `PK_e` per week). Serialization matters twice: a [`Ceremony`] consumes
 /// its receiver per round (the [`KeyringDkgChannel`] hands each round a fresh one over the
 /// SINGLE `DKG_CHANNEL` registration), and every node runs the same epochs in the same
 /// ascending order, so the rounds line up across the committee.
@@ -491,7 +500,7 @@ async fn run_boot_dkg(
     cfg: &Config,
     node_key: PrivateKey,
     node_set: &Set<PublicKey>,
-    fs_handle: &FsHandle<Suite>,
+    fs_handle: &FsMailbox<Suite>,
     dkg: P2pChannel,
 ) -> anyhow::Result<BootKeys> {
     let n = node_set.len();
@@ -538,20 +547,21 @@ async fn run_boot_dkg(
             ctx.child("boot_agree"),
             Duration::from_secs(cfg.committee.boot_agreement_timeout_secs),
         );
-        let share = dkg_run(
-            round_tx,
-            round_rx,
-            ctx.child("dkg"),
-            node_key.clone(),
-            node_set.clone(),
-            node_set.clone(),
-            None,
-            fp_types::key_round(e, 0),
-            P2P_NAMESPACE.to_vec(),
-            None,
-            Duration::from_secs(cfg.committee.dkg_phase_timeout_secs),
+        let share = Ceremony {
+            sender: round_tx,
+            receiver: round_rx,
+            context: ctx.child("dkg"),
+            my_key: node_key.clone(),
+            dealer_set: node_set.clone(),
+            player_set: node_set.clone(),
+            prior_share: None,
+            round: fp_types::key_round(e, 0),
+            namespace: P2P_NAMESPACE.to_vec(),
+            previous: None,
+            phase_timeout: Duration::from_secs(cfg.committee.dkg_phase_timeout_secs),
             agreement,
-        )
+        }
+        .run()
         .await
         .map_err(|err| anyhow::anyhow!("distributed DKG for epoch {e} failed: {err}"))?;
         tracing::info!(epoch = e, "gen-0 DKG complete");
@@ -577,11 +587,11 @@ async fn run_boot_dkg(
 /// keyring driver for every later Finalize). It is byte-identical on every node (PK_e + Y_i
 /// from the DKG, sorted members, pure window), so the N submissions are command-id-deduped to
 /// one; the leader's copy lands, every node applies it, and the finalized (PK_e, committee,
-/// window) becomes readable via `FsHandle::epoch_statuses`. The secret share stays local
+/// window) becomes readable via `FsMailbox::epoch_statuses`. The secret share stays local
 /// (never in the log). The keyring bridge that consumes these statuses to gate
 /// Pending→Live→Expired is step 4.
 fn submit_gen0_finalize(
-    fs_handle: &FsHandle<Suite>,
+    fs_handle: &FsMailbox<Suite>,
     epoch: u32,
     node_set: &Set<PublicKey>,
     endpoint_of: &HashMap<PublicKey, String>,
@@ -623,7 +633,7 @@ fn submit_gen0_finalize(
 /// shared lock. Never aborted.
 fn spawn_directory_server(
     ctx: &Ctx,
-    handle: FsHandle<Suite>,
+    handle: FsMailbox<Suite>,
     boot_epochs: Vec<u32>,
     boot_start: Instant,
     directory: P2pChannel,
@@ -652,10 +662,9 @@ fn spawn_directory_server(
         let mut last = initial.latest_generations();
         let (mut refresh_tx, refresh_rx) = directory_refresh_channel();
         tracing::info!("serving GetEpoch directory for light nodes (rollover- + reshare-aware)");
-        // The refreshing GetEpoch server owns the p2p channels + the refresh inbox.
-        drop(c.child("dir_serve").spawn(move |_| {
-            directory_serve_refreshing(dir_tx, dir_rx, initial, refresh_rx)
-        }));
+        // The refreshing GetEpoch server owns the p2p channels + the refresh inbox
+        // (`DirectoryServer::start` owns its own spawn).
+        DirectoryServer::start(c.child("dir_serve"), dir_tx, dir_rx, initial, refresh_rx);
         // Refresh feed: on each applied-height ping, if any (epoch, latest generation)
         // changed, re-snapshot and hand the fresh directory to the serving actor.
         let Some(mut pings) = handle.subscribe().await else { return };
@@ -709,7 +718,7 @@ fn spawn_eval_plane(
     seed_sharing: Sharing<Var>,
     need: usize,
     eval: P2pChannel,
-    fs_handle: &FsHandle<Suite>,
+    fs_handle: &FsMailbox<Suite>,
 ) -> EvalPlane {
     let active_generations = cfg.dedup.active_generations as usize;
     let mut node = FpNode::<Suite>::with_generations_retained(active_generations);
@@ -718,7 +727,7 @@ fn spawn_eval_plane(
     }
     let members: Vec<(PublicKey, u32)> =
         node_set.iter().cloned().enumerate().map(|(i, pk)| (pk, i as u32)).collect();
-    // The erased-share feed: `eval_serve` forwards each `(epoch, node_id)` a verdict erases;
+    // The erased-share feed: the Evaluate actor forwards each `(epoch, node_id)` a verdict erases;
     // the ack task below turns each into a consensus `DestructionAck`. Unbounded is safe:
     // erasure is one-shot, so at most 1 event per (epoch, node) ever crosses it in a
     // process lifetime.
@@ -729,7 +738,7 @@ fn spawn_eval_plane(
     // CPU-bound step (`"Q"` decode+eval, shard verifies, the combined-σ verify) to the
     // blocking pool, so it stays free to route the `"S"` frames its own in-flight rounds are
     // waiting on. Seeded with `seed_epoch`'s view; every other boot epoch is installed below.
-    let (mailbox, combine) = eval_spawn(
+    let (mailbox, combine) = EvalActor::start(
         ctx.child("eval"),
         ev_tx,
         ev_rx,

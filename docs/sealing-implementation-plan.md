@@ -49,7 +49,7 @@ into that document.
    *future-dated* `fs_epoch`, which is the same no-upper-bound-on-`fs_epoch` claim-path gap
    noted under item 1 (deterministic; closed by the claim-epoch upper-bound check, not here).
 3. **`GetSealedBatch(ctx)` read surface:** ✅ **landed** (`PL-265`). Exposes the existing
-   `DedupState::seal_of` state read through `FsHandle::seal_of` (a new `SealOf` query routed
+   `DedupState::seal_of` state read through `FsMailbox::seal_of` (a new `SealOf` query routed
    to the state-owning applier, mirroring `IsClaimed`) and a v2 gRPC `GetSealedBatch` RPC
    (a sealed-batch read is a trust-surface op ⇒ v2), so a lost `SealBatch` response is
    recoverable from finalized state; an unsealed cursor reads back `sealed=false` (a normal

@@ -1,25 +1,25 @@
-//! Adapts the unified [`FsHandle`] to the gRPC [`fp_grpc::DedupBackend`] seam — forwards
-//! `claim`/`seal` to this node's always-on FS handle (the FS engine subsumes the dedup
+//! Adapts the unified [`FsMailbox`] to the gRPC [`fp_grpc::DedupBackend`] seam — forwards
+//! `claim`/`seal` to this node's always-on FS mailbox (the FS engine subsumes the dedup
 //! plane), keeping `fp-grpc` free of a consensus dependency.
 
-use fp_consensus::marshal::{FsHandle, FsSubmitError};
+use fp_consensus::{FsMailbox, FsSubmitError};
 use fp_core::PsoFpV1;
 use fp_grpc::{DedupBackend, DedupBackendError};
 use fp_state::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord};
 
-/// A [`DedupBackend`] backed by this node's [`FsHandle`]. `[dedup] enabled = false` gates the
+/// A [`DedupBackend`] backed by this node's [`FsMailbox`]. `[dedup] enabled = false` gates the
 /// client-facing claim/seal calls here (mirroring [`fp_grpc::NoDedup`]'s compute-only behavior)
 /// — the FS engine itself always runs, since it also carries the management plane.
 #[derive(Clone)]
 pub struct FsBackendAdapter {
-    handle: FsHandle<PsoFpV1>,
+    handle: FsMailbox<PsoFpV1>,
     enabled: bool,
 }
 
 impl FsBackendAdapter {
-    /// Wrap a node's FS handle as a gRPC dedup backend; `enabled = false` rejects claim/seal
+    /// Wrap a node's FS mailbox as a gRPC dedup backend; `enabled = false` rejects claim/seal
     /// (compute-only service) without touching the consensus log.
-    pub fn new(handle: FsHandle<PsoFpV1>, enabled: bool) -> Self {
+    pub fn new(handle: FsMailbox<PsoFpV1>, enabled: bool) -> Self {
         Self { handle, enabled }
     }
 }

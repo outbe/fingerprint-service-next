@@ -14,7 +14,7 @@
 //! All N processes complete the distributed DKG and the cross-process dedup assertion holds. This
 //! became reliable once the **management plane got a real block-body relay**: previously the mgmt
 //! plane disseminated only certificates (bodies lived only in the proposer's in-process `Shared`),
-//! so a node that didn't propose the DKG-agreement block never applied it and `dkg_run` hung
+//! so a node that didn't propose the DKG-agreement block never applied it and the DKG `Ceremony` hung
 //! (deterministically 2/4 over real inter-process networking; the retired all-in-one server masked
 //! it by sharing one `Shared` Arc). The fix (`fp-consensus`): content-address `CmdBlock` over its
 //! commands + `FpApp::broadcast` actually disseminates the block+commands over a body channel, with

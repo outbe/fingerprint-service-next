@@ -1,7 +1,7 @@
 //! Live multi-node FS consensus via the commonware **`Application` extension +
 //! `marshal`** assembly (`Deferred`/`Marshaled` + buffered broadcast + resolver + archives +
 //! Simplex `Engine`), fully actor-based. N validators run real over-the-wire
-//! consensus; a claim submitted through the [`FsHandle`] is proposed, finalized,
+//! consensus; a claim submitted through the [`FsMailbox`] is proposed, finalized,
 //! and applied on every node, converging to a byte-identical committed root.
 //!
 //! The unified FS engine carries the dedup command family (`ClaimBatch`/`Seal`/`Evict`)
@@ -16,7 +16,7 @@ use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
 use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
 use commonware_runtime::{deterministic, Clock, Quota, Runner, Supervisor};
 
-use fp_consensus::marshal::{FsEngine, FsSubmitError};
+use fp_consensus::{FsEngine, FsSubmitError};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_state::dedup::{ClaimEntry, ClaimStatus, DedupConfig, DedupError, LoaderContext, TimeAnchor};
 use fp_state::fs::{FsCommand, FsRejection, FsState, MgmtRestore};

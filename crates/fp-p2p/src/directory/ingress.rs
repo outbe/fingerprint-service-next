@@ -1,16 +1,6 @@
-//! # GetEpoch directory service over commonware-p2p (spec-0004 §6)
-//!
-//! The bootstrap surface of the data plane, alongside the Evaluate actor
-//! ([`eval_spawn`](crate::eval_spawn)): the `FingerprintDirectory`'s
-//! `GetEpoch` surface served over p2p. A client (a gathering host, to find committee
-//! endpoints + the sharing to combine against; or the front door, for `PK_e` and
-//! each `Y_{e,i}`) asks for `(epoch, day)` and receives the canonical
-//! `EpochInfo` — `PK_e`, the committee (`node_id`, endpoint, `Y_{e,i}`), the
-//! day-derived [`EpochStatus`], and the validity window.
-//!
-//! The directory itself is read-only mgmt-plane state ([`EpochDirectory`],
-//! finalized by the management consensus); this module only puts its `GetEpoch`
-//! query/reply on the wire so peers can read it without a shared process.
+//! The directory subsystem's ingress: the `GetEpoch` wire codec ([`DirFrame`] — kept here
+//! beside the messages it carries), the client's message enum ([`DirectoryMessage`]) and
+//! typed handles ([`DirectoryClient`], [`DirectoryRefresher`]).
 
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -120,14 +110,14 @@ pub struct FetchedEpoch {
     /// Last valid day.
     pub expires_day: u64,
     /// The finalized public sharing (`PK_e` + commitment polynomial) — a light node feeds
-    /// this to its own Evaluate actor ([`eval_spawn`](crate::eval_spawn)) to Lagrange-combine
+    /// this to its own Evaluate actor ([`EvalActor`](crate::EvalActor)) to Lagrange-combine
     /// the committee's shards. Public data (no secret share).
     pub sharing: Sharing<Var>,
 }
 
 impl FetchedEpoch {
     /// Build the transport record from the canonical directory [`EpochInfo`] (the serve side).
-    fn from_info(info: &EpochInfo<Suite>) -> Self {
+    pub(super) fn from_info(info: &EpochInfo<Suite>) -> Self {
         Self {
             epoch: info.epoch,
             generation: info.generation,
@@ -155,7 +145,7 @@ impl FetchedEpoch {
 /// vec is `RangeCfg`-bounded and self-delimiting; endpoints are `UInt`-length-prefixed; status is a
 /// tagged `u8`. The variable-length `Sharing` is written LAST (a light node reconstructs a gateway
 /// from it).
-enum DirFrame {
+pub(super) enum DirFrame {
     /// `"G"` client → directory: query.
     Get { epoch: u32, day: u64 },
     /// `"F"` directory → client: the canonical epoch record. Boxed so this large variant doesn't
@@ -258,13 +248,13 @@ impl Read for DirFrame {
     }
 }
 
-// ----- directory-side GetEpoch handler -----
+// ----- the refresh feed (server-side ingress) -----
 
 /// Buffer for the [`directory_refresh_channel`]: refreshes are rare (once per reshare
 /// generation) and idempotent-latest, so a small buffer suffices.
 const REFRESH_CAPACITY: usize = 4;
 
-/// A typed handle feeding a [`directory_serve_refreshing`] server — push a freshly
+/// A typed handle feeding a [`DirectoryServer`](super::DirectoryServer) — push a freshly
 /// re-snapshotted [`EpochDirectory`] each time a new generation is finalized. Mirrors
 /// [`EvalMailbox`](crate::EvalMailbox): callers use the method; the channel stays an
 /// implementation detail of the handle + server.
@@ -282,87 +272,23 @@ impl DirectoryRefresher {
     }
 }
 
-/// Create the refresh mailbox for a [`directory_serve_refreshing`] server: push snapshots
-/// through the typed [`DirectoryRefresher`]; pass the receiver to the server.
+/// Create the refresh mailbox for a [`DirectoryServer`](super::DirectoryServer): push
+/// snapshots through the typed [`DirectoryRefresher`]; pass the receiver to the server.
 pub fn directory_refresh_channel() -> (DirectoryRefresher, mpsc::Receiver<EpochDirectory<Suite>>) {
     let (sender, rx) = mpsc::channel(REFRESH_CAPACITY);
     (DirectoryRefresher { sender }, rx)
 }
 
-/// Serve `GetEpoch` for a (read-only) [`EpochDirectory`]: receive `(epoch, day)`
-/// queries and reply with the canonical [`EpochInfo`] (or an `unknown` frame).
-/// Runs until the receiver closes. The directory is published mgmt-plane state,
-/// so this handler holds no secrets and every peer reads the same record.
-///
-/// This is the static-snapshot form; [`directory_serve_refreshing`] adds a refresh feed so
-/// the served record advances as reshare generations are finalized.
-///
-/// Test-support: production servers run [`directory_serve_refreshing`] (fed by the marshal's
-/// directory snapshots); this static-snapshot wrapper is called from tests only.
-pub async fn directory_serve<S, R>(sender: S, receiver: R, directory: EpochDirectory<Suite>)
-where
-    S: Sender<PublicKey = PublicKey>,
-    R: Receiver<PublicKey = PublicKey>,
-{
-    // A never-firing refresh feed: drop the sender so the refresh branch is inert and the
-    // initial snapshot is served for the server's lifetime (unchanged behavior).
-    let (tx, refresh) = directory_refresh_channel();
-    drop(tx);
-    directory_serve_refreshing(sender, receiver, directory, refresh).await;
-}
-
-/// Serve `GetEpoch` for an [`EpochDirectory`] that **refreshes as generations advance**: an
-/// actor that selects over incoming `(epoch, day)` queries AND a `refresh` feed carrying a
-/// re-snapshotted directory. When a reshare finalizes generation `g+1`, the caller pushes the
-/// fresh directory through `refresh`, and subsequent `GetEpoch` replies serve the new
-/// generation's committee (same `PK_e`, refreshed `Y_i`) — so a storage-less light node that
-/// fetches *after* a reshare bootstraps its gateway against the current committee.
-///
-/// Actor + channels (the `refresh` mpsc), never a shared lock: the server owns the current
-/// directory alone and swaps it on a refresh. The refresh branch is biased first, so a
-/// just-finalized generation is installed before the next query is answered. When `refresh`
-/// closes, the last snapshot keeps serving (the fused stream is then skipped, no busy-loop).
-pub async fn directory_serve_refreshing<S, R>(
-    mut sender: S,
-    mut receiver: R,
-    mut directory: EpochDirectory<Suite>,
-    refresh: mpsc::Receiver<EpochDirectory<Suite>>,
-) where
-    S: Sender<PublicKey = PublicKey>,
-    R: Receiver<PublicKey = PublicKey>,
-{
-    let mut refresh = refresh.fuse();
-    loop {
-        futures::select_biased! {
-            // Prefer installing a freshly-finalized generation before answering the next query.
-            newdir = refresh.next() => {
-                if let Some(d) = newdir {
-                    directory = d;
-                }
-                // `None` ⇒ the refresh feed closed; keep serving the last snapshot. The fused
-                // stream is then skipped by `select_biased!`, so this branch can't busy-loop.
-            }
-            msg = receiver.recv().fuse() => {
-                let Ok((from, buf)) = msg else { break };
-                // Only a `Get` frame is answered; a malformed / other frame is simply ignored.
-                let Ok(DirFrame::Get { epoch, day }) = DirFrame::decode(buf.as_ref()) else {
-                    continue;
-                };
-                let reply = match directory.get(epoch, day) {
-                    Some(info) => DirFrame::Found(Box::new(FetchedEpoch::from_info(&info))).encode(),
-                    None => DirFrame::Unknown { epoch }.encode(),
-                };
-                sender.send(Recipients::One(from), reply, false);
-            }
-        }
-    }
-}
-
 // ----- client-side GetEpoch lookup -----
 
-/// A `GetEpoch` request to the [`DirectoryClient`]'s actor: `(epoch, day)` plus the reply
-/// slot. Private protocol — callers use [`DirectoryClient::fetch`].
-type FetchRequest = ((u32, u64), futures::channel::oneshot::Sender<Result<Option<FetchedEpoch>, OprfError>>);
+/// A request to the [`DirectoryClient`]'s actor. Callers use [`DirectoryClient::fetch`].
+pub enum DirectoryMessage {
+    /// A `GetEpoch` lookup: `(epoch, day)` plus the reply slot.
+    Fetch {
+        epoch_day: (u32, u64),
+        reply: futures::channel::oneshot::Sender<Result<Option<FetchedEpoch>, OprfError>>,
+    },
+}
 
 /// A client that reads the `GetEpoch` directory over p2p. The gateway uses it to
 /// learn node endpoints + the sharing; the front door uses it for `PK_e` and each
@@ -374,7 +300,7 @@ type FetchRequest = ((u32, u64), futures::channel::oneshot::Sender<Result<Option
 /// mailbox per the house rule).
 #[derive(Clone)]
 pub struct DirectoryClient {
-    requests: futures::channel::mpsc::UnboundedSender<FetchRequest>,
+    requests: futures::channel::mpsc::UnboundedSender<DirectoryMessage>,
 }
 
 impl DirectoryClient {
@@ -396,7 +322,7 @@ impl DirectoryClient {
         drop(
             context
                 .child("dir_client")
-                .spawn(move |ctx| directory_client_actor(ctx, directory, timeout, sender, receiver, requests_rx)),
+                .spawn(move |ctx| Self::client_actor(ctx, directory, timeout, sender, receiver, requests_rx)),
         );
         Self { requests }
     }
@@ -407,71 +333,71 @@ impl DirectoryClient {
     pub async fn fetch(&self, epoch: u32, day: u64) -> Result<Option<FetchedEpoch>, OprfError> {
         let (tx, rx) = futures::channel::oneshot::channel();
         self.requests
-            .unbounded_send(((epoch, day), tx))
+            .unbounded_send(DirectoryMessage::Fetch { epoch_day: (epoch, day), reply: tx })
             .map_err(|_| OprfError::Transport("directory client actor closed".into()))?;
         rx.await.map_err(|_| OprfError::Transport("directory client actor closed".into()))?
     }
-}
 
-/// The [`DirectoryClient`] actor body: sole owner of the `(sender, receiver)` pair,
-/// serving `GetEpoch` lookups serially off its mailbox.
-async fn directory_client_actor<S, R, E>(
-    clock: E,
-    directory: PublicKey,
-    timeout: Duration,
-    mut sender: S,
-    mut receiver: R,
-    mut requests: futures::channel::mpsc::UnboundedReceiver<FetchRequest>,
-) where
-    S: Sender<PublicKey = PublicKey>,
-    R: Receiver<PublicKey = PublicKey>,
-    E: Clock,
-{
-    while let Some(((epoch, day), reply)) = requests.next().await {
-        let result = fetch_round(&clock, &directory, timeout, &mut sender, &mut receiver, epoch, day).await;
-        let _ = reply.send(result); // a cancelled caller just drops its receiver
-    }
-}
-
-/// One `GetEpoch` round: send the query, await THIS epoch's reply from the configured
-/// directory (a mismatched / malformed frame is ignored).
-async fn fetch_round<S, R, E>(
-    clock: &E,
-    directory: &PublicKey,
-    timeout: Duration,
-    sender: &mut S,
-    receiver: &mut R,
-    epoch: u32,
-    day: u64,
-) -> Result<Option<FetchedEpoch>, OprfError>
-where
-    S: Sender<PublicKey = PublicKey>,
-    R: Receiver<PublicKey = PublicKey>,
-    E: Clock,
-{
-    let req = DirFrame::Get { epoch, day }.encode();
-    let sent = sender.send(Recipients::One(directory.clone()), req, false);
-    if sent.is_empty() {
-        return Err(OprfError::Transport("directory unreachable".into()));
-    }
-
-    let deadline = clock.sleep(timeout).fuse();
-    futures::pin_mut!(deadline);
-    loop {
-        let (from, buf) = futures::select! {
-            _ = deadline => return Err(OprfError::Transport("directory did not respond before deadline".into())),
-            msg = receiver.recv().fuse() => msg.map_err(|e| OprfError::Transport(format!("{e:?}")))?,
-        };
-        if from != *directory {
-            continue; // only trust the configured directory
+    /// The [`DirectoryClient`] actor body: sole owner of the `(sender, receiver)` pair,
+    /// serving `GetEpoch` lookups serially off its mailbox.
+    async fn client_actor<S, R, E>(
+        clock: E,
+        directory: PublicKey,
+        timeout: Duration,
+        mut sender: S,
+        mut receiver: R,
+        mut requests: futures::channel::mpsc::UnboundedReceiver<DirectoryMessage>,
+    ) where
+        S: Sender<PublicKey = PublicKey>,
+        R: Receiver<PublicKey = PublicKey>,
+        E: Clock,
+    {
+        while let Some(DirectoryMessage::Fetch { epoch_day: (epoch, day), reply }) = requests.next().await {
+            let result = Self::fetch_round(&clock, &directory, timeout, &mut sender, &mut receiver, epoch, day).await;
+            let _ = reply.send(result); // a cancelled caller just drops its receiver
         }
-        match DirFrame::decode(buf.as_ref()) {
-            // The directory replied that this epoch was never finalized.
-            Ok(DirFrame::Unknown { epoch: e }) if e == epoch => return Ok(None),
-            // The canonical record for the epoch we asked about.
-            Ok(DirFrame::Found(info)) if info.epoch == epoch => return Ok(Some(*info)),
-            // A reply for a different epoch, a `Get` echo, or a malformed frame — ignore.
-            _ => continue,
+    }
+
+    /// One `GetEpoch` round: send the query, await THIS epoch's reply from the configured
+    /// directory (a mismatched / malformed frame is ignored).
+    async fn fetch_round<S, R, E>(
+        clock: &E,
+        directory: &PublicKey,
+        timeout: Duration,
+        sender: &mut S,
+        receiver: &mut R,
+        epoch: u32,
+        day: u64,
+    ) -> Result<Option<FetchedEpoch>, OprfError>
+    where
+        S: Sender<PublicKey = PublicKey>,
+        R: Receiver<PublicKey = PublicKey>,
+        E: Clock,
+    {
+        let req = DirFrame::Get { epoch, day }.encode();
+        let sent = sender.send(Recipients::One(directory.clone()), req, false);
+        if sent.is_empty() {
+            return Err(OprfError::Transport("directory unreachable".into()));
+        }
+
+        let deadline = clock.sleep(timeout).fuse();
+        futures::pin_mut!(deadline);
+        loop {
+            let (from, buf) = futures::select! {
+                _ = deadline => return Err(OprfError::Transport("directory did not respond before deadline".into())),
+                msg = receiver.recv().fuse() => msg.map_err(|e| OprfError::Transport(format!("{e:?}")))?,
+            };
+            if from != *directory {
+                continue; // only trust the configured directory
+            }
+            match DirFrame::decode(buf.as_ref()) {
+                // The directory replied that this epoch was never finalized.
+                Ok(DirFrame::Unknown { epoch: e }) if e == epoch => return Ok(None),
+                // The canonical record for the epoch we asked about.
+                Ok(DirFrame::Found(info)) if info.epoch == epoch => return Ok(Some(*info)),
+                // A reply for a different epoch, a `Get` echo, or a malformed frame — ignore.
+                _ => continue,
+            }
         }
     }
 }

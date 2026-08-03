@@ -6,8 +6,13 @@
 //! — driving one [`FsState`](fp_state::fs::FsState). See `docs/unified-plane-architecture.md`.
 //!
 //! - [`block`] — the inline-command consensus block [`FsBlock`](block::FsBlock).
-//! - [`marshal`] — the [`FsStore`](marshal::FsStore) actor + [`FsHandle`](marshal::FsHandle)
-//!   + [`FsEngine`](marshal::FsEngine) (`Deferred`/`Marshaled` + Simplex + marshal + broadcast + backfill).
+//! - [`fs_store`] — the [`FsStore`](fs_store::FsStore) front actor + the
+//!   [`FsMailbox`](fs_store::FsMailbox) ingress + the ordered
+//!   [`FsApplier`](fs_store::applier::FsApplier) (sole state owner) + the block-budget /
+//!   idle-pace [`policy`](fs_store::policy).
+//! - [`engine`] — [`FsEngine`](engine::FsEngine)
+//!   (`Deferred`/`Marshaled` + Simplex + marshal + broadcast + backfill).
+//! - [`genesis`] — the deterministic height-0 genesis anchor block.
 //! - [`agreement`] — the consensus-backed [`DkgAgreement`](fp_state::management::DkgAgreement)
 //!   ([`FsConsensusAgreement`](agreement::FsConsensusAgreement)) over the one log.
 //! - [`keyring`] — the **per-epoch key lifecycle driver**: automatic epoch rollover (a fresh
@@ -16,5 +21,12 @@
 
 pub mod agreement;
 pub mod block;
+pub mod engine;
+pub mod fs_store;
+pub mod genesis;
 pub mod keyring;
-pub mod marshal;
+
+pub use engine::{FsBlk, FsEngine};
+pub use fs_store::{FsMailbox, FsStore, FsStoreMessage, FsSubmitError};
+pub use genesis::fs_genesis_block;
+pub use keyring::{KeyringDkgChannel, KeyringDriver, KeyringParams};

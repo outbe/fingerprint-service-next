@@ -5,9 +5,9 @@
 //!
 //! It stands up a faithful slice of `node-full` for every node — the always-on unified FS
 //! engine, the D5 cold boot (one serialized gen-0 DKG per in-window epoch), the merged
-//! Evaluate actor ([`eval_spawn`]) with its control mailbox, the multi-epoch lifecycle bridge
+//! Evaluate actor ([`EvalActor`]) with its control mailbox, the multi-epoch lifecycle bridge
 //! (whole-map verdicts + view retire + `DestructionAck` submission), and the
-//! [`run_keyring_driver`]. Exactly as in production there is **one p2p identity per host**:
+//! [`KeyringDriver`]. Exactly as in production there is **one p2p identity per host**:
 //! node 0 is both a share-holding committee member AND the host whose front door computes the
 //! fingerprints. Then it asserts, in order:
 //!
@@ -39,11 +39,11 @@ use commonware_utils::ordered::Set;
 use futures::channel::mpsc as fmpsc;
 use futures::StreamExt as _;
 
-use fp_consensus::keyring::{run_keyring_driver, KeyringDkgChannel, KeyringParams};
-use fp_consensus::marshal::{FsEngine, FsHandle};
+use fp_consensus::keyring::{KeyringDkgChannel, KeyringDriver, KeyringParams};
+use fp_consensus::{FsEngine, FsMailbox};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_node::FpNode;
-use fp_p2p::{dkg_run, eval_spawn, DirectGateway, DkgShare, LocalAgreement, OprfBackend, OprfError};
+use fp_p2p::{Ceremony, EvalActor, DirectGateway, DkgShare, LocalAgreement, OprfBackend, OprfError};
 use fp_state::dedup::{DedupConfig, TimeAnchor};
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
 use fp_state::management::canonical_window;
@@ -167,7 +167,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
 
     // ---- D5 cold boot: one serialized gen-0 DKG per in-window epoch {0, 1, 2, 3}, over the
     // ONE registered DKG channel per node (the KeyringDkgChannel hands each round a fresh
-    // receiver — dkg_run consumes one per round). Every node runs the same epochs in the
+    // receiver — a Ceremony consumes one per round). Every node runs the same epochs in the
     // same ascending order, so the rounds line up. LocalAgreement: reliable honest net, no
     // engines yet — exactly reshare_live's gen-0 idiom. ----
     let boot_epochs: Vec<u32> = vec![0, 1, 2, 3];
@@ -185,20 +185,21 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                 // them (node-full's boot does the same; see run_boot_dkg).
                 let (tx, rx) = channel.round();
                 c.sleep(PHASE_TIMEOUT).await;
-                let share = dkg_run(
-                    tx,
-                    rx,
-                    c.child("dkg"),
-                    k.clone(),
-                    dset.clone(),
-                    dset.clone(),
-                    None,
-                    fp_types::key_round(e, 0),
-                    nsc.clone(),
-                    None,
-                    PHASE_TIMEOUT,
-                    LocalAgreement,
-                )
+                let share = Ceremony {
+                    sender: tx,
+                    receiver: rx,
+                    context: c.child("dkg"),
+                    my_key: k.clone(),
+                    dealer_set: dset.clone(),
+                    player_set: dset.clone(),
+                    prior_share: None,
+                    round: fp_types::key_round(e, 0),
+                    namespace: nsc.clone(),
+                    previous: None,
+                    phase_timeout: PHASE_TIMEOUT,
+                    agreement: LocalAgreement,
+                }
+                .run()
                 .await
                 .expect("boot DKG round ok");
                 shares.insert(e, share);
@@ -229,7 +230,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     }
 
     // ---- now start the always-on unified FS engines (one per node) ----
-    let mut fs_handles: Vec<FsHandle<Suite>> = Vec::with_capacity(N);
+    let mut fs_handles: Vec<FsMailbox<Suite>> = Vec::with_capacity(N);
     let mut engine_handles = Vec::with_capacity(N);
     for (idx, pk) in node_pks.iter().enumerate() {
         let state = FsState::<Suite, _>::open_with_keep_generations(
@@ -291,7 +292,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
             node.install_epoch(e, 0, s.share.clone(), EpochStatus::Pending);
         }
         let (erased_tx, mut erased_rx) = fmpsc::unbounded();
-        let (mailbox, combine) = eval_spawn(
+        let (mailbox, combine) = EvalActor::start(
             context.child("eval").with_attribute("node", idx),
             etx,
             erx,
@@ -397,7 +398,16 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         };
         let initial: BTreeMap<u32, DkgShare> = std::mem::take(&mut node_shares[idx]);
         context.child("keyring").with_attribute("node", idx).spawn(move |c| {
-            run_keyring_driver(c, handle, ktx, krx, mailbox, params, initial)
+            KeyringDriver {
+                ctx: c,
+                fs_handle: handle,
+                keyring_sender: ktx,
+                keyring_receiver: krx,
+                mailbox,
+                params,
+                initial,
+            }
+            .run()
         });
     }
 
@@ -497,7 +507,7 @@ where
 }
 
 /// The consensus "today" as of the latest applied height.
-async fn current_day(handle: &FsHandle<Suite>) -> u64 {
+async fn current_day(handle: &FsMailbox<Suite>) -> u64 {
     let mut pings = handle.subscribe().await.expect("fs plane live");
     let h = pings.recv().await.expect("a height ping");
     ANCHOR.current_day(h)
@@ -506,7 +516,7 @@ async fn current_day(handle: &FsHandle<Suite>) -> u64 {
 /// Poll the directory until `epoch` is finalized; returns the consensus day the finalize
 /// was first OBSERVED on (an upper bound on its landing day — tight enough here, where a
 /// poll happens every 500 ms of simulated time and a day is ~17 s of block production).
-async fn wait_for_epoch_finalized<E: Clock>(ctx: &E, handle: &FsHandle<Suite>, epoch: u32) -> Option<u64> {
+async fn wait_for_epoch_finalized<E: Clock>(ctx: &E, handle: &FsMailbox<Suite>, epoch: u32) -> Option<u64> {
     for _ in 0..400 {
         let day = current_day(handle).await;
         if handle.epoch_status(epoch, day).await.is_some() {
@@ -518,7 +528,7 @@ async fn wait_for_epoch_finalized<E: Clock>(ctx: &E, handle: &FsHandle<Suite>, e
 }
 
 /// Sleep-poll until the consensus day reaches `day`.
-async fn wait_for_day<E: Clock>(ctx: &E, handle: &FsHandle<Suite>, day: u64) {
+async fn wait_for_day<E: Clock>(ctx: &E, handle: &FsMailbox<Suite>, day: u64) {
     for _ in 0..400 {
         if current_day(handle).await >= day {
             return;

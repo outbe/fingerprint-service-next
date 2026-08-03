@@ -3,7 +3,7 @@
 //! The distributed `Evaluate`/`Combine` transport. A host has **one p2p identity**: one key,
 //! one address, one `Evaluate` channel, one actor serving every role on it.
 //!
-//! - [`eval_spawn`] / [`EvalMailbox`] / [`CombineHandle`] — the host's **one** Evaluate actor.
+//! - [`EvalActor`] / [`EvalMailbox`] / [`CombineHandle`] — the host's **one** Evaluate actor.
 //!   On its single channel it answers a peer's `"Q"` (computing its shard, S2-validating via
 //!   [`FpNode::evaluate_wire`](fp_node::FpNode::evaluate_wire)), routes inbound `"S"` shards to
 //!   the round that asked for them, serves a peer's remote `"C"`, and gathers this host's own
@@ -18,10 +18,10 @@
 //!   blinds, sends `"C"` to one serving host, verifies the returned `σ` against `PK_e`,
 //!   unblinds, finalizes. Also implements [`OprfBackend`], so the gRPC front door is identical
 //!   either way.
-//! - [`directory_serve`] / [`DirectoryClient`] — the `GetEpoch` directory surface over p2p:
+//! - [`DirectoryServer`] / [`DirectoryClient`] — the `GetEpoch` directory surface over p2p:
 //!   peers read the canonical `(epoch → PK_e, committee, window)` record that bootstraps the
 //!   committee endpoints and the front door's `PK_e`.
-//! - [`dkg_run`] — the initial DKG and each proactive reshare (no-dealer Feldman–Desmedt),
+//! - [`Ceremony`] — the initial DKG and each proactive reshare (no-dealer Feldman–Desmedt),
 //!   over the same identity.
 //!
 //! Aggregation is untrusted (O3): every shard is authenticated by its p2p **sender** (never the
@@ -30,8 +30,9 @@
 //! against `PK_e` by whoever asked for it. The OPRF math (`combine`/`verify`/`unblind`/
 //! `finalize`) is unchanged; only the fan-out is network I/O.
 //!
-//! The pieces live in the named submodules (`frame`, `eval`, `gateway`, `client`, `oprf`);
-//! everything above is re-exported here at the crate root.
+//! The pieces live in the named submodules (`frame`, `eval`, `gather`, `frontdoor`,
+//! `directory`, `dkg`, `client`, `oprf`); everything above is re-exported here at the crate
+//! root.
 
 use std::future::Future;
 
@@ -41,26 +42,29 @@ use thiserror::Error;
 use fp_core::{FpSuite, PsoFpV1};
 
 mod client;
-mod eval;
 mod frame;
-mod gateway;
+mod frontdoor;
+mod gather;
 mod oprf;
 
 pub mod directory;
 pub use directory::{
-    directory_refresh_channel, directory_serve, directory_serve_refreshing, DirMember,
-    DirectoryClient, FetchedEpoch,
+    directory_refresh_channel, DirMember, DirectoryClient, DirectoryMessage, DirectoryRefresher,
+    DirectoryServer, FetchedEpoch,
 };
 
 pub mod dkg;
-pub use dkg::{dkg_run, DkgError, DkgOutput, DkgShare};
+pub use dkg::{Ceremony, DkgError, DkgOutput, DkgShare};
 // The agreement seam lives in `fp-state-management` (a management-plane concept); re-export
-// it here so `dkg_run`'s callers get it alongside the DKG API.
+// it here so the [`Ceremony`]'s callers get it alongside the DKG API.
 pub use fp_state::management::{DkgAgreement, LocalAgreement};
 
-pub use client::GatewayClient;
-pub use eval::{eval_spawn, CombineHandle, DirectGateway, EvalMailbox};
+pub mod eval;
+pub use eval::{CombineHandle, EvalActor, EvalMailbox, EvalMessage};
+
+pub use client::{FrontdoorMessage, GatewayClient};
 pub use frame::POINT_LEN;
+pub use frontdoor::DirectGateway;
 
 #[cfg(test)]
 mod tests;

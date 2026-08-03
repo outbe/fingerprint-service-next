@@ -1,5 +1,5 @@
 //! One-process wiring of the full topology: the gRPC `FingerprintService` →
-//! `GatewayClient` → the committee's **merged Evaluate actors** (`eval_spawn`), all over
+//! `GatewayClient` → the committee's **merged Evaluate actors** (`EvalActor`), all over
 //! commonware-p2p on one deterministic runtime. The client sends a remote `"C"` to host 0,
 //! which gathers the round — contributing its own shard in-process — and answers `"R"`. The
 //! service's async handler awaits that round trip; the resulting `F` matches a direct
@@ -24,7 +24,7 @@ use fp_canonical::{canonical, epoch_of, Direction};
 use fp_state::management::dkg::LocalCommittee;
 use fp_core::{ed25519, EpochStatus, FpSuite, PsoFpV1, N3f1};
 use fp_node::FpNode;
-use fp_p2p::{eval_spawn, GatewayClient};
+use fp_p2p::{EvalActor, GatewayClient};
 
 use crate::net::pso::transaction_fingerprinting::common::v1 as common;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
@@ -86,7 +86,7 @@ fn grpc_front_door_over_p2p_committee() {
             // serving with its control channel closed). The erased-share feed is likewise
             // unused (receiver dropped, sends ignored).
             let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
-            drop(eval_spawn(
+            drop(EvalActor::start(
                 context.child("host"),
                 tx,
                 rx,

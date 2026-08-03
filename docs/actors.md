@@ -2,7 +2,7 @@
 
 The house rules for concurrency in this repo, and the current actor inventory
 measured against them. Companion to `docs/channels.md` (the channel registry).
-Line references are a snapshot of branch `refactor/phase-1-registry-and-docs`
+Line references are a snapshot of branch `refactor/phase-2-actor-convention`
 (2026-08-03); symbols are the stable anchor if lines drift.
 
 ## 1. The rules
@@ -13,41 +13,42 @@ Line references are a snapshot of branch `refactor/phase-1-registry-and-docs`
    Fn>`); the only grep hits are test-only code and rustdoc mentions. Where a
    `Mutex` once serialized a resource, the shape is now "actor owns the
    `(sender, receiver)` pair, callers await a oneshot" — see
-   `GatewayClient` (`fp-p2p/src/client.rs:40`) and `DirectoryClient`
-   (`fp-p2p/src/directory.rs:376`), both of which say so in their rustdoc.
+   `GatewayClient` (`fp-p2p/src/client.rs:46`) and `DirectoryClient`
+   (`fp-p2p/src/directory/ingress.rs:302`), both of which say so in their rustdoc.
 
 2. **Every mailbox declares its bound and overflow policy at the construction
    site.** Bounded or unbounded is a decision, not a default, and the
    rationale lives next to the `mpsc::channel`/`unbounded` call (full table:
    `docs/channels.md` §2). The template is the `DirectoryRefresher`
-   (`fp-p2p/src/directory.rs:265-294`): capacity 4, `try_send`,
+   (`fp-p2p/src/directory/ingress.rs:255-282`): capacity 4, `try_send`,
    re-offer-on-next-poll, all stated on the type. The deliberate unbounded
    cases carry their rationale too — e.g. the per-round gather inboxes
-   (`fp-p2p/src/eval.rs:339`), where a bounded inbox would let a flooding
+   (`fp-p2p/src/eval/actor.rs:358`), where a bounded inbox would let a flooding
    peer evict honest shards below `need` (a liveness DoS).
 
 3. **`select_biased!` with the bias order justified in a comment.** Every
    biased select states why its first branch is first and why it cannot
    starve the rest:
-   - `eval_serve` (`fp-p2p/src/eval.rs:221`): control first so a
+   - `EvalActor::run` (`fp-p2p/src/eval/actor.rs:238`): control first so a
      just-installed generation is visible to the next round; every control
      arm is O(1) with no await, and a closed fused stream is skipped.
-   - `directory_serve_refreshing` (`fp-p2p/src/directory.rs:336`): refresh
+   - `DirectoryServer::run` (`fp-p2p/src/directory/actor.rs:79`): refresh
      first so a just-finalized generation is installed before the next query
      is answered.
-   - `keyring_reader` (`fp-consensus/src/keyring.rs:125`): inbox-swap first
-     so a new round's inbox is installed before its own traffic.
-   - `gather` (`fp-p2p/src/gateway.rs:209`): deadline-bounded shard drain.
+   - `keyring_reader` (`fp-consensus/src/keyring/channel.rs:55`): inbox-swap
+     first so a new round's inbox is installed before its own traffic.
+   - `GatherRound::run` (`fp-p2p/src/gather.rs:232`): deadline-bounded shard
+     drain.
 
    Plain `futures::select!` is a deviation that needs a written
-   justification: the DKG phase loops (`fp-p2p/src/dkg.rs:287,383,585,673`)
+   justification: the DKG phase loops (`fp-p2p/src/dkg/phases.rs:78,174,376,464`)
    are deadline-bounded gathers where no branch may be preferred (two message
    kinds interleave and a closed channel must not end the phase);
-   `agreement.rs:89`, `client.rs:136` and `directory.rs:461` are
+   `agreement.rs:89`, `client.rs:142` and `directory/ingress.rs:386` are
    two-branch deadline-vs-receive selects where bias is immaterial. The
    consensus actors use commonware's `select_loop!`
-   (`fp-consensus/src/marshal.rs:605,890`), which owns the
-   shutdown-vs-mailbox discipline.
+   (`fp-consensus/src/fs_store/actor.rs:157`, `fs_store/applier.rs:144`),
+   which owns the shutdown-vs-mailbox discipline.
 
 4. **Target shape: `<name>/{actor.rs, ingress.rs}` with struct actors.**
    `ingress.rs` holds the message enum (`<Name>Message`) and the cloneable
@@ -57,18 +58,22 @@ Line references are a snapshot of branch `refactor/phase-1-registry-and-docs`
    (Self, Mailbox)`, `actor.start(deps) -> Handle`, the loop a method,
    helpers methods. Exactly **one spawn entry point per subsystem**
    (`start`), which constructs its own internal channels and consumes a
-   config struct, not a dozen positional args. Today zero modules match the
-   file shape (the refactoring plan's Phase 2 does the packing); the rows
-   below record how far each actor is from it.
+   config struct, not a dozen positional args. Phase 2 landed the file shape
+   (`eval/`, `directory/`, `dkg/`, `fs_store/`, `keyring/` are split into
+   `{actor, ingress}`-style modules and the free entry fns are packed into
+   `EvalActor`/`Ceremony`/`KeyringDriver`/`DirectoryServer`/`GatherRound`);
+   the config structs and in-`start` channel construction are Phase 3 — the
+   rows below record each actor's remaining distance.
 
 5. **Pure decisions out of I/O loops.** Trigger math, boundary math and
    protocol rules live in table-tested pure functions the loop calls:
    `light_sync::{sync_targets, should_install, retirees}`
    (`bin/src/light_sync.rs:26,37,42`), `in_window_epochs` /
-   `partition_boot_epochs` (`bin/src/bin/node-full.rs:429,446`),
-   `FsStore::{select_block_commands, idle_pace}` (pure over `&self`),
-   `first_height_of_day` (`fp-consensus/src/keyring.rs:246`),
-   `begin_round`/`apply_verdicts` (`fp-p2p/src/eval.rs:138,174`).
+   `partition_boot_epochs` (`bin/src/bin/node-full.rs:438,455`),
+   `FsStore::{select_block_commands, idle_pace}` (pure over `&self`,
+   `fp-consensus/src/fs_store/policy.rs:53,81`),
+   `schedule::first_height_of_day` (`fp-consensus/src/keyring/schedule.rs:13`),
+   `EvalActor::{begin_round, apply_verdicts}` (`fp-p2p/src/eval/actor.rs:75,111`).
 
 6. **No free module-level functions.** Everything packs into a **trait**
    (when it is a seam: `OprfBackend`, `DedupBackend`, `DkgAgreement`), a
@@ -76,8 +81,11 @@ Line references are a snapshot of branch `refactor/phase-1-registry-and-docs`
    **actor** (when it owns a loop), or an **associated fn/method of the type
    it operates on** (when it is pure logic). Exempt: `fp-core` crypto leaf
    fns and `fp-canonical`'s spec-frozen encoders, where wire/spec identity
-   outranks the packing rule. Baseline is 66 free `pub fn`s; the packing is
-   Phase-2 work, tracked in the refactoring plan §3.4.
+   outranks the packing rule. Baseline was 66 free `pub fn`s; Phase 2 packed
+   the actor subsystems (`eval_spawn`/`dkg_run`/`run_keyring_driver`/
+   `directory_serve*`/`gather` are gone); the remaining families (config
+   defaults, mesh/keyfile/sharefile, `fp_grpc::serve*`, oprf blinder) ride
+   later phases, tracked in the refactoring plan §3.4.
 
 ## 2. Actor inventory
 
@@ -86,22 +94,23 @@ pending, so a row says "shape:" for its distance from the struct-actor form).
 
 | actor | site | verdict |
 |---|---|---|
-| **Evaluate actor** (`eval_serve`) | `fp-p2p/src/eval.rs:185`, spawned by `eval_spawn` (`:434`) | **The house exemplar for loop discipline.** Single owner of the p2p receiver, `FpNode` share ring, `epoch → generation → view` map, rid table, rid counter; `select_biased!` with written starvation analysis; every CPU-bound step offloaded (`.shared(true)`); drop-based round cleanup; rid allocated inside the actor makes registered-before-fan-out structural. Deviating on shape: a free async fn, not a struct actor; protocol (`EvalControl`, `:74`) + two handles (`EvalMailbox` `:488`, `CombineHandle` `:532`) + a frontdoor backend (`DirectGateway` `:591`) share one file; the erased-share channel is built by its callers instead of inside the subsystem; 12 positional args (`#[allow(too_many_arguments)]`). |
-| **FsStore** (front consensus actor) | `fp-consensus/src/marshal.rs:724`, `new` `:752`, loop `:881` | Closest to the target shape: a struct actor with `new(ctx, state, genesis) -> (Self, FsHandle)` and `start() -> Handle`; sole owner of the mempool + waiters; `select_loop!` over mailbox + applier reports. Deviating: `FsApplier` is constructed inside `FsStore::new` and spawned invisibly on the first line of `run` (`:884`) — a hidden second spawn; `FsHandle` (`:316`) is triple-role (Simplex `Application` + marshal `Reporter` + query surface); message enum and handle are file-inline, not an ingress module. |
-| **FsApplier** | `fp-consensus/src/marshal.rs:592`, loop `:604` | Compliant loop: sole owner of `FsState`, FIFO drain keeps applies in finalization order and reads consistent; halt-never-fork on storage faults (drops the marshal ack un-acknowledged). Deviating on shape: private, spawned by `FsStore` rather than listed by the engine's `start` among its handles. |
-| **Directory server** (`directory_serve_refreshing`) | `fp-p2p/src/directory.rs:325` | Compliant on state + select: owns the served snapshot alone, swaps it on refresh, bias justified. Its inbox is the model bounded mailbox (`DirectoryRefresher`, `:272`). Deviating on shape: a caller-spawned free async fn — node-full wraps it in an anonymous poll bridge (`node-full.rs:632`) that waits for boot Finalizes and feeds refreshes; target is `DirectoryServerActor::start` owning its spawn. |
-| **Directory client** | `fp-p2p/src/directory.rs:376`, actor `:418` | Compliant spawn shape: `DirectoryClient::start` returns the cloneable handle, the actor owns the `(sender, receiver)` pair and serves lookups serially (the old channel-`Mutex` serialization expressed as an actor). Deviating: the protocol is a tuple alias (`FetchRequest`, `:365`), not a named message enum. |
-| **Gateway client** | `fp-p2p/src/client.rs:40`, actor `:80` | Same compliant shape as the directory client. Deviating: tuple-alias protocol (`CombineRequest`, `:25`); single-epoch pinned by its own TODO; the whole remote-`"C"` topology is test-support (kept for wire-path coverage, plan §3.3). |
-| **DKG reader + ceremony** (`dkg_reader`, `dkg_run`) | `fp-p2p/src/dkg.rs:199`, `:702` | Deviating — the last hand-rolled corner: `dkg_run` is a procedure that spawns its own reader; the ingress is a six-sender demux struct (`DkgDemux`, `:156`) instead of one typed mailbox; framing is 1-byte tags + a manual `frame()` helper (`:145`) where `frame.rs`/`directory.rs` already use commonware-codec enums; phase loops use unbiased `select!` (justified — see rule 3). Compliant on substance: unbounded demux channels are deliberate out-of-phase buffering, deadlines bound every phase, fresh dealer randomness per attempt. Target: a `Ceremony` type with phases as methods (plan §3.4). |
-| **Keyring reader** | `fp-consensus/src/keyring.rs:117` | Compliant loop (bias justified; stray inter-round traffic deliberately dropped). Deviating: a free fn whose spawn handle is dropped inside `KeyringDkgChannel::new` (`:159`) — the plan retains the handle when it moves to `keyring/channel.rs`. |
-| **Keyring driver** (`run_keyring_driver`) | `fp-consensus/src/keyring.rs:264` | Compliant on substance: owns its chains/cursor state, communicates only over channels, strictly one serialized round per height ping, height-pure triggers, crypto offloaded `.shared(true)`. Deviating: a free async fn spawned by the binary (`node-full.rs:226`); `KeyringParams` (`:187`) packs the statics but the fn still takes 7 args; it drives fp-p2p directly (`EvalMailbox`, `dkg_run`) — the cross-crate coupling the `GenerationSink`/`DkgRound` seams remove (plan §3.5). |
-| **bin bridges** (node-full) | destruction-ack forwarder `node-full.rs:756`; lifecycle bridge `:772`; directory poll bridge `:632` | Deviating by design debt: three anonymous closure actors inside the binary. The forwarder is a trivial pipe (erased-share feed → `FsCommand::DestructionAck`). The lifecycle bridge carries real S4 policy inline (whole-map verdicts per ping, retire-once tracking, share-erasure ordering) — flagged to become a named actor in the engine layer. |
-| **Light directory sync** (`run_directory_sync`) | `bin/src/light_sync.rs:51`, spawned `node-light.rs:239` | Compliant with the pure-decisions rule: the actor body lives in the lib crate (so the deterministic-runtime test drives the exact production code) and its three rules are pure functions. Deliberately a fixed-period poll loop — see §3. |
-| **Light drain sinks** (×5) | `node-light.rs:137-148` | Trivial by design: no-op `while recv()` loops whose only job is keeping channels 5–9 registered (an unregistered channel tears down the whole connection — `docs/channels.md` §1). Nothing to converge. |
+| **Evaluate actor** (`EvalActor`) | `fp-p2p/src/eval/actor.rs:46`, started by `EvalActor::start` (`:143`), loop `run` (`:203`) | **The house exemplar for loop discipline.** Single owner of the p2p receiver, `FpNode` share ring, `epoch → generation → view` map, rid table, rid counter; `select_biased!` with written starvation analysis; every CPU-bound step offloaded (`.shared(true)`); drop-based round cleanup; rid allocated inside the actor makes registered-before-fan-out structural. Phase 2 landed the shape: a struct actor over `eval/{actor,ingress}.rs`; protocol (`EvalMessage`, `eval/ingress.rs:22`) + two handles (`EvalMailbox` `:83`, `CombineHandle` `:128`) in the ingress module; the frontdoor backend moved to `frontdoor.rs` (`DirectGateway`, `:27`). Remaining (Phase 3): the erased-share channel is built by its callers instead of inside the subsystem; 12 positional args (`#[allow(too_many_arguments)]`). |
+| **FsStore** (front consensus actor) | `fp-consensus/src/fs_store/actor.rs:46`, `new` `:79`, loop `:151` | Matches the target shape: a struct actor with `new(ctx, applier, from_applier, genesis) -> (Self, FsMailbox)` and `start() -> Handle`; sole owner of the mempool + waiters; `select_loop!` over mailbox + applier reports; message enum + mailbox live in `fs_store/ingress.rs`, block policy in `fs_store/policy.rs`. The old hidden `FsApplier` spawn is gone — the applier is constructed in `FsEngine::new` and spawned by `FsEngine::start` as the fifth listed handle. Remaining: `FsMailbox` (`ingress.rs:125`) is triple-role (Simplex `Application` + marshal `Reporter` + query surface). |
+| **FsApplier** | `fp-consensus/src/fs_store/applier.rs:119`, loop `:143` | Compliant loop: sole owner of `FsState`, FIFO drain keeps applies in finalization order and reads consistent; halt-never-fork on storage faults (drops the marshal ack un-acknowledged). Shape resolved in Phase 2: constructed in `FsEngine::new` and listed by `FsEngine::start` among its handles. |
+| **Directory server** (`DirectoryServer`) | `fp-p2p/src/directory/actor.rs:27`, `start` `:43`, loop `:79` | Compliant on state + select: owns the served snapshot alone, swaps it on refresh, bias justified. Its inbox is the model bounded mailbox (`DirectoryRefresher`, `directory/ingress.rs:262`). `DirectoryServer::start` now owns its spawn (Phase 2). Remaining (Phase 4): node-full still wraps it in an anonymous poll bridge (`node-full.rs:642`) that waits for boot Finalizes and feeds refreshes. |
+| **Directory client** | `fp-p2p/src/directory/ingress.rs:302`, actor `:343` | Compliant spawn shape: `DirectoryClient::start` returns the cloneable handle, the actor owns the `(sender, receiver)` pair and serves lookups serially (the old channel-`Mutex` serialization expressed as an actor). The tuple-alias protocol became a named enum in Phase 2 (`DirectoryMessage::Fetch`, `:285`). |
+| **Gateway client** | `fp-p2p/src/client.rs:46`, actor `:86` | Same compliant shape as the directory client; the tuple alias became `FrontdoorMessage::Combine` (`client.rs:25`) in Phase 2. Remaining: single-epoch pinned by its own TODO; the whole remote-`"C"` topology is test-support (kept for wire-path coverage, plan §3.3). |
+| **DKG reader + ceremony** (`dkg_reader`, `Ceremony`) | `fp-p2p/src/dkg/ceremony.rs:111`, `:176` | Phase 2 packed `dkg_run` into the `Ceremony` type (fields = the round's inputs, one `run()`), with the phases as `pub(super)` fns in `dkg/phases.rs` and framing in `dkg/frame.rs`. Still hand-rolled inside: the ingress is a six-sender demux struct (`DkgDemux`, `ceremony.rs:68`) instead of one typed mailbox; framing is 1-byte tags + a manual `frame()` helper (`frame.rs:23`) where `frame.rs`/`directory/ingress.rs` already use commonware-codec enums — the `DkgFrame` codec swap is Phase 3; phase loops use unbiased `select!` (justified — see rule 3). Compliant on substance: unbounded demux channels are deliberate out-of-phase buffering, deadlines bound every phase, fresh dealer randomness per attempt. |
+| **Keyring reader** | `fp-consensus/src/keyring/channel.rs:47` | Compliant loop (bias justified; stray inter-round traffic deliberately dropped). Deviating: a free fn whose spawn handle is dropped inside `KeyringDkgChannel::new` (`channel.rs:99`) — handle retention is still open. |
+| **Keyring driver** (`KeyringDriver`) | `fp-consensus/src/keyring/driver.rs:89`, `run` `:123` | Compliant on substance: owns its chains/cursor state, communicates only over channels, strictly one serialized round per height ping, height-pure triggers, crypto offloaded `.shared(true)`; trigger math extracted to `keyring/schedule.rs` (Phase 2). Deviating: spawned by the binary (`node-full.rs:226-239`) rather than owning its spawn; `KeyringParams` (`driver.rs:27`) packs the statics but the struct still carries 7 wiring fields; it drives fp-p2p directly (`EvalMailbox`, `Ceremony`) — the cross-crate coupling the `GenerationSink`/`DkgRound` seams remove (plan §3.5). |
+| **bin bridges** (node-full) | destruction-ack forwarder `node-full.rs:769`; lifecycle bridge `:785`; directory poll bridge `:642` | Deviating by design debt: three anonymous closure actors inside the binary. The forwarder is a trivial pipe (erased-share feed → `FsCommand::DestructionAck`). The lifecycle bridge carries real S4 policy inline (whole-map verdicts per ping, retire-once tracking, share-erasure ordering) — flagged to become a named actor in the engine layer. |
+| **Light directory sync** (`run_directory_sync`) | `bin/src/light_sync.rs:51`, spawned `node-light.rs:238` | Compliant with the pure-decisions rule: the actor body lives in the lib crate (so the deterministic-runtime test drives the exact production code) and its three rules are pure functions. Deliberately a fixed-period poll loop — see §3. |
+| **Light drain sinks** (×5) | `node-light.rs:136-147` | Trivial by design: no-op `while recv()` loops whose only job is keeping channels 5–9 registered (an unregistered channel tears down the whole connection — `docs/channels.md` §1). Nothing to converge. |
 
-Request-scoped tasks — `combine_round` (`fp-p2p/src/eval.rs`), the per-round
-`gather`, per-`"Q"` evaluate offloads — are not actors: they own no long-lived
-state, are bounded by a round timeout, and clean up by drop.
+Request-scoped tasks — `EvalActor::combine_round` (`fp-p2p/src/eval/actor.rs`),
+the per-round `GatherRound::run` (`fp-p2p/src/gather.rs`), per-`"Q"` evaluate
+offloads — are not actors: they own no long-lived state, are bounded by a
+round timeout, and clean up by drop.
 
 ## 3. Deliberately NOT actors
 

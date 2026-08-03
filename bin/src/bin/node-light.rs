@@ -42,7 +42,7 @@ use commonware_runtime::{Clock, Handle, Quota, Spawner, Supervisor};
 use fp_core::{ed25519::PublicKey, N3f1};
 use fp_grpc::ComputeService;
 use fp_node::FpNode;
-use fp_p2p::{eval_spawn, DirectGateway, DirectoryClient};
+use fp_p2p::{DirectGateway, DirectoryClient, EvalActor};
 use fp_state::management::canonical_window;
 use fp_types::Suite;
 
@@ -54,9 +54,8 @@ use fp_bin::mesh::{resolve, Resolved, Role};
 // Shared p2p namespace + channel ids + framing consts now live in `fp-types` (single source
 // of truth; the "MUST match `node-full`" invariant is a compile-time fact).
 use fp_types::{
-    BACKLOG, DEDUP_BACKFILL_CHANNEL, DEDUP_BROADCAST_CHANNEL, DEDUP_CERT_CHANNEL,
-    DEDUP_RESOLVER_CHANNEL, DEDUP_VOTE_CHANNEL, DIRECTORY_CHANNEL, EVAL_CHANNEL, MAX_MSG,
-    P2P_NAMESPACE,
+    BACKLOG, DIRECTORY_CHANNEL, EVAL_CHANNEL, FS_BACKFILL_CHANNEL, FS_BROADCAST_CHANNEL,
+    FS_CERT_CHANNEL, FS_RESOLVER_CHANNEL, FS_VOTE_CHANNEL, MAX_MSG, P2P_NAMESPACE,
 };
 
 
@@ -135,11 +134,11 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
     // (DKG 0 / reshare 10 / directory 2 are addressed with `Recipients::One`/`Some` to committee
     // members only, so they never reach a light node and need no drain.)
     for (label, channel, quota) in [
-        ("drain_vote", DEDUP_VOTE_CHANNEL, Quota::per_second(fp_types::VOTE_QUOTA_PER_S)),
-        ("drain_cert", DEDUP_CERT_CHANNEL, Quota::per_second(fp_types::CERT_QUOTA_PER_S)),
-        ("drain_resolver", DEDUP_RESOLVER_CHANNEL, Quota::per_second(fp_types::RESOLVER_QUOTA_PER_S)),
-        ("drain_backfill", DEDUP_BACKFILL_CHANNEL, Quota::per_second(fp_types::BACKFILL_QUOTA_PER_S)),
-        ("drain_broadcast", DEDUP_BROADCAST_CHANNEL, Quota::per_second(fp_types::BROADCAST_QUOTA_PER_S)),
+        ("drain_vote", FS_VOTE_CHANNEL, Quota::per_second(fp_types::VOTE_QUOTA_PER_S)),
+        ("drain_cert", FS_CERT_CHANNEL, Quota::per_second(fp_types::CERT_QUOTA_PER_S)),
+        ("drain_resolver", FS_RESOLVER_CHANNEL, Quota::per_second(fp_types::RESOLVER_QUOTA_PER_S)),
+        ("drain_backfill", FS_BACKFILL_CHANNEL, Quota::per_second(fp_types::BACKFILL_QUOTA_PER_S)),
+        ("drain_broadcast", FS_BROADCAST_CHANNEL, Quota::per_second(fp_types::BROADCAST_QUOTA_PER_S)),
     ] {
         let (_drain_tx, mut drain_rx) = net.register(channel, quota, BACKLOG);
         ctx.child(label).spawn(move |_| async move {
@@ -195,7 +194,7 @@ async fn run(ctx: commonware_runtime::tokio::Context, cfg: Config) -> anyhow::Re
     // into the closed channel is ignored. Unbounded (were it live): at most 1 event per
     // (epoch, node) per process lifetime.
     let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
-    let (mailbox, combine) = eval_spawn(
+    let (mailbox, combine) = EvalActor::start(
         ctx.child("eval"),
         ev_tx,
         ev_rx,

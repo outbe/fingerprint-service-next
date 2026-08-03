@@ -20,9 +20,15 @@ use crate::frame::Frame;
 use crate::oprf::{blind_batch, unblind_finalize};
 use crate::{OprfBackend, OprfError, Suite};
 
-/// A `Combine` round request to the [`GatewayClient`]'s actor: the blinded batch plus the
-/// round's reply slot. Private protocol — callers use [`GatewayClient::fingerprint_batch`].
-type CombineRequest = (Vec<Point<Suite>>, futures::channel::oneshot::Sender<Result<Vec<Point<Suite>>, OprfError>>);
+/// A request to the [`GatewayClient`]'s actor. Callers use
+/// [`GatewayClient::fingerprint_batch`].
+pub enum FrontdoorMessage {
+    /// A `Combine` round request: the blinded batch plus the round's reply slot.
+    Combine {
+        blinded: Vec<Point<Suite>>,
+        reply: futures::channel::oneshot::Sender<Result<Vec<Point<Suite>>, OprfError>>,
+    },
+}
 
 /// The OPRF client that drives the committee **through a gateway**: it blinds,
 /// sends the blinded batch to one gateway's `Combine`, **verifies the returned
@@ -39,7 +45,7 @@ type CombineRequest = (Vec<Point<Suite>>, futures::channel::oneshot::Sender<Resu
 #[derive(Clone)]
 pub struct GatewayClient {
     epoch: u32,
-    requests: mpsc::UnboundedSender<CombineRequest>,
+    requests: mpsc::UnboundedSender<FrontdoorMessage>,
 }
 
 impl GatewayClient {
@@ -85,14 +91,14 @@ async fn gateway_client_actor<S, R, E>(
     timeout: Duration,
     mut sender: S,
     mut receiver: R,
-    mut requests: mpsc::UnboundedReceiver<CombineRequest>,
+    mut requests: mpsc::UnboundedReceiver<FrontdoorMessage>,
 ) where
     S: Sender<PublicKey = PublicKey>,
     R: Receiver<PublicKey = PublicKey>,
     E: Clock,
 {
     let mut req_id = 0u64;
-    while let Some((blinded, reply)) = requests.next().await {
+    while let Some(FrontdoorMessage::Combine { blinded, reply }) = requests.next().await {
         req_id += 1;
         let result =
             combine_round(&clock, epoch, &pk_e, &gateway, timeout, &mut sender, &mut receiver, req_id, &blinded)
@@ -168,7 +174,7 @@ impl OprfBackend for GatewayClient {
         // gateway Combine (via the actor) → [k_e]B per point (verified vs PK_e) → unblind → finalize.
         let (tx, rx) = futures::channel::oneshot::channel();
         self.requests
-            .unbounded_send((blinded.clone(), tx))
+            .unbounded_send(FrontdoorMessage::Combine { blinded: blinded.clone(), reply: tx })
             .map_err(|_| OprfError::Transport("gateway client actor closed".into()))?;
         let combined = rx
             .await
