@@ -66,7 +66,7 @@ use fp_types::{Suite, FS_NAMESPACE, MAX_MSG, P2P_NAMESPACE};
 use crate::boot::{Artifacts, BootDecision, Expiry};
 use crate::config::Config;
 use crate::fs_adapter::FsBackendAdapter;
-use crate::keyring_adapter::{CeremonyRound, EvalSink};
+use crate::keyring_adapter::{CeremonyRound, EvalSink, StrayTranscriptServer};
 use crate::light_sync;
 use crate::oprf_adapter::OprfBackendAdapter;
 use crate::mesh::{resolve, P2pPolicy, Resolved, Role};
@@ -588,7 +588,10 @@ impl Engine {
     /// (P2, handed in through [`CeremonyRound`]): each round persists its pinned dealer-log
     /// transcripts and its completed share for itself, so a share is durable before the
     /// driver can submit its `Finalize` or install it, and a pinned round's retry is
-    /// completable from disk.
+    /// completable from disk. The same store also backs the [`StrayTranscriptServer`], the
+    /// channel reader's standing stray-fetch responder: a straggler retrying a pinned round
+    /// after every peer completed it fetches those durable transcripts even though no
+    /// ceremony (and no serve-grace window) is alive anywhere.
     #[allow(clippy::too_many_arguments)] // long-lived resources + THE dkg channel; the scalars are packed in KeyringParams
     async fn spawn_keyring_driver(
         &self,
@@ -650,9 +653,13 @@ impl Engine {
         // window uses.
         let dkg_exec = CeremonyRound {
             ctx: self.ctx.child("keyring_exec"),
-            store: share_store,
+            store: share_store.clone(),
             keep: self.cfg.dedup.active_generations as usize,
         };
+        // The standing stray-fetch responder over the SAME store: a lone straggler
+        // retrying a pinned round after this node completed it fetches the durable
+        // transcripts through the channel's persistent reader — no live ceremony needed.
+        let stray = StrayTranscriptServer { store: share_store };
         self.ctx.child("keyring").spawn(move |c| {
             KeyringDriver {
                 ctx: c,
@@ -666,6 +673,7 @@ impl Engine {
                 // driver births every other chain from its boot rounds).
                 initial,
                 boot,
+                stray,
             }
             .run()
         });

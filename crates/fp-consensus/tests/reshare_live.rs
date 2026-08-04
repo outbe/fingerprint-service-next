@@ -354,6 +354,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
                 // The gen-0 ceremonies above ran externally (LocalAgreement, before the
                 // engines) — this scenario exercises exactly the reshare path.
                 boot: None,
+                stray: (), // no durable transcripts to serve in this harness
             }
             .run()
             .await

@@ -1898,6 +1898,7 @@ dependencies = [
  "fp-node",
  "fp-state",
  "futures",
+ "num-traits",
  "rand 0.10.2",
  "thiserror 2.0.18",
  "tracing",

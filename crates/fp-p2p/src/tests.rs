@@ -11,7 +11,10 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use commonware_cryptography::bls12381::dkg::feldman_desmedt::{Dealer, Info, Player, SignedDealerLog, Verdict};
+use commonware_cryptography::bls12381::dkg::feldman_desmedt::{
+    Dealer, DealerPrivMsg, DealerPubMsg, Info, Player, SignedDealerLog, Verdict,
+};
+use num_traits::ToPrimitive;
 use commonware_cryptography::bls12381::primitives::sharing::Mode;
 use commonware_cryptography::ed25519;
 use commonware_cryptography::Signer;
@@ -32,6 +35,7 @@ use fp_state::management::{canonical_window, EpochDirectory};
 use fp_state::management::dkg::{DealtKey, LocalCommittee};
 use fp_core::{csprng, EpochStatus, FpSuite, Point, PsoFpV1, Scalar, Share};
 
+use crate::dkg::{digest32, log_unfinalizable, Unfinalizable};
 use crate::frame::Frame;
 use crate::{
     directory_refresh_channel, Ceremony, DirectGateway, DirectoryClient, DirectoryServer,
@@ -827,6 +831,71 @@ impl ShareStore for MemShareStore {
     }
 }
 
+/// A deliberately-lax fault model for CRAFTING Byzantine dealer logs in tests:
+/// `max_faults = n - 1`, so `Dealer::finalize::<Lax>` keeps `Ok` results that the round's
+/// real `N3f1` model would omit as its too-many-reveals marker — the > `f`-reveal
+/// `Ok`-results shape only a Byzantine dealer can put on the wire (the log's signature does
+/// not depend on the fault model). Never handed to a live protocol object.
+struct Lax;
+
+impl commonware_utils::Faults for Lax {
+    fn max_faults(n: impl ToPrimitive) -> u32 {
+        n.to_u32().expect("n fits in u32").saturating_sub(1)
+    }
+}
+
+/// Craft `keys[dealer_idx]`'s signed dealer log for `info` offline: a real dealing whose
+/// results record an ack from each player in `ack_from` (real signatures, made with those
+/// players' keys) and a REVEAL for everyone else. `M` is the fault model handed to
+/// `Dealer::finalize` — pass `N3f1` for the honest shapes (full acks ⇒ selectable; > `f`
+/// reveals ⇒ the omitted-results marker) and [`Lax`] for the Byzantine > `f`-reveal
+/// `Ok`-results shape. Also returns the dealing's `(pub_msg, priv_msgs)` so a test can
+/// deliver the deal itself (a player whose ack a selected log records must hold a view for
+/// the dealer, or its finalize dies with `MissingPlayerDealing`).
+#[allow(clippy::type_complexity)]
+fn craft_log<M: commonware_utils::Faults>(
+    info: &Info<Var, ed25519::PublicKey>,
+    keys: &[ed25519::PrivateKey],
+    dealer_idx: usize,
+    ack_from: &[usize],
+) -> (
+    SignedDealerLog<Var, ed25519::PrivateKey>,
+    DealerPubMsg<Var>,
+    Vec<(ed25519::PublicKey, DealerPrivMsg)>,
+) {
+    let (mut dealer, pub_msg, priv_msgs) = Dealer::<Var, ed25519::PrivateKey>::start::<N3f1>(
+        csprng(),
+        info.clone(),
+        keys[dealer_idx].clone(),
+        None,
+    )
+    .expect("craft dealer");
+    for (ppk, priv_msg) in &priv_msgs {
+        let pi = keys.iter().position(|k| k.public_key() == *ppk).expect("player key");
+        if !ack_from.contains(&pi) {
+            continue;
+        }
+        let mut player = Player::<Var, ed25519::PrivateKey>::new(info.clone(), keys[pi].clone())
+            .expect("player new");
+        if let Verdict::Valid(ack) = player.dealer_message::<N3f1>(
+            keys[dealer_idx].public_key(),
+            pub_msg.clone(),
+            priv_msg.clone(),
+        ) {
+            dealer.receive_player_ack(ppk.clone(), ack).expect("crafted ack accepted");
+        }
+    }
+    (dealer.finalize::<M>(), pub_msg, priv_msgs)
+}
+
+/// Frame `bytes` as one DKG wire frame: `tag ‖ payload` (the byte-frozen `DkgFrame` layout
+/// the golden vectors pin).
+fn dkg_frame(tag: u8, bytes: &[u8]) -> Bytes {
+    let mut b = vec![tag];
+    b.extend_from_slice(bytes);
+    Bytes::from(b)
+}
+
 /// Distributed DKG (spec-0004 §4): `n` nodes each run a [`Ceremony`] over the
 /// simulated network — every node is both a Dealer and a Player. They must all
 /// converge to the **same** `PK_e`, each finalize a **distinct** share, and `t`
@@ -1137,6 +1206,20 @@ struct AgreementInner {
     canonical: Option<QualifiedLogs<PsoFpV1>>,
 }
 
+impl SharedAgreement {
+    /// A shared agreement PRE-PINNED with `canonical` — models resuming a round whose
+    /// canonical set an earlier deployment (or another proposer) already settled on the
+    /// consensus log: any submission is recorded but the pinned set always wins (S6).
+    fn pinned(canonical: QualifiedLogs<PsoFpV1>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(AgreementInner {
+                submissions: Vec::new(),
+                canonical: Some(canonical),
+            })),
+        }
+    }
+}
+
 impl DkgAgreement for SharedAgreement {
     async fn agree(
         &self,
@@ -1250,17 +1333,17 @@ fn distributed_dkg_finalizes_over_agreed_qualified_set() {
 }
 
 /// Drive the injection topology: 4 identities `{0,1,2,3}` where node 0 is a
-/// non-dealing **injector** that broadcasts `decoys` distinct self-signed logs for
-/// its own key to the first `victim_count` honest nodes, while nodes 1,2,3 run
+/// non-ceremony **injector** that broadcasts `decoys` distinct fully-acked (selectable)
+/// signed logs for its own key to the first `victim_count` honest nodes — plus variant 0's
+/// `P`/`V` deal to every honest player, so a variant that qualifies is also finalizable
+/// (post-propose-gate, an unfinalizable log can no longer qualify at all, and a selected
+/// log recording a player's ack demands that player hold a view) — while nodes 1,2,3 run
 /// honest [`Ceremony`]s through a shared agreement. Returns node 0's key, the agreed
 /// qualified set, every node's proposal, and the honest results.
 ///
-/// - `decoys == 1, victim_count == 3` ⇒ node 0 is a single (bogus) dealer that
+/// - `decoys == 1, victim_count == 3` ⇒ node 0 is a single selectable dealer that
 ///   **qualifies** (all see it) — the control that pins delivery.
 /// - `decoys == 2, victim_count == 3` ⇒ node 0 **equivocates** and is excluded.
-/// - `decoys == 1, victim_count == 2` ⇒ node 0 qualifies via nodes 1,2 (who gather
-///   it early and win the first-submission agreement), but node 3 never received it
-///   and must **fetch it by digest**.
 async fn run_injection_case(
     mut context: deterministic::Context,
     label: &'static str,
@@ -1291,32 +1374,44 @@ async fn run_injection_case(
     let set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
     let namespace = format!("pso-fp-dkg-inj-{label}").into_bytes();
 
-    // `decoys` distinct self-signed logs for node 0's key (independent polynomials
-    // ⇒ distinct commitments ⇒ distinct digests), each validly signed so
-    // `SignedDealerLog::check` accepts it.
+    // `decoys` distinct fully-acked SELECTABLE logs for node 0's key (independent
+    // polynomials ⇒ distinct commitments ⇒ distinct digests), each validly signed so
+    // `SignedDealerLog::check` accepts it, each statically finalizable (full acks, zero
+    // reveals) so the propose gate keeps it. Variant 0's deal (`P` + per-player `V`) is
+    // delivered too, so the honest players hold a view for node 0 if it qualifies.
     let info: Info<Var, ed25519::PublicKey> =
         Info::new::<N3f1>(&namespace, 0, None, Mode::default(), set.clone(), set.clone()).expect("info");
     let mut frames: Vec<Bytes> = Vec::with_capacity(decoys);
-    for _ in 0..decoys {
-        let (d, _, _) = Dealer::<Var, ed25519::PrivateKey>::start::<N3f1>(csprng(), info.clone(), keys[0].clone(), None)
-            .expect("decoy dealer");
-        let log: SignedDealerLog<Var, ed25519::PrivateKey> = d.finalize::<N3f1>();
-        let mut b = vec![b'L'];
-        b.extend_from_slice(log.encode().as_ref());
-        frames.push(Bytes::from(b));
+    let mut deal_frames: Vec<(ed25519::PublicKey, Bytes, Bytes)> = Vec::new();
+    for v in 0..decoys {
+        let (log, pub_msg, priv_msgs) = craft_log::<N3f1>(&info, &keys, 0, &[0, 1, 2, 3]);
+        frames.push(dkg_frame(b'L', log.encode().as_ref()));
+        if v == 0 {
+            let p_frame = dkg_frame(b'P', pub_msg.encode().as_ref());
+            deal_frames = priv_msgs
+                .iter()
+                .filter(|(ppk, _)| *ppk != pks[0])
+                .map(|(ppk, pv)| (ppk.clone(), p_frame.clone(), dkg_frame(b'V', pv.encode().as_ref())))
+                .collect();
+        }
     }
     if decoys == 2 {
         assert_ne!(frames[0].as_ref(), frames[1].as_ref(), "the two equivocation variants must differ");
     }
     let victims: Vec<ed25519::PublicKey> = pks[1..1 + victim_count].to_vec();
 
-    // Byzantine injector on node 0's channel: spam every decoy frame to the victims
-    // from t≈0 so their demux buffers every variant before they finalize.
+    // Byzantine injector on node 0's channel: spam variant 0's deal to every honest player
+    // and every log variant to the victims from t≈0, so their demux buffers every variant
+    // before they finalize.
     let (inj_tx, _inj_rx) = oracle.control(pks[0].clone()).register(0, quota).await.unwrap();
     if !frames.is_empty() {
         context.child("byz").spawn(move |ctx| async move {
             let mut inj_tx = inj_tx;
             for _ in 0..80 {
+                for (ppk, p_frame, v_frame) in &deal_frames {
+                    inj_tx.send(Recipients::One(ppk.clone()), p_frame.clone(), false);
+                    inj_tx.send(Recipients::One(ppk.clone()), v_frame.clone(), false);
+                }
                 for f in &frames {
                     inj_tx.send(Recipients::Some(victims.clone()), f.clone(), false);
                 }
@@ -1906,6 +2001,427 @@ fn dkg_agreement_refuses_without_durable_logs() {
         // The healthy nodes converge without node 0's participation in the agreement.
         let ok: Vec<&DkgShare> = results[1..].iter().map(|(_, r)| r.as_ref().expect("healthy node ok")).collect();
         assert_eq!(ok[0].sharing.public(), ok[1].sharing.public(), "healthy nodes disagree on PK_e");
+    });
+}
+
+/// Spawn one full-committee [`Ceremony`] per identity on `channel` (everyone deals and
+/// plays), all through the one `agreement` and their per-node `stores`, and collect every
+/// node's result — successes AND failures, since the degraded cases assert on the exact
+/// error. `timeouts` is per node: a muted node's phases run AHEAD of the connected
+/// dealers' (their deal/ack waits burn full deadlines its own phases don't), so it needs
+/// the longer budget a real deployment's generous phase windows give (the same skew the
+/// pinned-retry test absorbs the same way).
+#[allow(clippy::too_many_arguments)]
+async fn run_committee_round(
+    context: &mut deterministic::Context,
+    oracle: &SimOracle,
+    keys: &[ed25519::PrivateKey],
+    namespace: &[u8],
+    round: u64,
+    channel: u64,
+    agreement: SharedAgreement,
+    stores: &[MemShareStore],
+    timeouts: &[Duration],
+) -> Vec<Result<DkgShare, DkgError>> {
+    let set: Set<ed25519::PublicKey> = Set::from_iter_dedup(keys.iter().map(|k| k.public_key()));
+    let quota = Quota::per_second(NonZeroU32::MAX);
+    let mut handles = Vec::with_capacity(keys.len());
+    for ((key, store), &timeout) in keys.iter().zip(stores).zip(timeouts) {
+        let (tx, rx) = oracle.control(key.public_key()).register(channel, quota).await.unwrap();
+        let (k, ds, ps, ns, ag, st) = (
+            key.clone(),
+            set.clone(),
+            set.clone(),
+            namespace.to_vec(),
+            agreement.clone(),
+            store.clone(),
+        );
+        handles.push(context.child("dkg").spawn(move |c| {
+            Ceremony {
+                sender: tx,
+                receiver: rx,
+                context: c,
+                my_key: k,
+                dealer_set: ds,
+                player_set: ps,
+                prior_share: None,
+                round,
+                namespace: ns,
+                previous: None,
+                phase_timeout: timeout,
+                agreement: ag,
+                store: st,
+                keep: 2,
+                min_acks: 0,
+            }
+            .run()
+        }));
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    for h in handles {
+        out.push(h.await.expect("dkg task joined"));
+    }
+    out
+}
+
+/// The propose gate drops a Byzantine statically-unfinalizable log (dkg residual 1, test
+/// (i), Byzantine shape): node 0 injects ONE fully-signed log whose `Ok` results carry
+/// **2 reveals > f = 1** — the shape only a Byzantine dealer can produce, since an honest
+/// dealer omits its results past `f` (crafted here via [`Lax`]). Every honest node gathers
+/// it as node 0's single variant (delivery of a single injected selectable log is pinned by
+/// [`distributed_dkg_excludes_equivocating_dealer`]'s control case on the same topology)
+/// but the propose gate drops it, so it is **gathered yet never proposed**: the honest
+/// nodes pin `{1,2,3}` — still at the finalize floor, so no refusal — and complete.
+///
+/// Also pins the classifier itself on all three offline-craftable shapes: Byzantine
+/// `Ok`-results with > `f` reveals, the honest omitted-results marker, and a selectable
+/// full-ack log.
+#[test]
+fn dkg_propose_drops_byzantine_unfinalizable_log() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(120));
+    executor.start(|mut context| async move {
+        let keys: Vec<ed25519::PrivateKey> =
+            (0..4).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
+        let oracle = sim_network(&mut context, &pks).await;
+        link_all(&oracle, &pks).await;
+        let set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
+        let namespace = b"pso-fp-dkg-unfinalizable".to_vec();
+        let info: Info<Var, ed25519::PublicKey> =
+            Info::new::<N3f1>(&namespace, 0, None, Mode::default(), set.clone(), set.clone()).expect("info");
+
+        // The Byzantine log: acks from {0,1}, REVEALS for {2,3} — 2 > f = 1, kept as `Ok`
+        // results only because it was finalized under the lax crafting model.
+        let (byz_log, _, _) = craft_log::<Lax>(&info, &keys, 0, &[0, 1]);
+        let (_, byz) = byz_log.clone().check(&info).expect("crafted log verifies for the round");
+        assert_eq!(
+            log_unfinalizable(&byz, &set),
+            Some(Unfinalizable::TooManyReveals { reveals: 2, max_reveals: 1 }),
+            "the classifier must reject a >f-reveal Ok-results log"
+        );
+        // The honest sibling shapes, for the classifier's other arms (offline only).
+        let (ok_log, _, _) = craft_log::<N3f1>(&info, &keys, 1, &[0, 1, 2, 3]);
+        let (_, ok) = ok_log.check(&info).expect("full-ack log verifies");
+        assert_eq!(log_unfinalizable(&ok, &set), None, "a full-ack log is finalizable");
+        let (marker_log, _, _) = craft_log::<N3f1>(&info, &keys, 2, &[2]);
+        let (_, marker) = marker_log.check(&info).expect("marker log verifies");
+        assert_eq!(
+            log_unfinalizable(&marker, &set),
+            Some(Unfinalizable::ResultsOmitted),
+            "an honest dealer past f reveals omits its results — also unfinalizable"
+        );
+
+        // Inject the Byzantine log to every honest node from t≈0.
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let l_frame = dkg_frame(b'L', byz_log.encode().as_ref());
+        let honest: Vec<ed25519::PublicKey> = pks[1..].to_vec();
+        let (inj_tx, _inj_rx) = oracle.control(pks[0].clone()).register(0, quota).await.unwrap();
+        context.child("byz").spawn(move |ctx| async move {
+            let mut inj_tx = inj_tx;
+            for _ in 0..80 {
+                inj_tx.send(Recipients::Some(honest.clone()), l_frame.clone(), false);
+                ctx.sleep(Duration::from_millis(50)).await;
+            }
+        });
+
+        let agreement = SharedAgreement::default();
+        let mut handles = Vec::with_capacity(3);
+        for key in &keys[1..] {
+            let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
+            let (k, dset, pset, ag, ns) =
+                (key.clone(), set.clone(), set.clone(), agreement.clone(), namespace.clone());
+            handles.push(context.child("dkg").spawn(move |ctx| {
+                Ceremony {
+                    sender: tx,
+                    receiver: rx,
+                    context: ctx,
+                    my_key: k,
+                    dealer_set: dset,
+                    player_set: pset,
+                    prior_share: None,
+                    round: 0,
+                    namespace: ns,
+                    previous: None,
+                    phase_timeout: Duration::from_secs(1),
+                    agreement: ag,
+                    store: MemShareStore::default(),
+                    keep: 2,
+                    min_acks: 0,
+                }
+                .run()
+            }));
+        }
+        let mut results = Vec::with_capacity(3);
+        for h in handles {
+            results.push(h.await.expect("dkg task joined").expect("honest node finalized"));
+        }
+
+        // Gathered but NOT proposed: every honest proposal — and the pinned set — is
+        // exactly the three honest dealers; the Byzantine unfinalizable log never entered
+        // an agreement.
+        let inner = agreement.inner.lock().unwrap();
+        let canonical = inner.canonical.clone().expect("canonical agreed");
+        assert_eq!(canonical.len(), 3, "the unfinalizable dealer must be dropped from the pin");
+        assert!(canonical.iter().all(|(pk, _)| *pk != pks[0]), "the Byzantine dealer must not be pinned");
+        assert_eq!(inner.submissions.len(), 3, "every honest node proposed");
+        for s in &inner.submissions {
+            assert_eq!(s.len(), 3, "an unfinalizable gathered log leaked into a proposal");
+            assert!(s.iter().all(|(pk, _)| *pk != pks[0]), "node 0's log leaked into a proposal");
+        }
+        drop(inner);
+
+        // No fork, and the honest-only threshold key is usable.
+        let pk_e = *results[0].sharing.public();
+        for r in &results {
+            assert_eq!(*r.sharing.public(), pk_e, "honest nodes forked");
+        }
+        let t = results[0].sharing.required::<N3f1>() as usize;
+        assert_eq!(t, 3, "expected t=3 for n=4");
+        let p = Suite::h1(b"PSO-FP-v1 dkg unfinalizable probe");
+        let parts: Vec<_> = results.iter().map(|r| Suite::node_eval(&r.share, &p)).collect();
+        let sigma = Suite::combine(&results[0].sharing, &parts).expect("combine t shards");
+        assert!(Suite::verify_combined(&pk_e, &p, &sigma), "honest-only key fails PK_e verification");
+    });
+}
+
+/// The propose-refusal gate (dkg residual 1, tests (i) table + (ii)): a table over `n = 4`
+/// with `0 / 1 / 2` players MUTED — incoming links only, so deals and logs reach them but
+/// their acks and logs vanish outbound. The deal re-send fix cannot heal a dead return
+/// path, so this reaches the degraded gather deterministically (the "resend fix bypassed /
+/// drops injected" shape):
+///
+/// * **0 muted** — control: all complete, the full 4-dealer set pins.
+/// * **1 muted** — each connected dealer's log carries exactly `f = 1` reveal (still
+///   finalizable); the muted dealer's own log carries 3 > `f` and is **gathered by the
+///   muted node itself but never proposed**: every submission is the 3 connected dealers,
+///   that set pins, and ALL FOUR nodes complete (the muted player's share rides its own
+///   view / the pinned reveals).
+/// * **2 muted** — every dealer log in every gather is statically unfinalizable (the
+///   connected dealers' logs carry 2 > `f` reveals, so their own finalize emits the
+///   omitted-results marker), dropping every candidate: the round FAILS CLEANLY at propose
+///   on every node ([`DkgError::ProposeRefused`]) with **nothing pinned, nothing
+///   submitted, nothing persisted** — and a healthy retry of the same round id (links
+///   healed) then pins a fresh full set and completes.
+#[test]
+fn dkg_degraded_round_refuses_to_propose_then_heals() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(240));
+    executor.start(|context| async move {
+        for muted in [0usize, 1, 2] {
+            let label = match muted {
+                0 => "case0",
+                1 => "case1",
+                _ => "case2",
+            };
+            let mut cctx = context.child(label);
+            let n = 4usize;
+            let keys: Vec<ed25519::PrivateKey> =
+                (0..n).map(|_| ed25519::PrivateKey::random(&mut cctx)).collect();
+            let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
+            let oracle = sim_network(&mut cctx, &pks).await;
+            // Outgoing links only for the CONNECTED nodes: the last `muted` nodes receive
+            // everything but their sends vanish.
+            let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+            for a in 0..n {
+                for b in 0..n {
+                    if a != b && a < n - muted {
+                        oracle.add_link(pks[a].clone(), pks[b].clone(), link.clone()).await.unwrap();
+                    }
+                }
+            }
+            let agreement = SharedAgreement::default();
+            let stores: Vec<MemShareStore> = (0..n).map(|_| MemShareStore::default()).collect();
+            let round = (11u64 << 32) | muted as u64;
+            let namespace = format!("pso-fp-dkg-degraded-{muted}").into_bytes();
+            let timeout = Duration::from_secs(2);
+            // Muted nodes run ahead of the connected dealers (see `run_committee_round`) —
+            // give them the doubled budget so their gather window spans the slow logs.
+            let timeouts: Vec<Duration> =
+                (0..n).map(|i| if i >= n - muted { 2 * timeout } else { timeout }).collect();
+            let results = run_committee_round(
+                &mut cctx, &oracle, &keys, &namespace, round, 0, agreement.clone(), &stores, &timeouts,
+            )
+            .await;
+
+            match muted {
+                0 | 1 => {
+                    for (i, r) in results.iter().enumerate() {
+                        assert!(r.is_ok(), "case muted={muted}: node {i} must complete: {:?}", r.as_ref().err());
+                    }
+                    let inner = agreement.inner.lock().unwrap();
+                    let canonical = inner.canonical.clone().expect("a set must pin");
+                    let expected = n - muted;
+                    assert_eq!(canonical.len(), expected, "case muted={muted}: wrong pinned set size");
+                    if muted == 1 {
+                        // The muted dealer's own >f-reveal log was gathered (it ingests its
+                        // own log locally) but never proposed — by anyone, itself included.
+                        assert_eq!(inner.submissions.len(), n, "all four nodes must propose");
+                        for s in &inner.submissions {
+                            assert_eq!(s.len(), 3, "a >f-reveal log leaked into a proposal");
+                            assert!(s.iter().all(|(pk, _)| *pk != pks[3]), "the muted dealer must not be proposed");
+                        }
+                        assert!(canonical.iter().all(|(pk, _)| *pk != pks[3]), "the muted dealer must not be pinned");
+                    }
+                    drop(inner);
+                    let pk_e = *results[0].as_ref().unwrap().sharing.public();
+                    for r in &results {
+                        assert_eq!(*r.as_ref().unwrap().sharing.public(), pk_e, "case muted={muted}: fork");
+                    }
+                }
+                _ => {
+                    // Every node refuses at the propose choke point — loud, retryable,
+                    // NOTHING pinned/submitted/persisted (the fail-clean half of (ii)).
+                    for (i, r) in results.iter().enumerate() {
+                        match r {
+                            Ok(_) => panic!("node {i} must refuse to propose a degraded round"),
+                            Err(err) => assert!(
+                                matches!(err, DkgError::ProposeRefused(_)),
+                                "node {i}: expected a propose refusal, got: {err}"
+                            ),
+                        }
+                    }
+                    {
+                        let inner = agreement.inner.lock().unwrap();
+                        assert!(inner.submissions.is_empty(), "a refused round must not reach the agreement");
+                        assert!(inner.canonical.is_none(), "a refused round must pin nothing");
+                    }
+                    for (i, store) in stores.iter().enumerate() {
+                        assert_eq!(store.log_count(round), 0, "node {i} persisted transcripts for a refused round");
+                        assert!(store.persisted_shares().is_empty(), "node {i} persisted a share for a refused round");
+                    }
+
+                    // The healing half of (ii): restore the muted nodes' outgoing links and
+                    // retry the SAME round id (fresh channel — attempt 1's readers are
+                    // gone) with the same stores and agreement: a fresh valid set pins.
+                    for a in (n - muted)..n {
+                        for b in 0..n {
+                            if a != b {
+                                oracle.add_link(pks[a].clone(), pks[b].clone(), link.clone()).await.unwrap();
+                            }
+                        }
+                    }
+                    let retried = run_committee_round(
+                        &mut cctx,
+                        &oracle,
+                        &keys,
+                        &namespace,
+                        round,
+                        1,
+                        agreement.clone(),
+                        &stores,
+                        &vec![timeout; n],
+                    )
+                    .await;
+                    for (i, r) in retried.iter().enumerate() {
+                        assert!(r.is_ok(), "healed retry: node {i} must complete: {:?}", r.as_ref().err());
+                    }
+                    let inner = agreement.inner.lock().unwrap();
+                    let canonical = inner.canonical.clone().expect("the healed retry must pin");
+                    assert_eq!(canonical.len(), n, "the healed retry must pin the full fresh set");
+                    drop(inner);
+                    let pk_e = *retried[0].as_ref().unwrap().sharing.public();
+                    for r in &retried {
+                        assert_eq!(*r.as_ref().unwrap().sharing.public(), pk_e, "healed retry forked");
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Resume-onto-a-poisoned-pin fails diagnosably (dkg residual 1, test (iii)): a round
+/// whose PINNED set — from a pre-gate deployment or a Byzantine proposer — contains a
+/// statically-unfinalizable dealer log that sinks it below the finalize floor must fail
+/// with [`DkgError::PinnedUnfinalizable`] **naming the offending dealer**, before any
+/// fetch/finalize retry that cannot succeed and before any share exists.
+///
+/// Shape: dealers `{0,1,2}`, players `{0..3}`; the pinned set is dealer 0's Byzantine
+/// `Ok`-results log with 2 reveals > `f = 1` plus two valid logs — 2 usable < 3 required.
+/// Node 3 (player-only) resumes the round as the classic straggler: it gathers nothing (no
+/// dealer is live), proposes nothing (so the empty-resume path is preserved), learns the
+/// pin, seeds all three transcripts from its durable store, and must then fail fast.
+#[test]
+fn dkg_resume_onto_poisoned_pin_fails_diagnosably() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(60));
+    executor.start(|mut context| async move {
+        let keys: Vec<ed25519::PrivateKey> =
+            (0..4).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
+        let dealer_set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks[0..3].iter().cloned());
+        let player_set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
+        let namespace = b"pso-fp-dkg-poisoned-pin".to_vec();
+        let round = (9u64 << 32) | 2; // key_round(epoch = 9, generation = 2)
+        let info: Info<Var, ed25519::PublicKey> = Info::new::<N3f1>(
+            &namespace,
+            round,
+            None,
+            Mode::default(),
+            dealer_set.clone(),
+            player_set.clone(),
+        )
+        .expect("info");
+
+        // The poisoned pinned transcript set: dealer 0 Byzantine (2 reveals > f = 1, `Ok`
+        // results via the lax crafting model), dealers 1,2 valid. required = quorum(3) = 3.
+        let (poisoned, _, _) = craft_log::<Lax>(&info, &keys, 0, &[0, 1]);
+        let (valid1, _, _) = craft_log::<N3f1>(&info, &keys, 1, &[0, 1, 2, 3]);
+        let (valid2, _, _) = craft_log::<N3f1>(&info, &keys, 2, &[0, 1, 2, 3]);
+        let store = MemShareStore::default();
+        let mut canonical: QualifiedLogs<Suite> = Vec::new();
+        for (i, log) in [(0usize, &poisoned), (1, &valid1), (2, &valid2)] {
+            let raw = log.encode();
+            let digest = digest32(raw.as_ref());
+            canonical.push((pks[i].clone(), digest));
+            store.persist_log(round, &digest, raw.as_ref()).expect("preseed transcript");
+        }
+        canonical.sort_by(|a, b| a.0.cmp(&b.0));
+        let agreement = SharedAgreement::pinned(canonical);
+
+        // Node 3 resumes alone (no links — no peer is live; everything comes from disk).
+        let oracle = sim_network(&mut context, &pks).await;
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let (tx, rx) = oracle.control(pks[3].clone()).register(0, quota).await.unwrap();
+        let err = match (Ceremony {
+            sender: tx,
+            receiver: rx,
+            context: context.child("dkg"),
+            my_key: keys[3].clone(),
+            dealer_set,
+            player_set,
+            prior_share: None,
+            round,
+            namespace,
+            previous: None,
+            phase_timeout: Duration::from_millis(500),
+            agreement: agreement.clone(),
+            store: store.clone(),
+            keep: 2,
+            min_acks: 0,
+        })
+        .run()
+        .await
+        {
+            Ok(_) => panic!("a pin poisoned below the finalize floor must fail the round"),
+            Err(err) => err,
+        };
+
+        match &err {
+            DkgError::PinnedUnfinalizable { usable, required, offenders } => {
+                assert_eq!((*usable, *required), (2, 3), "2 valid pinned logs of 3 required");
+                assert!(
+                    offenders.contains(&format!("{:?}", pks[0])),
+                    "the offending dealer must be named: {offenders}"
+                );
+                assert!(
+                    offenders.contains("2 reveals > f = 1"),
+                    "the exact reason must be named: {offenders}"
+                );
+            }
+            other => panic!("expected the diagnosable PinnedUnfinalizable, got: {other}"),
+        }
+        // Failed BEFORE any fetch spin or share: the straggler still submitted its empty
+        // resume proposal (learning the pin), and no share was ever persisted.
+        assert_eq!(agreement.inner.lock().unwrap().submissions.len(), 1, "the resume submits once");
+        assert!(store.persisted_shares().is_empty(), "no share may exist for a poisoned round");
     });
 }
 

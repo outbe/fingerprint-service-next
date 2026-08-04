@@ -67,7 +67,10 @@
 //! not reject. This works identically on the real `authenticated::lookup` network and the
 //! deterministic simulated network — the channel is registered once, up front.
 //! [`KeyringDkgChannel`] stays **public** for harnesses that run gen-0 ceremonies
-//! externally.
+//! externally. Frames tagged for a round the reader is NOT running are offered to the
+//! channel's [`StrayFetchResponder`] before being dropped — the standing serve path that
+//! lets a lone straggler fetch a pinned round's durable transcripts from peers whose
+//! ceremonies have long returned (see [`seam`]).
 //!
 //! ## Serialization + crypto placement (hardening)
 //!
@@ -86,4 +89,5 @@ pub use channel::{ChannelClosed, KeyringDkgChannel, RoundReceiver, TaggedSender,
 pub use driver::{BootParams, KeyringDriver, KeyringParams};
 pub use seam::{
     DkgRound, GenerationSink, RoundDkgOutput, RoundError, RoundOutput, RoundParams, SinkClosed,
+    StrayFetchResponder,
 };

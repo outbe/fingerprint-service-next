@@ -17,7 +17,7 @@ use fp_state::management::{canonical_window, AgreementError, DkgAgreement, Quali
 
 use super::channel::KeyringDkgChannel;
 use super::schedule;
-use super::seam::{DkgRound, GenerationSink, RoundOutput, RoundParams};
+use super::seam::{DkgRound, GenerationSink, RoundOutput, RoundParams, StrayFetchResponder};
 use crate::agreement::FsConsensusAgreement;
 use crate::fs_store::FsMailbox;
 
@@ -200,7 +200,7 @@ struct EpochChain {
 /// [`GenerationSink`] (production: the host's ONE Evaluate actor), `D` the [`DkgRound`]
 /// executor (production: fp-p2p's `Ceremony` behind bin's adapter) — fp-consensus itself
 /// carries no fp-p2p dependency.
-pub struct KeyringDriver<S, R, E, G, D> {
+pub struct KeyringDriver<S, R, E, G, D, F = ()> {
     /// The driver's long-lived spawn/clock context.
     pub ctx: E,
     /// The FS plane: applied-height ping subscription + `Finalize` submission + agreement.
@@ -232,15 +232,23 @@ pub struct KeyringDriver<S, R, E, G, D> {
     /// Gen-0 boot-round inputs ([`BootParams`]) — `Some` on a production full node, `None`
     /// where the gen-0 ceremonies are run externally (test harnesses).
     pub boot: Option<BootParams>,
+    /// The stray-fetch seam ([`StrayFetchResponder`]) handed to the channel's persistent
+    /// reader: serves the durable transcripts of rounds this driver is NOT currently
+    /// running, so a lone straggler retrying a pinned round after this node completed it
+    /// can still fetch (production: bin's `StrayTranscriptServer` over the same
+    /// `ShareFileStore` the ceremonies persist through; `()` — the default — drops every
+    /// stray frame, the pre-seam behavior).
+    pub stray: F,
 }
 
-impl<S, R, E, G, D> KeyringDriver<S, R, E, G, D>
+impl<S, R, E, G, D, F> KeyringDriver<S, R, E, G, D, F>
 where
     S: Sender<PublicKey = PublicKey>,
     R: Receiver<PublicKey = PublicKey>,
     E: Spawner + Clock + Send + Sync + 'static,
     G: GenerationSink,
     D: DkgRound,
+    F: StrayFetchResponder,
 {
     /// Run the keyring driver forever (until the FS plane closes): one boot pass on start,
     /// then, on each applied-height ping, prune expired chains and run at most **one**
@@ -272,6 +280,7 @@ where
             params,
             initial,
             boot,
+            stray,
         } = self;
         let r = params.reshare_interval_blocks;
         let lead = params.rollover_lead_days;
@@ -285,8 +294,10 @@ where
         };
 
         // THE DKG channel (0+10 merge): ONE registration serves every ceremony — boot,
-        // rollover, reshare — with per-round `key_round` tagging as the isolation.
-        let mut channel = KeyringDkgChannel::new(&ctx, keyring_sender, keyring_receiver);
+        // rollover, reshare — with per-round `key_round` tagging as the isolation. The
+        // stray-fetch responder keeps completed pinned rounds servable between/after
+        // ceremonies (the lone-straggler retry path).
+        let mut channel = KeyringDkgChannel::new(&ctx, keyring_sender, keyring_receiver, stray);
         // The boot half (§6.1): the FIXED D5 in-window set — genesis-day math, so it never
         // grows at runtime.
         let mut boot = boot.map(|bp| BootRounds {

@@ -7,10 +7,17 @@
 //!
 //! No DKG round and no key material exists without persistence: the ceremony itself writes
 //! through its required [`ShareStore`] at every point where losing state would strand the
-//! round —
+//! round. Invariant (1) — **nothing pinned is unreconstructible OR unfinalizable**:
 //!
 //! * every log it is about to **propose** is durable BEFORE the agreement is invoked (an
-//!   agreement can only pin digests whose bytes this node holds durably);
+//!   agreement can only pin digests whose bytes this node holds durably) AND statically
+//!   finalizable (see [`log_unfinalizable`](super::log_unfinalizable)) — a pin is forever
+//!   (S6), and no durability makes finalize accept a log carrying more than `f` reveals; if
+//!   dropping doomed logs sinks the proposable set below the round's finalize floor, the
+//!   round REFUSES to propose (loud, retryable, nothing pinned), and a round that resumes
+//!   under a set some pre-gate or Byzantine proposer already poisoned below that floor
+//!   fails with a diagnosable [`DkgError::PinnedUnfinalizable`] naming the offending
+//!   dealers, never by spinning on fetch/finalize retries that cannot succeed;
 //! * every **pinned** log it holds or **fetches** is durable before finalize;
 //! * a round entered under an already-pinned agreement **reloads** pinned logs from the
 //!   store and **serves** them to peers (memory first, then the store), so a pinned round
@@ -34,7 +41,7 @@ use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_cryptography::Signer;
 use commonware_p2p::{Receiver, Sender};
 use commonware_runtime::{Clock, Spawner};
-use commonware_utils::ordered::Set;
+use commonware_utils::ordered::{Quorum, Set};
 use futures::channel::mpsc;
 use thiserror::Error;
 
@@ -43,9 +50,9 @@ use fp_core::Sharing;
 
 use super::frame::DkgFrame;
 use super::phases::{
-    guard_pinned_consistency, phase_ack, phase_agree, phase_deal, phase_fetch_missing,
-    phase_finalize, phase_gather_logs, phase_log, phase_serve_grace, settle_pinned_transcripts,
-    RoundCtx,
+    guard_pinned_consistency, guard_pinned_finalizable, phase_ack, phase_agree, phase_deal,
+    phase_fetch_missing, phase_finalize, phase_gather_logs, phase_log, phase_serve_grace,
+    settle_pinned_transcripts, RoundCtx,
 };
 use super::Faults;
 use crate::Var;
@@ -177,6 +184,35 @@ pub enum DkgError {
     /// lose, is exactly the state the persistence seam exists to prevent.
     #[error("dkg persistence: {0}")]
     Persistence(String),
+    /// The propose choke point dropped statically-unfinalizable dealer log(s) (invariant
+    /// (1)'s second clause: nothing pinned may be unfinalizable — see
+    /// [`log_unfinalizable`](super::log_unfinalizable)) and the remainder no longer reaches
+    /// the round's finalize floor. Loud and **retryable** with nothing pinned — the same
+    /// semantics as the persistence refusal: a later attempt on a healed mesh proposes a
+    /// fresh valid set for the same round id.
+    #[error("dkg propose refused: {0}")]
+    ProposeRefused(String),
+    /// The round's PINNED canonical set cannot pass finalize: after excluding its
+    /// statically-unfinalizable logs, fewer than the finalize floor remain. The pin is
+    /// forever (S6), so — unlike every other variant — **no retry of this round id can
+    /// succeed**; such a set was pinned by a pre-gate deployment or a Byzantine proposer
+    /// (the propose choke point refuses to create one). `offenders` names each poisoned
+    /// dealer log and why, so the failure is diagnosable instead of a retry loop of
+    /// fetch/finalize errors.
+    #[error(
+        "dkg pinned round unfinalizable: only {usable} of the pinned dealer logs can pass \
+         finalize (need {required}); {offenders} — the pin is forever (S6), no retry of \
+         this round id can succeed"
+    )]
+    PinnedUnfinalizable {
+        /// Pinned logs that can still pass finalize (held-and-valid, plus any not yet
+        /// fetched, counted optimistically).
+        usable: usize,
+        /// The finalize floor (`required_commitments`).
+        required: usize,
+        /// Each statically-unfinalizable pinned log: `dealer <pk>: <reason>; …`.
+        offenders: String,
+    },
 }
 
 // ----- demux channels: one per message kind, split into sender/receiver halves -----
@@ -315,6 +351,12 @@ pub struct Ceremony<S, R, E, A, St> {
     /// agreed dealer log(s)". Dropping under-acked variants here makes the dealer drop out
     /// of the gather, so the `min_dealers` gate refuses BEFORE anything is pinned and the
     /// retry converges once the mesh completes.
+    ///
+    /// This is stricter than — and complementary to — the always-on propose gate
+    /// ([`log_unfinalizable`](super::log_unfinalizable)): that gate drops only logs
+    /// finalize is guaranteed to REJECT (> `f` reveals / omitted results), while this one
+    /// also drops logs finalize would *accept* at the cost of leaving an unreached
+    /// player's share recoverable only from a reveal.
     pub min_acks: usize,
 }
 
@@ -349,6 +391,17 @@ where
         } = self;
         let n_players = NonZeroU32::new(player_set.len() as u32).ok_or(DkgError::Config("empty player set"))?;
         let my_pk = my_key.public_key();
+
+        // The round's finalize floor — how many valid dealer logs `Logs::select` demands
+        // before anyone can finalize: a dealer quorum, raised to the PREVIOUS sharing's
+        // quorum on a reshare (the interpolation threshold). This mirrors commonware's
+        // `Info::required_commitments` (private there), computed from the same public
+        // inputs, and gates both the propose choke point and the pinned-set guard below.
+        let required_commitments = {
+            let dealer_quorum = dealer_set.quorum::<Faults>();
+            let prev_quorum = previous.as_ref().map(DkgOutput::quorum::<Faults>).unwrap_or(0);
+            dealer_quorum.max(prev_quorum) as usize
+        };
 
         // Info is deterministic from the public inputs → identical across nodes.
         let info = Info::<Var, PublicKey>::new::<Faults>(
@@ -452,10 +505,13 @@ where
             .collect();
 
         // ----- Phase 4.5 (agree): settle the canonical qualified set -----
-        // `phase_agree` persists every log it is about to propose BEFORE invoking the
-        // agreement — the durability half of "an agreement can only pin digests whose bytes
-        // we hold durably" (the propose choke point).
-        let canonical = phase_agree(agreement, round, &have, &ctx.store).await?;
+        // The propose choke point (invariant (1)): `phase_agree` drops any
+        // statically-unfinalizable log — refusing to propose at all if that sinks the set
+        // below `required_commitments` — and persists every surviving log BEFORE invoking
+        // the agreement, so a pinned set is always reconstructible AND finalizable.
+        let canonical =
+            phase_agree(agreement, round, &have, &ctx.store, &ctx.player_set, required_commitments)
+                .await?;
         tracing::info!(round, agreed = canonical.len(), phase_ms = mark.elapsed().as_millis() as u64, "dkg phase 4.5 (agree via FS consensus) done");
         mark = Instant::now();
 
@@ -469,9 +525,19 @@ where
             tracing::info!(round, seeded, "dkg resume: seeded pinned dealer log(s) from the durable store");
         }
 
+        // The pinned-set guard, first pass (resume path): if the logs already on hand —
+        // gathered or seeded from the store — prove the PINNED set can never reach the
+        // finalize floor (a pre-gate or Byzantine pin), fail with the diagnosable
+        // `PinnedUnfinalizable` NOW, without burning a fetch deadline that cannot help.
+        guard_pinned_finalizable(&canonical, &have, &ctx.player_set, required_commitments)?;
+
         // ----- Phase 5a (fetch): retrieve any agreed log we don't already hold -----
         phase_fetch_missing(&mut ctx, &canonical, &mut have, &signed_by_digest, &mut chans.req_rx, &mut chans.resp_rx)
             .await?;
+
+        // Second pass, now exact: every pinned log is held, so a poisoned log that arrived
+        // only via the fetch is diagnosed here rather than as finalize's opaque `DkgFailed`.
+        guard_pinned_finalizable(&canonical, &have, &ctx.player_set, required_commitments)?;
 
         // Refuse to finalize a pinned log that commits to a DIFFERENT dealing than the one
         // this attempt's player acked (see `acked_pubs` above) — loud and retryable, never

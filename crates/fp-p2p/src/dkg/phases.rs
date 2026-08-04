@@ -3,15 +3,17 @@
 //! `dkg.rs` phase fns, verbatim.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
 use bytes::Bytes;
 use commonware_codec::{Decode, Encode};
 use commonware_cryptography::bls12381::dkg::feldman_desmedt::{
-    Dealer, DealerLog, DealerPrivMsg, DealerPubMsg, Info, Logs, Player, PlayerAck,
-    SignedDealerLog, Verdict,
+    Dealer, DealerLog, DealerLogSummary, DealerPrivMsg, DealerPubMsg, Info, Logs, Player,
+    PlayerAck, SignedDealerLog, Verdict,
 };
+use commonware_utils::ordered::Quorum;
 use commonware_cryptography::bls12381::primitives::group::Share;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_parallel::Sequential;
@@ -68,6 +70,101 @@ pub(super) struct RoundCtx<S, E, St> {
 /// variant keeps its checked `DealerLog` (for finalize) alongside the raw
 /// signed-log bytes (to re-serve on a peer's fetch-by-digest — see phase 5).
 pub(super) type Variants = BTreeMap<[u8; 32], (DealerLog<Var, PublicKey>, Bytes)>;
+
+/// Why a dealer log can NEVER pass finalize — decidable **statically**, from the signed log
+/// and the round's public committees alone, by any node (no view, no share, no peer state).
+///
+/// Finalize's per-log validity rule is commonware's `Info::check_dealer_log` (the
+/// `Logs::select` path `Player::finalize` and `observe` share). From the raw
+/// `SignedDealerLog`, a proposer can evaluate every one of its **structural** conditions:
+///
+/// 1. the log decodes under the round's player-count bound and its signature verifies for
+///    this round's `Info` (`SignedDealerLog::check`) — enforced where bytes enter (`gather`
+///    ingest, store seed, fetch reply), before any log reaches a [`Variants`] map;
+/// 2. the signer is a member of the round's dealer set — enforced at the same three entries;
+/// 3. the dealer actually **published results** — a log carrying the dealer's own
+///    too-many-reveals marker (`DealerLogSummary::TooManyReveals`) yields no per-player
+///    results at all ([`ResultsOmitted`](Self::ResultsOmitted));
+/// 4. the results cover **exactly the player set** — finalize zips results against the
+///    players and rejects any other key set ([`ResultsPlayerSetMismatch`](Self::ResultsPlayerSetMismatch));
+/// 5. the results carry **at most `f` reveals** (`max_faults` of the player count; a
+///    Byzantine dealer can sign `Ok` results with more — an honest one omits them per
+///    condition 3) ([`TooManyReveals`](Self::TooManyReveals)).
+///
+/// The remaining `check_dealer_log` conditions are **cryptographic**, not structural — the
+/// commitment's degree, a reshare commitment's binding to the previous sharing, each ack's
+/// signature, and each revealed share's consistency with the commitment. The vendored crate
+/// exposes no per-log public API for them (the commitment and ack internals are private), so
+/// they stay finalize's job; only a Byzantine dealer can violate them, and only by signing a
+/// log that fails every honest node's finalize identically (deterministic exclusion — no
+/// fork, and `Logs::select` skips an invalid log as long as enough valid ones remain).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unfinalizable {
+    /// The dealer published no per-player results (its own too-many-reveals marker):
+    /// finalize can neither verify acks nor recover reveals from this log.
+    ResultsOmitted,
+    /// The results carry more reveals than the fault model tolerates (`reveals > f`):
+    /// finalize rejects the log outright — revealing that many shares would let an
+    /// aggregating adversary reconstruct extra evaluation points.
+    TooManyReveals {
+        /// How many players the log records as reveals.
+        reveals: usize,
+        /// The round's cap: `max_faults` (`f`) of the player count.
+        max_reveals: usize,
+    },
+    /// The per-player results do not cover exactly the round's player set (missing or
+    /// foreign entries): finalize's player zip rejects the log.
+    ResultsPlayerSetMismatch,
+}
+
+impl fmt::Display for Unfinalizable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ResultsOmitted => {
+                write!(f, "the dealer omitted its results (its own too-many-reveals marker)")
+            }
+            Self::TooManyReveals { reveals, max_reveals } => {
+                write!(f, "{reveals} reveals > f = {max_reveals}")
+            }
+            Self::ResultsPlayerSetMismatch => {
+                write!(f, "results do not cover exactly the round's player set")
+            }
+        }
+    }
+}
+
+/// Statically classify `log` against the round's `player_set`: `Some(reason)` iff the log
+/// can **never** pass finalize (see [`Unfinalizable`] for the exact condition list and why
+/// this is the complete statically-checkable subset of finalize's validity rule). `None`
+/// means "structurally finalizable" — the cryptographic conditions remain finalize's job.
+pub fn log_unfinalizable(
+    log: &DealerLog<Var, PublicKey>,
+    player_set: &Set<PublicKey>,
+) -> Option<Unfinalizable> {
+    match log.summary() {
+        DealerLogSummary::TooManyReveals => Some(Unfinalizable::ResultsOmitted),
+        DealerLogSummary::Ok { acks, reveals } => {
+            let max_reveals = player_set.max_faults::<super::Faults>() as usize;
+            if reveals.len() > max_reveals {
+                return Some(Unfinalizable::TooManyReveals { reveals: reveals.len(), max_reveals });
+            }
+            // `acks` and `reveals` partition the results' (deduped) keys, so full coverage
+            // == disjoint membership + exact count.
+            let covered = acks.len() + reveals.len() == player_set.len()
+                && acks.iter().all(|p| player_set.position(p).is_some())
+                && reveals.iter().all(|p| player_set.position(p).is_some());
+            if !covered {
+                return Some(Unfinalizable::ResultsPlayerSetMismatch);
+            }
+            None
+        }
+    }
+}
+
+/// Render a poisoned-log list for an error/WARN line: `dealer <pk>: <reason>; …`.
+fn offenders(list: &[(PublicKey, Unfinalizable)]) -> String {
+    list.iter().map(|(pk, r)| format!("dealer {pk:?}: {r}")).collect::<Vec<_>>().join("; ")
+}
 
 /// The shared deadline-bounded gather loop (phases 3 and 4): drain `rx` into
 /// `state` via `on_msg` until `is_done(state)` reports the phase complete, one
@@ -398,19 +495,36 @@ where
 /// agreement returns the single set every honest node finalizes over; under
 /// `LocalAgreement` it is just our own proposal.
 ///
-/// **The propose choke point** (durability invariant): every log in the proposal is
-/// persisted through the round's [`ShareStore`] BEFORE `agreement.agree` is invoked, so an
-/// agreement can only ever pin digests whose bytes this node holds durably — a pinned set
-/// is forever (S6), and pinning digests that live only in round memory is exactly the
-/// retry-poisoning defect this seam exists to kill. A persist failure refuses the proposal
-/// (loud, retryable, nothing pinned). Bounded by construction: at most one single-variant
-/// log per committee dealer is ever persisted here (an equivocator's variants are excluded
-/// above, so a Byzantine dealer cannot grow the store).
+/// **The propose choke point** (invariant (1): nothing pinned is unreconstructible OR
+/// unfinalizable). A log is proposable only if it is **durable** AND **statically
+/// finalizable**, checked in that order's inverse:
+///
+/// * **finalizability** — every candidate is classified by [`log_unfinalizable`] and a
+///   doomed log is dropped BEFORE it can be proposed: a pinned set is forever (S6), so
+///   pinning a log finalize is guaranteed to reject (e.g. a degraded reshare where a
+///   dropped player turned every dealer's deal into a reveal and the count crossed `f`)
+///   burns the round id for every retry — durability cannot make invalid bytes valid. If
+///   the drop leaves fewer proposable logs than `required_commitments` (the finalize
+///   floor), the round REFUSES to propose — loud, retryable, nothing pinned, exactly the
+///   persistence-refusal semantics. When nothing was dropped, a small (even empty)
+///   proposal still goes to the agreement unchanged: that is the resume path — a
+///   straggler that gathered nothing must still submit to LEARN an already-pinned set.
+/// * **durability** — every surviving log is persisted through the round's [`ShareStore`]
+///   BEFORE `agreement.agree` is invoked, so an agreement can only ever pin digests whose
+///   bytes this node holds durably; pinning digests that live only in round memory is the
+///   retry-poisoning defect this seam exists to kill. A persist failure refuses the
+///   proposal the same way.
+///
+/// Bounded by construction: at most one single-variant log per committee dealer is ever
+/// persisted here (an equivocator's variants are excluded above, so a Byzantine dealer
+/// cannot grow the store).
 pub(super) async fn phase_agree<A, St>(
     agreement: A,
     round: u64,
     have: &BTreeMap<PublicKey, Variants>,
     store: &St,
+    player_set: &Set<PublicKey>,
+    required_commitments: usize,
 ) -> Result<QualifiedLogs<Suite>, DkgError>
 where
     A: DkgAgreement,
@@ -421,6 +535,39 @@ where
         .filter(|(_, variants)| variants.len() == 1)
         .map(|(pk, variants)| (pk.clone(), *variants.keys().next().expect("len == 1")))
         .collect();
+    // The finalizability half of the choke point: drop statically-unfinalizable logs, and
+    // refuse to propose at all if the drop sinks the set below the finalize floor.
+    let mut dropped: Vec<(PublicKey, Unfinalizable)> = Vec::new();
+    mine.retain(|(pk, digest)| {
+        let (log, _) =
+            have.get(pk).and_then(|v| v.get(digest)).expect("the proposal is built from `have`");
+        match log_unfinalizable(log, player_set) {
+            Some(reason) => {
+                dropped.push((pk.clone(), reason));
+                false
+            }
+            None => true,
+        }
+    });
+    if !dropped.is_empty() {
+        tracing::warn!(
+            round,
+            dropped = dropped.len(),
+            offenders = %offenders(&dropped),
+            "dkg propose gate: dropped statically-unfinalizable dealer log(s) — pinning \
+             them would burn the round for every retry"
+        );
+        if mine.len() < required_commitments {
+            return Err(DkgError::ProposeRefused(format!(
+                "{} of {required_commitments} required dealer logs remain proposable after \
+                 dropping {} statically-unfinalizable log(s) ({}) — refusing to pin an \
+                 unfinalizable set (retry when the mesh heals)",
+                mine.len(),
+                dropped.len(),
+                offenders(&dropped),
+            )));
+        }
+    }
     mine.sort_by(|a, b| a.0.cmp(&b.0));
     for (pk, digest) in &mine {
         let (_, bytes) =
@@ -430,6 +577,52 @@ where
             .map_err(|e| DkgError::Persistence(format!("persisting a proposable dealer log: {e}")))?;
     }
     agreement.agree(round, mine).await.map_err(|e| DkgError::Agreement(e.to_string()))
+}
+
+/// Refuse a round whose PINNED canonical set can never pass finalize — the resume-path
+/// mirror of [`phase_agree`]'s propose gate, for a pin this node did not make (a pre-gate
+/// deployment's, or a Byzantine proposer's): `Logs::select` skips an invalid log, so a
+/// pinned set stays completable as long as at least `required_commitments` of its logs are
+/// valid — but once the statically-poisoned pinned logs alone sink the count below that
+/// floor, no fetch and no retry of this round id can ever succeed (the pin is forever, S6).
+/// Fail it with a **diagnosable** error naming each offending dealer instead of spinning on
+/// fetch/finalize retries.
+///
+/// Counting is optimistic about pinned logs this node does not hold yet (they may still be
+/// valid — they are fetched and re-checked later), so the guard is safe to run BEFORE the
+/// peer fetch (failing fast without burning a fetch deadline when the poison is already on
+/// hand) and is exact when re-run AFTER it, when every pinned log is held.
+pub(super) fn guard_pinned_finalizable(
+    canonical: &QualifiedLogs<Suite>,
+    have: &BTreeMap<PublicKey, Variants>,
+    player_set: &Set<PublicKey>,
+    required_commitments: usize,
+) -> Result<(), DkgError> {
+    let mut poisoned: Vec<(PublicKey, Unfinalizable)> = Vec::new();
+    let mut usable = 0usize;
+    for (dpk, digest) in canonical {
+        match have.get(dpk).and_then(|v| v.get(digest)) {
+            // Not held yet (left for the peer fetch): optimistically usable — see above.
+            None => usable += 1,
+            Some((log, _)) => match log_unfinalizable(log, player_set) {
+                Some(reason) => poisoned.push((dpk.clone(), reason)),
+                None => usable += 1,
+            },
+        }
+    }
+    if usable < required_commitments {
+        return Err(DkgError::PinnedUnfinalizable {
+            usable,
+            required: required_commitments,
+            offenders: if poisoned.is_empty() {
+                "no held log is poisoned — the pinned set itself is below the finalize floor"
+                    .into()
+            } else {
+                format!("statically-unfinalizable pinned log(s): {}", offenders(&poisoned))
+            },
+        });
+    }
+    Ok(())
 }
 
 /// Settle the canonical (pinned) transcripts against the durable store, right after the

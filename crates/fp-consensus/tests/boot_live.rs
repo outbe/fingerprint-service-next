@@ -358,6 +358,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
                 params,
                 initial: BTreeMap::new(), // no pre-run ceremonies: the driver births every chain
                 boot: Some(BootParams { genesis_day, agreement_timeout: BOOT_AGREE_TIMEOUT }),
+                stray: (), // no durable transcripts to serve in this harness
             }
             .run()
             .await;
