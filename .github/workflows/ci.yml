@@ -108,8 +108,12 @@ jobs:
       # unchanged TP compute path (v1 ComputeSingle/Batch) AND the hardened dedup/seal path
       # (v2 claim -> cross-node duplicate -> seal -> GetSealedBatch recovery -> ClaimAfterSeal
       # freeze). Built optimised so the OPRF + consensus have runtime headroom on the runner.
+      # --test-threads=1: the two gates each spawn a full multi-node cluster; run
+      # concurrently they contend for the runner's 2 cores (8 node-full processes,
+      # BLS ceremonies + consensus), and the rollover gate's boot starves past its
+      # budget. Serialized, each cluster gets the whole box.
       - name: multiprocess e2e (--ignored, ci profile)
-        run: cargo test -p fp-bin --test multiprocess --profile ci --locked -- --ignored --nocapture
+        run: cargo test -p fp-bin --test multiprocess --profile ci --locked -- --ignored --nocapture --test-threads=1
 
   # The mesh-mode cluster gates. `mesh_mode` (IP-declared) and `mesh_dns` (name-declared) are
   # both ~30s and run on every PR: without them the declared-mesh path — key files, the peer

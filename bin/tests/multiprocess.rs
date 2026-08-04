@@ -345,9 +345,11 @@ async fn multiprocess_epoch_rollover() {
     // is asserted by `multiprocess_dkg_and_cross_node_dedup`, on a cluster with no imminent
     // boundary — here 2904 retires only ~16s after the ~60s boot completes, so an assertion
     // that it is still alive races the compressed clock on slower hardware.
-    // Budget: 4 gen-0 rounds + the immediately-due 2908 rollover round interleaved (~65 s
-    // alone, more when the dedup gate's cluster shares the box).
-    let f_cur = fp_until(&c0, settle_cur, 900).await.expect("cluster never booted (multi-epoch DKGs)");
+    // Budget: 4 gen-0 rounds + the immediately-due 2908 rollover round, height-anchored
+    // (one boot attempt per ping-pass since the driver unification) — ~65 s alone on a
+    // healthy box; a contended CI runner has been measured past the old 3-minute budget,
+    // so give it the margin CI can actually hold (the wait exits on first success).
+    let f_cur = fp_until(&c0, settle_cur, 2400).await.expect("cluster never booted (multi-epoch DKGs)");
 
     // Rollover: epoch 2908 goes Live at its boundary (day 20356 = height 8 compressed) with
     // NO restart and NO config bump — the whole point.
