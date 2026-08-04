@@ -4,9 +4,11 @@
 //!
 //! Every step is the production code path, not a re-implementation:
 //!
-//! 1. `fp_p2p::ShareStore::persist` on `fp_bin::sharefile::ShareFileStore` — the exact call the
-//!    keyring driver's `CeremonyRound` makes for each new generation — writes generation 0 and
-//!    then generation 1 to a real directory.
+//! 1. `fp_p2p::ShareStore::persist` on `fp_bin::sharefile::ShareFileStore` — the exact call
+//!    `Ceremony::run` makes for each completed round, through the store the keyring driver's
+//!    `CeremonyRound` hands it — writes generation 0 and then generation 1 to a real
+//!    directory (and `persist_log`, the ceremony's other write, leaves each round's
+//!    dealer-log transcripts beside them).
 //! 2. `fp_bin::sharefile::load_epoch` reads them back **off disk**, through the permission check
 //!    and the codec, with no in-memory shortcut.
 //! 3. `fp_bin::boot::BootPlan::decide` runs against the restored `EpochDirectory` and must choose
@@ -19,11 +21,15 @@
 //!    assert its own fields" test cannot reach: `k_e` is preserved across the reshare, so the
 //!    same transaction must still yield the same `F`.
 //!
-//! Why not a process cluster: a proactive reshare does not currently complete over the real
-//! multi-process network (the first round fails inside `dkg_run` with `player finalize: DkgFailed`
-//! and every retry then fails to re-fetch the already-agreed dealer logs). That reproduces with no
-//! share-durability code in the loop, so it is a pre-existing defect in the real-network reshare
-//! path — see the note at the end of `bin/tests/restart.rs`.
+//! The disk asserts also cover the round-transcript half of the `ShareStore` seam: the
+//! dealer-log transcripts a completed round leaves behind (persisted through the exact trait
+//! calls `Ceremony::run` makes) are present on disk beside the share files — and inert to the
+//! share loader — until the S4 epoch erase (`sharefile::delete_epoch`, the same call
+//! `boot::Expiry` drives) sweeps shares and transcripts together.
+//!
+//! The real-network counterpart — the reshare actually completing over a 4-process cluster,
+//! first-attempt failures healed by the retry-from-durable-transcripts path — is
+//! `bin/tests/reshare_multiprocess.rs`; this file stays the deterministic, no-wall-clock half.
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
@@ -84,7 +90,15 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
             let node_pks: Vec<ed25519::PublicKey> =
                 (0..N).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
 
-            // ---- 1. persist BOTH generations through the driver's own ShareStore ----
+            // ---- 1. persist BOTH generations through the ceremony's own ShareStore ----
+            // Alongside each completed round's share, the ceremony leaves the round's
+            // dealer-log transcripts (`persist_log`, at the propose/pin/fetch points). The
+            // bytes here stand in for raw `SignedDealerLog` encodings — the store treats the
+            // digest as an opaque name and the body as opaque bytes (the ceremony re-verifies
+            // on load), so opaque fixtures exercise the same write path. Persisting them for
+            // every node ALSO proves the share loader below ignores transcript files.
+            let round_g0 = fp_types::key_round(EPOCH, 0);
+            let round_g1 = fp_types::key_round(EPOCH, 1);
             for i in 0..N {
                 let store = ShareFileStore::new(root.join(format!("node{i}")));
                 store
@@ -93,6 +107,37 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
                 store
                     .persist(EPOCH, 1, &d1.shares[i], gen1.output(), KEEP)
                     .expect("persist generation 1");
+                store
+                    .persist_log(round_g0, &[0xD0; 32], b"gen-0 pinned dealer log")
+                    .expect("persist a generation-0 transcript");
+                store
+                    .persist_log(round_g1, &[0xD1; 32], b"gen-1 pinned dealer log")
+                    .expect("persist a generation-1 transcript");
+            }
+
+            // The transcripts of both completed rounds are ON DISK, owner-only, and read back
+            // byte-for-byte through the same loader the ceremony's resume/serve paths use.
+            for i in 0..N {
+                let node_dir = root.join(format!("node{i}"));
+                for (round, digest, raw) in [
+                    (round_g0, [0xD0u8; 32], &b"gen-0 pinned dealer log"[..]),
+                    (round_g1, [0xD1u8; 32], &b"gen-1 pinned dealer log"[..]),
+                ] {
+                    let path = sharefile::transcript_path(&node_dir, round, &digest);
+                    assert!(path.exists(), "node {i} lost the transcript of a completed round: {path:?}");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        let mode =
+                            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                        assert_eq!(mode, 0o600, "node {i}'s transcript must be owner-only");
+                    }
+                    assert_eq!(
+                        sharefile::load_transcripts(&node_dir, round),
+                        vec![(digest, raw.to_vec())],
+                        "node {i}: the round's transcripts must load back byte-for-byte"
+                    );
+                }
             }
 
             // ---- the restored management directory: generations 0 and 1 finalized ----
@@ -249,6 +294,28 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
                 vec![2],
                 "a keep of 1 must prune every superseded generation from DISK"
             );
+            // …and the generation prune deliberately does NOT touch transcripts: they retire
+            // with their EPOCH, never with a generation (a straggler retrying the pinned
+            // generation-1 round still fetches from them).
+            assert!(
+                sharefile::transcript_path(&node0, round_g1, &[0xD1; 32]).exists(),
+                "pruning superseded share generations must leave the round transcripts alone"
+            );
+
+            // ---- S4: the epoch erase sweeps shares AND transcripts together ----
+            // `sharefile::delete_epoch` is the exact call `boot::Expiry` drives on an Expired
+            // verdict; the transcript rounds' epoch is parsed back out of the packed round id.
+            sharefile::delete_epoch(&node0, EPOCH).expect("the S4 epoch erase");
+            assert!(
+                sharefile::list_shares(&node0, EPOCH).expect("list").is_empty(),
+                "no share generation of the expired epoch may remain on disk"
+            );
+            for round in [round_g0, round_g1] {
+                assert!(
+                    sharefile::load_transcripts(&node0, round).is_empty(),
+                    "no transcript of the expired epoch's rounds may remain on disk"
+                );
+            }
 
             let _ = std::fs::remove_dir_all(&root);
         }

@@ -133,9 +133,13 @@ pub enum RoundError {
 }
 
 /// Executes one DKG / reshare ceremony round: the driver's seam onto fp-p2p's `Ceremony`
-/// (production adapter constructs the ceremony from [`RoundParams`] verbatim and spawns it
-/// `.shared(true)` on its own captured context). Rounds are serialized by the driver — a
-/// `run` call never overlaps another on the same driver.
+/// (production adapter constructs the ceremony from [`RoundParams`] verbatim — plus the
+/// adapter's own durable `fp_p2p::ShareStore` and retention window, the ceremony's required
+/// persistence seam: the ceremony itself persists the round's dealer-log transcripts and the
+/// completed share before `run` returns, so a pinned agreement is completable on retry and a
+/// returned share always survives a restart — and spawns it `.shared(true)` on its own
+/// captured context). Rounds are serialized by the driver — a `run` call never overlaps
+/// another on the same driver.
 pub trait DkgRound {
     /// Run one round to completion (bounded by the ceremony's phase deadlines + the
     /// agreement timeout inside `params.agreement` — the driver never hangs here).

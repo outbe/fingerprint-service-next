@@ -140,13 +140,17 @@ enum BootStep {
 ///
 /// Two reasons, both boot-specific:
 /// - a gen-0 boot must birth a share on EVERY member — a partial set would permanently
-///   strand the missing members (shares are memory-only, the P2 sealed-share gap);
-/// - `AgreeQualifiedLogs` pins a round's canonical set forever (S6), so a half-connected
-///   attempt that proposed its partial gather would poison `key_round(epoch, 0)` for every
-///   retry (the retry's fresh dealings can never match the pinned stale digests). Failing
+///   strand the missing members;
+/// - `AgreeQualifiedLogs` pins a round's canonical set forever (S6). The ceremony's durable
+///   transcripts (its `ShareStore` seam: every proposable/pinned/fetched dealer log is on
+///   disk before the propose, and a retry seeds its gather from the store and serves peers'
+///   fetches from it) fix retry-AFTER-agreement — a pinned round is completable from disk —
+///   but they cannot fix pinning a PARTIAL set: in a half-connected attempt's gather the
+///   unreached players sit in the logs only as reveals, and a log carrying more than `f`
+///   reveals can never pass finalize — no durability makes invalid bytes valid. Failing
 ///   BEFORE the submit keeps the round clean, so a later attempt on a fully-connected mesh
-///   still pins the full set — this is what lets a cold-boot ceremony fail fail-safe and
-///   converge once peers finish connecting.
+///   still pins the full set — the gate is still what lets a cold-boot ceremony fail
+///   fail-safe and converge once peers finish connecting.
 struct GatedAgreement<A> {
     inner: A,
     min_dealers: usize,
@@ -438,6 +442,11 @@ where
                     None => {
                         // Retryable (e.g. agreement timeout): the cursor stays, so the next ping
                         // retries the SAME round number. The round is bounded, so we never hang.
+                        // If the failed attempt already PINNED its agreement, the retry completes
+                        // from the durable transcripts (the ceremony persisted every proposable/
+                        // pinned/fetched dealer log through its ShareStore before the pin; the
+                        // retry seeds its gather from that store and serves peers' fetches from
+                        // it) — the pinned logs no longer die with the attempt's round memory.
                         tracing::warn!(epoch, "rollover round failed; retrying at the next ping");
                     }
                 }
@@ -478,6 +487,12 @@ where
                     None => {
                         // Retryable (e.g. agreement timeout): leave the chain unchanged and try
                         // again at the next ping. The round is bounded, so we never hang here.
+                        // A retry of a round whose agreement is already PINNED (S6) is
+                        // completable: the pinned dealer logs are durable in the ceremony's
+                        // ShareStore (persisted at the propose choke point and on fetch receipt),
+                        // seeded back into the retry's gather and served to peers from the store
+                        // — they no longer exist only in the failed attempt's round memory and
+                        // its serve-grace window.
                         tracing::warn!(epoch, generation, "reshare round failed; retrying");
                     }
                 }

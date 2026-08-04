@@ -200,6 +200,8 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                     previous: None,
                     phase_timeout: PHASE_TIMEOUT,
                     agreement: LocalAgreement,
+                    store: common::MemShareStore::default(),
+                    keep: 2,
                     min_acks: 0,
                 }
                 .run()
@@ -406,7 +408,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
             .map(|(e, s)| (e, common::to_round_output(s)))
             .collect::<BTreeMap<_, _>>();
         context.child("keyring").with_attribute("node", idx).spawn(move |c| async move {
-            let dkg = common::CeremonyRound { ctx: c.child("dkg_round") };
+            let dkg = common::CeremonyRound { ctx: c.child("dkg_round"), store: common::MemShareStore::default(), keep: 2 };
             KeyringDriver {
                 ctx: c,
                 fs_handle: handle,

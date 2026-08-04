@@ -347,7 +347,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
         };
         let exit = exit_tx.clone();
         context.child("keyring").with_attribute("node", idx).spawn(move |c| async move {
-            let dkg = common::CeremonyRound { ctx: c.child("dkg_round") };
+            let dkg = common::CeremonyRound { ctx: c.child("dkg_round"), store: common::MemShareStore::default(), keep: 2 };
             KeyringDriver {
                 ctx: c,
                 fs_handle: handle,

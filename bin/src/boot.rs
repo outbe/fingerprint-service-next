@@ -487,7 +487,11 @@ impl BootDecision {
 /// The durable half of the erase — the filesystem in production ([`ShareFileStore`]), a recorder
 /// in the ordering test.
 pub trait ShareDisk {
-    /// Delete every persisted generation of `epoch`, durably. Returns the generations deleted.
+    /// Delete every persisted generation of `epoch`, durably — and with them the epoch's
+    /// dealer-log transcripts (every round `key_round(epoch, g)` packs the epoch into its
+    /// high 32 bits, so `crate::sharefile::delete_epoch` parses it back out of each
+    /// transcript name and sweeps both artifacts in this one call). Returns the generations
+    /// deleted.
     fn delete_epoch(&self, epoch: u32) -> anyhow::Result<Vec<u32>>;
 }
 
@@ -1049,15 +1053,28 @@ mod tests {
     }
 
     /// **S4 forward secrecy, asserted against the filesystem.** After the expiry verdict the
-    /// share files are GONE FROM DISK, and the disk delete is observed strictly BEFORE either
-    /// in-memory effect (the view retire, then the share-erasing forward) is enqueued. The
-    /// ordering is the only thing standing between this change and a silent S4 regression, and
-    /// no other unit test in the repo would notice it.
+    /// share files AND the epoch's dealer-log transcripts are GONE FROM DISK, and the disk
+    /// delete is observed strictly BEFORE either in-memory effect (the view retire, then the
+    /// share-erasing forward) is enqueued. The ordering is the only thing standing between
+    /// this change and a silent S4 regression, and no other unit test in the repo would
+    /// notice it.
     #[test]
     fn expiry_erases_the_disk_before_the_memory() {
+        use fp_p2p::ShareStore as _;
+
         let dir = scratch("expiry");
         a_persisted(&dir, 4, 0);
         a_persisted(&dir, 4, 1);
+        // The epoch's durable round transcripts (pinned dealer logs) retire with it — through
+        // the SAME `delete_epoch` call, which parses the epoch back out of each round id.
+        let store = ShareFileStore::new(dir.clone());
+        let t4a = sharefile::transcript_path(&dir, fp_types::key_round(4, 0), &[0xAA; 32]);
+        let t4b = sharefile::transcript_path(&dir, fp_types::key_round(4, 1), &[0xBB; 32]);
+        let t8 = sharefile::transcript_path(&dir, fp_types::key_round(8, 0), &[0xCC; 32]);
+        store.persist_log(fp_types::key_round(4, 0), &[0xAA; 32], b"pinned log").expect("fixture");
+        store.persist_log(fp_types::key_round(4, 1), &[0xBB; 32], b"pinned log").expect("fixture");
+        store.persist_log(fp_types::key_round(8, 0), &[0xCC; 32], b"pinned log").expect("fixture");
+        assert!(t4a.exists() && t4b.exists() && t8.exists(), "transcript fixtures on disk");
         let rec = Recorder { calls: Rc::default(), dir: dir.clone(), fail: false };
         let calls = rec.calls.clone();
         let mut expiry = Expiry::new();
@@ -1066,6 +1083,7 @@ mod tests {
         assert!(held.is_empty(), "Live is forwarded");
         assert_eq!(&*calls.borrow(), &["mailbox:4:Live"], "no disk touch while Live");
         assert_eq!(on_disk(&dir, 4).len(), 2, "a Live epoch must not erase anything");
+        assert!(t4a.exists() && t4b.exists(), "a Live epoch's transcripts stay");
 
         let held = expiry.expiry_action(BTreeMap::from([(4, EpochStatus::Expired)]), &rec, &rec);
         assert!(held.is_empty());
@@ -1078,6 +1096,11 @@ mod tests {
             on_disk(&dir, 4).is_empty(),
             "no persisted share of an expired epoch may remain ON DISK"
         );
+        assert!(
+            !t4a.exists() && !t4b.exists(),
+            "no transcript of an expired epoch's rounds may remain ON DISK"
+        );
+        assert!(t8.exists(), "another epoch's transcripts are untouched by the erase");
 
         // One-shot: the verdict re-fires every height; the glob must not be walked forever and
         // the view is retired exactly once.

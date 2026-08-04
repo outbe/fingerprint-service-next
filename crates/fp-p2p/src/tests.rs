@@ -35,7 +35,7 @@ use fp_core::{csprng, EpochStatus, FpSuite, Point, PsoFpV1, Scalar, Share};
 use crate::frame::Frame;
 use crate::{
     directory_refresh_channel, Ceremony, DirectGateway, DirectoryClient, DirectoryServer,
-    DkgShare, GatewayClient,
+    DkgError, DkgOutput, DkgShare, GatewayClient, ShareStore,
 };
 use fp_state::management::{DkgAgreement, LocalAgreement, QualifiedLogs};
 
@@ -757,6 +757,76 @@ fn directory_serve_refresh_advances_generation() {
     });
 }
 
+/// In-memory [`ShareStore`] for the ceremony tests: per-round transcripts plus the
+/// completed-share records, behind a shared handle so a retry ("same store, new round
+/// attempt") reuses what the first attempt persisted and assertions can inspect both.
+/// A `Mutex` models the disk here the same way [`SharedAgreement`]'s models the replicated
+/// log — a test oracle, not production actor style. `fail_persist_log` simulates a broken
+/// medium to pin the propose choke point (no proposal without durable logs).
+#[derive(Clone, Default)]
+struct MemShareStore {
+    inner: Arc<Mutex<MemStoreInner>>,
+    fail_persist_log: bool,
+}
+
+#[derive(Default)]
+struct MemStoreInner {
+    /// round → digest → raw signed-log bytes.
+    logs: std::collections::BTreeMap<u64, std::collections::BTreeMap<[u8; 32], Vec<u8>>>,
+    /// Every completed-round `persist` call, as `(epoch, generation)`.
+    shares: Vec<(u32, u32)>,
+}
+
+impl MemShareStore {
+    fn failing() -> Self {
+        Self { inner: Arc::default(), fail_persist_log: true }
+    }
+
+    fn log_count(&self, round: u64) -> usize {
+        self.inner.lock().unwrap().logs.get(&round).map_or(0, |m| m.len())
+    }
+
+    fn persisted_shares(&self) -> Vec<(u32, u32)> {
+        self.inner.lock().unwrap().shares.clone()
+    }
+}
+
+impl ShareStore for MemShareStore {
+    fn persist(
+        &self,
+        epoch: u32,
+        generation: u32,
+        _share: &Share,
+        _output: &DkgOutput,
+        _keep: usize,
+    ) -> Result<(), String> {
+        self.inner.lock().unwrap().shares.push((epoch, generation));
+        Ok(())
+    }
+
+    fn persist_log(&self, round: u64, digest: &[u8; 32], raw: &[u8]) -> Result<(), String> {
+        if self.fail_persist_log {
+            return Err("simulated: the transcript medium is broken".into());
+        }
+        self.inner.lock().unwrap().logs.entry(round).or_default().insert(*digest, raw.to_vec());
+        Ok(())
+    }
+
+    fn load_logs(&self, round: u64) -> Vec<([u8; 32], Vec<u8>)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .logs
+            .get(&round)
+            .map(|m| m.iter().map(|(d, r)| (*d, r.clone())).collect())
+            .unwrap_or_default()
+    }
+
+    fn prune_round(&self, round: u64) {
+        self.inner.lock().unwrap().logs.remove(&round);
+    }
+}
+
 /// Distributed DKG (spec-0004 §4): `n` nodes each run a [`Ceremony`] over the
 /// simulated network — every node is both a Dealer and a Player. They must all
 /// converge to the **same** `PK_e`, each finalize a **distinct** share, and `t`
@@ -812,6 +882,8 @@ fn distributed_dkg_converges_and_key_is_usable() {
                     previous: None,
                     phase_timeout: Duration::from_secs(10),
                     agreement: LocalAgreement,
+                    store: MemShareStore::default(),
+                    keep: 2,
                     min_acks: 0,
                 }
                 .run()
@@ -904,6 +976,8 @@ fn distributed_dkg_reshare_preserves_key() {
                     previous: None,
                     phase_timeout: timeout,
                     agreement: LocalAgreement,
+                    store: MemShareStore::default(),
+                    keep: 2,
                     min_acks: 0,
                 }
                 .run()
@@ -938,6 +1012,8 @@ fn distributed_dkg_reshare_preserves_key() {
                     previous: Some(prev),
                     phase_timeout: timeout,
                     agreement: LocalAgreement,
+                    store: MemShareStore::default(),
+                    keep: 2,
                     min_acks: 0,
                 }
                 .run()
@@ -1017,6 +1093,8 @@ fn distributed_dkg_tolerates_absent_node() {
                     previous: None,
                     phase_timeout: Duration::from_secs(2),
                     agreement: LocalAgreement,
+                    store: MemShareStore::default(),
+                    keep: 2,
                     min_acks: 0,
                 }
                 .run()
@@ -1126,6 +1204,8 @@ fn distributed_dkg_finalizes_over_agreed_qualified_set() {
                     previous: None,
                     phase_timeout: Duration::from_secs(10),
                     agreement: ag,
+                    store: MemShareStore::default(),
+                    keep: 2,
                     min_acks: 0,
                 }
                 .run()
@@ -1265,6 +1345,8 @@ async fn run_injection_case(
                 previous: None,
                 phase_timeout: Duration::from_secs(1),
                 agreement: ag,
+                store: MemShareStore::default(),
+                keep: 2,
                 min_acks: 0,
             }
             .run()
@@ -1441,6 +1523,8 @@ fn distributed_dkg_fetches_missing_agreed_log() {
                     previous: None,
                     phase_timeout: Duration::from_secs(1),
                     agreement: ag,
+                    store: MemShareStore::default(),
+                    keep: 2,
                     min_acks: 0,
                 }
                 .run()
@@ -1480,6 +1564,348 @@ fn distributed_dkg_fetches_missing_agreed_log() {
         let parts: Vec<_> = results.iter().map(|r| Suite::node_eval(&r.share, &p)).collect();
         let sigma = Suite::combine(&results[0].sharing, &parts).expect("combine t shards");
         assert!(Suite::verify_combined(&pk_e, &p, &sigma), "fetched-set DKG key fails PK_e verification");
+    });
+}
+
+/// A test agreement that always fails AFTER the ceremony's propose choke point ran — the
+/// realistic shape of the pinned-retry defect's first attempt: the consensus plane settled
+/// (peers pinned the canonical set) but THIS node's driver timed out learning it, so its
+/// round fails after its gathered logs were persisted but before fetch/finalize.
+#[derive(Clone)]
+struct FailAgreement;
+
+impl DkgAgreement for FailAgreement {
+    async fn agree(
+        &self,
+        round: u64,
+        _mine: QualifiedLogs<PsoFpV1>,
+    ) -> Result<QualifiedLogs<PsoFpV1>, fp_state::management::AgreementError> {
+        Err(fp_state::management::AgreementError::Timeout(round))
+    }
+}
+
+/// The pinned-round retry defect dies (dkg durability, tests (i) + (ii)): a round whose
+/// agreement is pinned is completable — and servable — from durable transcripts.
+///
+/// Topology: dealers `{0,1,2,3}`, players `{0..6}` (7). Nodes 5 and 6 have **no outgoing
+/// links** in attempt 1: they receive every deal and every log but their acks never arrive,
+/// so every dealer's log records them as *reveals* (2 reveals = `f` for n=7 — the logs stay
+/// valid). Nodes 0–4 complete and pin the canonical 4-dealer set; nodes 5 and 6 persist
+/// their gathered logs at the propose choke point, then fail their round with an agreement
+/// timeout — the exact first-attempt shape of the defect (`AgreeQualifiedLogs` pinned, round
+/// failed, round memory gone).
+///
+/// The retry (attempt 2) runs ONLY nodes 5 and 6 — every peer's ceremony has long returned,
+/// so the old serve-grace window is gone and nothing would be fetchable in the old world:
+///
+/// * **(i) node 5 retries with the SAME store**: it gathers nothing (no dealers are
+///   running), proposes nothing, the agreement returns the pinned set, and the ceremony
+///   seeds all 4 pinned logs from its own durable transcripts — no fetch, empty view,
+///   share recovered from the logs' reveals of node 5.
+/// * **(ii) node 6 retries with a WIPED store** (fresh medium): it must fetch all 4 pinned
+///   digests from node 5 — whose attempt-2 memory is EMPTY (it gathered nothing), so every
+///   reply is served from node 5's durable store — and each fetched log is persisted on
+///   receipt (node 6's store ends the round holding the full transcript).
+///
+/// Both retried shares must be CORRECT, not merely returned: they must combine with the
+/// attempt-1 committee's shares to a `σ` that verifies against the attempt-1 `PK_e` (a
+/// share finalized against anything but the pinned commitments would fail this). And both
+/// ceremonies must have persisted their completed share for the round's
+/// `(epoch, generation)` before returning (the structural persist-inside-run guarantee).
+#[test]
+fn dkg_pinned_round_retry_completes_from_durable_transcripts() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(240));
+    executor.start(|mut context| async move {
+        let n = 7usize;
+        let keys: Vec<ed25519::PrivateKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            pks.clone(),
+        )
+        .await;
+        network.start();
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        // Full mesh among 0..=4; nodes 5 and 6 get INCOMING links only (their sends vanish,
+        // like a peer whose acks die on a saturated channel).
+        for a in 0..n {
+            for b in 0..n {
+                if a != b && a <= 4 {
+                    oracle.add_link(pks[a].clone(), pks[b].clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        let dealer_set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks[0..4].iter().cloned());
+        let player_set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
+        let namespace = b"pso-fp-dkg-durable".to_vec();
+        // The packed key_round(epoch = 7, generation = 1): the ceremony's persist-inside-run
+        // must unpack it back to (7, 1).
+        let round = (7u64 << 32) | 1;
+        let timeout = Duration::from_secs(2);
+        let agreement = SharedAgreement::default();
+        let stores: Vec<MemShareStore> = (0..n).map(|_| MemShareStore::default()).collect();
+
+        // ----- Attempt 1 -----
+        let mut ok_handles = Vec::new();
+        for i in 0..5 {
+            let (tx, rx) = oracle.control(pks[i].clone()).register(0, quota).await.unwrap();
+            let (k, ds, ps, ns, ag, st) = (
+                keys[i].clone(),
+                dealer_set.clone(),
+                player_set.clone(),
+                namespace.clone(),
+                agreement.clone(),
+                stores[i].clone(),
+            );
+            // A non-dealer skips phases 1/3, so its gather window opens one phase earlier
+            // than the dealers' log broadcasts (which wait the full ack deadline on the
+            // mute nodes 5/6) — give it a longer per-phase deadline so its gather spans
+            // them, as a real deployment's generous phase budget does.
+            let node_timeout = if i >= 4 { 2 * timeout } else { timeout };
+            ok_handles.push(context.child("a1").spawn(move |c| {
+                Ceremony {
+                    sender: tx,
+                    receiver: rx,
+                    context: c,
+                    my_key: k,
+                    dealer_set: ds,
+                    player_set: ps,
+                    prior_share: None,
+                    round,
+                    namespace: ns,
+                    previous: None,
+                    phase_timeout: node_timeout,
+                    agreement: ag,
+                    store: st,
+                    keep: 2,
+                    min_acks: 0,
+                }
+                .run()
+            }));
+        }
+        // Nodes 5 and 6: longer phase deadlines (their gather must outlast the dealers'
+        // full ack wait), agreement fails AFTER the choke-point persist.
+        let mut failed_handles = Vec::new();
+        for i in 5..7 {
+            let (tx, rx) = oracle.control(pks[i].clone()).register(0, quota).await.unwrap();
+            let (k, ds, ps, ns, st) = (
+                keys[i].clone(),
+                dealer_set.clone(),
+                player_set.clone(),
+                namespace.clone(),
+                stores[i].clone(),
+            );
+            failed_handles.push(context.child("a1f").spawn(move |c| {
+                Ceremony {
+                    sender: tx,
+                    receiver: rx,
+                    context: c,
+                    my_key: k,
+                    dealer_set: ds,
+                    player_set: ps,
+                    prior_share: None,
+                    round,
+                    namespace: ns,
+                    previous: None,
+                    phase_timeout: 2 * timeout,
+                    agreement: FailAgreement,
+                    store: st,
+                    keep: 2,
+                    min_acks: 0,
+                }
+                .run()
+            }));
+        }
+        let mut committee: Vec<DkgShare> = Vec::new();
+        for h in ok_handles {
+            committee.push(h.await.expect("attempt-1 task joined").expect("attempt-1 committee node ok"));
+        }
+        let pk_e = *committee[0].sharing.public();
+        for r in &committee {
+            assert_eq!(*r.sharing.public(), pk_e, "attempt-1 committee disagrees on PK_e");
+        }
+        for h in failed_handles {
+            match h.await.expect("attempt-1 task joined") {
+                Ok(_) => panic!("nodes 5/6 must fail attempt 1"),
+                Err(err) => {
+                    assert!(matches!(err, DkgError::Agreement(_)), "expected an agreement failure, got: {err}")
+                }
+            }
+        }
+        // The defect's precondition, now survivable: the agreement pinned 4 dealers while
+        // the failed nodes hold the 4 pinned transcripts DURABLY (choke-point persist).
+        let canonical = agreement.inner.lock().unwrap().canonical.clone().expect("attempt 1 pinned a set");
+        assert_eq!(canonical.len(), 4, "the full dealer set must be pinned");
+        assert_eq!(stores[5].log_count(round), 4, "node 5 must hold every pinned transcript durably");
+        assert_eq!(stores[6].log_count(round), 4, "node 6 persisted at the choke point too");
+        assert!(stores[5].persisted_shares().is_empty(), "no completed share may be persisted by a failed round");
+
+        // ----- Attempt 2: only the failed nodes retry; the committee's rounds are gone -----
+        // Restore the missing links (the transient fault healed).
+        for a in 5..7 {
+            for b in 0..n {
+                if a != b {
+                    oracle.add_link(pks[a].clone(), pks[b].clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+        let mut retry_handles = Vec::new();
+        for (i, store) in [(5usize, stores[5].clone()), (6, MemShareStore::default())] {
+            // Re-register the retry on a fresh channel id: attempt 1's readers are gone.
+            let (tx, rx) = oracle.control(pks[i].clone()).register(1, quota).await.unwrap();
+            let (k, ds, ps, ns, ag) = (
+                keys[i].clone(),
+                dealer_set.clone(),
+                player_set.clone(),
+                namespace.clone(),
+                agreement.clone(),
+            );
+            retry_handles.push((i, store.clone(), context.child("a2").spawn(move |c| {
+                Ceremony {
+                    sender: tx,
+                    receiver: rx,
+                    context: c,
+                    my_key: k,
+                    dealer_set: ds,
+                    player_set: ps,
+                    prior_share: None,
+                    round,
+                    namespace: ns,
+                    previous: None,
+                    phase_timeout: timeout,
+                    agreement: ag,
+                    store,
+                    keep: 2,
+                    min_acks: 0,
+                }
+                .run()
+            })));
+        }
+        let mut retried: Vec<(usize, MemShareStore, DkgShare)> = Vec::new();
+        for (i, store, h) in retry_handles {
+            let share = h
+                .await
+                .expect("retry task joined")
+                .unwrap_or_else(|e| panic!("node {i}'s pinned-round retry must complete from durable transcripts: {e}"));
+            retried.push((i, store, share));
+        }
+
+        for (i, store, share) in &retried {
+            // Correct key, not just any key: the retry finalized over the PINNED transcripts.
+            assert_eq!(*share.sharing.public(), pk_e, "node {i}'s retry diverged from the pinned PK_e");
+            // (e) persist-inside-run: the completed share is durable for the unpacked
+            // (epoch, generation) before `run` returned it.
+            assert_eq!(store.persisted_shares(), vec![(7u32, 1u32)], "node {i} must persist its share inside run()");
+            // Transcript convergence: after a completed retry, both nodes hold the full
+            // pinned transcript durably — node 6's arrived via fetch → persist-on-receipt.
+            assert_eq!(store.log_count(round), 4, "node {i} must hold the pinned transcripts");
+        }
+
+        // The retried shares are REAL members of the attempt-1 sharing: t = quorum(7) = 5
+        // shards — three attempt-1 committee shares plus BOTH retried shares — combine to a
+        // σ that verifies against the attempt-1 PK_e. A share recovered against anything
+        // but the pinned commitments would fail here.
+        let t = committee[0].sharing.required::<N3f1>() as usize;
+        assert_eq!(t, 5, "expected quorum 5 for n=7");
+        let p = Suite::h1(b"PSO-FP-v1 durable-retry probe");
+        let mut parts: Vec<_> = committee.iter().take(3).map(|r| Suite::node_eval(&r.share, &p)).collect();
+        parts.push(Suite::node_eval(&retried[0].2.share, &p));
+        parts.push(Suite::node_eval(&retried[1].2.share, &p));
+        let sigma = Suite::combine(&committee[0].sharing, &parts).expect("combine quorum with retried shares");
+        assert!(
+            Suite::verify_combined(&pk_e, &p, &sigma),
+            "retried shares do not belong to the pinned sharing — the retry finalized a divergent key"
+        );
+    });
+}
+
+/// The propose choke point (dkg durability, test (iii)): an agreement can only pin digests
+/// whose bytes the proposer holds durably — a node whose transcript medium cannot persist
+/// REFUSES to propose (fails the round loudly with a persistence error, BEFORE the
+/// agreement is ever invoked), while the rest of the committee completes without it.
+#[test]
+fn dkg_agreement_refuses_without_durable_logs() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(120));
+    executor.start(|mut context| async move {
+        let n = 3usize;
+        let keys: Vec<ed25519::PrivateKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("net"),
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            pks.clone(),
+        )
+        .await;
+        network.start();
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        for a in &pks {
+            for b in &pks {
+                if a != b {
+                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                }
+            }
+        }
+
+        let set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
+        let round = 2u64 << 32; // key_round(epoch = 2, generation = 0)
+        let agreement = SharedAgreement::default();
+        let mut handles = Vec::with_capacity(n);
+        for (i, key) in keys.iter().enumerate() {
+            let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
+            // Node 0's transcript medium is broken; its round must die at the choke point.
+            let store = if i == 0 { MemShareStore::failing() } else { MemShareStore::default() };
+            let (k, dset, pset, ag) = (key.clone(), set.clone(), set.clone(), agreement.clone());
+            let h = context.child("dkg").spawn(move |ctx| {
+                Ceremony {
+                    sender: tx,
+                    receiver: rx,
+                    context: ctx,
+                    my_key: k,
+                    dealer_set: dset,
+                    player_set: pset,
+                    prior_share: None,
+                    round,
+                    namespace: b"pso-fp-dkg-choke".to_vec(),
+                    previous: None,
+                    phase_timeout: Duration::from_secs(2),
+                    agreement: ag,
+                    store,
+                    keep: 2,
+                    min_acks: 0,
+                }
+                .run()
+            });
+            handles.push(h);
+        }
+        let mut results = Vec::new();
+        for (i, h) in handles.into_iter().enumerate() {
+            results.push((i, h.await.expect("dkg task joined")));
+        }
+
+        // Node 0 failed loudly with a persistence error …
+        match &results[0].1 {
+            Ok(_) => panic!("node 0 must refuse to propose without durable logs"),
+            Err(err) => {
+                assert!(matches!(err, DkgError::Persistence(_)), "expected a persistence failure, got: {err}")
+            }
+        }
+        // … and NEVER submitted a proposal: the agreement saw only the two healthy nodes.
+        let inner = agreement.inner.lock().unwrap();
+        assert_eq!(inner.submissions.len(), 2, "the broken-store node must not reach the agreement");
+        assert_eq!(inner.canonical.as_ref().map(|c| c.len()), Some(3), "the healthy nodes still pin all 3 dealers");
+        drop(inner);
+
+        // The healthy nodes converge without node 0's participation in the agreement.
+        let ok: Vec<&DkgShare> = results[1..].iter().map(|(_, r)| r.as_ref().expect("healthy node ok")).collect();
+        assert_eq!(ok[0].sharing.public(), ok[1].sharing.public(), "healthy nodes disagree on PK_e");
     });
 }
 

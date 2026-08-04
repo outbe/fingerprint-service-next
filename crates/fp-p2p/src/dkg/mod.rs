@@ -64,6 +64,15 @@
 //! it below quorum. A fetch that still fails by the deadline fails the round
 //! loudly (retryable) rather than finalizing a divergent key.
 //!
+//! ## Durability (pinned rounds survive round memory)
+//!
+//! The agreement's pin is forever (S6), so the ceremony guarantees the transcripts behind
+//! it are durable through its required [`ShareStore`]: a proposable log is persisted
+//! BEFORE it can be proposed, a pinned/fetched log before finalize, and the completed
+//! `(share, output)` before the round returns. A retry of an already-pinned round seeds
+//! its gathered set from the store and serves peers' fetches from memory first, then the
+//! store — see the invariant list on [`ceremony`]'s module doc.
+//!
 //! Layout: [`ceremony`] holds the [`Ceremony`] round type (the former `dkg_run` free fn,
 //! packed) plus the demux reader it owns; `phases` holds the per-phase fns; `frame` holds
 //! the typed `DkgFrame` wire codec (byte-frozen `tag ‖ payload` layout — identical to the

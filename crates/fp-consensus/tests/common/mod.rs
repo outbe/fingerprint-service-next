@@ -5,6 +5,8 @@
 //! [`KeyringDriver`](fp_consensus::KeyringDriver) is now generic over.
 #![allow(dead_code)] // each integration-test binary uses its own subset
 
+use std::sync::{Arc, Mutex};
+
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::Sender;
 use commonware_runtime::{Clock, Spawner};
@@ -13,10 +15,53 @@ use fp_consensus::keyring::{
     DkgRound, GenerationSink, RoundError, RoundOutput, RoundParams, SinkClosed,
 };
 use fp_core::{FpSuite, PsoFpV1, Share, Sharing};
-use fp_p2p::{Ceremony, DkgShare, EvalMailbox};
+use fp_p2p::{Ceremony, DkgOutput, DkgShare, EvalMailbox, ShareStore};
 use fp_state::management::DkgAgreement;
 
 type Var = <PsoFpV1 as FpSuite>::Variant;
+
+/// In-memory [`ShareStore`] for the live suites: the [`Ceremony`]'s REQUIRED durability
+/// seam (it persists each round's dealer-log transcripts and the completed share itself —
+/// production impl is `fp_bin::sharefile::ShareFileStore`). The `Mutex` models the disk the
+/// same way fp-p2p's own test store does — a test oracle, not production actor style.
+/// round → digest → raw signed-log bytes.
+type LogsByRound = std::collections::BTreeMap<u64, std::collections::BTreeMap<[u8; 32], Vec<u8>>>;
+
+#[derive(Clone, Default)]
+pub struct MemShareStore {
+    logs: Arc<Mutex<LogsByRound>>,
+}
+
+impl ShareStore for MemShareStore {
+    fn persist(
+        &self,
+        _epoch: u32,
+        _generation: u32,
+        _share: &Share,
+        _output: &DkgOutput,
+        _keep: usize,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn persist_log(&self, round: u64, digest: &[u8; 32], raw: &[u8]) -> Result<(), String> {
+        self.logs.lock().unwrap().entry(round).or_default().insert(*digest, raw.to_vec());
+        Ok(())
+    }
+
+    fn load_logs(&self, round: u64) -> Vec<([u8; 32], Vec<u8>)> {
+        self.logs
+            .lock()
+            .unwrap()
+            .get(&round)
+            .map(|m| m.iter().map(|(d, r)| (*d, r.clone())).collect())
+            .unwrap_or_default()
+    }
+
+    fn prune_round(&self, round: u64) {
+        self.logs.lock().unwrap().remove(&round);
+    }
+}
 
 /// [`GenerationSink`] over the host's real Evaluate actor mailbox.
 pub struct EvalSink(pub EvalMailbox);
@@ -37,10 +82,13 @@ impl GenerationSink for EvalSink {
 }
 
 /// [`DkgRound`] over the real [`Ceremony`]: constructs it field-for-field from the round
-/// params and spawns it `.shared(true)` (BLS work off the cooperative pool), exactly as
-/// the production adapter does.
+/// params — plus the store/keep pair, the ceremony's required durability seam — and spawns
+/// it `.shared(true)` (BLS work off the cooperative pool), exactly as the production
+/// adapter does. The ceremony persists for itself; this adapter never does (one owner).
 pub struct CeremonyRound<E> {
     pub ctx: E,
+    pub store: MemShareStore,
+    pub keep: usize,
 }
 
 impl<E> DkgRound for CeremonyRound<E>
@@ -66,6 +114,8 @@ where
             agreement,
             min_acks,
         } = params;
+        let store = self.store.clone();
+        let keep = self.keep;
         let handle = self.ctx.child("keyring_dkg").shared(true).spawn(move |c| {
             Ceremony {
                 sender,
@@ -80,6 +130,8 @@ where
                 previous,
                 phase_timeout,
                 agreement,
+                store,
+                keep,
                 min_acks,
             }
             .run()
