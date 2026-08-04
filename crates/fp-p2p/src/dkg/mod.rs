@@ -73,7 +73,7 @@ pub mod ceremony;
 mod frame;
 mod phases;
 
-pub use ceremony::{Ceremony, DkgError, DkgOutput, DkgShare};
+pub use ceremony::{Ceremony, DkgError, DkgOutput, DkgShare, ShareStore};
 
 use fp_core::FpSuite;
 

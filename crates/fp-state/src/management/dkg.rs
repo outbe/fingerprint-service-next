@@ -124,6 +124,15 @@ impl<S: FpSuite> LocalCommittee<S> {
         Self::run_round(rng, namespace, round, Some(self.output.clone()), &dealers, &player_keys)
     }
 
+    /// The full commonware round [`Output`] — the transcript half of a durable share
+    /// record (`fp_p2p::ShareStore::persist` takes it beside the secret share; the next
+    /// reshare consumes it as `previous`). **Test support only**, like the whole module:
+    /// fp-bin's share-persistence tests use it to persist fixture rounds through the
+    /// production store, exactly the shape the real `fp_p2p::Ceremony` would hand over.
+    pub fn output(&self) -> &Out<S> {
+        &self.output
+    }
+
     /// The public [`DealtKey`] view (sharing + shares + members).
     pub fn dealt_key(&self) -> DealtKey<S> {
         DealtKey {

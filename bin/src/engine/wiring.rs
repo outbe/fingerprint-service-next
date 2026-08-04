@@ -10,10 +10,13 @@
 //!    mesh and is natively cold-boot-safe: it finalizes nothing until quorum connects,
 //!    without any timer to race. Consensus liveness is the readiness signal the old
 //!    `mesh_warmup_secs` sleep tried to synthesize (that knob is deleted, not demoted);
-//! 3. the Evaluate plane — with an EMPTY share ring: nothing exists before the boot
-//!    rounds, and every real epoch reaches the actor exclusively through the keyring
-//!    driver's `install_generation`/`install_view` (plus, for a recovered epoch, the
-//!    engine's post-boot view install);
+//!    then the **P2 boot decision** (`boot_decision` → [`crate::boot`]): this host's
+//!    persisted DKG shares × the recovered directory, per in-window epoch — rejoin from
+//!    disk / run the gen-0 ceremony / HALT (an operator-facing refusal, process exit);
+//! 3. the Evaluate plane — with an EMPTY share ring: every real epoch reaches the actor
+//!    through the keyring driver's `install_generation`/`install_view`, the engine's
+//!    rejoin-from-disk installs (durable records read back off disk), or the post-boot
+//!    view install;
 //! 4. the keyring driver, now owning the gen-0 **boot rounds** too
 //!    ([`BootParams`]): height-anchored, retryable, **fail-safe** — a ceremony that catches
 //!    a half-connected committee WARNs and retries at a later finalized height instead of
@@ -28,9 +31,10 @@
 //! absorbs mesh formation now that the warmup sleep is gone) → Evaluate plane → boot probe
 //! → directory sync → compute-only gRPC.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -43,7 +47,7 @@ use futures::channel::mpsc;
 use futures::StreamExt as _;
 
 use fp_consensus::keyring::schedule::in_window_epochs;
-use fp_consensus::keyring::{BootParams, KeyringDriver, KeyringParams};
+use fp_consensus::keyring::{BootParams, KeyringDriver, KeyringParams, RoundOutput};
 use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
 use fp_core::ed25519::{PrivateKey, PublicKey};
 use fp_core::{EpochStatus, FpSuite, N3f1, Sharing};
@@ -59,12 +63,14 @@ use fp_state::management::canonical_window;
 use fp_state::management::dkg::LocalCommittee;
 use fp_types::{Suite, FS_NAMESPACE, MAX_MSG, P2P_NAMESPACE};
 
+use crate::boot::{Artifacts, BootDecision, Expiry};
 use crate::config::Config;
 use crate::fs_adapter::FsBackendAdapter;
 use crate::keyring_adapter::{CeremonyRound, EvalSink};
 use crate::light_sync;
 use crate::oprf_adapter::OprfBackendAdapter;
 use crate::mesh::{resolve, P2pPolicy, Resolved, Role};
+use crate::sharefile::{self, ShareFileStore};
 
 use super::channels::{
     drain_fs_plane, ChannelQuotas, Ctx, DedupChannels, LightChannels, NodeChannels, P2pChannel,
@@ -163,6 +169,85 @@ impl Engine {
         TimeAnchor::new(self.cfg.dedup.genesis_secs, self.cfg.dedup.block_interval_secs)
     }
 
+    /// Where this node's DKG share files live: the node's durable storage directory
+    /// ([`Config::storage_dir`] — `$FP_STORAGE_DIR/node{index}`, the SAME directory the FS
+    /// partitions and their management snapshot live in, so the two boot artifacts are
+    /// backed up and restored together). With the variable unset the FS store is a
+    /// commonware per-process temp dir the engine cannot see into, so the shares get a
+    /// per-process temp dir of their own — BOTH artifacts are then equally ephemeral and
+    /// every boot is the fresh-network case, byte-identical to before shares were durable.
+    fn share_dir(&self) -> PathBuf {
+        self.cfg.storage_dir().unwrap_or_else(|| {
+            std::env::temp_dir()
+                .join(format!("fp-shares-node{}-{}", self.cfg.node.index, std::process::id()))
+        })
+    }
+
+    /// Phase 3b: the P2 boot decision — [`BootDecision::decide`] over the recovered
+    /// directory and this host's persisted share files, per in-window epoch.
+    ///
+    /// Consensus "today" for the decision: the genesis day on a FRESH network (empty
+    /// recovered directory — the whole boot set is in-window there by construction, and
+    /// waiting for a height would gate the very boot rounds that produce them), and on a
+    /// RESTART (non-empty directory) the day of the first applied-height ping — a prior run
+    /// existed, so consensus resumes and its idle heartbeat blocks ping within moments of
+    /// quorum connecting; the genesis day would misdate every epoch that expired since
+    /// genesis (their S4-erased shares would misread as the directory-without-share halt).
+    /// A first ping still mid-catchup only UNDERdates: an epoch wrongly treated as
+    /// in-window rejoins and is then expired by the verdicts — never the reverse.
+    ///
+    /// A `Halt` from the decision is logged at `error` verbatim (the message carries the
+    /// artifact paths and the operator remedies) and returned as this engine's `Err` — an
+    /// operator-facing boot REFUSAL (process exit), deliberately not a retry loop.
+    async fn boot_decision(
+        &self,
+        fs_handle: &FsMailbox<Suite>,
+        share_dir: &std::path::Path,
+        boot_epochs: &[u32],
+        my_pk: &PublicKey,
+        committee_size: usize,
+        genesis_day: u64,
+    ) -> anyhow::Result<BootDecision> {
+        let recovered = fs_handle.directory().await.context("FS actor closed before the boot decision")?;
+        let day = if recovered.latest_generations().is_empty() {
+            genesis_day
+        } else {
+            tracing::info!(
+                boot_ms = self.boot_ms(),
+                "restart detected (recovered directory) — waiting for the first finalized \
+                 height to date the boot decision"
+            );
+            let mut pings = fs_handle
+                .subscribe()
+                .await
+                .context("FS actor closed before the boot decision's height subscription")?;
+            let height =
+                pings.recv().await.context("FS plane closed before its first applied height")?;
+            self.anchor().current_day(height)
+        };
+        // Re-read after the wait: catch-up blocks applied meanwhile (e.g. a peer's rollover
+        // Finalize) belong in the decision's `D`.
+        let dir = fs_handle.directory().await.context("FS actor closed before the boot decision")?;
+        let mut persisted = BTreeMap::new();
+        for &e in boot_epochs {
+            let records = sharefile::load_epoch(share_dir, e, committee_size)
+                .with_context(|| format!("reading this host's persisted DKG shares for epoch {e}"))?;
+            if !records.is_empty() {
+                persisted.insert(e, records);
+            }
+        }
+        let artifacts = Artifacts::new(share_dir, self.cfg.node.index as u32);
+        match BootDecision::decide(boot_epochs, persisted, &dir, my_pk, day, &artifacts) {
+            Ok(decision) => Ok(decision),
+            Err(halt) => {
+                // Log it too: the message is the operator's remedy, and the log file is
+                // where the e2e (and the operator) look first.
+                tracing::error!("{halt}");
+                Err(anyhow::anyhow!(halt))
+            }
+        }
+    }
+
     // ----- the full-node assembly (§6.1 construct-in-order) -----
 
     async fn full(self) -> anyhow::Result<()> {
@@ -181,6 +266,14 @@ impl Engine {
         // `node.size`), so nothing downstream reads a seed-mode scalar.
         let n = node_set.len();
 
+        // 1b. The durable DKG-share store — probed for writability NOW (boot phase 1,
+        // `sharefile::ensure_writable`'s contract): a mis-owned `/data` bind mount fails in
+        // seconds with a path-naming error instead of after a completed committee-wide DKG
+        // whose share cannot be kept.
+        let share_dir = self.share_dir();
+        sharefile::ensure_writable(&share_dir)?;
+        let share_store = ShareFileStore::new(share_dir.clone());
+
         // 2. This node's ONE p2p peer — the whole 8-id registry (DKG 0 / Evaluate 1 /
         // directory 2 / FS plane 3-7 — see docs/channels.md).
         let NodePeer { oracle, channels, handle: node_net_handle } =
@@ -198,10 +291,48 @@ impl Engine {
         let FsRuntime { handle: fs_handle, engine_handles: fs_engine_handles } =
             self.start_fs_engine(my_key.clone(), my_pk.clone(), &node_set, oracle, dedup).await?;
 
+        // 3b. THE BOOT DECISION (P2 sealed-share persistence): persisted shares × the
+        // recovered directory, per in-window epoch — pure rules in `crate::boot`. RunDkg
+        // epochs stay the keyring driver's boot rounds exactly as before; Rejoin epochs skip
+        // their ceremony AND their gen-0 Finalize (installed from disk below); a mismatch
+        // HALTS the whole boot (log + `Err` out of the engine → process exit) — an
+        // operator-facing refusal to guess, never a liveness path.
+        let genesis_day = self.cfg.dedup.genesis_secs / 86_400;
+        let boot_epochs = in_window_epochs(genesis_day);
+        let decision = self
+            .boot_decision(&fs_handle, &share_dir, &boot_epochs, &my_pk, n, genesis_day)
+            .await?;
+
         // 4. The ONE Evaluate plane — empty share ring + placeholder seed view; the
-        // lifecycle bridge and the destruction-ack forwarder ride along.
+        // lifecycle bridge (which owns the S4 disk-before-memory expiry ordering, through
+        // the same share store) and the destruction-ack forwarder ride along.
         let EvalPlane { backend, mailbox } =
-            self.spawn_eval_plane(my_pk.clone(), &node_set, epoch, eval, &fs_handle);
+            self.spawn_eval_plane(my_pk.clone(), &node_set, epoch, eval, &fs_handle, share_store.clone());
+
+        // 4b. REJOIN FROM DISK: install every rejoined epoch's persisted generations into
+        // the share ring — reliable installs, exactly the keyring driver's own install path
+        // (`EvalMailbox::install_generation`; the actor holds them Pending until the
+        // lifecycle verdicts promote them). The pinned VIEW rides the post-gate directory
+        // install below (step 6), same as a driver-DKG'd epoch. These shares are already
+        // durable — they came FROM disk — so the persist-before-serve invariant holds here
+        // trivially.
+        for (&e, rejoin) in &decision.rejoins {
+            for rec in &rejoin.records {
+                mailbox
+                    .install_generation(e, rec.generation, rec.share.clone())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("eval actor closed during the rejoin installs"))?;
+            }
+        }
+        if !decision.rejoins.is_empty() {
+            let epochs: Vec<u32> = decision.rejoins.keys().copied().collect();
+            tracing::info!(
+                ?epochs,
+                boot_ms = self.boot_ms(),
+                "REJOINED on the durable DKG shares — share ring restored from disk; \
+                 skipping these epochs' gen-0 ceremonies and Finalize submissions"
+            );
+        }
 
         // 5. The keyring driver — now owning the gen-0 BOOT ROUNDS too (§6.1: one
         // serialized, height-anchored, FAIL-SAFE ceremony per in-window epoch not already in
@@ -209,11 +340,21 @@ impl Engine {
         // `rollover_lead_days` ahead of each week's opens_day; 0 = kill switch) and the
         // per-epoch proactive RESHARE (`R = reshare_interval_blocks` cadence; 0 = disabled),
         // strictly serialized over the ONE always-on FS engine. Every trigger is a pure
-        // function of finalized height via the TimeAnchor.
-        let genesis_day = self.cfg.dedup.genesis_secs / 86_400;
-        let boot_epochs = in_window_epochs(genesis_day);
-        self.spawn_keyring_driver(my_key, &node_set, &endpoint_of, &fs_handle, mailbox.clone(), dkg, genesis_day)
-            .await?;
+        // function of finalized height via the TimeAnchor. Rejoined epochs enter as `initial`
+        // chains (their reshare chains resume instead of the RESTART GAP firing); every
+        // completed round persists its share BEFORE the driver serves it (`CeremonyRound`).
+        self.spawn_keyring_driver(
+            my_key,
+            &node_set,
+            &endpoint_of,
+            &fs_handle,
+            mailbox.clone(),
+            dkg,
+            genesis_day,
+            decision.initial_chains(),
+            share_store,
+        )
+        .await?;
 
         // 6. The wait-for-boot gate: everything below (directory publication, gRPC serving)
         // begins only once every in-window epoch's gen-0 Finalize is applied — the same
@@ -225,10 +366,14 @@ impl Engine {
         );
         // Install EVERY in-window epoch's public view (D3). The driver installs views for
         // the epochs it freshly DKG'd (re-installing the same generation here is idempotent
-        // — the actor's per-epoch view map keys by generation); a RECOVERED epoch —
-        // finalized by a prior run, no local share (the P2 restart gap the driver logs) —
-        // gets its view ONLY from this read, so this host still GATHERS/relays compute for
-        // it via whichever committee members hold live shares.
+        // — the actor's per-epoch view map keys by generation); a REJOINED epoch's pinned
+        // view comes from this read (the directory's latest generation = the boot decision's
+        // `install_view`, the newest one this host restored a share for); and a
+        // recovered-but-shareless epoch — possible only when the boot decision could not
+        // halt for it (it never fires past the decision on a full node, but the driver's
+        // RESTART GAP arm still guards it) — gets its view ONLY from this read, so this host
+        // still GATHERS/relays compute for it via whichever committee members hold live
+        // shares.
         let dir = fs_handle.directory().await.context("FS actor closed after boot")?;
         for &e in &boot_epochs {
             let info = dir
@@ -280,11 +425,11 @@ impl Engine {
     /// `MgmtRestore::Restore`: the management snapshot IS read back, so a restarted node's
     /// directory reflects every epoch a prior run finalized — the prerequisite for the
     /// driver's boot rounds to tell "never finalized" (safe to DKG) from "finalized by a
-    /// prior run, this process just doesn't hold a durable share for it yet" (must NOT
-    /// re-DKG — SplitBrain would reject it, and a fresh key would fork fingerprints if it
-    /// somehow didn't). Shares themselves are still memory-only (P2 sealed-share persistence
-    /// is not yet implemented), so a recovered epoch this process cannot serve is a KNOWN,
-    /// LOGGED gap — the driver's RESTART GAP error — not a silent one.
+    /// prior run" (must NOT re-DKG — SplitBrain would reject it, and a fresh key would fork
+    /// fingerprints if it somehow didn't), and one of the two artifacts the P2 boot decision
+    /// (`Engine::boot_decision` → [`crate::boot`]) reconciles against this host's persisted
+    /// share files: both present → rejoin from disk; neither → the fresh-network DKG;
+    /// exactly one → an operator-facing HALT.
     async fn start_fs_engine(
         &self,
         node_key: PrivateKey,
@@ -357,6 +502,7 @@ impl Engine {
         watch_epoch: u32,
         eval: P2pChannel,
         fs_handle: &FsMailbox<Suite>,
+        share_store: ShareFileStore,
     ) -> EvalPlane {
         let n = node_set.len();
         let active_generations = self.cfg.dedup.active_generations as usize;
@@ -410,11 +556,13 @@ impl Engine {
         let forwarder = DestructionAckForwarder { fs_handle: fs_handle.clone(), erased: erased_rx };
         self.ctx.child("destruction_ack").spawn(move |_| forwarder.run());
 
-        // The keyring lifecycle bridge: consensus status verdicts → the actor's keyring.
+        // The keyring lifecycle bridge: consensus status verdicts → the actor's keyring,
+        // with the S4 expiry routed disk-first through `boot::Expiry` over this same store.
         let bridge = LifecycleBridge {
             fs_handle: fs_handle.clone(),
             anchor: self.anchor(),
             mailbox: mailbox.clone(),
+            store: share_store,
             watch_epoch,
             boot_start: self.boot_start,
         };
@@ -429,11 +577,15 @@ impl Engine {
     /// 0+10 merge) — and reaches its two planes through the §3.5 seam adapters:
     /// [`EvalSink`] (share-ring installs + pinned-view publishes over the [`EvalMailbox`])
     /// and [`CeremonyRound`] (each round's real `fp_p2p::Ceremony`, spawned `.shared(true)`).
-    /// `initial` is empty — the driver births every chain from its own boot rounds — and
-    /// `finalize_members` is constructed DIRECTLY from the resolved mesh (share index = the
-    /// sorted position of a node's pubkey in `node_set`, paired with its published endpoint
-    /// text + ed25519 p2p key), byte-identical on every process so the N `Finalize`
-    /// submissions command-id-dedup to one.
+    /// `initial` carries the boot decision's REJOINED chains (empty on a fresh network —
+    /// the driver then births every chain from its own boot rounds; the driver re-reads
+    /// each restored chain's generation from the recovered directory). `finalize_members`
+    /// is constructed DIRECTLY from the resolved mesh (share index = the sorted position of
+    /// a node's pubkey in `node_set`, paired with its published endpoint text + ed25519 p2p
+    /// key), byte-identical on every process so the N `Finalize` submissions
+    /// command-id-dedup to one. `share_store` arms the round executor's persist-before-
+    /// return invariant (P2): every completed ceremony's share is durable before the driver
+    /// can submit its `Finalize` or install it.
     #[allow(clippy::too_many_arguments)] // long-lived resources + THE dkg channel; the scalars are packed in KeyringParams
     async fn spawn_keyring_driver(
         &self,
@@ -444,6 +596,8 @@ impl Engine {
         mailbox: EvalMailbox,
         dkg: P2pChannel,
         genesis_day: u64,
+        initial: BTreeMap<u32, RoundOutput>,
+        share_store: ShareFileStore,
     ) -> anyhow::Result<()> {
         let finalize_members: Vec<(u32, String, PublicKey)> = node_set
             .iter()
@@ -486,8 +640,15 @@ impl Engine {
             agreement_timeout: Duration::from_secs(self.cfg.committee.boot_agreement_timeout_secs),
         });
         // The ceremony executor's own spawn context (each round is spawned `.shared(true)`
-        // off it — BLS work stays off the cooperative pool).
-        let dkg_exec = CeremonyRound { ctx: self.ctx.child("keyring_exec") };
+        // off it — BLS work stays off the cooperative pool), plus the durable share store:
+        // every completed round is persisted (0600, atomic, zeroizing) BEFORE the driver
+        // gets it back, pruned to the same `N = active_generations` every other retention
+        // window uses.
+        let dkg_exec = CeremonyRound {
+            ctx: self.ctx.child("keyring_exec"),
+            store: share_store,
+            keep: self.cfg.dedup.active_generations as usize,
+        };
         self.ctx.child("keyring").spawn(move |c| {
             KeyringDriver {
                 ctx: c,
@@ -497,8 +658,9 @@ impl Engine {
                 sink: EvalSink(mailbox),
                 dkg: dkg_exec,
                 params,
-                // No pre-run ceremonies: the driver births every chain from its boot rounds.
-                initial: std::collections::BTreeMap::new(),
+                // The rejoined epochs' restored chains (empty on a fresh network — the
+                // driver births every other chain from its boot rounds).
+                initial,
                 boot,
             }
             .run()
@@ -704,17 +866,25 @@ impl DestructionAckForwarder {
 /// actor (Pending→Live at window open; Expired erases the share — S4). A held epoch missing
 /// from the map stays Pending (D4), so until its Finalize lands nothing is demoted.
 ///
-/// NOTE: the `boot::expiry_action` + `StatusSink` rewiring (S4 disk-erase-before-memory
-/// ordering) is deliberately NOT spliced in yet — it blocks on the unlanded sealed-share
-/// work (`bin/src/boot.rs` / `bin/src/sharefile.rs`, plan Phase 0). This bridge carries
-/// today's semantics unchanged.
+/// The S4 erase is routed through [`boot::Expiry::expiry_action`](crate::boot::Expiry): on
+/// an `Expired` verdict the epoch's persisted share files are deleted from DISK first, and
+/// only then do the two memory effects flow — the once-per-epoch view retire
+/// (`EvalMailbox::retire_epoch`, so combines fail fast `UnknownEpoch`) and the share-erasing
+/// verdict forward (`apply_statuses` → `FpNode::forget_epoch`). A failed disk erase
+/// WITHHOLDS that epoch's verdict for the tick (the in-memory share is the only trace left
+/// of a share still on disk) and retries on the next ping; `Expiry` owns the one-shot
+/// erase/retire bookkeeping. The ordering, the withhold rule, and their tests live in
+/// [`crate::boot`] — this bridge stays the thin actor around them.
 pub struct LifecycleBridge {
     /// The FS plane: height pings + per-day status verdicts.
     fs_handle: FsMailbox<Suite>,
     /// Height → UTC-day mapping (the only clock read).
     anchor: TimeAnchor,
-    /// The Evaluate actor's lifecycle surface.
+    /// The Evaluate actor's lifecycle surface (the production `StatusSink`).
     mailbox: EvalMailbox,
+    /// The durable share store (the production `ShareDisk`) — the SAME store the round
+    /// executor persists through, so the erase glob walks exactly the files persist wrote.
+    store: ShareFileStore,
     /// The config epoch whose first Live verdict is logged as the boot-timeline
     /// "time-to-Live" mark.
     watch_epoch: u32,
@@ -725,17 +895,15 @@ pub struct LifecycleBridge {
 impl LifecycleBridge {
     /// Run until the FS plane closes.
     async fn run(self) {
-        let Self { fs_handle, anchor, mailbox, watch_epoch, boot_start } = self;
+        let Self { fs_handle, anchor, mailbox, store, watch_epoch, boot_start } = self;
         let Some(mut pings) = fs_handle.subscribe().await else {
             tracing::warn!("lifecycle bridge: FS plane closed before subscribe");
             return;
         };
         let mut logged_live = false;
-        // Retired-once tracking: `apply_statuses` erases the SHARE on every Expired
-        // verdict (idempotently, since it's re-sent per ping), but the actor's public
-        // VIEW must be dropped too so a combine round fails fast with `UnknownEpoch`
-        // instead of a slow "not enough shards" timeout — see `EvalMailbox::retire_epoch`.
-        let mut retired = std::collections::BTreeSet::new();
+        // The S4 expiry bookkeeping (one-shot disk erase + once-per-epoch view retire),
+        // single-owned by this actor per the house rule — see `boot::Expiry`.
+        let mut expiry = Expiry::new();
         while let Some(h) = pings.recv().await {
             let day = anchor.current_day(h);
             let Some(verdicts) = fs_handle.epoch_statuses(day).await else {
@@ -749,13 +917,9 @@ impl LifecycleBridge {
                 tracing::info!(epoch = watch_epoch, boot_ms = boot_start.elapsed().as_millis() as u64, "epoch went Live (time-to-Live — node now serves Evaluate)");
                 logged_live = true;
             }
-            for (&epoch, &status) in &verdicts {
-                if status == EpochStatus::Expired && retired.insert(epoch) {
-                    tracing::info!(epoch, "epoch expired — retiring its view (UnknownEpoch from now on)");
-                    mailbox.retire_epoch(epoch);
-                }
-            }
-            mailbox.apply_statuses(verdicts);
+            // DISK before memory (S4): failures are logged + withheld inside, and re-fire
+            // with the next ping's verdicts — nothing to do with the returned held set here.
+            let _held = expiry.expiry_action(verdicts, &store, &mailbox);
         }
         tracing::warn!("lifecycle bridge: applied-height ping stream ended");
     }

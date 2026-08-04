@@ -77,7 +77,14 @@ Line references are a snapshot of branch `refactor/phase-6-seams-channel-merge`
    `fs_store::policy::{select_block_commands, idle_pace}` (pure free fns —
    `fp-consensus/src/fs_store/policy.rs:64,97`; the `FsStore` methods are thin
    wrappers that feed the mempool/budget and the clock read),
-   `EvalActor::{begin_round, apply_verdicts}` (`fp-p2p/src/eval/actor.rs:93,129`).
+   `EvalActor::{begin_round, apply_verdicts}` (`fp-p2p/src/eval/actor.rs:93,129`),
+   and the P2 share-durability rules in `bin/src/boot.rs` —
+   `BootPlan::decide`/`BootDecision::decide` (the share-vs-directory boot
+   decision: rejoin / fresh DKG / halt-rather-than-guess, `Engine::full` calls
+   it once at phase 3b) and `Expiry::expiry_action` (the S4
+   disk-erase-BEFORE-memory ordering + failed-erase-withholds-verdict rule the
+   `LifecycleBridge` loop routes every verdict map through, tested against the
+   real filesystem with a call recorder).
 
 6. **No free module-level functions.** Everything packs into a **trait**
    (when it is a seam: `OprfBackend`, `DedupBackend`, `DkgAgreement`,
@@ -96,8 +103,13 @@ Line references are a snapshot of branch `refactor/phase-6-seams-channel-merge`
    `submit_gen0_finalize` dissolved into the keyring driver, the boot math
    moved to `keyring/schedule.rs`, and the old `spawn_eval_plane`'s
    `too_many_arguments` allow died with the fn; the remaining families
-   (mesh/keyfile/sharefile, `fp_grpc::serve*`, oprf blinder) ride later
-   phases, tracked in the refactoring plan §3.4.
+   (mesh/keyfile, `fp_grpc::serve*`, oprf blinder) ride later phases, tracked
+   in the refactoring plan §3.4. `bin/src/sharefile.rs` (P2) keeps a small
+   free-fn read surface deliberately (`load_epoch`/`list_shares`/
+   `delete_epoch`/…): its only callers are `crate::boot`'s pure decision rules
+   and the `ShareDisk` impl, the writes are packed behind
+   `ShareFileStore`/`fp_p2p::ShareStore`, and the module doc states the
+   security contract those functions share.
 
 ## 2. Actor inventory
 
@@ -115,7 +127,7 @@ pending, so a row says "shape:" for its distance from the struct-actor form).
 | **DKG reader + ceremony** (`dkg_reader`, `Ceremony`) | `fp-p2p/src/dkg/ceremony.rs:113`, `:164` | Phase 2 packed `dkg_run` into the `Ceremony` type (fields = the round's inputs, one `run()`), with the phases as `pub(super)` fns in `dkg/phases.rs` and framing in `dkg/frame.rs`. Phase 3 landed the `DkgFrame` codec enum (`frame.rs:57`): the hand-rolled `frame()` helper + inline tag literals are gone from production (the helper survives only as the golden-vector fixture in `frame.rs`'s tests), and `dkg_reader` demuxes on the decoded variant — byte-identical framing, pinned by those vectors. Still hand-rolled inside: the ingress is a six-sender demux struct (`DkgDemux`, `ceremony.rs:69`) instead of one typed mailbox; phase loops use unbiased `select!` (justified — see rule 3). Compliant on substance: unbounded demux channels are deliberate out-of-phase buffering, deadlines bound every phase, fresh dealer randomness per attempt. |
 | **Keyring reader** | `fp-consensus/src/keyring/channel.rs:137` | Compliant loop (bias justified; stray inter-round traffic — including any frame whose 8-byte `key_round` tag names a round we are not running — deliberately dropped). Deviating: a free fn whose spawn handle is dropped inside `KeyringDkgChannel::new` (`channel.rs:204`) — handle retention is still open. |
 | **Keyring driver** (`KeyringDriver`) | `fp-consensus/src/keyring/driver.rs`, `run` | Compliant on substance: owns its chains/cursor state, communicates only over channels, strictly one serialized round per height ping, height-pure triggers, crypto offloaded `.shared(true)` behind the round seam; trigger math extracted to `keyring/schedule.rs` (Phase 2). Phase 4: it also owns the gen-0 **boot rounds** (`BootParams` — height-anchored, retryable, fail-safe; the full-committee agreement gate + live-edge ping drain are boot-only). Phase 6: it owns exactly ONE DKG channel (id 0 — the 0+10 merge; every ceremony rides its `KeyringDkgChannel` with per-round `key_round` frame tagging) and is **generic over the §3.5 seams** — `G: GenerationSink` (key-material plane) + `D: DkgRound` (ceremony executor), both defined in `keyring/seam.rs` — so fp-consensus carries **no fp-p2p dependency** (fp-p2p is dev-dependencies only, for the live tests' adapters in `tests/common`); production adapters are bin's `EvalSink`/`CeremonyRound` (`bin/src/keyring_adapter.rs`). Deviating: spawned by the engine (`bin/src/engine/wiring.rs`) rather than owning its spawn; `KeyringParams` packs the statics but the struct still carries wiring fields. |
-| **engine bridges** (named, Phase 4) | `DestructionAckForwarder`, `LifecycleBridge`, `DirectoryServerBridge` — all `bin/src/engine/wiring.rs`, spawned by the `Engine` | Convention-compliant: the three former anonymous closure actors are named structs with owned state and a `run` method, logic unchanged. The forwarder is a trivial pipe (erased-share feed → `FsCommand::DestructionAck`); the lifecycle bridge carries the S4 verdict policy (whole-map verdicts per ping, retire-once tracking, share-erasure ordering) — its `boot::expiry_action`/`StatusSink` rewiring (disk-erase-before-memory) is still OUT, blocked on the unlanded sealed-share work (plan Phase 0). |
+| **engine bridges** (named, Phase 4) | `DestructionAckForwarder`, `LifecycleBridge`, `DirectoryServerBridge` — all `bin/src/engine/wiring.rs`, spawned by the `Engine` | Convention-compliant: the three former anonymous closure actors are named structs with owned state and a `run` method. The forwarder is a trivial pipe (erased-share feed → `FsCommand::DestructionAck`). The lifecycle bridge routes every whole-map verdict through `boot::Expiry::expiry_action` (P2, landed): on `Expired` the epoch's persisted share files are deleted from DISK first, then the view retire + share-erasing forward flow through the `StatusSink` seam (`impl StatusSink for EvalMailbox`, `bin/src/boot.rs` — the orphan-rule home); a failed disk erase withholds that epoch's verdict for the tick and retries on the next ping. The `Expiry` value (one-shot erase + retire-once sets) is single-owned by the bridge loop; the ordering itself is a pure, recorder-tested rule (rule 5). |
 | **Light directory sync** (`run_directory_sync`) | `bin/src/light_sync.rs`, spawned by `Engine::run_light` (`bin/src/engine/wiring.rs`) | Compliant with the pure-decisions rule: the actor body lives in the lib crate (so the deterministic-runtime test drives the exact production code) and its three rules are pure functions; the boot fetch/probe steps (`fetch_until`, `boot_probe`) moved beside it in Phase 4, tested the same way. Deliberately a fixed-period poll loop — see §3. |
 | **Light drain sinks** (×5) | `drain_fs_plane` (`bin/src/engine/channels.rs`) | Trivial by design: no-op `while recv()` loops whose only job is keeping channels 3–7 registered (an unregistered channel tears down the whole connection — `docs/channels.md` §1). One shared fn now — the hand-copied quota/id table in `node-light` is gone. |
 

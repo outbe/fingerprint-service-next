@@ -16,10 +16,13 @@
 //! (per-process HOCON config), the three seam adapters — [`fs_adapter`] (FS handle → gRPC
 //! `DedupBackend`), [`oprf_adapter`] (`DirectGateway` → gRPC `OprfBackend`), and
 //! [`keyring_adapter`] (`EvalMailbox`/`Ceremony` → the keyring driver's
-//! `GenerationSink`/`DkgRound`) — [`keyfile`] (an ed25519 private key on disk), [`mesh`]
+//! `GenerationSink`/`DkgRound`) — [`keyfile`] (an ed25519 private key on disk), [`sharefile`]
+//! (this host's durable DKG shares, one file per `(epoch, generation)`), [`boot`] (the pure
+//! share-vs-directory boot decision + the S4 disk-before-memory expiry ordering), [`mesh`]
 //! (identity/address derivation and resolution), [`light_sync`] (`node-light`'s boot
 //! fetch/probe + directory-sync actor + decision rules), and [`init_tracing`].
 
+pub mod boot;
 pub mod config;
 pub mod engine;
 pub mod fs_adapter;
@@ -28,6 +31,7 @@ pub mod keyring_adapter;
 pub mod light_sync;
 pub mod mesh;
 pub mod oprf_adapter;
+pub mod sharefile;
 
 /// Install the tracing subscriber both binaries boot with. `RUST_LOG` wins when set (so a
 /// traced benchmark can dial in per-component targets like

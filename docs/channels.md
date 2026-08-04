@@ -134,7 +134,7 @@ the bound is enforced elsewhere; the parenthetical is the real cap.
 | `fp-consensus/src/fs_store/ingress.rs:145` (`FsMailbox::channel`, from `FsStore::new`, `fs_store/actor.rs:79`) | `FsStoreMessage` (`fs_store/ingress.rs:67`) | unbounded (contract below) | Per-arm contract: client-facing `Claim`/`Seal` shed at `MAX_PENDING_COMMANDS = 4096` (`ingress.rs:59`) — the mempool is the real queue, `Busy` → `ResourceExhausted` at the gRPC seam; `Apply` is capped at 1 in flight by marshal's `MAX_PENDING_ACKS = 1` (`engine.rs:103`); internal `Submit`s are low-rate and never shed; queries are uncapped (each carries its own oneshot). | `FsMailbox` clones (gRPC `FsBackendAdapter`, keyring driver, lifecycle/directory bridges, agreement seam) + Simplex `Application` + marshal `Reporter` | `FsStore::run` (`fs_store/actor.rs:163`) |
 | `fp-consensus/src/fs_store/applier.rs:74` (`ApplierMailbox::channel`) | `ApplierMessage` (`fs_store/applier.rs:30`) | unbounded | `Apply` is bound-1 by the marshal ack protocol (block `H+1` is never dispatched before `H` is acked durable); reads — `CommittedRoot`, the Phase-7 per-pool `PoolSum` (`FsMailbox::pool_sum`; operators/tests/future attestation — seal validation runs inside the apply fold, never through this read), `IsClaimed`, `SealOf`, the mgmt queries — drain FIFO behind the in-flight apply. | `FsStore` front actor routes | `FsApplier::run` (`fs_store/applier.rs:151`) |
 | `fp-consensus/src/engine.rs:399` (`to_front`/`from_applier`, built in `FsEngine::new`, handed to `FsStore::new`) | `ApplyDone` (`fs_store/applier.rs:52`) | unbounded | ≤ 1 outstanding, by the same ack protocol. | `FsApplier` after each durable block | `FsStore::run` (waiter replies + subscriber pings) |
-| `fp-consensus/src/fs_store/actor.rs:238` (`FsStoreMessage::Subscribe` arm) | `u64` applied-height pings | **bounded 256** (`SUBSCRIBER_BUFFER`, `ingress.rs:64`) | `try_send_lossy`; a subscriber a full buffer behind is dropped from the list (`fs_store/actor.rs:263`) — lag ⇒ unsubscribe, never blocking the front actor. | `FsStore` on each `ApplyDone` | keyring driver, lifecycle bridge, directory refresh feed, DKG agreement poller |
+| `fp-consensus/src/fs_store/actor.rs:238` (`FsStoreMessage::Subscribe` arm) | `u64` applied-height pings | **bounded 256** (`SUBSCRIBER_BUFFER`, `ingress.rs:64`) | `try_send_lossy`; a subscriber a full buffer behind is dropped from the list (`fs_store/actor.rs:263`) — lag ⇒ unsubscribe, never blocking the front actor. | `FsStore` on each `ApplyDone` | keyring driver, lifecycle bridge, directory refresh feed, DKG agreement poller; plus one boot-time-only subscription in `Engine::boot_decision` (a restart reads a single ping to date the P2 boot decision, then drops the receiver — unsubscribed by the lossy-send cleanup) |
 
 Not in the table:
 
@@ -222,3 +222,16 @@ round numbers are the packed `key_round(epoch, generation)` namespace. A share
 generation exists in exactly one authority — the eval actor's ring, installed
 only via the driver (reliably), verdict-gated by the directory's
 `EpochStatus`; the pinned view rolls only after the crossover grace.
+
+Share durability (P2) rides this flow with **no new channel and no new
+mailbox** — two synchronous filesystem calls at existing hops: the round
+executor (`CeremonyRound`, bin's `DkgRound` adapter) persists every completed
+round through `fp_p2p::ShareStore` → `fp_bin::sharefile::ShareFileStore`
+BEFORE returning it to the driver (so a share is durable before its `Finalize`
+is even submitted, let alone installed/served), and the lifecycle bridge
+routes every verdict map through `boot::Expiry::expiry_action`, which deletes
+an `Expired` epoch's share files from DISK before the view retire and the
+share-erasing `apply_statuses` forward reach the eval actor (S4; a failed
+erase withholds that epoch's verdict until a later ping succeeds). At boot,
+`Engine::boot_decision` reads the same store back and hands rejoined epochs to
+the driver as `initial` chains — no ceremony, no gen-0 `Finalize`.

@@ -41,14 +41,46 @@ impl KillAll {
     ///
     /// Boot-DKG failure no longer exits a node (gen-0 rounds are fail-safe keyring-driver
     /// rounds, retried at later finalized heights), but a node still dies at startup on a
-    /// config/identity rejection or a storage-recovery halt. Checking here turns that into
-    /// an immediate, named panic instead of an N-second poll that ends in "never served a
-    /// fingerprint" and says nothing about why.
+    /// config/identity rejection, a storage-recovery halt, or the P2 boot decision's
+    /// share-vs-directory HALT. Checking here turns that into an immediate, named panic
+    /// instead of an N-second poll that ends in "never served a fingerprint" and says
+    /// nothing about why.
     pub fn assert_all_running(&mut self, label: &str) {
         for (i, c) in self.0.iter_mut().enumerate() {
             if let Some(status) = c.try_wait().expect("try_wait") {
                 panic!("{label}: node {i} exited with {status} — see the node log for the reason");
             }
+        }
+    }
+
+    /// Kill (and reap) child `i` only — the restart tests' "one member goes down". The slot
+    /// keeps the dead child so indices stay stable; hand its successor to [`Self::replace`].
+    pub fn kill_one(&mut self, i: usize) {
+        let c = &mut self.0[i];
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+
+    /// Put a respawned child into slot `i` (killing whatever still occupies it, normally a
+    /// corpse from [`Self::kill_one`]), so drop-cleanup covers the successor too.
+    pub fn replace(&mut self, i: usize, child: Child) {
+        let mut old = std::mem::replace(&mut self.0[i], child);
+        let _ = old.kill();
+        let _ = old.wait();
+    }
+
+    /// Child `i`'s exit status if it has exited — the halt tests' "it really refused to
+    /// boot" probe (`None` = still running).
+    pub fn exited(&mut self, i: usize) -> Option<std::process::ExitStatus> {
+        self.0[i].try_wait().expect("try_wait")
+    }
+
+    /// Kill (and reap) every child now, keeping the value alive — for tests that stop a
+    /// whole cluster mid-test and respawn members against the same storage.
+    pub fn kill_all(&mut self) {
+        for c in &mut self.0 {
+            let _ = c.kill();
+            let _ = c.wait();
         }
     }
 }
@@ -152,10 +184,33 @@ impl ClusterOpts {
 }
 
 /// Spawn one node process: `bin` with `cfg_path`, output to `dir/{name}.log` or discarded.
-fn spawn_node(bin: &str, dir: &Path, name: &str, cfg_path: &Path, opts: &ClusterOpts) -> Child {
+///
+/// `storage` is the durable-state root the share-persistence tests hand every child as
+/// `FP_STORAGE_DIR` (each node then derives its own `node{index}` subdirectory —
+/// `Config::storage_dir`, the same derivation the FS store and the DKG share files share).
+/// `None` (every pre-existing test) leaves the child on commonware's per-process temp dir:
+/// nothing survives a restart, every boot is the fresh-network case.
+///
+/// `append_log` is the respawn flavor: a restarted node APPENDS to its predecessor's log, so
+/// a test can assert over both boots of one node (e.g. "the DKG line appears once ACROSS the
+/// two boots") without racing a truncation.
+fn spawn_node(
+    bin: &str,
+    dir: &Path,
+    name: &str,
+    cfg_path: &Path,
+    opts: &ClusterOpts,
+    storage: Option<&Path>,
+    append_log: bool,
+) -> Child {
     // Both binaries' tracing goes to stdout.
     let (stdout, stderr) = if opts.log_to_files {
-        let log = std::fs::File::create(dir.join(format!("{name}.log"))).unwrap();
+        let path = dir.join(format!("{name}.log"));
+        let log = if append_log {
+            std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap()
+        } else {
+            std::fs::File::create(&path).unwrap()
+        };
         let log2 = log.try_clone().unwrap();
         (Stdio::from(log), Stdio::from(log2))
     } else {
@@ -166,12 +221,40 @@ fn spawn_node(bin: &str, dir: &Path, name: &str, cfg_path: &Path, opts: &Cluster
     if let Some(filter) = opts.rust_log {
         cmd.env("RUST_LOG", filter);
     }
+    if let Some(root) = storage {
+        cmd.env("FP_STORAGE_DIR", root);
+    }
     cmd.spawn().unwrap_or_else(|e| panic!("spawn {name}: {e}"))
 }
 
-/// Spawn `opts.n` `node-full` processes (indices `0..n`) plus `opts.light_nodes` `node-light`
-/// processes (light slots `0..light_nodes`), one config each.
+/// Re-spawn full node `i` against the config [`spawn_cluster_in`] already wrote — the
+/// restart tests' second boot. Same `storage` root as the first boot (that is the point);
+/// the log is APPENDED, never truncated. Hand the child to [`KillAll::replace`].
+pub fn respawn_full_node(dir: &Path, opts: &ClusterOpts, i: usize, storage: Option<&Path>) -> Child {
+    let cfg_path = dir.join(format!("node{i}.conf"));
+    assert!(cfg_path.exists(), "respawn_full_node: no config was ever written for node {i}");
+    spawn_node(
+        env!("CARGO_BIN_EXE_node-full"),
+        dir,
+        &format!("node{i}"),
+        &cfg_path,
+        opts,
+        storage,
+        true,
+    )
+}
+
+/// [`spawn_cluster_in`] on commonware's default per-process temp storage (nothing durable —
+/// the shape every pre-existing e2e test uses).
 pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
+    spawn_cluster_in(dir, opts, None)
+}
+
+/// Spawn `opts.n` `node-full` processes (indices `0..n`) plus `opts.light_nodes` `node-light`
+/// processes (light slots `0..light_nodes`), one config each — with `storage` (if given)
+/// exported to every child as `FP_STORAGE_DIR`, the durable root the share-persistence tests
+/// restart against.
+pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) -> KillAll {
     // Only emitted when there really are light nodes, so a committee-only cluster's config is
     // byte-identical to what it was before this field existed.
     let light_key = if opts.light_nodes > 0 {
@@ -220,6 +303,8 @@ pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
             &format!("node{i}"),
             &cfg_path,
             opts,
+            storage,
+            false,
         ));
     }
     // Light slots: `node.index` selects the light slot (p2p `base_port + n + i`), and the gRPC
@@ -250,6 +335,10 @@ pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
             &format!("light{i}"),
             &cfg_path,
             opts,
+            // A light node holds no durable state — no key material, no store — so it never
+            // gets the durable root even when the committee does.
+            None,
+            false,
         ));
     }
     KillAll(kids)
@@ -408,6 +497,10 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
             &format!("node{i}"),
             &cfg_path,
             opts,
+            // The mesh-mode tests exercise addressing, not durability — per-process temp
+            // storage, as before.
+            None,
+            false,
         ));
     }
     KillAll(kids)

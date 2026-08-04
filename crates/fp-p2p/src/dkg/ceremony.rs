@@ -1,5 +1,6 @@
 //! The ceremony: [`Ceremony`] (one DKG / reshare round, packed — the former `dkg_run` free
-//! fn), its result/error types, and the demux reader task the round owns.
+//! fn), its result/error types, the [`ShareStore`] persistence seam a completed round's key
+//! material is kept durable through, and the demux reader task the round owns.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -46,6 +47,52 @@ pub struct DkgShare {
     pub share: Share,
     /// The full round output — feed as `previous` to a reshare.
     pub output: DkgOutput,
+}
+
+/// Where a completed round's key material is kept durable — the seam between a [`DkgShare`]
+/// and whatever medium lets this host rejoin its committee after a restart without dragging
+/// every peer through a fresh DKG. It lives here beside [`DkgShare`] because this crate is
+/// where `Share`/[`DkgOutput`] are visible; the one production implementation is the node
+/// binary's share-file store (`fp-bin`'s `sharefile`), because a p2p crate has no business
+/// knowing a filesystem path.
+///
+/// # Contract
+///
+/// * **Durability ordering** — `persist` returns `Ok` only once the record for
+///   `(epoch, generation)` is durable under its final name (written, fsynced, atomically
+///   published). The caller installs/serves the new share only after that, so a share that
+///   is being served is ALWAYS already on disk: a crash at any moment leaves either the
+///   previous state or the complete new record, never a torn one, and never a serving node
+///   whose share did not survive the restart.
+/// * **Retention / erasure** — `keep` is the one retention number `N = active_generations`
+///   (shared with the host's share ring, the directory's `keep_generations` and the
+///   Evaluate actor's pinned-view window): after a successful write, generations of `epoch`
+///   older than the newest `keep` are deleted. Deletion is **best-effort-durable**: a
+///   removal must be made crash-proof (fsync the parent directory, so an unlinked share
+///   cannot be resurrected by a crash), but a prune *failure* is logged by the
+///   implementation and never returned — a stale superseded record is harmless, since an
+///   aged-out generation has no `Y_i` in the directory. Whole-epoch S4 expiry erasure is
+///   deliberately NOT on this seam; it is driven by the boot/expiry path against the
+///   backing medium directly (disk before memory).
+/// * **Security preconditions** — the record carries this node's secret share, so an
+///   implementation must create it readable by its owner ONLY from the very first instant
+///   (never briefly wider), must refuse to read a record any other account can read, must
+///   zeroize every in-memory serialized image of it, and must never echo a byte of a
+///   record's contents in an error: the `Err(String)` names wording and a location, never
+///   data.
+pub trait ShareStore: Send + Sync {
+    /// Persist this node's completed round for `(epoch, generation)` — the secret `share`
+    /// plus the full `output` (the public sharing is `output.public()`; storing it
+    /// separately would create a second, divergeable copy of `PK_e`) — then prune
+    /// generations of `epoch` outside the newest `keep` (best-effort, see the trait doc).
+    fn persist(
+        &self,
+        epoch: u32,
+        generation: u32,
+        share: &Share,
+        output: &DkgOutput,
+        keep: usize,
+    ) -> Result<(), String>;
 }
 
 /// Why a distributed DKG round failed for this node.
