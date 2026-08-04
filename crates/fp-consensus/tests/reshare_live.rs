@@ -193,6 +193,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
                 previous: None,
                 phase_timeout: PHASE_TIMEOUT,
                 agreement: LocalAgreement,
+                min_acks: 0,
             }
             .run()
         }));
@@ -345,6 +346,9 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
                 mailbox,
                 params,
                 initial,
+                // The gen-0 ceremonies above ran externally (LocalAgreement, before the
+                // engines) — this scenario exercises exactly the reshare path.
+                boot: None,
             }
             .run()
         });

@@ -197,6 +197,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                     previous: None,
                     phase_timeout: PHASE_TIMEOUT,
                     agreement: LocalAgreement,
+                    min_acks: 0,
                 }
                 .run()
                 .await
@@ -407,6 +408,9 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                 mailbox,
                 params,
                 initial,
+                // The D5 gen-0 ceremonies above ran externally (LocalAgreement, before the
+                // engines) — this scenario exercises the rollover/reshare/expiry paths.
+                boot: None,
             }
             .run()
         });

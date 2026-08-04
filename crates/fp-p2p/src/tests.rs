@@ -812,6 +812,7 @@ fn distributed_dkg_converges_and_key_is_usable() {
                     previous: None,
                     phase_timeout: Duration::from_secs(10),
                     agreement: LocalAgreement,
+                    min_acks: 0,
                 }
                 .run()
             });
@@ -903,6 +904,7 @@ fn distributed_dkg_reshare_preserves_key() {
                     previous: None,
                     phase_timeout: timeout,
                     agreement: LocalAgreement,
+                    min_acks: 0,
                 }
                 .run()
             }));
@@ -936,6 +938,7 @@ fn distributed_dkg_reshare_preserves_key() {
                     previous: Some(prev),
                     phase_timeout: timeout,
                     agreement: LocalAgreement,
+                    min_acks: 0,
                 }
                 .run()
             }));
@@ -1014,6 +1017,7 @@ fn distributed_dkg_tolerates_absent_node() {
                     previous: None,
                     phase_timeout: Duration::from_secs(2),
                     agreement: LocalAgreement,
+                    min_acks: 0,
                 }
                 .run()
             });
@@ -1122,6 +1126,7 @@ fn distributed_dkg_finalizes_over_agreed_qualified_set() {
                     previous: None,
                     phase_timeout: Duration::from_secs(10),
                     agreement: ag,
+                    min_acks: 0,
                 }
                 .run()
             });
@@ -1260,6 +1265,7 @@ async fn run_injection_case(
                 previous: None,
                 phase_timeout: Duration::from_secs(1),
                 agreement: ag,
+                min_acks: 0,
             }
             .run()
         });
@@ -1435,6 +1441,7 @@ fn distributed_dkg_fetches_missing_agreed_log() {
                     previous: None,
                     phase_timeout: Duration::from_secs(1),
                     agreement: ag,
+                    min_acks: 0,
                 }
                 .run()
             });

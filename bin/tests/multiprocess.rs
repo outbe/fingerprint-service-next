@@ -8,7 +8,7 @@
 //! and the duplicate is detected on node 1's process — proving the dedup store replicates
 //! across real nodes via the finalized p2p log.
 //!
-//! Heavy (spawns N binaries + p2p warmup + live DKG + dedup finalization, ~130s), so `#[ignore]`d —
+//! Heavy (spawns N binaries + p2p mesh formation + live DKG + dedup finalization), so `#[ignore]`d —
 //! run with `cargo test -p fp-bin -- --ignored`.
 //!
 //! All N processes complete the distributed DKG and the cross-process dedup assertion holds. This
@@ -190,8 +190,12 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     let c0 = OPTS.client(0);
 
     // Boot: N separate processes must find each other + complete the distributed DKG.
+    // Budget: the driver-owned boot is 4 serialized gen-0 rounds (~12 s each: pre-install
+    // settle + phases + serve-linger), and this cluster's aggressive 32-block reshare
+    // cadence interleaves ~2 reshare rounds into the boot (§6.1 boot/recurring alternation)
+    // — ~80 s alone, more when `multiprocess_epoch_rollover`'s cluster shares the box.
     let mut fp_a = None;
-    for _ in 0..300 {
+    for _ in 0..900 {
         if let Some(v) = try_fp(&c0, 12).await {
             fp_a = Some(v);
             break;
@@ -270,9 +274,10 @@ const RO_GRPC_BASE: u16 = 55_000;
 /// Compressed consensus time: 18 min of "day math" per block → 80 blocks per day. Genesis
 /// sits mid-day 20354, so the epoch boundary (day 20356 = `opens_day(2908)` =
 /// `expires_day(2904) + 1`) arrives at height 120 — ~2 min of real block production, while
-/// the ~40 s boot (mesh warmup + 4 serialized DKGs) still fits WELL inside epoch 2904's
-/// remaining 1.5 in-window days (blocks 0..120). Block PRODUCTION stays at its real ~1 s
-/// cadence; only the height→day mapping is compressed.
+/// the boot (4 serialized gen-0 driver rounds, starting at the first finalized heights —
+/// measured ~40 s under the old warmup shape, faster now) still fits WELL inside epoch
+/// 2904's remaining 1.5 in-window days (blocks 0..120). Block PRODUCTION stays at its real
+/// ~1 s cadence; only the height→day mapping is compressed.
 const RO_BLOCK_INTERVAL: u64 = 1_080;
 
 const RO_OPTS: ClusterOpts = ClusterOpts {
@@ -340,7 +345,9 @@ async fn multiprocess_epoch_rollover() {
     // is asserted by `multiprocess_dkg_and_cross_node_dedup`, on a cluster with no imminent
     // boundary — here 2904 retires only ~16s after the ~60s boot completes, so an assertion
     // that it is still alive races the compressed clock on slower hardware.
-    let f_cur = fp_until(&c0, settle_cur, 400).await.expect("cluster never booted (multi-epoch DKGs)");
+    // Budget: 4 gen-0 rounds + the immediately-due 2908 rollover round interleaved (~65 s
+    // alone, more when the dedup gate's cluster shares the box).
+    let f_cur = fp_until(&c0, settle_cur, 900).await.expect("cluster never booted (multi-epoch DKGs)");
 
     // Rollover: epoch 2908 goes Live at its boundary (day 20356 = height 8 compressed) with
     // NO restart and NO config bump — the whole point.

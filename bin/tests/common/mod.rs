@@ -39,9 +39,10 @@ impl Drop for KillAll {
 impl KillAll {
     /// Panic if any child has already exited, naming it and its status.
     ///
-    /// A `node-full` that cannot complete its boot DKG does not degrade — it prints
-    /// `Error: distributed DKG failed` and exits. Checking that turns a boot failure into an
-    /// immediate, named panic instead of an N-second poll that ends in "never served a
+    /// Boot-DKG failure no longer exits a node (gen-0 rounds are fail-safe keyring-driver
+    /// rounds, retried at later finalized heights), but a node still dies at startup on a
+    /// config/identity rejection or a storage-recovery halt. Checking here turns that into
+    /// an immediate, named panic instead of an N-second poll that ends in "never served a
     /// fingerprint" and says nothing about why.
     pub fn assert_all_running(&mut self, label: &str) {
         for (i, c) in self.0.iter_mut().enumerate() {
@@ -199,7 +200,7 @@ pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
             &cfg_path,
             format!(
                 "node {{ seed = {}, size = {}, index = {i}, epoch = {}, base_port = {}{light_key} }}\n\
-                 committee {{ combine_timeout_ms = {}, mesh_warmup_secs = 12 }}\n\
+                 committee {{ combine_timeout_ms = {} }}\n\
                  dedup {{ {dedup} }}\n\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
                  log {{ level = \"{}\" }}\n",
@@ -230,7 +231,7 @@ pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
             &cfg_path,
             format!(
                 "node {{ seed = {}, size = {}, index = {i}, epoch = {}, base_port = {}{light_key} }}\n\
-                 committee {{ combine_timeout_ms = {}, mesh_warmup_secs = 12 }}\n\
+                 committee {{ combine_timeout_ms = {} }}\n\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
                  log {{ level = \"{}\" }}\n",
                 opts.seed,
@@ -304,22 +305,19 @@ pub struct MeshOpts {
     /// handshake.
     pub egress: Option<&'static str>,
     /// `mesh.profile`: `"local"` (upstream's demo timings) or `"recommended"` (production).
+    /// A slow profile only delays serving now — the gen-0 boot rounds are height-anchored,
+    /// fail-safe keyring-driver rounds that retry until the mesh completes (there is no
+    /// warmup knob to absorb it, and no one-shot DKG to kill a node).
     pub profile: &'static str,
-    /// `committee.mesh_warmup_secs` — how long the p2p mesh is given to form before the
-    /// **one-shot** boot DKG runs. The DKG is not retried: a node whose mesh is still
-    /// incomplete when it fires dies with `distributed DKG failed`, so this is the knob that
-    /// absorbs a slow profile.
-    pub warmup_secs: u64,
 }
 
 impl MeshOpts {
     /// The shape every mesh test used before any of them varied it: IP-addressed loopback peers,
-    /// upstream's demo profile, 12 s of warmup.
+    /// upstream's demo profile.
     pub const LOOPBACK: Self = Self {
         peer_host: "127.0.0.1",
         egress: None,
         profile: "local",
-        warmup_secs: 12,
     };
 }
 
@@ -390,7 +388,7 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
                    listen           = \"127.0.0.1:{}\"\n  \
                    private_key_file = \"{}\"\n\
                  {cluster_block}}}\n\
-                 committee {{ combine_timeout_ms = {}, mesh_warmup_secs = {} }}\n\
+                 committee {{ combine_timeout_ms = {} }}\n\
                  dedup {{ {dedup} }}\n\
                  fingerprint {{ financial_institution_id_schemes = [\"dbc\", \"aba\"] }}\n\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
@@ -399,7 +397,6 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
                 opts.base_port + i as u16,
                 dir.join(format!("node{i}.key")).display(),
                 opts.combine_timeout_ms,
-                mesh.warmup_secs,
                 opts.grpc_base + i as u16,
                 opts.log_level,
             ),

@@ -217,9 +217,9 @@ Decided split: **public edge = gRPC (volo)**, **internode = commonware-p2p**.
   0/5 shards while 7 engines ran), so `fp-server` **`abort()`s the engines after the DKG** — root cause
   (scheduling fairness / peer-blocking) unverified; (ii) `Shared`'s `store`/`blocks` and `FpReporter`'s
   `subscribers` never prune → unbounded growth on a long-lived engine.
-- **p2p readiness probe** — a global ready-signal barrier to replace `mesh_warmup_secs` (a per-node
-  `send`-based probe doesn't guarantee every *peer* is ready when a node deals; the fixed warmup is
-  the reliable interim).
+- **p2p readiness probe** — RESOLVED by the refactoring plan's §6.1 boot-round unification:
+  `mesh_warmup_secs` is deleted; gen-0 boot DKGs are height-anchored keyring-driver rounds that
+  fail fail-safe and retry until the whole committee is connected (no barrier protocol needed).
 - A **multi-process** deployment (split `fp-server` into per-node / gateway processes — the
   transport is already real p2p, so this is mostly config + identity mgmt).
 - mTLS **cert provisioning / PKI** (the `serve_mtls` hook compiles; certs are a deployment task).

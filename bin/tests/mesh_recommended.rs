@@ -19,34 +19,22 @@
 //! the 60 s cooldown — so the retry is a full **round** later, not a second later. A four-node
 //! clique needs six links and gets ~4 in round 1, so it costs two or three rounds.
 //!
-//! That matters because the boot DKG is **one-shot**: `run_boot_dkg` is not retried, and a node
-//! whose mesh is still incomplete when it fires exits with `distributed DKG failed`. So the
-//! question this test answers is not "is `recommended` slower" but "is `committee.mesh_warmup_secs`
-//! enough to absorb it, or is shared loopback simply outside the profile's envelope".
+//! The boot DKG used to be **one-shot** behind a `mesh_warmup_secs` sleep, and this test's
+//! original job was measuring how much warmup the profile needed (300 s, measured). That
+//! knob is DELETED (refactoring plan §6.1): gen-0 boot ceremonies are keyring-driver
+//! rounds now — height-anchored, retried fail-safe until the whole committee is connected
+//! — so the question this test answers became "does a committee under the production
+//! handshake profile CONVERGE on shared loopback through those retries, and did the
+//! profile's quota really bite while it did".
 //!
-//! # Measured, on this box, before the constant below was chosen
+//! # Measured, on this box (pre-§6.1, still the formation-cost reference)
 //!
 //! Mesh completion (every node holding all three peers), 13 runs of four `node-full` processes on
 //! `127.0.0.1` under `recommended`: **78, 86, 88, 93, 101, 102, 106, 109, 109, 114, 115, 115,
-//! 118 s** — i.e. two to three 60–90 s rounds, never the sub-2 s that `local` gives.
-//!
-//! End-to-end (all four processes serving a fingerprint) by `mesh_warmup_secs`:
-//!
-//! | warmup | result |
-//! |---|---|
-//! | 30 s | **0/1** — all four exited: `distributed DKG failed` (fired at ~30 s, on a 2-link mesh) |
-//! | 120 s | 1/1, serving at 129 s |
-//! | 135 s | 1/1, serving at 143 s |
-//! | 150 s | **4/5** — one run: all four exited `player finalize: DkgFailed` |
-//! | 240 s | 1/1, serving at 249 s |
-//! | **300 s** | **6/6**, serving at 312–317 s (plus 3/3 for this test itself, 313–318 s) |
-//!
-//! So: `recommended` DOES boot on shared loopback, and it is the warmup alone that decides
-//! whether it does. 150 s is NOT enough — it is above every formation time observed, and it still
-//! lost a run, which is the whole reason this is stated as a measurement and not as arithmetic.
-//! [`WARMUP_SECS`] is 300: ~2.5× the observed worst formation and enough for three full 90 s
-//! rounds. A future flake here means a fourth round was needed, not that the profile is broken —
-//! raise the warmup.
+//! 118 s** — i.e. two to three 60–90 s rounds, never the sub-2 s that `local` gives. The
+//! serve budget below is that worst formation plus generous slack for the retry cadence
+//! (a failed boot attempt is bounded by its phase deadlines and re-anchors on a later
+//! finalized height) and the four serialized DKGs themselves.
 //!
 //! # Why this test cannot pass vacuously
 //!
@@ -61,7 +49,8 @@
 //!     threshold sits in a two-order-of-magnitude gap, so it discriminates the profiles without
 //!     pinning any timing.
 //!
-//! Slow by construction (a >300 s warmup, then a DKG), so `#[ignore]`d — run with
+//! Slow by construction (a ~2 min mesh formation under the production profile, then the
+//! DKGs), so `#[ignore]`d — run with
 //! `cargo test -p fp-bin --test mesh_recommended --profile ci -- --ignored` (the profile CI builds
 //! the gates with — see `[profile.ci]` in the root `Cargo.toml`).
 
@@ -91,13 +80,11 @@ const SECS: u64 = 1_758_628_800; // a settlement instant in epoch 2907
 const BASE_PORT: u16 = 29_500;
 const GRPC_BASE: u16 = 53_500;
 
-/// See the measurement table in the module docs. Not a guess: 150 s is above every observed mesh
-/// formation time and still lost a run.
-const WARMUP_SECS: u64 = 300;
-
-/// How long after the warmup the committee gets to finish its DKG and open the gRPC door. The
-/// measured gap is ~12–17 s; this is deliberate slack for a loaded box, not a second warmup.
-const SERVE_BUDGET: Duration = Duration::from_secs(120);
+/// The whole-boot budget: the measured worst mesh formation (118 s of 13 runs) plus wide
+/// slack for the fail-safe boot-round retry cadence, the four serialized DKGs and a loaded
+/// box. A budget only costs wall clock when the test is already failing; on success this
+/// returns as soon as the committee serves.
+const SERVE_BUDGET: Duration = Duration::from_secs(420);
 
 /// The mesh must take LONGER than this to form, or the profile under test is not the one being
 /// exercised. Well above `local`'s sub-2 s and well below every `recommended` measurement (78 s
@@ -112,7 +99,6 @@ const RECOMMENDED_MESH: MeshOpts = MeshOpts {
     peer_host: "127.0.0.1",
     egress: None,
     profile: "recommended",
-    warmup_secs: WARMUP_SECS,
 };
 
 const OPTS: ClusterOpts = ClusterOpts {
@@ -153,9 +139,10 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64) -> Option<Vec<u8>
 
 /// Poll `client` until it serves a fingerprint, giving up at `deadline`.
 ///
-/// Deadline-based rather than attempt-based because the budget here has to straddle a 300 s
-/// warmup, and it fails the moment a node process has exited — a mesh that did not form in time
-/// kills the node, and reporting *that* is far more useful than "never served a fingerprint".
+/// Deadline-based rather than attempt-based because the budget here has to straddle a ~2 min
+/// mesh formation plus the retrying boot rounds, and it fails the moment a node process has
+/// exited — a startup rejection or storage halt kills a node, and reporting *that* is far
+/// more useful than "never served a fingerprint".
 async fn fp_until(
     cluster: &mut common::KillAll,
     client: &FingerprintServiceClient,
@@ -259,8 +246,8 @@ fn mesh_complete_after(dir: &Path, name: &str) -> Option<f64> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-#[ignore = "very slow multi-process e2e: a 300s p2p warmup under the production handshake profile; run with --ignored"]
-async fn the_production_handshake_profile_boots_on_shared_loopback_given_enough_warmup() {
+#[ignore = "very slow multi-process e2e: ~2 min of mesh formation under the production handshake profile; run with --ignored"]
+async fn the_production_handshake_profile_converges_on_shared_loopback() {
     let dir = std::env::temp_dir().join(format!("fp-mesh-recommended-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -283,13 +270,13 @@ async fn the_production_handshake_profile_boots_on_shared_loopback_given_enough_
         );
     }
 
-    // 1. The committee boots. `assert_all_running` inside the poll turns the failure this test
-    // exists to detect — a mesh that did not form before the one-shot DKG fired — into an
-    // immediate, named panic rather than a silent wait.
+    // 1. The committee converges: the boot rounds keep failing fail-safe while the per-IP
+    // handshake quota serialises the clique, then complete once the mesh does.
+    // `assert_all_running` inside the poll turns a node death (startup rejection, storage
+    // halt) into an immediate, named panic rather than a silent wait.
     let started = Instant::now();
-    let budget = Duration::from_secs(WARMUP_SECS) + SERVE_BUDGET;
     let c0 = OPTS.client(0);
-    let fp_a = fp_until(&mut cluster, &c0, 12, budget, "node0 (recommended)").await;
+    let fp_a = fp_until(&mut cluster, &c0, 12, SERVE_BUDGET, "node0 (recommended)").await;
     let boot = started.elapsed();
     assert_eq!(fp_a.len(), 32, "F is a 32-byte field element");
     assert_eq!(fp_a, try_fp(&c0, 12).await.expect("second"), "same tx ⇒ same F");
@@ -299,10 +286,6 @@ async fn the_production_handshake_profile_boots_on_shared_loopback_given_enough_
         let fp_i = fp_until(&mut cluster, &ci, 12, SERVE_BUDGET, &format!("node{i} (recommended)")).await;
         assert_eq!(fp_i, fp_a, "node {i} computed a different F — the committee did not agree");
     }
-    assert!(
-        boot >= Duration::from_secs(WARMUP_SECS),
-        "serving before the warmup elapsed ({boot:?}) means the warmup was not applied"
-    );
 
     // 2. Cross-process dedup over the production profile: only possible if all four agreed on one
     // log, i.e. the whole clique authenticated despite the per-IP handshake quota.
@@ -339,9 +322,10 @@ async fn the_production_handshake_profile_boots_on_shared_loopback_given_enough_
          127.0.0.1 under `recommended` must, so this run did not use that profile's limits"
     );
 
-    // 4. …and the cost it imposes is the one the warmup exists for: the mesh took a multiple of a
-    // dial round to complete, not the sub-second `local` takes. Read from each node's own
-    // `peer ready` timestamps, so it measures links established and not merely elapsed time.
+    // 4. …and the cost it imposes is the one the fail-safe boot retries absorb: the mesh took
+    // a multiple of a dial round to complete, not the sub-second `local` takes. Read from each
+    // node's own `peer ready` timestamps, so it measures links established and not merely
+    // elapsed time.
     let formation: Vec<f64> = (0..N)
         .map(|i| {
             mesh_complete_after(&dir, &format!("node{i}"))
@@ -355,17 +339,12 @@ async fn the_production_handshake_profile_boots_on_shared_loopback_given_enough_
          {MIN_FORMATION_SECS}s — that is `local` timing, so the 60 s cooldown and the per-IP \
          handshake quota were not in force and this test proves nothing about `recommended`"
     );
-    assert!(
-        slowest < WARMUP_SECS as f64,
-        "the mesh completed at {slowest:.1}s, after the {WARMUP_SECS}s warmup — the boot DKG only \
-         survived by luck; raise committee.mesh_warmup_secs"
-    );
-    // Not an assertion, a record: this is the number the constant above was chosen from, so a
-    // future flake can be read against it.
+    // Not an assertion, a record: the number the serve budget was chosen from, so a future
+    // flake can be read against it.
     eprintln!(
         "recommended profile on shared loopback: mesh complete at {slowest:.1}s (per-node \
          {formation:?}), {rejected} inbound handshakes turned away by the per-IP quota, serving at \
-         {boot:?} with mesh_warmup_secs = {WARMUP_SECS}"
+         {boot:?} via fail-safe boot-round retries (no warmup knob)"
     );
 
     drop(cluster);

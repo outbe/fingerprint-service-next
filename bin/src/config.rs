@@ -15,6 +15,11 @@
 //! because there is no cross-node agreement protocol on the mesh at all: each process builds its
 //! own peer map locally, and a divergence surfaces only as a connection that never
 //! authenticates, logged at `debug!`.
+//!
+//! CHANGE (2026-08, fresh-genesis): `committee.mesh_warmup_secs` is DELETED — gen-0 boot
+//! DKGs are keyring-driver rounds now (height-anchored, retryable, fail-safe; plan §6.1),
+//! so there is no warmup constant to tune. A config still carrying the key is rejected
+//! (`deny_unknown_fields`) — remove it.
 
 use serde::Deserialize;
 
@@ -201,14 +206,12 @@ pub struct CommitteeConfig {
     /// Gateway combine deadline per round.
     #[serde(default = "CommitteeConfig::default_combine_timeout_ms")]
     pub combine_timeout_ms: u64,
-    /// p2p mesh warmup before the DKG runs.
-    #[serde(default = "CommitteeConfig::default_mesh_warmup_secs")]
-    pub mesh_warmup_secs: u64,
     /// Per-phase deadline of a DKG / reshare round (deal, ack, log, gather, fetch, serve).
     #[serde(default = "CommitteeConfig::default_dkg_phase_timeout_secs")]
     pub dkg_phase_timeout_secs: u64,
-    /// The gen-0 boot DKG agreement's outer bound: generous (one-shot, behind mesh warmup) so
-    /// it keeps the effectively-unbounded boot behavior while still not hanging forever.
+    /// A gen-0 boot round's agreement outer bound (`BootParams::agreement_timeout`):
+    /// generous — a boot round that times out is retried fail-safe at a later finalized
+    /// height, so this only bounds each single attempt, never the boot itself.
     #[serde(default = "CommitteeConfig::default_boot_agreement_timeout_secs")]
     pub boot_agreement_timeout_secs: u64,
     /// The recurring reshare agreement's outer bound: a boundary that wedges surfaces a
@@ -233,10 +236,6 @@ impl CommitteeConfig {
     /// Default gateway combine deadline in ms (`5_000`).
     fn default_combine_timeout_ms() -> u64 {
         5_000
-    }
-    /// Default p2p mesh warmup in seconds (`10`).
-    fn default_mesh_warmup_secs() -> u64 {
-        10
     }
     /// Default DKG/reshare per-phase deadline (`5`s).
     fn default_dkg_phase_timeout_secs() -> u64 {
@@ -268,7 +267,6 @@ impl Default for CommitteeConfig {
     fn default() -> Self {
         Self {
             combine_timeout_ms: Self::default_combine_timeout_ms(),
-            mesh_warmup_secs: Self::default_mesh_warmup_secs(),
             dkg_phase_timeout_secs: Self::default_dkg_phase_timeout_secs(),
             boot_agreement_timeout_secs: Self::default_boot_agreement_timeout_secs(),
             reshare_agreement_timeout_secs: Self::default_reshare_agreement_timeout_secs(),
@@ -302,8 +300,7 @@ impl Config {
     /// cluster ends up in two mutually-unauthenticated halves with nothing but `debug!` logs to
     /// show for it.
     ///
-    /// Cheap and side-effect-free, so both binaries can call it before opening a socket and
-    /// before the `committee.mesh_warmup_secs` sleep.
+    /// Cheap and side-effect-free, so both binaries can call it before opening a socket.
     pub fn mode(&self) -> anyhow::Result<IdentityMode<'_>> {
         match &self.mesh {
             Some(mesh) => {
@@ -401,7 +398,7 @@ mod tests {
     #[test]
     fn parses_hocon_node_template() {
         let src = "node { seed = 7, size = 4, index = 2, epoch = 2907, base_port = 29000 }\n\
-                   committee { combine_timeout_ms = 5000, mesh_warmup_secs = 12 }\n\
+                   committee { combine_timeout_ms = 5000 }\n\
                    dedup { enabled = true, genesis_secs = 1758628800, block_interval_secs = 1 }\n\
                    grpc { listen = \"127.0.0.1:53000\" }\n\
                    log { level = \"warn\" }\n";
@@ -435,7 +432,6 @@ mod tests {
         let cfg: Config = fp_config::load_str(src).unwrap();
         let c = &cfg.committee;
         assert_eq!(c.combine_timeout_ms, 5_000);
-        assert_eq!(c.mesh_warmup_secs, 10);
         assert_eq!(c.dkg_phase_timeout_secs, 5);
         assert_eq!(c.boot_agreement_timeout_secs, 300);
         assert_eq!(c.reshare_agreement_timeout_secs, 30);
@@ -478,8 +474,8 @@ mod tests {
     }
 
     /// A typo'd key must be a parse error, not a silent fall-through to the serde default —
-    /// the timing knobs (`combine_timeout_ms`, `mesh_warmup_secs`, …) are exactly the fields
-    /// where a silently-defaulted misspelling would look like a live-config mystery.
+    /// the timing knobs (`combine_timeout_ms`, `dkg_phase_timeout_secs`, …) are exactly the
+    /// fields where a silently-defaulted misspelling would look like a live-config mystery.
     #[test]
     fn typoed_key_is_rejected_not_defaulted() {
         let src = "node { seed = 7, size = 4, index = 2, epoch = 2907, base_port = 29000 }\n\

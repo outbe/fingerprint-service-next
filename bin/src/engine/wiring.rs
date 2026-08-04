@@ -1,0 +1,819 @@
+//! The [`Engine`] composition type — the assembly layer both binaries' `run()` reduced to
+//! (refactoring plan §6) — plus the NAMED bridge actors that used to live as anonymous
+//! closures inside `node-full` ([`LifecycleBridge`], [`DestructionAckForwarder`],
+//! [`DirectoryServerBridge`]).
+//!
+//! # Full-node boot order (§6.1 — engine first, ceremonies as driver rounds)
+//!
+//! 1. mesh resolve → p2p network (one peer, every channel registered);
+//! 2. **the always-on FS engine** — BEFORE any ceremony. Simplex needs only the ed25519
+//!    mesh and is natively cold-boot-safe: it finalizes nothing until quorum connects,
+//!    without any timer to race. Consensus liveness is the readiness signal the old
+//!    `mesh_warmup_secs` sleep tried to synthesize (that knob is deleted, not demoted);
+//! 3. the Evaluate plane — with an EMPTY share ring: nothing exists before the boot
+//!    rounds, and every real epoch reaches the actor exclusively through the keyring
+//!    driver's `install_generation`/`install_view` (plus, for a recovered epoch, the
+//!    engine's post-boot view install);
+//! 4. the keyring driver, now owning the gen-0 **boot rounds** too
+//!    ([`BootParams`]): height-anchored, retryable, **fail-safe** — a ceremony that catches
+//!    a half-connected committee WARNs and retries at a later finalized height instead of
+//!    killing the node (the §1.8 cold-boot race, dissolved);
+//! 5. the **wait-for-boot gate**: gRPC OPRF serving and directory publication still begin
+//!    only after every in-window gen-0 `Finalize` is applied — exactly the external
+//!    contract the old blocking `run_boot_dkg` provided — but the engine now WAITS
+//!    (no timeout, periodic WARN) instead of exiting on a slow mesh;
+//! 6. the directory server (via [`DirectoryServerBridge`]) → gRPC serve.
+//!
+//! The light-node order is unchanged in substance: p2p → directory fetch (the retry loop
+//! absorbs mesh formation now that the warmup sleep is gone) → Evaluate plane → boot probe
+//! → directory sync → compute-only gRPC.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::num::NonZeroU64;
+use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
+use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
+use commonware_p2p::authenticated::lookup::{self, Network};
+use commonware_p2p::{Address, AddressableManager};
+use commonware_runtime::{Clock, Handle, Spawner, Supervisor};
+use commonware_utils::ordered::{Map, Set};
+use futures::channel::mpsc;
+use futures::StreamExt as _;
+
+use fp_consensus::keyring::schedule::in_window_epochs;
+use fp_consensus::keyring::{BootParams, KeyringDriver, KeyringParams};
+use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
+use fp_core::ed25519::{PrivateKey, PublicKey};
+use fp_core::{EpochStatus, FpSuite, N3f1, Sharing};
+use fp_grpc::{ComputeService, FingerprintService};
+use fp_node::FpNode;
+use fp_p2p::{
+    directory_refresh_channel, DirectGateway, DirectoryClient, DirectoryServer, EvalActor,
+    EvalConfig, EvalMailbox,
+};
+use fp_state::dedup::{DedupConfig as DedupStoreConfig, TimeAnchor};
+use fp_state::fs::{FsCommand, FsState, MgmtRestore};
+use fp_state::management::canonical_window;
+use fp_state::management::dkg::LocalCommittee;
+use fp_types::{Suite, FS_NAMESPACE, MAX_MSG, P2P_NAMESPACE};
+
+use crate::config::Config;
+use crate::fs_adapter::FsBackendAdapter;
+use crate::light_sync;
+use crate::mesh::{resolve, P2pPolicy, Resolved, Role};
+
+use super::channels::{
+    drain_fs_plane, ChannelQuotas, Ctx, DedupChannels, LightChannels, NodeChannels, P2pChannel,
+};
+
+/// The BLS variant under our OPRF `Suite` — `Sharing<Var>` is the DKG's public output.
+type Var = <Suite as FpSuite>::Variant;
+
+/// Crossover-grace clamp (wall-clock seconds), applied to the derived `2 × block_interval`:
+/// at least 1 s so peers get a real window to install a fresh share before the pinned view
+/// rolls, and at most 10 s so a compressed-time anchor (test configs set `block_interval_secs`
+/// to minutes-or-hours of DAY MATH per block while blocks still land ~1 s apart) can't turn
+/// the grace into an hours-long wall sleep.
+const CROSSOVER_GRACE_MIN_SECS: u64 = 1;
+const CROSSOVER_GRACE_MAX_SECS: u64 = 10;
+
+/// A seed epoch far outside any real in-window set: [`EvalConfig`] needs SOME seed
+/// `(epoch, sharing)` at construction, but at a §6.1 cold boot no real sharing exists yet —
+/// every real epoch arrives through the keyring driver's `install_generation`/`install_view`
+/// path (and, for a recovered epoch, the engine's post-boot view install). The placeholder
+/// epoch is never Live, never gathered, never finalized. (Epoch 1,000,000 opens in the year
+/// ~21,145 — no real deployment's boot set reaches it.)
+const SEED_PLACEHOLDER_EPOCH: u32 = 1_000_000;
+
+/// How often the wait-for-boot gate WARNs while an in-window gen-0 `Finalize` is still
+/// missing. The gate has NO timeout: boot rounds are fail-safe and height-anchored, so a
+/// slow mesh only delays serving — the node never exits for it.
+const BOOT_GATE_WARN_EVERY: Duration = Duration::from_secs(15);
+/// The gate's poll cadence. Polling (not a height subscription) because a Finalize
+/// recovered from a prior run never pings; boot-only, so 200 ms costs nothing steady-state.
+const BOOT_GATE_POLL: Duration = Duration::from_millis(200);
+
+/// The running full-node peer: its channel registrations + network task.
+struct NodePeer {
+    /// Peer-authorization oracle — reused as the FS engine's peer Provider + resolver Blocker.
+    oracle: lookup::Oracle<PublicKey>,
+    /// Every registered channel (see [`NodeChannels`]).
+    channels: NodeChannels,
+    /// The running network task (keep alive until shutdown).
+    handle: Handle<()>,
+}
+
+/// The always-on unified FS runtime.
+struct FsRuntime {
+    /// Mailbox to the running engine (submit / subscribe / epoch_status / directory).
+    handle: FsMailbox<Suite>,
+    /// The engine's spawned tasks (keep alive; never abort).
+    engine_handles: Vec<Handle<()>>,
+}
+
+/// The ONE Evaluate plane.
+struct EvalPlane {
+    /// The gRPC OPRF backend: front door → in-process gather → p2p `"Q"`/`"S"` to the rest of
+    /// the committee, with this host's own shard produced in-process where it holds one.
+    backend: DirectGateway<lookup::Sender<PublicKey, Ctx>, Ctx>,
+    /// The actor's single lifecycle control surface — keyring status verdicts (from the
+    /// [`LifecycleBridge`]) and the keyring driver's `install_generation` / `install_view`.
+    /// One identity, one mailbox.
+    mailbox: EvalMailbox,
+}
+
+/// The engine: config + the boot-phase stopwatch, with each numbered boot phase a focused
+/// method. Construct it only through [`Engine::run_full`] / [`Engine::run_light`] — the
+/// engine is the ONLY place two subsystems meet (plan §2).
+pub struct Engine {
+    ctx: Ctx,
+    cfg: Config,
+    /// Boot-phase stopwatch: every `boot_ms` log field below is measured from construction,
+    /// so the node log reads as a boot timeline — peer-up → gen-0 rounds → epoch finalized
+    /// in the log → epoch Live → serving.
+    boot_start: Instant,
+}
+
+impl Engine {
+    /// Assemble and run a FULL node (one FS committee node per process) until its gRPC
+    /// server returns. The whole `node-full` binary behind CLI/config parsing.
+    pub async fn run_full(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
+        Self { ctx, cfg, boot_start: Instant::now() }.full().await
+    }
+
+    /// Assemble and run a LIGHT node (storage-less, compute-only front door) until its gRPC
+    /// server returns. The whole `node-light` binary behind CLI/config parsing + the
+    /// light-slot validation.
+    pub async fn run_light(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
+        Self { ctx, cfg, boot_start: Instant::now() }.light().await
+    }
+
+    /// Milliseconds since engine construction — the boot-timeline log field.
+    fn boot_ms(&self) -> u64 {
+        self.boot_start.elapsed().as_millis() as u64
+    }
+
+    /// The consensus height → UTC-day mapping (genesis + block interval) — the only clock
+    /// any lifecycle decision ever reads.
+    fn anchor(&self) -> TimeAnchor {
+        TimeAnchor::new(self.cfg.dedup.genesis_secs, self.cfg.dedup.block_interval_secs)
+    }
+
+    // ----- the full-node assembly (§6.1 construct-in-order) -----
+
+    async fn full(self) -> anyhow::Result<()> {
+        let me = self.cfg.node.index;
+        let epoch = self.cfg.node.epoch;
+        let quotas = ChannelQuotas::new();
+
+        // 1. Resolve this host's identity, listen address and the tracked mesh — the ONE
+        // shared resolver (`fp_bin::mesh::resolve`), so the two binaries can never diverge
+        // on it. It dispatches on the presence of `mesh { }`: seed mode re-projects the
+        // deterministic loopback derivation, mesh mode reads this host's key file and the
+        // declared peer list. Everything below is one code path.
+        let Resolved { my_key, my_pk, listen, mesh, node_set, endpoint_of, p2p, .. } =
+            resolve(&self.cfg, Role::Full)?;
+        // The committee size is the participant set in BOTH modes (in seed mode that is
+        // `node.size`), so nothing downstream reads a seed-mode scalar.
+        let n = node_set.len();
+
+        // 2. This node's ONE p2p peer (DKG 0 / Evaluate 1 / directory 2 / FS plane 5-9 /
+        // reshare 10 — see docs/channels.md).
+        let NodePeer { oracle, channels, handle: node_net_handle } =
+            self.start_node_peer(my_key.clone(), listen, p2p, mesh, &quotas);
+        let net_handles: Vec<Handle<()>> = vec![node_net_handle];
+        // `pk` is what identifies this process in mesh mode: `node` is only its storage
+        // index there, so the public key is the field an operator matches against a
+        // `mesh.committee_peers` entry.
+        tracing::info!(node = me, pk = %my_pk, n, addr = %listen, boot_ms = self.boot_ms(), "node-full peer up");
+        let NodeChannels { dkg, reshare, eval, directory, dedup } = channels;
+
+        // 3. The always-on unified FS engine — FIRST, before any ceremony (§6.1): Simplex
+        // tolerates a cold mesh natively (it finalizes nothing until quorum connects — no
+        // timer to race), and its finalized heights are what anchor the boot rounds below.
+        let FsRuntime { handle: fs_handle, engine_handles: fs_engine_handles } =
+            self.start_fs_engine(my_key.clone(), my_pk.clone(), &node_set, oracle, dedup).await?;
+
+        // 4. The ONE Evaluate plane — empty share ring + placeholder seed view; the
+        // lifecycle bridge and the destruction-ack forwarder ride along.
+        let EvalPlane { backend, mailbox } =
+            self.spawn_eval_plane(my_pk.clone(), &node_set, epoch, eval, &fs_handle);
+
+        // 5. The keyring driver — now owning the gen-0 BOOT ROUNDS too (§6.1: one
+        // serialized, height-anchored, FAIL-SAFE ceremony per in-window epoch not already in
+        // the consensus directory), plus automatic epoch ROLLOVER (a fresh k_{e+1} DKG,
+        // `rollover_lead_days` ahead of each week's opens_day; 0 = kill switch) and the
+        // per-epoch proactive RESHARE (`R = reshare_interval_blocks` cadence; 0 = disabled),
+        // strictly serialized over the ONE always-on FS engine. Every trigger is a pure
+        // function of finalized height via the TimeAnchor.
+        let genesis_day = self.cfg.dedup.genesis_secs / 86_400;
+        let boot_epochs = in_window_epochs(genesis_day);
+        self.spawn_keyring_driver(my_key, &node_set, &endpoint_of, &fs_handle, mailbox.clone(), dkg, reshare, genesis_day)
+            .await?;
+
+        // 6. The wait-for-boot gate: everything below (directory publication, gRPC serving)
+        // begins only once every in-window epoch's gen-0 Finalize is applied — the same
+        // external contract the old blocking boot loop provided, minus its exit path.
+        self.wait_for_boot(&fs_handle, &boot_epochs).await;
+        tracing::info!(
+            n, epochs = ?boot_epochs, boot_ms = self.boot_ms(),
+            "cold boot complete — every in-window epoch's PK_e finalized in the FS log (fresh gen-0 round or recovered directory)"
+        );
+        // Install EVERY in-window epoch's public view (D3). The driver installs views for
+        // the epochs it freshly DKG'd (re-installing the same generation here is idempotent
+        // — the actor's per-epoch view map keys by generation); a RECOVERED epoch —
+        // finalized by a prior run, no local share (the P2 restart gap the driver logs) —
+        // gets its view ONLY from this read, so this host still GATHERS/relays compute for
+        // it via whichever committee members hold live shares.
+        let dir = fs_handle.directory().await.context("FS actor closed after boot")?;
+        for &e in &boot_epochs {
+            let info = dir
+                .get(e, canonical_window(e).0)
+                .with_context(|| format!("epoch {e} passed the boot gate but has no directory record"))?;
+            mailbox.install_view(e, info.generation, info.sharing);
+        }
+
+        // 7. Serve the GetEpoch directory for light nodes (rollover- + reshare-aware).
+        self.spawn_directory_server(fs_handle.clone(), boot_epochs, directory);
+
+        // 8. The gRPC front door: v1 compute-only + v2 dedup/seal, one shared backend.
+        let schemes = self.cfg.fingerprint.scheme_policy()?;
+        tracing::info!(listen = %self.cfg.grpc.listen, dedup = self.cfg.dedup.enabled, financial_institution_id_schemes = %schemes, boot_ms = self.boot_ms(), "node-full ready — serving FingerprintService v1+v2");
+        let compute = ComputeService::new(backend).with_scheme_policy(schemes.clone());
+        let fingerprint = FingerprintService::from_arc(
+            compute.oprf(),
+            FsBackendAdapter::new(fs_handle.clone(), self.cfg.dedup.enabled),
+        )
+        .with_scheme_policy(schemes);
+        let result = fp_grpc::serve(self.cfg.grpc.listen, compute, fingerprint).await;
+        drop(net_handles); // keep the p2p peer alive until the server returns
+        drop(fs_engine_handles); // and the always-on FS engine
+        result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))
+    }
+
+    /// Phase 2: bring up this host's ONE p2p peer and register every channel it owns
+    /// ([`NodeChannels::register_all`]), then start the network.
+    fn start_node_peer(
+        &self,
+        key: PrivateKey,
+        listen: SocketAddr,
+        p2p: P2pPolicy,
+        mesh: Map<PublicKey, Address>,
+        quotas: &ChannelQuotas,
+    ) -> NodePeer {
+        let node_cfg = p2p.lookup_config(key, P2P_NAMESPACE, listen, MAX_MSG);
+        let (mut node_net, mut node_oracle) = Network::new(self.ctx.child("node_net"), node_cfg);
+        let _ = node_oracle.track(0, mesh);
+        let channels = NodeChannels::register_all(&mut node_net, quotas);
+        let handle = node_net.start();
+        NodePeer { oracle: node_oracle, channels, handle }
+    }
+
+    /// Phase 3: start the always-on UNIFIED FS engine BEFORE any ceremony (§6.1) — one
+    /// plane on channels 5-9 / FS_NAMESPACE. Never aborted.
+    ///
+    /// `MgmtRestore::Restore`: the management snapshot IS read back, so a restarted node's
+    /// directory reflects every epoch a prior run finalized — the prerequisite for the
+    /// driver's boot rounds to tell "never finalized" (safe to DKG) from "finalized by a
+    /// prior run, this process just doesn't hold a durable share for it yet" (must NOT
+    /// re-DKG — SplitBrain would reject it, and a fresh key would fork fingerprints if it
+    /// somehow didn't). Shares themselves are still memory-only (P2 sealed-share persistence
+    /// is not yet implemented), so a recovered epoch this process cannot serve is a KNOWN,
+    /// LOGGED gap — the driver's RESTART GAP error — not a silent one.
+    async fn start_fs_engine(
+        &self,
+        node_key: PrivateKey,
+        node_pk: PublicKey,
+        node_set: &Set<PublicKey>,
+        oracle: lookup::Oracle<PublicKey>,
+        dedup: DedupChannels,
+    ) -> anyhow::Result<FsRuntime> {
+        let me = self.cfg.node.index;
+        let blocks_per_epoch = NonZeroU64::new(self.cfg.dedup.blocks_per_epoch)
+            .context("dedup.blocks_per_epoch must be > 0")?;
+        // `N = active_generations` — the single retention window driven end-to-end through
+        // ALL THREE consumers so a non-default N is consistent: the FS directory
+        // (`keep_generations`, below), the node share-ring
+        // (`FpNode::with_generations_retained`), and the Evaluate actor's pinned-view
+        // window. Kept aligned so the reshare crossover holds.
+        let active_generations = self.cfg.dedup.active_generations as usize;
+        let scheme_fs = ed_scheme::Scheme::signer(FS_NAMESPACE, node_set.clone(), node_key)
+            .ok_or_else(|| anyhow::anyhow!("node {me} is not in the FS participant set"))?;
+        // Opened here, RECOVERED inside `FsEngine::new` — recovery needs marshal's durable
+        // resume height, which only exists once marshal has been initialized (see the `(5b)`
+        // step there).
+        let fs_state = FsState::<Suite, _>::open_with_keep_generations(
+            self.ctx.child("fs_state"),
+            DedupStoreConfig::new(self.anchor(), format!("fs-st-{me}")),
+            active_generations,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("open FS dedup store: {e:?}"))?;
+        let fs_engine = FsEngine::new(
+            self.ctx.child("fs"),
+            scheme_fs,
+            fs_state,
+            oracle.clone(), // Provider — marshal peer discovery / broadcast recipients
+            oracle,         // Blocker — resolver
+            // Default tuning = the production values; `MgmtRestore::Restore` — see the doc
+            // comment above: the boot rounds depend on this.
+            FsEngineConfig::new(node_pk, MgmtRestore::Restore, blocks_per_epoch, format!("fs-{me}")),
+            dedup.backfill, // marshal backfill resolver channel (consumed at assembly)
+        )
+        .await
+        // A recovery halt lands here: the store refuses to discard data consensus already
+        // acked. Failing the boot is the point — the alternative is silent, permanent dedup
+        // loss.
+        .map_err(|e| anyhow::anyhow!("recover FS dedup store: {e:?}"))?;
+        // Canonical alto start ordering (buffer → marshal → application → consensus) is
+        // inside `start`; the four runtime channels are the Simplex vote/cert/resolver +
+        // block broadcast.
+        let (handle, engine_handles) =
+            fs_engine.start(dedup.vote, dedup.cert, dedup.resolver, dedup.broadcast);
+        Ok(FsRuntime { handle, engine_handles })
+    }
+
+    /// Phase 4: start this host's ONE Evaluate actor over its ONE `Evaluate` channel — with
+    /// an EMPTY share ring and a placeholder seed view ([`SEED_PLACEHOLDER_EPOCH`]): at a
+    /// §6.1 cold boot no key material exists yet, and every real epoch reaches the actor
+    /// exclusively via the keyring driver (share ring reliably first, pinned view after the
+    /// crossover grace) and the engine's post-boot view install (recovered epochs). Builds
+    /// the gRPC OPRF backend on top and spawns the two named bridge actors that feed the
+    /// plane: the [`DestructionAckForwarder`] and the [`LifecycleBridge`].
+    ///
+    /// `members` is deterministic: each node's share index is the sorted position of its
+    /// pubkey in the participant set, so this is identical on every process with no
+    /// cross-node exchange. The actor retains it, so every later `install_view` need only
+    /// carry the new `Sharing`.
+    fn spawn_eval_plane(
+        &self,
+        me: PublicKey,
+        node_set: &Set<PublicKey>,
+        watch_epoch: u32,
+        eval: P2pChannel,
+        fs_handle: &FsMailbox<Suite>,
+    ) -> EvalPlane {
+        let n = node_set.len();
+        let active_generations = self.cfg.dedup.active_generations as usize;
+        // Empty ring — the driver's boot rounds birth every share this host will hold.
+        let node = FpNode::<Suite>::with_generations_retained(active_generations);
+        // The placeholder seed sharing: a locally-dealt committee of the same size, so
+        // `required::<N3f1>()` (the gather threshold `t`) equals what every real epoch's
+        // sharing yields. Its epoch is out-of-window forever — never Live, never gathered —
+        // and the RNG is the runtime's CSPRNG (nothing about it is consensus- or
+        // wire-visible).
+        let mut rng = self.ctx.child("seed_rng");
+        let placeholder_sharing: Sharing<Var> =
+            LocalCommittee::<Suite>::generate(&mut rng, b"fp-engine-placeholder-seed", n)
+                .expect("local placeholder dealing (n >= 4 is validated at config load)")
+                .dealt_key()
+                .sharing;
+        let need = placeholder_sharing.required::<N3f1>() as usize;
+        let members: Vec<(PublicKey, u32)> =
+            node_set.iter().cloned().enumerate().map(|(i, pk)| (pk, i as u32)).collect();
+        let (ev_tx, ev_rx) = eval;
+        // The actor owns the receiver, the share ring, the epoch/generation views and the
+        // round table — no lock, no `Arc<Mutex>`. It runs on a cooperative worker and
+        // offloads every CPU-bound step (`"Q"` decode+eval, shard verifies, the combined-σ
+        // verify) to the blocking pool, so it stays free to route the `"S"` frames its own
+        // in-flight rounds are waiting on. The returned `erased_rx` is the erased-share feed
+        // (constructed inside the actor): each `(epoch, node_id)` a verdict erases; the
+        // [`DestructionAckForwarder`] turns each into a consensus `DestructionAck`.
+        let (mailbox, combine, erased_rx) = EvalActor::start(
+            self.ctx.child("eval"),
+            EvalConfig {
+                sender: ev_tx,
+                receiver: ev_rx,
+                me,
+                node,
+                epoch: SEED_PLACEHOLDER_EPOCH,
+                sharing: placeholder_sharing,
+                members,
+                need,
+                timeout: Duration::from_millis(self.cfg.committee.combine_timeout_ms),
+                // the SAME N as the FS directory + node ring (all three aligned)
+                active_generations,
+            },
+        );
+        // Epoch-agnostic backend (D3): each round verifies against the PK_e its pinned view
+        // returns, so one backend serves every epoch this host's actor holds a view for.
+        let backend = DirectGateway::new(combine);
+
+        // The DestructionAck submitter (S4 §5.4): each erased share is confirmed THROUGH
+        // consensus, so once ≥ quorum distinct nodes ack, the epoch's key is provably
+        // destroyed.
+        let forwarder = DestructionAckForwarder { fs_handle: fs_handle.clone(), erased: erased_rx };
+        self.ctx.child("destruction_ack").spawn(move |_| forwarder.run());
+
+        // The keyring lifecycle bridge: consensus status verdicts → the actor's keyring.
+        let bridge = LifecycleBridge {
+            fs_handle: fs_handle.clone(),
+            anchor: self.anchor(),
+            mailbox: mailbox.clone(),
+            watch_epoch,
+            boot_start: self.boot_start,
+        };
+        self.ctx.child("lifecycle").spawn(move |_| bridge.run());
+
+        EvalPlane { backend, mailbox }
+    }
+
+    /// Phase 5: spawn the keyring driver with its boot half armed ([`BootParams`] over the
+    /// gen-0 `DKG_CHANNEL` registration). `initial` is empty — the driver births every
+    /// chain from its own boot rounds — and `finalize_members` is constructed DIRECTLY from
+    /// the resolved mesh (share index = the sorted position of a node's pubkey in
+    /// `node_set`, paired with its published endpoint text + ed25519 p2p key), byte-identical
+    /// on every process so the N `Finalize` submissions command-id-dedup to one.
+    #[allow(clippy::too_many_arguments)] // long-lived resources + per-role channels; the scalars are packed in KeyringParams
+    async fn spawn_keyring_driver(
+        &self,
+        my_key: PrivateKey,
+        node_set: &Set<PublicKey>,
+        endpoint_of: &HashMap<PublicKey, String>,
+        fs_handle: &FsMailbox<Suite>,
+        mailbox: EvalMailbox,
+        dkg: P2pChannel,
+        reshare: P2pChannel,
+        genesis_day: u64,
+    ) -> anyhow::Result<()> {
+        let finalize_members: Vec<(u32, String, PublicKey)> = node_set
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, pk)| {
+                let endpoint =
+                    endpoint_of.get(&pk).cloned().expect("every committee pubkey has an endpoint");
+                (i as u32, endpoint, pk)
+            })
+            .collect();
+        // The rollover-cursor floor: `max(every epoch a PRIOR run ever finalized) + 1`, from
+        // the recovered directory (`MgmtRestore::Restore` above — empty on a fresh
+        // deployment). The driver additionally floors the cursor past the boot set itself,
+        // so an in-window epoch still awaiting its gen-0 ceremony can never double as a
+        // rollover target.
+        let recovered = fs_handle.directory().await.context("FS actor closed before boot")?;
+        let next_epoch_floor =
+            recovered.latest_generations().keys().max().map_or(0, |&e| e + 1);
+        let params = KeyringParams {
+            my_key,
+            node_set: node_set.clone(),
+            namespace: P2P_NAMESPACE.to_vec(),
+            phase_timeout: Duration::from_secs(self.cfg.committee.dkg_phase_timeout_secs),
+            agreement_timeout: Duration::from_secs(self.cfg.committee.reshare_agreement_timeout_secs),
+            crossover_grace: Duration::from_secs(
+                (self.cfg.dedup.block_interval_secs * 2)
+                    .clamp(CROSSOVER_GRACE_MIN_SECS, CROSSOVER_GRACE_MAX_SECS),
+            ),
+            reshare_interval_blocks: self.cfg.dedup.reshare_interval_blocks,
+            rollover_lead_days: self.cfg.dedup.rollover_lead_days,
+            anchor: self.anchor(),
+            finalize_members,
+            next_epoch_floor,
+        };
+        let handle = fs_handle.clone();
+        let (keyring_tx, keyring_rx) = reshare;
+        let (dkg_tx, dkg_rx) = dkg;
+        let boot = Some(BootParams {
+            sender: dkg_tx,
+            receiver: dkg_rx,
+            genesis_day,
+            agreement_timeout: Duration::from_secs(self.cfg.committee.boot_agreement_timeout_secs),
+        });
+        self.ctx.child("keyring").spawn(move |c| {
+            KeyringDriver {
+                ctx: c,
+                fs_handle: handle,
+                keyring_sender: keyring_tx,
+                keyring_receiver: keyring_rx,
+                mailbox,
+                params,
+                // No pre-run ceremonies: the driver births every chain from its boot rounds.
+                initial: std::collections::BTreeMap::new(),
+                boot,
+            }
+            .run()
+        });
+        Ok(())
+    }
+
+    /// Phase 6: the wait-for-boot gate. Poll until EVERY in-window epoch's gen-0 `Finalize`
+    /// is visible in the consensus directory — fresh from a driver boot round, finalized by
+    /// a peer, or recovered from a prior run. NO timeout: a boot round that keeps catching a
+    /// half-connected committee fails fail-safe inside the driver and retries at a later
+    /// height, so the right behavior here is to keep waiting (WARN periodically) — the node
+    /// never exits for a slow mesh.
+    async fn wait_for_boot(&self, fs_handle: &FsMailbox<Suite>, boot_epochs: &[u32]) {
+        let mut last_warn = Instant::now();
+        'wait: loop {
+            for &e in boot_epochs {
+                if fs_handle.epoch_status(e, canonical_window(e).0).await.is_none() {
+                    if last_warn.elapsed() >= BOOT_GATE_WARN_EVERY {
+                        last_warn = Instant::now();
+                        tracing::warn!(
+                            epoch = e,
+                            boot_ms = self.boot_ms(),
+                            "still waiting for the gen-0 Finalize — the boot rounds retry at \
+                             later finalized heights (fail-safe); peers may still be connecting"
+                        );
+                    }
+                    self.ctx.sleep(BOOT_GATE_POLL).await;
+                    continue 'wait;
+                }
+            }
+            return;
+        }
+    }
+
+    /// Phase 7: serve the GetEpoch directory (spec-0004 §6) so a storage-less light node can
+    /// fetch any served epoch's (PK_e, committee incl. ed25519 keys, window, sharing) and
+    /// gather to the committee — via the named [`DirectoryServerBridge`]. Never aborted.
+    fn spawn_directory_server(
+        &self,
+        fs_handle: FsMailbox<Suite>,
+        boot_epochs: Vec<u32>,
+        directory: P2pChannel,
+    ) {
+        let (dir_tx, dir_rx) = directory;
+        let bridge = DirectoryServerBridge {
+            fs_handle,
+            boot_epochs,
+            boot_start: self.boot_start,
+            sender: dir_tx,
+            receiver: dir_rx,
+        };
+        self.ctx.child("directory").spawn(move |c| bridge.run(c));
+    }
+
+    // ----- the light-node assembly -----
+
+    async fn light(self) -> anyhow::Result<()> {
+        let me = self.cfg.node.index; // seed mode: this process's light-slot index; mesh mode: a log label
+        let epoch = self.cfg.node.epoch;
+        let quotas = ChannelQuotas::new();
+
+        // 1. The SAME identities + mesh as node-full — the ONE shared resolver
+        // (`fp_bin::mesh::resolve`), so the two binaries can never diverge on it. In seed
+        // mode this host is the light slot `me`; in mesh mode it is whichever
+        // `mesh.light_peers` entry matches `mesh.private_key_file`.
+        let Resolved { my_key, my_pk, listen, mesh, node_set, directory_server, p2p, .. } =
+            resolve(&self.cfg, Role::Light)?;
+        let n = node_set.len();
+
+        // 2. This light node's p2p peer: Evaluate (fan-out to nodes) + directory (fetch),
+        // plus the five FS-plane DRAIN sinks — see `drain_fs_plane` for why an unregistered
+        // channel would tear the whole connection down.
+        let node_cfg = p2p.lookup_config(my_key, P2P_NAMESPACE, listen, MAX_MSG);
+        let (mut net, mut oracle) = Network::new(self.ctx.child("light_net"), node_cfg);
+        let _ = oracle.track(0, mesh);
+        let LightChannels { eval: (ev_tx, ev_rx), directory: (dir_tx, dir_rx) } =
+            LightChannels::register(&mut net, &quotas);
+        drain_fs_plane(&self.ctx, &mut net, &quotas);
+        let net_handles: Vec<Handle<()>> = vec![net.start()];
+        // `pk` is what identifies this process in mesh mode: `light` is only a log label
+        // there, so the public key is the field an operator matches against a
+        // `mesh.light_peers` entry.
+        tracing::info!(light = me, pk = %my_pk, n, addr = %listen, "node-light peer up");
+
+        // 3. Fetch the epoch directory from a full node. No warmup sleep: the retry loop
+        // (`light_sync::fetch_until`) absorbs mesh formation — an `Err` is a transport
+        // that is not ready yet, an `Ok(None)` a committee that has not finalized yet.
+        let client = DirectoryClient::start(
+            self.ctx.child("dir_client"),
+            directory_server,
+            Duration::from_secs(self.cfg.committee.directory_fetch_timeout_secs),
+            dir_tx,
+            dir_rx,
+        );
+        let fetched = light_sync::fetch_until(
+            &self.ctx,
+            &client,
+            epoch,
+            self.cfg.committee.directory_fetch_attempts,
+        )
+        .await
+        .context("directory never served the epoch (is the committee up?)")?;
+        let need = fetched.sharing.required::<N3f1>() as usize;
+        tracing::info!(
+            epoch,
+            members = fetched.members.len(),
+            t = need,
+            "fetched epoch directory — starting the Evaluate actor over the remote committee"
+        );
+
+        // 4. Start this host's ONE Evaluate actor over the fetched committee: each member's
+        // ed25519 p2p key addresses/authenticates it over the mesh (share index = node_id),
+        // and the fetched public `Sharing` drives the Lagrange combine + per-shard verify.
+        // `FpNode::new()` is the empty ring — this host holds no share, so it answers no
+        // `"Q"` and contributes no in-process shard; only the gather half is exercised. The
+        // config epoch seeds the actor's view; every other fetched epoch rides
+        // `install_view` in the boot probe below.
+        let members: Vec<(PublicKey, u32)> =
+            fetched.members.iter().map(|m| (m.p2p_key.clone(), m.node_id)).collect();
+        // The erased-share feed is unused (this host holds no shares to erase) — the
+        // returned receiver is dropped DELIBERATELY: the eval actor sends with
+        // `let _ = unbounded_send(..)`, so a send into the closed channel is ignored.
+        // Unbounded (were it live): at most 1 event per (epoch, node) per process lifetime.
+        let (mailbox, combine, _erased_rx) = EvalActor::start(
+            self.ctx.child("eval"),
+            EvalConfig {
+                sender: ev_tx,
+                receiver: ev_rx,
+                me: my_pk,
+                node: FpNode::<Suite>::new(),
+                epoch,
+                sharing: fetched.sharing.clone(),
+                members,
+                need,
+                timeout: Duration::from_millis(self.cfg.committee.combine_timeout_ms),
+                active_generations: self.cfg.dedup.active_generations as usize,
+            },
+        );
+        // Epoch-agnostic backend (D3): each round verifies against the PK_e its pinned view
+        // returns (`combine` re-derives it from the installed sharing).
+        let backend = DirectGateway::new(combine);
+
+        // 4b. Best-effort boot probe of the rest of the D5 in-window set (epoch-3..epoch):
+        // install whatever the committee already serves for them (`light_sync::boot_probe`
+        // — the config epoch was required and fetched above; the rest are opportunistic,
+        // since a light node has no consensus height and cannot derive the true boot set
+        // itself the way `node-full` does).
+        let held = light_sync::boot_probe(&client, &mailbox, epoch, fetched.generation).await;
+        tracing::info!(epochs = ?held.keys().collect::<Vec<_>>(), "light node serving the fetched in-window epochs");
+
+        // 4c. The directory-sync actor: every `committee.directory_refresh_secs`, re-probe
+        // held-epochs ∪ {max_held + 1} — a reshare bumps a generation, a rollover appears as
+        // exactly the next epoch (epochs are dense) — and retire `e` once `e + 4` is held
+        // (clock-free: `expires_day(e) = 7e+27 < 7(e+4) = opens_day(e+4)`). Decision rules +
+        // the actor body live in `fp_bin::light_sync`, so the deterministic-runtime test
+        // drives the SAME code this engine runs.
+        {
+            let sync_client = client.clone();
+            let sync_mailbox = mailbox.clone();
+            let period = Duration::from_secs(self.cfg.committee.directory_refresh_secs.max(1));
+            self.ctx.child("dir_sync").spawn(move |c| {
+                light_sync::run_directory_sync(c, sync_client, sync_mailbox, held, period)
+            });
+        }
+
+        // 5. Serve the gRPC front door (v1 compute-only).
+        let schemes = self.cfg.fingerprint.scheme_policy()?;
+        tracing::info!(listen = %self.cfg.grpc.listen, financial_institution_id_schemes = %schemes, "node-light ready — serving FingerprintService v1 (compute-only)");
+        let service = ComputeService::new(backend).with_scheme_policy(schemes);
+        let result = fp_grpc::serve_compute(self.cfg.grpc.listen, service).await;
+        drop(net_handles); // keep the p2p peer alive until the server returns
+        result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))
+    }
+}
+
+// ----- the named bridge actors (formerly anonymous closures in node-full) -----
+
+/// The DestructionAck submitter (S4 §5.4): forwards each `(epoch, node_id)` the Evaluate
+/// actor's verdict handling erases into a consensus [`FsCommand::DestructionAck`], so once
+/// ≥ quorum distinct nodes ack, the epoch's key is provably destroyed. A trivial pipe by
+/// design — its state is the two handles it owns.
+pub struct DestructionAckForwarder {
+    /// The FS plane the acks are submitted through.
+    fs_handle: FsMailbox<Suite>,
+    /// The erased-share feed (constructed inside `EvalActor::start`).
+    erased: mpsc::UnboundedReceiver<(u32, u32)>,
+}
+
+impl DestructionAckForwarder {
+    /// Drain the erased-share feed until the Evaluate actor closes it.
+    async fn run(mut self) {
+        while let Some((epoch, node_id)) = self.erased.next().await {
+            tracing::info!(epoch, node_id, "share erased — submitting DestructionAck");
+            self.fs_handle.submit(FsCommand::DestructionAck { epoch, node_id });
+        }
+    }
+}
+
+/// The keyring lifecycle bridge: on each finalized-height ping, read EVERY finalized
+/// epoch's directory status as of that height's day and feed the WHOLE MAP to the Evaluate
+/// actor (Pending→Live at window open; Expired erases the share — S4). A held epoch missing
+/// from the map stays Pending (D4), so until its Finalize lands nothing is demoted.
+///
+/// NOTE: the `boot::expiry_action` + `StatusSink` rewiring (S4 disk-erase-before-memory
+/// ordering) is deliberately NOT spliced in yet — it blocks on the unlanded sealed-share
+/// work (`bin/src/boot.rs` / `bin/src/sharefile.rs`, plan Phase 0). This bridge carries
+/// today's semantics unchanged.
+pub struct LifecycleBridge {
+    /// The FS plane: height pings + per-day status verdicts.
+    fs_handle: FsMailbox<Suite>,
+    /// Height → UTC-day mapping (the only clock read).
+    anchor: TimeAnchor,
+    /// The Evaluate actor's lifecycle surface.
+    mailbox: EvalMailbox,
+    /// The config epoch whose first Live verdict is logged as the boot-timeline
+    /// "time-to-Live" mark.
+    watch_epoch: u32,
+    /// The engine's boot stopwatch (for that log line).
+    boot_start: Instant,
+}
+
+impl LifecycleBridge {
+    /// Run until the FS plane closes.
+    async fn run(self) {
+        let Self { fs_handle, anchor, mailbox, watch_epoch, boot_start } = self;
+        let Some(mut pings) = fs_handle.subscribe().await else {
+            tracing::warn!("lifecycle bridge: FS plane closed before subscribe");
+            return;
+        };
+        let mut logged_live = false;
+        // Retired-once tracking: `apply_statuses` erases the SHARE on every Expired
+        // verdict (idempotently, since it's re-sent per ping), but the actor's public
+        // VIEW must be dropped too so a combine round fails fast with `UnknownEpoch`
+        // instead of a slow "not enough shards" timeout — see `EvalMailbox::retire_epoch`.
+        let mut retired = std::collections::BTreeSet::new();
+        while let Some(h) = pings.recv().await {
+            let day = anchor.current_day(h);
+            let Some(verdicts) = fs_handle.epoch_statuses(day).await else {
+                tracing::warn!(height = h, "lifecycle bridge: FS actor closed mid-ping — no more verdicts");
+                break;
+            };
+            if verdicts.is_empty() {
+                continue; // nothing finalized yet — the actor stays Pending
+            }
+            if !logged_live && verdicts.get(&watch_epoch) == Some(&EpochStatus::Live) {
+                tracing::info!(epoch = watch_epoch, boot_ms = boot_start.elapsed().as_millis() as u64, "epoch went Live (time-to-Live — node now serves Evaluate)");
+                logged_live = true;
+            }
+            for (&epoch, &status) in &verdicts {
+                if status == EpochStatus::Expired && retired.insert(epoch) {
+                    tracing::info!(epoch, "epoch expired — retiring its view (UnknownEpoch from now on)");
+                    mailbox.retire_epoch(epoch);
+                }
+            }
+            mailbox.apply_statuses(verdicts);
+        }
+        tracing::warn!("lifecycle bridge: applied-height ping stream ended");
+    }
+}
+
+/// The directory-server bridge: waits until every boot epoch's `Finalize` is visible,
+/// snapshots the directory as the initial served record, starts the refreshing
+/// [`DirectoryServer`], and then feeds it a fresh snapshot whenever any
+/// `(epoch, latest generation)` changes — a reshare bumping a generation OR a rollover
+/// finalizing a brand-new epoch — so a light node fetching later always sees the current
+/// picture. Actor + channels (the refresh mpsc), not a shared lock.
+pub struct DirectoryServerBridge {
+    /// The FS plane: directory reads + height pings.
+    fs_handle: FsMailbox<Suite>,
+    /// The expected in-window boot set — computed by the engine from
+    /// [`in_window_epochs`] (the same schedule the keyring driver's boot half runs on).
+    boot_epochs: Vec<u32>,
+    /// The engine's boot stopwatch (for the time-to-directory log line).
+    boot_start: Instant,
+    /// The `DIRECTORY_CHANNEL` sender half.
+    sender: lookup::Sender<PublicKey, Ctx>,
+    /// The `DIRECTORY_CHANNEL` receiver half.
+    receiver: lookup::Receiver<PublicKey>,
+}
+
+impl DirectoryServerBridge {
+    /// Run until the FS plane closes (the served snapshot keeps answering even then).
+    async fn run(self, ctx: Ctx) {
+        let Self { fs_handle, boot_epochs, boot_start, sender, receiver } = self;
+        // Poll until EVERY boot epoch's Finalize is visible (fresh this boot, or already
+        // recovered), then snapshot the directory as the initial served record. Polling
+        // (not the `subscribe()` used for refresh below) because pings fire only per NEWLY
+        // applied height: a Finalize recovered from a prior run never pings, so a
+        // subscription alone could wait forever on a quiet log. Boot-only, so the 200ms
+        // cadence costs nothing steady-state. (The engine's wait-for-boot gate has normally
+        // already passed by the time this actor is spawned, so this re-check is instant —
+        // it stays because THIS actor owns the publication contract: never serve a partial
+        // boot set.)
+        'wait: loop {
+            for &e in &boot_epochs {
+                if fs_handle.epoch_status(e, canonical_window(e).0).await.is_none() {
+                    ctx.sleep(Duration::from_millis(200)).await;
+                    continue 'wait;
+                }
+            }
+            break;
+        }
+        tracing::info!(epochs = ?boot_epochs, boot_ms = boot_start.elapsed().as_millis() as u64, "epoch directory finalized in the FS log (time-to-directory)");
+        let Some(initial) = fs_handle.directory().await else { return };
+        // The change-detection snapshot: EVERY epoch's latest generation (not just one
+        // epoch's) — a rollover adds a key, a reshare bumps a value; either must refresh.
+        let mut last = initial.latest_generations();
+        let (mut refresh_tx, refresh_rx) = directory_refresh_channel();
+        tracing::info!("serving GetEpoch directory for light nodes (rollover- + reshare-aware)");
+        // The refreshing GetEpoch server owns the p2p channels + the refresh inbox
+        // (`DirectoryServer::start` owns its own spawn).
+        DirectoryServer::start(ctx.child("dir_serve"), sender, receiver, initial, refresh_rx);
+        // Refresh feed: on each applied-height ping, if any (epoch, latest generation)
+        // changed, re-snapshot and hand the fresh directory to the serving actor.
+        let Some(mut pings) = fs_handle.subscribe().await else { return };
+        while pings.recv().await.is_some() {
+            if let Some(dir) = fs_handle.directory().await {
+                let now = dir.latest_generations();
+                if now != last && refresh_tx.refresh(dir) {
+                    last = now;
+                }
+            }
+        }
+    }
+}

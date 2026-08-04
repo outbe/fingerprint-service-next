@@ -19,7 +19,8 @@ One always-on FS plane; DKG dealing and OPRF evaluation off-log.
 
 - **Engine** — the `FsStore` actor + commonware marshal + Simplex
   (`crates/fp-consensus/src/fs_store/` + `engine.rs`), driven through the cloneable `FsMailbox`;
-  booted *before* the boot DKG and never aborted (`bin/src/bin/node-full.rs:154`). Signs under
+  booted *before* any ceremony and never aborted (`Engine::start_fs_engine`,
+  `bin/src/engine/wiring.rs`). Signs under
   `FS_NAMESPACE` (`crates/fp-types/src/lib.rs:22`).
 - **Command** — `FsCommand` (`crates/fp-state/src/fs/command.rs:35`): dedup `ClaimBatch`/`Seal`/
   `Evict` (tags 0–2, byte-identical to the old `DedupCommand`) + committee `Finalize`/
@@ -35,9 +36,9 @@ One always-on FS plane; DKG dealing and OPRF evaluation off-log.
   serving to light nodes ch 2; the FS Simplex + marshal uses ch 5–9 (§5).
 - **Lifecycle wiring** — the DKG `Ceremony` agrees via `FsConsensusAgreement` over the `FsMailbox`
   (`crates/fp-consensus/src/agreement.rs`); the keyring driver
-  (`crates/fp-consensus/src/keyring/`) schedules rollover/reshare off finalized-height pings; the
-  lifecycle bridge feeds whole-map directory verdicts to the eval keyring per ping
-  (`bin/src/bin/node-full.rs:785`).
+  (`crates/fp-consensus/src/keyring/`) schedules the gen-0 boot rounds AND rollover/reshare off
+  finalized-height pings; the lifecycle bridge feeds whole-map directory verdicts to the eval
+  keyring per ping (`LifecycleBridge`, `bin/src/engine/wiring.rs`).
 
 ## 3. Unified design
 
@@ -193,7 +194,8 @@ with unification:
 
 1. **Secret share** still flows *off-log* from the `Ceremony`'s output → `install_epoch(epoch, gen,
    share, Live)`.
-2. **Public status** flows *from the log*: the lifecycle bridge (`bin/src/bin/node-full.rs:785`)
+2. **Public status** flows *from the log*: the lifecycle bridge (`LifecycleBridge`,
+   `bin/src/engine/wiring.rs`)
    reads every finalized epoch's directory verdict per height ping and drives
    `FpNode::apply_status` (`crates/fp-node/src/node.rs:148`) — an epoch marked `Expired` erases its
    shares (S4) and feeds the `DestructionAck` submitter. The directory is a read-view of `FsState`:
@@ -262,7 +264,8 @@ backstop), and thereafter the `fp-consensus::keyring` driver rolls forward autom
   the `DestructionAck` submitter — quorum acks flip `is_destroyed`.
 - **Restart gap (P1 closed; P2 in flight).** The management half is durable: `FsState` snapshots
   it into the dedup checkpoint sidecar on change and restores it at boot
-  (`MgmtRestore::Restore`, `bin/src/bin/node-full.rs`), so a restarted node's directory reflects
+  (`MgmtRestore::Restore`, `Engine::start_fs_engine` in `bin/src/engine/wiring.rs`), so a
+  restarted node's directory reflects
   every previously finalized epoch and the boot partition never re-DKGs one (SplitBrain stays the
   backstop). DKG shares are still memory-only; sealed per-node share stores (P2) are in flight.
   Until P2 lands, a whole-committee restart leaves recovered epochs unservable by this process
@@ -297,10 +300,10 @@ Steps 1–6 and 8 are DONE; step 7 is the one OPEN item.
 | step | status | action | landed in |
 |---|---|---|---|
 | 1 | DONE | `FsCommand` = union of `DedupCommand` + `Command<S>`; **one unified codec** over tags `0–5` (dedup `0–2` byte-identical; mgmt renumbered `0–2 → 3–5`, safe — no persisted mgmt log); `Finalize.generation` added | `crates/fp-state/src/fs/command.rs` |
-| 2 | DONE | one FS engine over `FsCommand`/`FsState`/`FsBlock` (inline commands); the engine boots *before* the boot DKG (`agree()` blocks on finalization) and the `FsMailbox` stays alive process-wide | `crates/fp-consensus/src/fs_store/`, `crates/fp-consensus/src/engine.rs`, `crates/fp-consensus/src/block.rs`, `bin/src/bin/node-full.rs:154` |
+| 2 | DONE | one FS engine over `FsCommand`/`FsState`/`FsBlock` (inline commands); the engine boots *before* any ceremony (`agree()` blocks on finalization) and the `FsMailbox` stays alive process-wide | `crates/fp-consensus/src/fs_store/`, `crates/fp-consensus/src/engine.rs`, `crates/fp-consensus/src/block.rs`, `bin/src/engine/wiring.rs` |
 | 3 | DONE | `FsState` composes `ManagementState` + `DedupState` (two lenses, one `apply` match); directory has the `(epoch, gen)` axis; waiters/mempool key by command-id (§3.4) | `crates/fp-state/src/fs/state.rs` |
 | 4 | DONE | the DKG agreement holds the pre-booted `FsMailbox` (submit `AgreeQualifiedLogs`, inspect `dkg_qualified`) | `crates/fp-consensus/src/agreement.rs` |
-| 5 | DONE | epoch lifecycle driven: the keyring driver proposes `Finalize` at rollover boundaries and each reshare; `apply_status` wired via the lifecycle bridge (Expired-erase + `DestructionAck`); shards generation-tagged, gateway version-matches | `crates/fp-consensus/src/keyring/`, `bin/src/bin/node-full.rs`, `crates/fp-p2p/src/eval/` |
+| 5 | DONE | epoch lifecycle driven: the keyring driver proposes `Finalize` for the gen-0 boot rounds, rollover boundaries and each reshare; `apply_status` wired via the lifecycle bridge (Expired-erase + `DestructionAck`); shards generation-tagged, gateway version-matches | `crates/fp-consensus/src/keyring/`, `bin/src/engine/wiring.rs`, `crates/fp-p2p/src/eval/` |
 | 6 | DONE | unified plane inherits the dedup namespace (renamed `FS_NAMESPACE` in refactor Phase 2) + the dedup genesis; `MGMT_NAMESPACE`/`mgmt_genesis` deleted; the DKG agreement signs/orders under the FS namespace | `crates/fp-types/src/lib.rs:22` |
 | 7 | **OPEN** | wire real per-epoch **consensus** rotation — today hardcoded `Epoch::new(0)` + `Floor::Genesis` (`crates/fp-consensus/src/engine.rs:373-374`); `Start::Floor` sync for long-run liveness/catch-up | `crates/fp-consensus/src/engine.rs` |
 | 8 | DONE | `start_mgmt_engine`, `MgmtStore`, body-relay task, `Finalizer`, `CmdBlock` deleted; the mgmt channel ids freed (2 reused for DIRECTORY, 10 for DKG_RESHARE, 3/4 unused); OPRF (ch 0, 1) untouched; `LocalAgreement` kept for tests | — |

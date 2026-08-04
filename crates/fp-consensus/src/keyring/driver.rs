@@ -1,7 +1,8 @@
-//! [`KeyringDriver`] — the per-epoch key lifecycle actor (rollover + proactive reshare) —
-//! and its static [`KeyringParams`]. See the [module docs](super) for the full contract.
+//! [`KeyringDriver`] — the per-epoch key lifecycle actor (gen-0 boot rounds + rollover +
+//! proactive reshare) — and its static [`KeyringParams`] / [`BootParams`]. See the
+//! [module docs](super) for the full contract.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
@@ -13,7 +14,7 @@ use fp_core::{FpSuite, PsoFpV1, Sharing};
 use fp_p2p::{Ceremony, DkgShare, EvalMailbox};
 use fp_state::dedup::TimeAnchor;
 use fp_state::fs::FsCommand;
-use fp_state::management::canonical_window;
+use fp_state::management::{canonical_window, AgreementError, DkgAgreement, QualifiedLogs};
 
 use super::channel::KeyringDkgChannel;
 use super::schedule;
@@ -69,6 +70,113 @@ pub struct KeyringParams {
     pub next_epoch_floor: u32,
 }
 
+/// Gen-0 **boot-round** inputs (§6.1 boot-round unification): the dedicated boot DKG
+/// channel — `DKG_CHANNEL`, id 0; with this the driver owns BOTH DKG channels, pre-staging
+/// the 0+10 channel merge — plus the D5 boot-set anchor and the boot agreement bound.
+///
+/// `Some` on a production full node: the driver then runs one serialized, height-anchored,
+/// **fail-safe** gen-0 ceremony per in-window epoch not already in the consensus directory
+/// (the old `run_boot_dkg`/`submit_gen0_finalize` free fns, dissolved). `None` on a driver
+/// whose gen-0 ceremonies are run externally (test harnesses that pre-run the boot DKG).
+pub struct BootParams<S, R> {
+    /// The boot DKG channel's sender half (`DKG_CHANNEL`, id 0), cloned per round.
+    pub sender: S,
+    /// The boot channel's real receiver — owned for the process lifetime by the driver's
+    /// boot [`KeyringDkgChannel`] reader (fresh inbox per serialized round).
+    pub receiver: R,
+    /// Genesis UTC day (`genesis_secs / 86_400`): fixes the D5 in-window boot set
+    /// ([`schedule::in_window_epochs`]) for the process lifetime.
+    pub genesis_day: u64,
+    /// Outer bound on a boot round's agreement seam — generous (the old
+    /// `boot_agreement_timeout`), vs the tighter recurring
+    /// [`KeyringParams::agreement_timeout`].
+    pub agreement_timeout: Duration,
+}
+
+/// The boot half's runtime bookkeeping (private): the boot channel, the fixed D5 set, and
+/// which epochs this run already carried through a ceremony + `Finalize` submission.
+struct BootRounds<S> {
+    /// The boot channel — ONE registration serving up to four serialized gen-0 rounds.
+    channel: KeyringDkgChannel<S>,
+    /// `in_window_epochs(genesis_day)`, ascending — fixed at genesis for the process life.
+    epochs: Vec<u32>,
+    /// Outer bound on a boot round's agreement seam.
+    agreement_timeout: Duration,
+    /// Epochs whose ceremony completed and whose gen-0 `Finalize` was submitted THIS process
+    /// life. Kept separately from the directory read: a just-submitted `Finalize` is not
+    /// applied yet, and re-running its ceremony while it is in flight would fork the key.
+    completed: BTreeSet<u32>,
+    /// Epochs already logged as the recovered-but-shareless restart gap (log once, not per
+    /// ping).
+    shareless_logged: BTreeSet<u32>,
+    /// Retry alignment floor: after a FAILED round, no attempt before this height — the
+    /// next multiple of [`BOOT_RETRY_GRID`] above the failed attempt's trigger height.
+    ///
+    /// Deals are one-shot and a round only completes when every member's phase windows
+    /// overlap, so retries must re-align ACROSS nodes. "Next fresh ping after my round
+    /// returned" does not do that: each node's round returns on its own clock (spawn skew
+    /// alone was observed to hold two halves of a committee a full phase apart, every deal
+    /// landing at the other half's phase boundary, forever). Heights ARE global, so the
+    /// grid gives every node the same retry instant (± block-delivery skew, absorbed by
+    /// the round's pre-install settle). Successful rounds skip the floor — a converged
+    /// committee stays converged, so the happy-path boot runs its epochs back-to-back.
+    retry_floor: u64,
+}
+
+/// The boot-retry height grid (see [`BootRounds::retry_floor`]): comfortably longer in
+/// blocks than one failed round is (so every member is idle again at the wave), short
+/// enough that a cold-mesh boot converges within a couple of waves.
+const BOOT_RETRY_GRID: u64 = 64;
+
+/// What one boot pass did — drives the boot-vs-recurring interleave in [`KeyringDriver::run`].
+enum BootStep {
+    /// A ceremony was attempted (success or fail-safe failure): at most one per ping, and
+    /// the recurring half gets the next ping so a flapping boot cannot starve it.
+    Attempted,
+    /// Nothing due right now (every remaining epoch's `Finalize` is submitted-but-unapplied).
+    Idle,
+    /// Every in-window epoch is in the consensus directory — the boot half retires.
+    Finished,
+}
+
+/// The boot-round agreement gate (§6.1 fail-safe): refuse to PROPOSE a qualified-dealer set
+/// smaller than `min_dealers` (the FULL committee for boot rounds; `0` = passthrough for
+/// recurring rounds, whose behavior is unchanged).
+///
+/// Two reasons, both boot-specific:
+/// - a gen-0 boot must birth a share on EVERY member — a partial set would permanently
+///   strand the missing members (shares are memory-only, the P2 sealed-share gap);
+/// - `AgreeQualifiedLogs` pins a round's canonical set forever (S6), so a half-connected
+///   attempt that proposed its partial gather would poison `key_round(epoch, 0)` for every
+///   retry (the retry's fresh dealings can never match the pinned stale digests). Failing
+///   BEFORE the submit keeps the round clean, so a later attempt on a fully-connected mesh
+///   still pins the full set — this is what lets a cold-boot ceremony fail fail-safe and
+///   converge once peers finish connecting.
+struct GatedAgreement<A> {
+    inner: A,
+    min_dealers: usize,
+}
+
+impl<A: DkgAgreement> DkgAgreement for GatedAgreement<A> {
+    async fn agree(
+        &self,
+        round: u64,
+        mine: QualifiedLogs<Suite>,
+    ) -> Result<QualifiedLogs<Suite>, AgreementError> {
+        if mine.len() < self.min_dealers {
+            // Retryable by construction (the driver retries the round at a later ping);
+            // the message carries the dealers-gathered context the WARN logs surface.
+            return Err(AgreementError::Abandoned(format!(
+                "boot gate: gathered {} of {} dealer logs — refusing to propose a partial \
+                 gen-0 committee (retry when the mesh is fully connected)",
+                mine.len(),
+                self.min_dealers
+            )));
+        }
+        self.inner.agree(round, mine).await
+    }
+}
+
 /// One served epoch's live reshare chain: its newest installed generation, the height its
 /// cadence is measured from, and the prior round's [`DkgShare`] (the reshare seed).
 struct EpochChain {
@@ -81,11 +189,13 @@ struct EpochChain {
 }
 
 /// The keyring driver actor: ONE driver owns the host's whole keyring — a chain per served
-/// epoch — and drives every DKG round the keyring ever needs at runtime (rollover + proactive
-/// reshare; see the [module docs](super)). Construct it with the same values the old
-/// `run_keyring_driver` free fn took (fields in that declaration order), then spawn
-/// [`KeyringDriver::run`] on a long-lived context (never abort it); it owns its state and
-/// communicates only over channels (project rule: actor/loop + channels, never `Arc<Mutex>`).
+/// epoch — and drives every DKG round the keyring ever needs, **including the gen-0 boot
+/// ceremonies** (§6.1 boot-round unification: height-anchored, retryable, fail-safe), plus
+/// rollover + proactive reshare (see the [module docs](super)). Construct it with the same
+/// values the old `run_keyring_driver` free fn took (fields in that declaration order, plus
+/// [`boot`](Self::boot)), then spawn [`KeyringDriver::run`] on a long-lived context (never
+/// abort it); it owns its state and communicates only over channels (project rule:
+/// actor/loop + channels, never `Arc<Mutex>`).
 pub struct KeyringDriver<S, R, E> {
     /// The driver's long-lived spawn/clock context.
     pub ctx: E,
@@ -100,9 +210,13 @@ pub struct KeyringDriver<S, R, E> {
     pub mailbox: EvalMailbox,
     /// Static (process-lifetime) inputs.
     pub params: KeyringParams,
-    /// Seeds one chain per boot epoch (its gen-0 [`DkgShare`], origin height 0) — the D5
-    /// in-window set.
+    /// Seeds one chain per already-held boot epoch (its gen-0 [`DkgShare`], origin height 0).
+    /// With [`boot`](Self::boot) set this is normally empty — the driver births the chains
+    /// itself as its boot rounds complete.
     pub initial: BTreeMap<u32, DkgShare>,
+    /// Gen-0 boot-round inputs ([`BootParams`]) — `Some` on a production full node, `None`
+    /// where the gen-0 ceremonies are run externally (test harnesses).
+    pub boot: Option<BootParams<S, R>>,
 }
 
 impl<S, R, E> KeyringDriver<S, R, E>
@@ -111,21 +225,31 @@ where
     R: Receiver<PublicKey = PublicKey>,
     E: Spawner + Clock + Send + Sync + 'static,
 {
-    /// Run the keyring driver forever (until the FS plane closes): on each applied-height
-    /// ping, prune expired chains, then run at most **one** serialized round — a rollover DKG
-    /// for the next epoch if its lead window has opened, else the first due per-epoch
+    /// Run the keyring driver forever (until the FS plane closes): one boot pass on start,
+    /// then, on each applied-height ping, prune expired chains and run at most **one**
+    /// serialized round — a due gen-0 boot ceremony (on its interleave turn), else a rollover
+    /// DKG for the next epoch if its lead window has opened, else the first due per-epoch
     /// reshare. See the [module docs](super) for the full contract.
     ///
-    /// [`Self::initial`] seeds one chain per boot epoch. The next rollover target is
-    /// `max(initial) + 1` and the cursor only ever moves forward, so an epoch that ever had a
-    /// key is **never** re-DKG'd (a fresh `k_e` would fork fingerprints; the directory's
-    /// SplitBrain guard is the backstop).
+    /// **Boot rounds are fail-safe** (§6.1 — the sanctioned behavior change): a gen-0
+    /// ceremony that catches a half-connected committee fails with a WARN (epoch +
+    /// dealers-gathered / ack-coverage context) and is retried at the next
+    /// [`BOOT_RETRY_GRID`] height — the driver never exits, and the interleave (at most
+    /// one boot attempt per ping, recurring work taking every other turn) means a flapping
+    /// boot cannot starve rollover/reshare processing. A node whose peers are still
+    /// connecting converges when they do.
+    ///
+    /// [`Self::initial`] seeds one chain per already-held boot epoch; completed boot rounds
+    /// add theirs. The next rollover target starts past `max(initial ∪ boot set)` and the
+    /// cursor only ever moves forward, so an epoch that ever had a key is **never** re-DKG'd
+    /// (a fresh `k_e` would fork fingerprints; the directory's SplitBrain guard is the
+    /// backstop).
     pub async fn run(self) {
-        let Self { ctx, fs_handle, keyring_sender, keyring_receiver, mailbox, params, initial } = self;
+        let Self { ctx, fs_handle, keyring_sender, keyring_receiver, mailbox, params, initial, boot } = self;
         let r = params.reshare_interval_blocks;
         let lead = params.rollover_lead_days;
-        if r == 0 && lead == 0 {
-            tracing::debug!("keyring driver disabled (reshare_interval_blocks = 0, rollover_lead_days = 0)");
+        if boot.is_none() && r == 0 && lead == 0 {
+            tracing::debug!("keyring driver disabled (no boot rounds, reshare_interval_blocks = 0, rollover_lead_days = 0)");
             return; // nothing to drive — the driver is inert
         }
         let Some(mut pings) = fs_handle.subscribe().await else {
@@ -134,18 +258,84 @@ where
         };
 
         let mut channel = KeyringDkgChannel::new(&ctx, keyring_sender, keyring_receiver);
+        // The boot half (§6.1): its own persistent channel over the boot registration and the
+        // FIXED D5 in-window set — genesis-day math, so it never grows at runtime.
+        let mut boot = boot.map(|bp| BootRounds {
+            channel: KeyringDkgChannel::new(&ctx, bp.sender, bp.receiver),
+            epochs: schedule::in_window_epochs(bp.genesis_day),
+            agreement_timeout: bp.agreement_timeout,
+            completed: BTreeSet::new(),
+            shareless_logged: BTreeSet::new(),
+            retry_floor: 0,
+        });
         // The rollover cursor: strictly monotone, so no epoch that ever had a key can be
         // re-DKG'd even after its chain is pruned (D5 fork guard). Floored by
         // `next_epoch_floor` so a restart where a recovered-but-shareless epoch (no local chain
         // — the P2-sealing gap) sits ABOVE every chain in `initial` still starts the cursor past
-        // it, not past merely the chains this process happens to hold shares for.
+        // it, not past merely the chains this process happens to hold shares for. With boot
+        // rounds owned here, the cursor ALSO starts past the whole boot set — an in-window
+        // epoch still awaiting its gen-0 ceremony must never double as a rollover target.
         let mut next_epoch = schedule::next_epoch_cursor(params.next_epoch_floor, &initial);
+        if let Some(b) = &boot {
+            next_epoch = next_epoch.max(b.epochs.last().map_or(0, |&e| e + 1));
+        }
         let mut chains: BTreeMap<u32, EpochChain> = initial
             .into_iter()
             .map(|(e, share)| (e, EpochChain { generation: 0, origin_height: 0, prior: share }))
             .collect();
 
-        while let Some(height) = pings.recv().await {
+        // The START boot pass (§6.1): one attempt before the first ping, so a fully-linked
+        // cold boot doesn't wait for consensus to emit a height first. On a still-cold mesh
+        // it fails fail-safe (gate/timeout) and the ping loop below carries the retries.
+        if let Some(b) = &mut boot {
+            if matches!(
+                Self::boot_step(&ctx, &fs_handle, &mut chains, &mailbox, &params, b, 0).await,
+                BootStep::Finished
+            ) {
+                boot = None;
+            }
+        }
+
+        // Boot-vs-recurring interleave: `true` = a due boot round may run this ping. Cleared
+        // after every boot attempt and re-set whenever the recurring half runs (or idles), so
+        // when both halves have work they strictly alternate pings.
+        let mut boot_turn = true;
+        while let Some(mut height) = pings.recv().await {
+            // Boot live-edge anchor: while boot rounds are still owed, act only on a ping
+            // received at the live edge (an empty queue) — a pass that drained a backlog is
+            // skipped WHOLE, boot and recurring halves alike. Three reasons, the first two
+            // about cross-node round alignment (deals are one-shot; a ceremony only
+            // completes when every member's round overlaps every other's deal window):
+            // - a ceremony spans many blocks, so acting on the backlog would retry on a
+            //   per-node, round-duration-locked cadence — nodes drift apart and
+            //   half-overlapping rounds can cross-contaminate attempts (a stale attempt's
+            //   deal acked into a fresh attempt yields a share inconsistent with the agreed
+            //   sharing). Anchoring every attempt to a fresh finalized height gives all
+            //   nodes the same trigger instant (± block delivery skew, absorbed by the
+            //   round's pre-install settle);
+            // - a node still CATCHING UP (restart recovery, or a late joiner syncing the
+            //   log) sees only stale heights — it must not deal into the committee's
+            //   current rounds until it reaches the live edge.
+            // - the recurring half must not act on a drained pass either: every round
+            //   outlasts the ping cadence, so the pass after ANY round drains a backlog,
+            //   and a trigger that is due on most passes (a short reshare interval, a
+            //   compressed-clock rollover due at boot) would then consume every drained
+            //   pass and starve the boot half forever — the boot gate would wait on a
+            //   gen-0 Finalize that is never even attempted. Waiting for the next fresh
+            //   ping (block cadence) costs the recurring half nothing but sub-second
+            //   pacing: its triggers are pure functions of the latest height.
+            // Once the boot set completes, no ping is ever drained again (steady-state
+            // behavior is untouched).
+            if boot.is_some() {
+                let mut drained = false;
+                while let Ok(h) = pings.try_recv() {
+                    height = h;
+                    drained = true;
+                }
+                if drained {
+                    continue;
+                }
+            }
             // Consensus "today" — height-pure (never wall clock), so all nodes agree on it.
             let day = params.anchor.current_day(height);
 
@@ -159,12 +349,33 @@ where
                 alive
             });
 
-            // 2. Rollover: the next week's fresh-key DKG, `lead` days before it opens. Height-
+            // 2. Boot (on its interleave turn — every pass from here is a fresh live-edge
+            //    ping, per the anchor above): at most ONE gen-0 attempt per ping, so a
+            //    still-failing boot round can never starve the recurring half below.
+            if boot_turn {
+                if let Some(b) = &mut boot {
+                    match Self::boot_step(&ctx, &fs_handle, &mut chains, &mailbox, &params, b, height).await {
+                        BootStep::Attempted => {
+                            boot_turn = false;
+                            continue; // strictly one round per ping
+                        }
+                        BootStep::Finished => boot = None,
+                        BootStep::Idle => {}
+                    }
+                }
+            }
+
+            // 3. Rollover: the next week's fresh-key DKG, `lead` days before it opens. Height-
             //    pure trigger, one epoch per ping (a long stall catches up ping by ping).
             if schedule::rollover_due(day, next_epoch, lead) {
                 let epoch = next_epoch;
                 tracing::info!(height, day, epoch, "rollover window open — driving the next epoch's DKG");
-                match Self::run_round(&ctx, &fs_handle, &mut channel, &mailbox, &params, epoch, 0, None).await {
+                match Self::run_round(
+                    &ctx, &fs_handle, &mut channel, &mailbox, &params, epoch, 0, None,
+                    params.agreement_timeout, 0,
+                )
+                .await
+                {
                     Some(share) => {
                         // Cadence origin = the trigger day's first height (deterministic across
                         // nodes), NOT this node's local completion height.
@@ -182,56 +393,184 @@ where
                         tracing::warn!(epoch, "rollover round failed; retrying at the next ping");
                     }
                 }
+                boot_turn = true;
                 continue; // strictly one round per ping
             }
 
-            // 3. Proactive reshare: the first chain whose origin-relative boundary has passed.
+            // 4. Proactive reshare: the first chain whose origin-relative boundary has passed.
             //    `(height - origin) / R` is the due generation — advanced one at a time, so a
             //    missed/lossy ping never skips a generation.
-            if r == 0 {
-                continue;
-            }
-            let due = chains.iter().find_map(|(&e, chain)| {
-                schedule::reshare_due(height, chain.origin_height, chain.generation, r).map(|g| (e, g))
-            });
-            let Some((epoch, generation)) = due else { continue };
-
-            tracing::info!(height, epoch, generation, "reshare boundary — driving generation rollover");
-            // Borrow the chain's prior share only for the round (`DkgShare` is deliberately not
-            // `Clone` — the secret share is cloned field-wise inside `run_round` where needed).
-            let result = {
-                let prior = &chains.get(&epoch).expect("due chain exists").prior;
-                Self::run_round(&ctx, &fs_handle, &mut channel, &mailbox, &params, epoch, generation, Some(prior))
-                    .await
+            let due = if r == 0 {
+                None
+            } else {
+                chains.iter().find_map(|(&e, chain)| {
+                    schedule::reshare_due(height, chain.origin_height, chain.generation, r).map(|g| (e, g))
+                })
             };
-            match result {
-                Some(new_share) => {
-                    let chain = chains.get_mut(&epoch).expect("due chain exists");
-                    chain.prior = new_share;
-                    chain.generation = generation;
-                    tracing::info!(epoch, generation, "reshare generation installed — PK_e / F unchanged");
+            if let Some((epoch, generation)) = due {
+                tracing::info!(height, epoch, generation, "reshare boundary — driving generation rollover");
+                // Borrow the chain's prior share only for the round (`DkgShare` is deliberately
+                // not `Clone` — the secret share is cloned field-wise inside `run_round` where
+                // needed).
+                let result = {
+                    let prior = &chains.get(&epoch).expect("due chain exists").prior;
+                    Self::run_round(
+                        &ctx, &fs_handle, &mut channel, &mailbox, &params, epoch, generation,
+                        Some(prior), params.agreement_timeout, 0,
+                    )
+                    .await
+                };
+                match result {
+                    Some(new_share) => {
+                        let chain = chains.get_mut(&epoch).expect("due chain exists");
+                        chain.prior = new_share;
+                        chain.generation = generation;
+                        tracing::info!(epoch, generation, "reshare generation installed — PK_e / F unchanged");
+                    }
+                    None => {
+                        // Retryable (e.g. agreement timeout): leave the chain unchanged and try
+                        // again at the next ping. The round is bounded, so we never hang here.
+                        tracing::warn!(epoch, generation, "reshare round failed; retrying");
+                    }
                 }
-                None => {
-                    // Retryable (e.g. agreement timeout): leave the chain unchanged and try
-                    // again at the next ping. The round is bounded, so we never hang here.
-                    tracing::warn!(epoch, generation, "reshare round failed; retrying");
+                boot_turn = true;
+                continue; // strictly one round per ping
+            }
+
+            // 5. The recurring half had nothing to do: a due boot round may take an
+            //    off-turn attempt (no starvation possible when there is nothing to starve).
+            if let Some(b) = &mut boot {
+                match Self::boot_step(&ctx, &fs_handle, &mut chains, &mailbox, &params, b, height).await {
+                    BootStep::Attempted => boot_turn = false,
+                    BootStep::Finished => {
+                        boot = None;
+                        boot_turn = true;
+                    }
+                    BootStep::Idle => boot_turn = true,
                 }
+            } else {
+                boot_turn = true;
             }
         }
         tracing::warn!("keyring driver: applied-height ping stream ended");
     }
 
+    /// One boot pass (§6.1): recompute the due gen-0 set — in-window epochs minus those
+    /// already in the consensus directory (recovered from a prior run, finalized by peers,
+    /// or completed earlier in this one) — and run at most **one** serialized gen-0 ceremony
+    /// for the first missing epoch, over the boot channel, with the full-committee agreement
+    /// gate. Every node derives the same due list from the same directory, ascending, so the
+    /// rounds line up across the committee exactly as the old serialized D5 loop did.
+    ///
+    /// A failure is a WARN + retry at the next [`BOOT_RETRY_GRID`] height (never an exit):
+    /// the ceremony's own WARN carries the dealer/ack/agreement context (e.g. the gate's
+    /// "gathered k of n dealer logs").
+    async fn boot_step(
+        ctx: &E,
+        fs_handle: &FsMailbox<Suite>,
+        chains: &mut BTreeMap<u32, EpochChain>,
+        mailbox: &EvalMailbox,
+        params: &KeyringParams,
+        boot: &mut BootRounds<S>,
+        height: u64,
+    ) -> BootStep {
+        // The applier answers from `ManagementState` — the same recovered-set consultation
+        // the old `run_boot_dkg` did, re-read every pass so epochs finalized meanwhile
+        // (by a prior run's snapshot, by peers, or by our own applied `Finalize`) drop out.
+        let Some(dir) = fs_handle.directory().await else {
+            // FS plane closed — the ping loop will end on its own; nothing to attempt.
+            return BootStep::Idle;
+        };
+        let recovered: BTreeSet<u32> = dir.latest_generations().keys().copied().collect();
+        let (to_dkg, already_finalized) = schedule::partition_boot_epochs(&boot.epochs, &recovered);
+
+        // A finalized in-window epoch this process holds no chain for is the KNOWN, LOGGED
+        // restart gap (P2 sealed-share persistence): never re-DKG it — a fresh key would fork
+        // fingerprints, and the directory's SplitBrain guard would reject the Finalize anyway.
+        for &e in &already_finalized {
+            if !boot.completed.contains(&e) && !chains.contains_key(&e) && boot.shareless_logged.insert(e) {
+                tracing::error!(
+                    epoch = e,
+                    "RESTART GAP: epoch {e} is already finalized in the directory, but this \
+                     process holds no durable share for it (sealed-share persistence — P2 — is \
+                     not yet implemented). This node CANNOT serve epoch {e}'s Evaluate until it \
+                     re-admits via a reshare round or a sealed-share restore lands; it will \
+                     still gather/relay compute for it if OTHER committee members hold live \
+                     shares. Skipping its boot DKG."
+                );
+            }
+        }
+
+        if to_dkg.is_empty() {
+            tracing::info!(epochs = ?boot.epochs, "D5 boot set complete — every in-window epoch is in the consensus directory");
+            return BootStep::Finished;
+        }
+        // Ascending order (`in_window_epochs` is ascending and the partition preserves it):
+        // every node attempts the same first missing epoch.
+        let Some(epoch) = to_dkg.iter().copied().find(|e| !boot.completed.contains(e)) else {
+            return BootStep::Idle; // ceremonies done; their Finalizes are not applied yet
+        };
+        // Retry wave alignment (see [`BootRounds::retry_floor`]): after a failure, wait for
+        // the grid height every other member is waiting for too, instead of re-dealing on
+        // this node's own round-locked cadence.
+        if height < boot.retry_floor {
+            return BootStep::Idle;
+        }
+
+        tracing::info!(
+            epoch,
+            to_dkg = ?to_dkg,
+            already_finalized = ?already_finalized,
+            "gen-0 boot round due — driving the D5 ceremony (height-anchored, fail-safe)"
+        );
+        match Self::run_round(
+            ctx, fs_handle, &mut boot.channel, mailbox, params, epoch, 0, None,
+            boot.agreement_timeout,
+            // The full-committee gate: a gen-0 boot must birth a share on EVERY member, and a
+            // partial proposal would pin `key_round(epoch, 0)` unrecoverably (see
+            // [`GatedAgreement`]).
+            params.node_set.len(),
+        )
+        .await
+        {
+            Some(share) => {
+                boot.completed.insert(epoch);
+                chains.insert(epoch, EpochChain { generation: 0, origin_height: 0, prior: share });
+                tracing::info!(epoch, "gen-0 boot round complete — share installed, Finalize submitted");
+            }
+            None => {
+                // FAIL-SAFE (§6.1): WARN + retry at the next grid height (never an exit).
+                // The ceremony WARN above this line carries the per-round context (dealers
+                // gathered / ack coverage / agreement outcome); peers still connecting will
+                // converge at the wave, which lands on every member at the same height.
+                boot.retry_floor = (height / BOOT_RETRY_GRID + 1) * BOOT_RETRY_GRID;
+                tracing::warn!(
+                    epoch,
+                    retry_at_height = boot.retry_floor,
+                    "gen-0 boot round failed — retrying at the next grid height (fail-safe; peers may still be connecting)"
+                );
+            }
+        }
+        BootStep::Attempted
+    }
+
     /// One serialized DKG round for `(epoch, generation)`: a **reshare** when `prior` is given
-    /// (same `k_e`, refreshed shares), a **fresh-key** round when it is `None` (a rollover —
-    /// `k_e` is new, no party ever holds it). Returns the new [`DkgShare`] on success, or `None`
-    /// (retryable) on any failure. Crypto runs on the blocking pool; the rollout is share-ring
-    /// first then pinned-view, with a crossover grace between.
-    // KEPT (evaluated for the Phase 3 config sweep): of the 8 parameters, 5 are long-lived
+    /// (same `k_e`, refreshed shares), a **fresh-key** round when it is `None` (a rollover or a
+    /// gen-0 boot round — `k_e` is new, no party ever holds it). Returns the new [`DkgShare`] on
+    /// success, or `None` (retryable) on any failure. Crypto runs on the blocking pool; the
+    /// rollout is share-ring first then pinned-view, with a crossover grace between.
+    ///
+    /// `agreement_timeout` is per-caller (the boot half passes its generous
+    /// [`BootParams::agreement_timeout`], the recurring half the tighter
+    /// [`KeyringParams::agreement_timeout`]); `min_dealers` arms the [`GatedAgreement`]
+    /// full-committee gate (`0` = passthrough — every recurring round, unchanged behavior).
+    // KEPT (evaluated for the Phase 3 config sweep): of the 10 parameters, 5 are long-lived
     // resources or already-packed config — `ctx`, `fs_handle`, `channel`, `mailbox`, and the
-    // static [`KeyringParams`] — and the other 3 (`epoch`, `generation`, `prior`) are the
-    // round's identity, different on every call. House rule: configs pack scalars, resources
-    // stay explicit — there is no static scalar left to fold into `KeyringParams`, so a
-    // per-round args struct would be pure indirection.
+    // static [`KeyringParams`] — and the other 5 (`epoch`, `generation`, `prior`,
+    // `agreement_timeout`, `min_dealers`) are the round's identity/policy, different per call
+    // kind. House rule: configs pack scalars, resources stay explicit — there is no static
+    // scalar left to fold into [`KeyringParams`], so a per-round args struct would be pure
+    // indirection.
     #[allow(clippy::too_many_arguments)]
     async fn run_round(
         ctx: &E,
@@ -242,6 +581,8 @@ where
         epoch: u32,
         generation: u32,
         prior: Option<&DkgShare>,
+        agreement_timeout: Duration,
+        min_dealers: usize,
     ) -> Option<DkgShare> {
         // Per-round scalars, derived (identical on every node): the agreement round number is
         // the packed `key_round(epoch, generation)` namespace (D1 — concurrent epochs' rounds
@@ -259,11 +600,14 @@ where
         //    clock is a child context — `tokio::Context` isn't `Clone`).
         let (send, recv) = channel.round();
         ctx.sleep(params.phase_timeout).await;
-        let agreement = FsConsensusAgreement::new(
-            fs_handle.clone(),
-            ctx.child("keyring_agree"),
-            params.agreement_timeout,
-        );
+        let agreement = GatedAgreement {
+            inner: FsConsensusAgreement::new(
+                fs_handle.clone(),
+                ctx.child("keyring_agree"),
+                agreement_timeout,
+            ),
+            min_dealers,
+        };
 
         // 2. The ceremony, spawned `.shared(true)` so its BLS work stays OFF the cooperative
         //    pool. Reshare mode (same `k_e`) iff `prior` is given: `previous` = prior output,
@@ -289,6 +633,11 @@ where
                 previous,
                 phase_timeout,
                 agreement,
+                // The same full-committee knob as the agreement gate: a boot round must
+                // see every player's ack in every log it would propose (an under-acked
+                // log means a player is missing its deals — see `Ceremony::min_acks`);
+                // recurring rounds pass 0 (unchanged).
+                min_acks: min_dealers,
             }
             .run()
         });

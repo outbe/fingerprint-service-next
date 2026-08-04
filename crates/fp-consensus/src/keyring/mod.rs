@@ -2,8 +2,19 @@
 //!
 //! The generalization of the old single-epoch reshare driver: ONE driver owns the host's
 //! whole **keyring** — a chain per served epoch — and drives every DKG round the keyring
-//! ever needs at runtime:
+//! ever needs, from the gen-0 boot ceremonies on:
 //!
+//! - **Gen-0 boot rounds** (§6.1 boot-round unification): with [`BootParams`] supplied, the
+//!   driver runs one serialized generation-0 DKG per in-window epoch
+//!   ([`schedule::in_window_epochs`] of the genesis day) not already in the consensus
+//!   directory ([`schedule::partition_boot_epochs`] — a recovered epoch is never re-DKG'd),
+//!   then submits its gen-0 `Finalize`. Triggers are the driver's own start plus the
+//!   applied-height pings — **height-anchored, never a wall-clock warmup** — and a failed
+//!   attempt (a half-connected committee at cold boot) is **fail-safe**: WARN + retry on a
+//!   later ping, at most one boot attempt per ping, interleaved so the recurring half below
+//!   is never starved. A boot round refuses to propose a partial dealer set (the
+//!   full-committee agreement gate), so a premature attempt cannot pin
+//!   `key_round(epoch, 0)` against later retries.
 //! - **Rollover** (the epoch fix): at the first finalized height whose consensus day
 //!   reaches `opens_day(e_next) - rollover_lead_days`, run a **fresh-key** DKG for the next
 //!   settlement week (`k_{e+1}` is new — a rollover is a new key, never a reshare), submit
@@ -33,9 +44,11 @@
 //! [`RoundReceiver`] adapter (`commonware_p2p::Receiver`) drains that inbox. The `Sender` is
 //! simply cloned per round (`LimitedSender: Clone`). This works identically on the real
 //! `authenticated::lookup` network and the deterministic simulated network — the channel is
-//! registered once, up front. [`KeyringDkgChannel`] is **public** because the boot path
-//! reuses it: cold boot runs up to four serialized gen-0 DKGs (one per in-window epoch, D5)
-//! over the one `DKG_CHANNEL` registration.
+//! registered once, up front. The driver owns **two** such channels: the recurring one over
+//! the reshare registration, and — when [`BootParams`] is supplied — a boot one over the
+//! `DKG_CHANNEL` registration, serving up to four serialized gen-0 rounds (one per
+//! in-window epoch, D5). [`KeyringDkgChannel`] stays **public** for harnesses that run
+//! gen-0 ceremonies externally.
 //!
 //! ## Serialization + crypto placement (hardening)
 //!
@@ -63,4 +76,4 @@ pub mod driver;
 pub mod schedule;
 
 pub use channel::{ChannelClosed, KeyringDkgChannel, RoundReceiver};
-pub use driver::{KeyringDriver, KeyringParams};
+pub use driver::{BootParams, KeyringDriver, KeyringParams};

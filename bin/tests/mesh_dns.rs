@@ -89,7 +89,6 @@ const DNS_MESH: MeshOpts = MeshOpts {
     peer_host: "localhost",
     egress: Some("127.0.0.1"),
     profile: "local",
-    warmup_secs: 20,
 };
 
 const OPTS: ClusterOpts = ClusterOpts {
@@ -252,7 +251,10 @@ async fn a_committee_declared_by_hostname_boots_and_dedups_across_processes() {
     // 1. The committee boots over NAMES: four processes that know each other only as
     // `localhost:PORT` complete the distributed DKG and serve one agreed `PK_e`.
     let c0 = OPTS.client(0);
-    let fp_a = fp_until(&mut cluster, &c0, 12, 400, "node0 (dns mesh)").await;
+    // Budget: 4 serialized gen-0 driver rounds (~12 s each), plus slack for a fail-safe
+    // retry — the DNS mesh links slower than the IP one, so an early round can catch a
+    // 3-of-4 mesh, fail at the full-committee boot gate, and be retried a height later.
+    let fp_a = fp_until(&mut cluster, &c0, 12, 900, "node0 (dns mesh)").await;
     assert_eq!(fp_a.len(), 32, "F is a 32-byte field element");
     assert_eq!(fp_a, try_fp(&c0, 12).await.expect("second"), "same tx ⇒ same F");
     assert_ne!(fp_a, try_fp(&c0, 99).await.expect("third"), "different tx ⇒ different F");
@@ -372,13 +374,13 @@ async fn an_unresolvable_peer_name_is_only_a_debug_log_in_the_dialer() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // A long warmup so the window observed below is pure p2p: the boot DKG (which would exit the
-    // process) never fires inside it.
+    // The boot DKG cannot exit the process anymore (gen-0 rounds are fail-safe driver
+    // rounds), so the window observed below is pure p2p by construction: with no consensus
+    // quorum ever forming, the boot rounds just WARN and idle.
     let mesh = MeshOpts {
         peer_host: "fp-node.invalid",
         egress: Some("127.0.0.1"),
         profile: "local",
-        warmup_secs: 600,
     };
     let opts = ClusterOpts { base_port: PROBE_BASE, grpc_base: GRPC_BASE + 4, ..OPTS };
     let mut cluster = common::spawn_mesh_cluster_with(&dir, &opts, &mesh);
@@ -443,7 +445,6 @@ async fn a_wrong_egress_is_refused_before_the_handshake() {
         peer_host: "localhost",
         egress: Some("127.0.0.2"), // loopback, so `allow_private_ips` accepts it — just not ours
         profile: "local",
-        warmup_secs: 600,
     };
     let opts = ClusterOpts { base_port: PROBE_BASE, grpc_base: GRPC_BASE + 8, ..OPTS };
     let mut cluster = common::spawn_mesh_cluster_with(&dir, &opts, &mesh);

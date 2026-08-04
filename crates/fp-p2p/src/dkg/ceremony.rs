@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use commonware_codec::Decode;
 use commonware_cryptography::bls12381::dkg::feldman_desmedt::{
-    DealerPrivMsg, DealerPubMsg, Info, Output, Player, PlayerAck, SignedDealerLog,
+    DealerLogSummary, DealerPrivMsg, DealerPubMsg, Info, Output, Player, PlayerAck,
+    SignedDealerLog,
 };
 use commonware_cryptography::bls12381::primitives::{group::Share, sharing::Mode};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
@@ -174,6 +175,20 @@ pub struct Ceremony<S, R, E, A> {
     pub previous: Option<DkgOutput>,
     pub phase_timeout: Duration,
     pub agreement: A,
+    /// Ack-coverage gate: drop any gathered log variant acked by fewer than this many
+    /// players BEFORE it can be proposed or served (`0` = off — every recurring round,
+    /// unchanged behavior). Boot rounds pass the full player count.
+    ///
+    /// Why this exists (§6.1 fail-safe): the driver's full-committee agreement gate counts
+    /// DEALER LOGS, but a dealer finalizes its log with only `t` acks — so on a half-formed
+    /// mesh a full n-log gather can still hide a player that never received its deals
+    /// (its share sits in the log only as a reveal). Proposing such a round pins its
+    /// digests forever (S6) while the round itself can fail that player's finalize
+    /// (`player finalize: DkgFailed`), poisoning every retry with "could not fetch N
+    /// agreed dealer log(s)". Dropping under-acked variants here makes the dealer drop out
+    /// of the gather, so the `min_dealers` gate refuses BEFORE anything is pinned and the
+    /// retry converges once the mesh completes.
+    pub min_acks: usize,
 }
 
 impl<S, R, E, A> Ceremony<S, R, E, A>
@@ -200,6 +215,7 @@ where
             previous,
             phase_timeout,
             agreement,
+            min_acks,
         } = self;
         let n_players = NonZeroU32::new(player_set.len() as u32).ok_or(DkgError::Config("empty player set"))?;
         let my_pk = my_key.public_key();
@@ -259,6 +275,31 @@ where
         let mut have = phase_gather_logs(&ctx, my_log.take(), &mut chans.log_rx).await;
         tracing::info!(round, dealers_gathered = have.len(), of = ctx.dealer_set.len(), phase_ms = mark.elapsed().as_millis() as u64, "dkg phase 4 (gather) done");
         mark = Instant::now();
+
+        // Ack-coverage gate (see [`Ceremony::min_acks`]): an under-acked variant is dropped
+        // before it can be indexed, proposed, or served; a dealer left without variants
+        // drops out of `have`, and the agreement's `min_dealers` gate then refuses the
+        // proposal — retryable, with nothing pinned.
+        if min_acks > 0 {
+            let before = have.len();
+            for variants in have.values_mut() {
+                variants.retain(|_, (log, _)| match log.summary() {
+                    DealerLogSummary::Ok { acks, .. } => acks.len() >= min_acks,
+                    DealerLogSummary::TooManyReveals => false,
+                });
+            }
+            have.retain(|_, variants| !variants.is_empty());
+            if have.len() < before {
+                tracing::warn!(
+                    round,
+                    dropped = before - have.len(),
+                    min_acks,
+                    "dkg ack gate: dropped dealer log(s) lacking full ack coverage — a player \
+                     is missing its deals (mesh still connecting?); the round will refuse to \
+                     propose and retry"
+                );
+            }
+        }
 
         // Index our gathered logs by digest so we can SERVE them (by digest) to any
         // peer whose agreed set names a log it never received. We serve INLINE — from
