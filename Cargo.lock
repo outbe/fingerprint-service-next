@@ -1798,6 +1798,7 @@ dependencies = [
  "commonware-runtime",
  "commonware-storage",
  "commonware-utils",
+ "fp-canonical",
  "fp-core",
  "fp-node",
  "fp-p2p",

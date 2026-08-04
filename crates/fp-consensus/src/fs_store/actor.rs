@@ -272,6 +272,8 @@ mod tests {
     use commonware_cryptography::{Digestible, Signer as _};
     use commonware_math::algebra::Random as _;
     use commonware_runtime::{deterministic, Runner, Supervisor};
+    use commonware_utils::acknowledgement::Exact;
+    use commonware_utils::Acknowledgement as _;
     use fp_core::{EpochStatus, PsoFpV1};
     use fp_state::dedup::{ClaimEntry, DedupConfig, LoaderContext, TimeAnchor};
     use fp_state::fs::FsState;
@@ -392,18 +394,18 @@ mod tests {
             assert_eq!(done.applied_height, 1);
             assert_eq!(done.outcomes.len(), 3, "one outcome per applied command");
             // All three command families mutated their half.
-            assert!(applier.state.dedup.is_claimed(0, &[1; 32]).await.unwrap().is_some());
-            assert_eq!(applier.state.mgmt.directory().get(0, 0).unwrap().pk_e, *d.sharing.public());
+            assert!(applier.state.is_claimed(0, &[1; 32]).await.unwrap().is_some());
+            assert_eq!(applier.state.directory().get(0, 0).unwrap().pk_e, *d.sharing.public());
             // The Finalize populated the directory through consensus — the new epoch-status
             // read surface (what the keyring bridge polls) sees day 0 inside window [0,27].
             assert_eq!(
-                applier.state.mgmt.directory().status(0, 0),
+                applier.state.epoch_status(0, 0),
                 Some(EpochStatus::Live),
                 "finalized epoch 0, day 0 in window [0,27] → Live"
             );
             // The query `FsConsensusAgreement::agree` polls now returns the finalized set.
-            assert!(applier.state.mgmt.dkg_qualified(3).is_some(), "AgreeQualifiedLogs applied → dkg_qualified");
-            assert_ne!(applier.state.dedup.committed_root(), [0u8; 32]);
+            assert!(applier.state.dkg_qualified(3).is_some(), "AgreeQualifiedLogs applied → dkg_qualified");
+            assert_ne!(applier.state.committed_root(), [0u8; 32]);
             // (Mempool pruning moved to the live loop's `Apply` handler — covered by the live tests.)
         });
     }
@@ -450,8 +452,8 @@ mod tests {
             let block = store.build(None, fs_genesis_context());
             let parent = (block.digest(), block.height().get());
             applier.apply_block(block).await.expect("apply block 1");
-            assert_eq!(applier.state.mgmt.ack_count(0), 3, "duplicate ack must not double-count");
-            assert!(!applier.state.mgmt.is_destroyed(0), "3 distinct acks < quorum(5) = 4");
+            assert_eq!(applier.state.ack_count(0), 3, "duplicate ack must not double-count");
+            assert!(!applier.state.is_destroyed(0), "3 distinct acks < quorum(5) = 4");
 
             // The 4th distinct ack crosses quorum → provably destroyed. (The mempool still
             // holds block 1's commands — live-loop pruning is out of scope here — and
@@ -459,8 +461,77 @@ mod tests {
             store.push(FsCommand::DestructionAck { epoch: 0, node_id: 3 });
             let block2 = store.build(Some(parent), fs_genesis_context());
             applier.apply_block(block2).await.expect("apply block 2");
-            assert_eq!(applier.state.mgmt.ack_count(0), 4);
-            assert!(applier.state.mgmt.is_destroyed(0), "quorum acks ⇒ is_destroyed");
+            assert_eq!(applier.state.ack_count(0), 4);
+            assert!(applier.state.is_destroyed(0), "quorum acks ⇒ is_destroyed");
+        });
+    }
+
+    /// The durability gate on the marshal ack — the unified fold CANNOT ack early. The applier's
+    /// `Apply` arm acknowledges marshal only after [`FsApplier::apply_block`] returns `Ok`, and
+    /// `apply_block` awaits [`FsState::sync`] (the freezer-checkpoint + mgmt-snapshot commit)
+    /// before returning. Marshal never re-delivers an acked block, so this test pins the promise
+    /// in observable terms: once the marshal-side waiter resolves, a "crash" and re-open of the
+    /// SAME partitions at marshal's resume height (acked cursor + 1) MUST come back with the
+    /// block's claims and the same committed root. If the `sync` were skipped, made lazy, or
+    /// moved after `ack.acknowledge()`, the direct-drive teardown below would recover an empty
+    /// (or unrecoverable) store and fail. (What a restored snapshot must CONTAIN is fp-state's
+    /// `restart_serves_the_same_directory`; this pins the consensus-side ack ordering around it.)
+    #[test]
+    fn marshal_ack_implies_the_block_is_durably_recoverable() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = || DedupConfig::new(TimeAnchor::new(0, 1), "fsm-ack-durable");
+            let state = FsState::<PsoFpV1, deterministic::Context>::open(context.child("boot"), cfg())
+                .await
+                .unwrap()
+                .recover(0)
+                .await
+                .unwrap();
+            let genesis = fs_genesis_block::<PsoFpV1>().digest();
+
+            // The applier task exactly as `FsEngine` wires + spawns it. The front actor is not
+            // needed: the ack gate under test lives in the applier's `ApplierMessage::Apply` arm.
+            let (mailbox, applier_rx) = ApplierMailbox::channel();
+            let (to_front, mut from_applier) = mpsc::unbounded_channel();
+            let handle = FsApplier::new(context.child("fs_applier"), state, applier_rx, to_front).start();
+
+            // Deliver finalized block 1 the way marshal does: with an `Exact` ack whose waiter
+            // is the marshal-side "processed" gate.
+            let block: FsBlk<PsoFpV1> = FsBlock::new::<Sha256>(
+                fs_genesis_context(),
+                genesis,
+                Height::new(1),
+                vec![FsCommand::ClaimBatch {
+                    fs_epoch: 0,
+                    claims: vec![ClaimEntry::new([1; 32], LoaderContext::new([9; 32]))],
+                }],
+            );
+            let (ack, waiter) = Exact::handle();
+            mailbox.apply(block, ack);
+            waiter.await.expect("the applier must ack a durably applied block (un-acked = halt)");
+            let done = from_applier.recv().await.expect("the completion report accompanies the ack");
+            assert_eq!(done.applied_height, 1);
+
+            // Snapshot the root the acked state serves, then tear the applier down — a crash
+            // immediately after the ack, the worst allowed moment.
+            let (root_tx, root_rx) = oneshot::channel();
+            mailbox.committed_root(root_tx);
+            let root = root_rx.await.unwrap();
+            drop(mailbox); // closes the applier's mailbox → its loop exits
+            handle.await.expect("applier task exits cleanly");
+
+            // Re-open the SAME partitions at marshal's resume height (acked cursor 1 + 1).
+            // Block 1 will never be re-delivered: only the pre-ack `sync` can bring it back.
+            let restarted = FsState::<PsoFpV1, deterministic::Context>::open(context.child("restart"), cfg())
+                .await
+                .unwrap()
+                .recover(2)
+                .await
+                .unwrap();
+            assert!(
+                restarted.is_claimed(0, &[1; 32]).await.unwrap().is_some(),
+                "the acked block's claim must survive the restart (the ack promised durability)"
+            );
+            assert_eq!(restarted.committed_root(), root, "the restart serves the acked committed root");
         });
     }
 }

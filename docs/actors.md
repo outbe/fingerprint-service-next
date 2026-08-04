@@ -74,8 +74,9 @@ Line references are a snapshot of branch `refactor/phase-4-engine-boot-unificati
    partition_boot_epochs, first_height_of_day}`
    (`fp-consensus/src/keyring/schedule.rs` — the boot math moved there from
    node-full in Phase 4, with the driver's boot rounds),
-   `FsStore::{select_block_commands, idle_pace}` (pure over `&self`,
-   `fp-consensus/src/fs_store/policy.rs:53,81`),
+   `fs_store::policy::{select_block_commands, idle_pace}` (pure free fns —
+   `fp-consensus/src/fs_store/policy.rs:64,97`; the `FsStore` methods are thin
+   wrappers that feed the mempool/budget and the clock read),
    `EvalActor::{begin_round, apply_verdicts}` (`fp-p2p/src/eval/actor.rs:93,129`).
 
 6. **No free module-level functions.** Everything packs into a **trait**

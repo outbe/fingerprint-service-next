@@ -342,21 +342,6 @@ impl<S: FpSuite> ManagementState<S> {
         })
     }
 
-    /// Apply a whole ordered log, returning the index + error of any rejected
-    /// command (the rest still apply, exactly as on every other node).
-    pub fn apply_log(
-        &mut self,
-        log: impl IntoIterator<Item = Command<S>>,
-    ) -> Vec<(usize, CommitteeError)> {
-        let mut rejected = Vec::new();
-        for (i, cmd) in log.into_iter().enumerate() {
-            if let Err(e) = self.apply(cmd) {
-                rejected.push((i, e));
-            }
-        }
-        rejected
-    }
-
     /// The canonical directory produced by consensus — what nodes / the gateway /
     /// the BDP read.
     pub fn directory(&self) -> &EpochDirectory<S> {

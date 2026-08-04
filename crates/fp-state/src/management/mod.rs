@@ -29,9 +29,9 @@ mod snapshot;
 mod state;
 
 pub use agreement::{AgreementError, DkgAgreement, LocalAgreement};
-pub use directory::{
-    canonical_window, Changed, EpochDirectory, EpochInfo, Member, EPOCH_LEN_DAYS, WINDOW_DAYS,
-};
+// NOTE: the `EPOCH_LEN_DAYS`/`WINDOW_DAYS` constants live in `fp_canonical` (the single
+// cross-repo window-arithmetic home) — this module deliberately re-exports no local twins.
+pub use directory::{canonical_window, Changed, EpochDirectory, EpochInfo, Member};
 pub use error::CommitteeError;
 pub use state::{Command, ManagementState, QualifiedLogs};
 pub use snapshot::{

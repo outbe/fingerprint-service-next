@@ -13,31 +13,41 @@
 //! [`UnrecoveredFsState::recover`] is the ONE entry point that brings both back.
 //!
 //! The State-monad shape is explicit: `apply` is a state transition
-//! (`FsCommand → State FsState FsOutcome`), `apply_block` is the monadic fold over an
-//! ordered block, and the error channel is split — a [`FsApplyError::Rejected`] is a
+//! (`FsCommand → State FsState FsOutcome`), [`FsState::apply_block`] is **THE** monadic fold
+//! over an ordered block (the applier calls it; there is deliberately no second fold in
+//! fp-consensus), and the error channel is split — a [`FsApplyError::Rejected`] is a
 //! **deterministic value** (record it, keep folding), a [`FsApplyError::Storage`] is a
 //! **non-deterministic local fault** (halt, never fork).
+//!
+//! The two halves are **private**: every read goes through the facade accessors below, and
+//! the only durability entry point is [`FsState::sync`] — so the wrong-durability call
+//! (the dedup half's own `sync`, which would ack a block whose management snapshot is not
+//! durable) is unrepresentable outside this crate rather than merely warned against.
 
-use fp_core::FpSuite;
+use std::collections::BTreeMap;
+
+use fp_core::{EpochStatus, FpSuite};
 use crate::dedup::{
-    ApplyError, ApplyResult, DedupCommand, DedupConfig, DedupError, DedupState, SidecarRecord,
-    StoreContext,
+    ApplyError, ApplyResult, DedupConfig, DedupError, DedupState, DedupValue, LoaderContext,
+    SealRecord, SidecarRecord, StoreContext, MGMT_SNAPSHOT_SIDECAR,
 };
-use crate::management::{Changed, Command, CommitteeError, ManagementState, MgmtSnapshot, SNAPSHOT_FORMAT};
+use crate::management::{
+    Changed, Command, CommitteeError, EpochDirectory, ManagementState, MgmtSnapshot,
+    QualifiedLogs, SNAPSHOT_FORMAT,
+};
 
 use super::command::FsCommand;
 
-/// Sidecar id of the management-half snapshot inside the dedup half's checkpoint metadata store
-/// (`DedupState::stage_sidecar`). **Never renumber** — it names durable bytes.
-const MGMT_SNAPSHOT_SIDECAR: u64 = 0;
-
 /// The unified FS state: the committee/key half + the dedup half, each a lawful
-/// deterministic State machine. The fields are the two "lenses" a command zooms into.
+/// deterministic State machine. The fields are the two "lenses" a command zooms into —
+/// **private on purpose**: reads go through the facade accessors, mutations through
+/// [`Self::apply`]/[`Self::apply_block`]/[`Self::evict_expired`], and durability through
+/// [`Self::sync`] alone (see the module doc).
 pub struct FsState<S: FpSuite, E: StoreContext> {
     /// Committee/key lifecycle (directory, destruction acks, DKG agreements).
-    pub mgmt: ManagementState<S>,
+    mgmt: ManagementState<S>,
     /// Dedup set (freezer buckets, accumulators, committed root).
-    pub dedup: DedupState<S, E>,
+    dedup: DedupState<S, E>,
     /// Whether an applied command MUTATED the management half since the last commit — the whole
     /// cost argument for snapshotting this half. Set only on an `Ok` apply that actually changed
     /// something (`Changed::Yes`), so an idempotent re-`Finalize`, a duplicate `DestructionAck`, a
@@ -273,9 +283,11 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     /// then bucket keys alone, all constant-width, which is `Metadata`'s cheap in-place-overwrite
     /// branch. That is the whole reason this design snapshots on change instead of replaying a log.
     ///
-    /// This — not `self.dedup.sync()` — is what a block applier must call: the dedup half's `sync`
-    /// makes only the dedup half durable, and a block whose `Finalize` was acked without its
-    /// snapshot is a block whose directory record is gone for good.
+    /// This is the ONLY durability call an applier can make: the halves are private, so the
+    /// wrong-durability call — the dedup half's own `sync`, which makes only that half durable
+    /// and would ack a block whose `Finalize` snapshot is gone for good — is unrepresentable
+    /// outside this crate (fp-state's own tests reach it via crate-internal visibility to
+    /// exercise exactly that crash window).
     pub async fn sync(&mut self) -> Result<(), ApplyError> {
         let staging = self.mgmt_dirty || !self.mgmt_written;
         if staging {
@@ -313,22 +325,25 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     /// `height`). `Finalize.generation` is threaded to the directory, which keys records by
     /// `(epoch, generation)` — a new generation (same `PK_e`) coexists with prior ones (S5).
     pub async fn apply(&mut self, cmd: FsCommand<S>, height: u64) -> Result<FsOutcome, FsApplyError> {
+        // The dedup variants dispatch to the half's per-variant methods (the `FsCommand`
+        // payloads ARE the dedup inputs — the parallel `DedupCommand` enum is gone, and the
+        // `FsCommand` golden vectors are the one codec anchor).
         match cmd {
             FsCommand::ClaimBatch { fs_epoch, claims } => self
                 .dedup
-                .apply(DedupCommand::ClaimBatch { fs_epoch, claims }, height)
+                .apply_claim_batch(fs_epoch, claims, height)
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
             FsCommand::Seal { ctx, cfold, total_c, count } => self
                 .dedup
-                .apply(DedupCommand::Seal { ctx, cfold, total_c, count }, height)
+                .apply_seal(ctx, cfold, total_c, count, height)
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
             FsCommand::Evict { fs_epoch } => self
                 .dedup
-                .apply(DedupCommand::Evict { fs_epoch }, height)
+                .apply_evict(fs_epoch, height)
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
@@ -358,24 +373,107 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
         }
     }
 
-    /// Apply a block's commands in order at `height` — the monadic fold with the two-tier
-    /// error discipline: a `Rejected` outcome is recorded (with its index) and the fold
-    /// continues; a `Storage` fault **halts** (returns early) so a local store failure
-    /// never forks the replica. Returns the per-command rejects (empty ⇒ all clean).
+    /// Apply a finalized block's commands in order at `height` — **THE** two-tier monadic
+    /// fold (the applier in fp-consensus calls this; it keeps no fold of its own):
+    ///
+    /// * a **`Rejected`** outcome is a deterministic *value* — recorded in its command's slot
+    ///   and the fold continues, because every node computes the identical rejection;
+    /// * a **`Storage`** fault **halts** (returns `Err` early, the block is not fully
+    ///   applied), so a local store failure never forks the replica — the caller must leave
+    ///   the block un-acked; commands already applied re-apply idempotently on replay.
+    ///
+    /// Returns one `Result<FsOutcome, FsRejection>` per command, **positionally** (same
+    /// length and order as `commands` — the caller zips them with its own command ids). The
+    /// `Err` arm is always [`FsApplyError::Storage`]; the type keeps the two tiers in one
+    /// vocabulary.
+    ///
+    /// Deliberately NOT part of this fold (the caller sequences them after it, exactly as
+    /// before): [`Self::evict_expired`] — kept a separate call so the fold is purely the
+    /// command fold and the applier's per-stage timing (`cmds_ms`/`evict_ms`/`sync_ms`)
+    /// stays observable; folding it in would not change state ordering (eviction runs after
+    /// the last command either way) — and [`Self::sync`], the durability point the marshal
+    /// ack asserts.
     pub async fn apply_block(
         &mut self,
         commands: impl IntoIterator<Item = FsCommand<S>>,
         height: u64,
-    ) -> Result<Vec<(usize, FsRejection)>, String> {
-        let mut rejects = Vec::new();
-        for (i, cmd) in commands.into_iter().enumerate() {
+    ) -> Result<Vec<Result<FsOutcome, FsRejection>>, FsApplyError> {
+        let commands = commands.into_iter();
+        let mut outcomes = Vec::with_capacity(commands.size_hint().0);
+        for cmd in commands {
             match self.apply(cmd, height).await {
-                Ok(_) => {}
-                Err(FsApplyError::Rejected(r)) => rejects.push((i, r)),
-                Err(FsApplyError::Storage(s)) => return Err(s),
+                Ok(o) => outcomes.push(Ok(o)),
+                Err(FsApplyError::Rejected(r)) => outcomes.push(Err(r)),
+                Err(e @ FsApplyError::Storage(_)) => return Err(e),
             }
         }
-        Ok(rejects)
+        Ok(outcomes)
+    }
+
+    // ── The read facade ─────────────────────────────────────────────────────────────
+    // The applier (fp-consensus) is the sole owner of an `FsState`; these accessors are
+    // its query surface (and the tests'), so the halves never leak out as fields.
+
+    /// The canonical epoch directory (mgmt half) — what nodes / the gateway / the BDP read.
+    pub fn directory(&self) -> &EpochDirectory<S> {
+        self.mgmt.directory()
+    }
+
+    /// The consensus-agreed canonical qualified-log set for a DKG `round`, or `None` if not
+    /// yet agreed (mgmt half).
+    pub fn dkg_qualified(&self, round: u64) -> Option<&QualifiedLogs<S>> {
+        self.mgmt.dkg_qualified(round)
+    }
+
+    /// The derived status of `epoch` on `day` (`None` if never finalized) — the directory's
+    /// day-derived lifecycle read.
+    pub fn epoch_status(&self, epoch: u32, day: u64) -> Option<EpochStatus> {
+        self.mgmt.directory().status(epoch, day)
+    }
+
+    /// The derived status of **every** finalized epoch on `day` — the whole-map verdict the
+    /// keyring lifecycle bridge polls.
+    pub fn epoch_statuses(&self, day: u64) -> BTreeMap<u32, EpochStatus> {
+        self.mgmt.directory().statuses(day)
+    }
+
+    /// Whether a destruction quorum has confirmed erasure of `epoch`'s key (mgmt half).
+    pub fn is_destroyed(&self, epoch: u32) -> bool {
+        self.mgmt.is_destroyed(epoch)
+    }
+
+    /// How many distinct nodes have confirmed erasure of `epoch` (mgmt half).
+    pub fn ack_count(&self, epoch: u32) -> usize {
+        self.mgmt.ack_count(epoch)
+    }
+
+    /// The committed dedup state root (`FR-12`/`FR-14`) — the consensus digest.
+    pub fn committed_root(&self) -> [u8; 32] {
+        self.dedup.committed_root()
+    }
+
+    /// Whether `(fs_epoch, F)` is claimed, and under which cursor (`FR-16` read).
+    pub async fn is_claimed(&self, fs_epoch: u32, f: &[u8; 32]) -> Result<Option<DedupValue>, FsApplyError> {
+        self.dedup.is_claimed(fs_epoch, f).await.map_err(FsApplyError::from)
+    }
+
+    /// The sealed record for a batch cursor, if sealed (`FR-16` read).
+    pub async fn seal_of(&self, ctx: &LoaderContext) -> Result<Option<SealRecord>, FsApplyError> {
+        self.dedup.seal_of(ctx).await.map_err(FsApplyError::from)
+    }
+
+    /// The highest finalized height applied so far (dedup half's cursor — every block passes
+    /// through it, so it is the block cursor).
+    pub fn applied_height(&self) -> u64 {
+        self.dedup.applied_height()
+    }
+
+    /// Height-driven auto-eviction (`ST-6`): drop every live claim/seal bucket past its
+    /// retention window at `height`. The applier calls this after a block's command fold
+    /// (see [`Self::apply_block`]) and before [`Self::sync`]. Returns the evicted claim
+    /// buckets; an `Err` is always a `Storage` fault (halt, never fork).
+    pub async fn evict_expired(&mut self, height: u64) -> Result<Vec<u32>, FsApplyError> {
+        self.dedup.evict_expired(height).await.map_err(FsApplyError::from)
     }
 }
 
@@ -831,10 +929,12 @@ mod tests {
         });
     }
 
-    /// The two-tier fold: a deterministic `Rejected` (split-brain `PK_e`) is recorded and
-    /// the fold CONTINUES applying the rest of the block.
+    /// THE two-tier fold (the applier's fold — there is no other): a deterministic
+    /// `Rejected` (split-brain `PK_e`) is recorded as a VALUE in its command's positional
+    /// slot and the fold CONTINUES applying the rest of the block; every command gets
+    /// exactly one outcome, in order (the caller zips them with its command ids).
     #[test]
-    fn apply_block_records_rejection_and_continues() {
+    fn apply_block_records_rejection_positionally_and_continues() {
         deterministic::Runner::default().start(|context| async move {
             let a = dealt(0xA1);
             let b = dealt(0xB2); // different committee ⇒ different PK_e
@@ -843,16 +943,24 @@ mod tests {
 
             // A block: a good claim, then a split-brain re-finalize of epoch 0, then another claim.
             let split_brain = finalize(&b); // same epoch 0, different PK_e
-            let rejects = s.apply_block(vec![claim(3), split_brain, claim(4)], 2).await.expect("no storage fault");
+            let outcomes = s.apply_block(vec![claim(3), split_brain, claim(4)], 2).await.expect("no storage fault");
 
-            assert_eq!(rejects.len(), 1, "exactly the split-brain finalize is rejected");
-            assert_eq!(rejects[0].0, 1, "at block index 1");
-            assert!(matches!(rejects[0].1, FsRejection::Committee(CommitteeError::SplitBrain(0))));
+            assert_eq!(outcomes.len(), 3, "one outcome per command, positionally");
+            assert!(matches!(&outcomes[0], Ok(FsOutcome::Dedup(ApplyResult::Claims(_)))));
+            assert!(
+                matches!(outcomes[1], Err(FsRejection::Committee(CommitteeError::SplitBrain(0)))),
+                "the split-brain finalize is rejected in its own slot (index 1)"
+            );
+            assert!(matches!(&outcomes[2], Ok(FsOutcome::Dedup(ApplyResult::Claims(_)))));
             // Both surrounding claims still applied (Rejected did not abort the fold).
             assert!(s.dedup.is_claimed(0, &[3; 32]).await.unwrap().is_some());
             assert!(s.dedup.is_claimed(0, &[4; 32]).await.unwrap().is_some());
             // The original PK_e is untouched.
             assert_eq!(s.mgmt.directory().get(0, 0).unwrap().pk_e, *a.sharing.public());
+            // The facade reads agree with the halves (the applier reads ONLY these).
+            assert_eq!(s.committed_root(), s.dedup.committed_root());
+            assert_eq!(s.directory().get(0, 0).unwrap().pk_e, *a.sharing.public());
+            assert_eq!(s.applied_height(), 2);
         });
     }
 }

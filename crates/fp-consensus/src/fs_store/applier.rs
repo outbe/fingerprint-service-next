@@ -174,29 +174,29 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
                         }
                     }
                     ApplierMessage::DkgQualified { round, response } => {
-                        response.send_lossy(self.state.mgmt.dkg_qualified(round).cloned());
+                        response.send_lossy(self.state.dkg_qualified(round).cloned());
                     }
                     ApplierMessage::EpochStatus { epoch, day, response } => {
-                        response.send_lossy(self.state.mgmt.directory().status(epoch, day));
+                        response.send_lossy(self.state.epoch_status(epoch, day));
                     }
                     ApplierMessage::EpochStatuses { day, response } => {
-                        response.send_lossy(self.state.mgmt.directory().statuses(day));
+                        response.send_lossy(self.state.epoch_statuses(day));
                     }
                     ApplierMessage::IsDestroyed { epoch, response } => {
-                        response.send_lossy(self.state.mgmt.is_destroyed(epoch));
+                        response.send_lossy(self.state.is_destroyed(epoch));
                     }
                     ApplierMessage::Directory { response } => {
-                        response.send_lossy(self.state.mgmt.directory().clone());
+                        response.send_lossy(self.state.directory().clone());
                     }
                     ApplierMessage::CommittedRoot { response } => {
-                        response.send_lossy(self.state.dedup.committed_root());
+                        response.send_lossy(self.state.committed_root());
                     }
                     ApplierMessage::IsClaimed { fs_epoch, f, response } => {
-                        let v = self.state.dedup.is_claimed(fs_epoch, &f).await.ok().flatten();
+                        let v = self.state.is_claimed(fs_epoch, &f).await.ok().flatten();
                         response.send_lossy(v);
                     }
                     ApplierMessage::SealOf { ctx, response } => {
-                        let v = self.state.dedup.seal_of(&ctx).await.ok().flatten();
+                        let v = self.state.seal_of(&ctx).await.ok().flatten();
                         response.send_lossy(v);
                     }
                 }
@@ -207,30 +207,25 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
     /// Apply a finalized block through [`FsState`] in order, returning the per-command outcomes +
     /// new applied height. The front owns the mempool/waiters, so this touches neither.
     ///
-    /// The two-tier error discipline (mirrors [`FsState::apply_block`]): a **deterministic**
-    /// rejection is a *value* (recorded per command, the fold continues — every node computes it
-    /// identically); a **`Storage`** fault — from a command apply, the auto-eviction, or the
-    /// durability `sync()` — aborts the whole block with `Err`, so the caller can halt un-acked
-    /// rather than ack a block that is not durably applied.
+    /// The two-tier error discipline is [`FsState::apply_block`]'s — THE one fold; this method
+    /// only zips its positional results with the command-id digests the front's waiters key on:
+    /// a **deterministic** rejection is a *value* (recorded per command, the fold continues —
+    /// every node computes it identically); a **`Storage`** fault — from a command apply, the
+    /// auto-eviction, or the durability `sync()` — aborts the whole block with `Err`, so the
+    /// caller can halt un-acked rather than ack a block that is not durably applied.
     pub(crate) async fn apply_block(&mut self, block: FsBlk<S>) -> Result<ApplyDone, FsApplyError> {
         let apply_start = Instant::now();
         let height = block.height().get();
         let cmds = block.commands;
         let n_cmds = cmds.len();
-        let mut outcomes = Vec::with_capacity(n_cmds);
-        for cmd in cmds {
-            let id = command_id(&cmd);
-            match self.state.apply(cmd, height).await {
-                Ok(o) => outcomes.push((id, Ok(o))),
-                Err(FsApplyError::Rejected(r)) => outcomes.push((id, Err(r))),
-                // A storage fault mid-block: abort (the block is not fully applied). Commands
-                // already applied re-apply idempotently when the restarted node replays.
-                Err(e @ FsApplyError::Storage(_)) => return Err(e),
-            }
-        }
+        let ids: Vec<Digest> = cmds.iter().map(command_id).collect();
+        // A storage fault mid-block aborts here (`?`, the block is not fully applied). Commands
+        // already applied re-apply idempotently when the restarted node replays.
+        let results = self.state.apply_block(cmds, height).await?;
+        let outcomes: Vec<_> = ids.into_iter().zip(results).collect();
         let cmds_ms = apply_start.elapsed().as_millis() as u64;
         let evict_t0 = Instant::now();
-        self.state.dedup.evict_expired(height).await.map_err(FsApplyError::from)?;
+        self.state.evict_expired(height).await?;
         let evict_ms = evict_t0.elapsed().as_millis() as u64;
         // The dedup store flush — every finalized block awaits this storage `sync()` before the
         // NEXT block applies; this is the durability point the marshal ack asserts, so a failed
@@ -256,6 +251,6 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
         } else {
             tracing::debug!(height, cmds = 0, cmds_ms, evict_ms, sync_ms, total_ms, "fs apply_block (heartbeat)");
         }
-        Ok(ApplyDone { applied_height: self.state.dedup.applied_height(), outcomes })
+        Ok(ApplyDone { applied_height: self.state.applied_height(), outcomes })
     }
 }

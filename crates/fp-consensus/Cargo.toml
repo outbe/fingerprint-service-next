@@ -7,6 +7,9 @@ license.workspace = true
 
 [dependencies]
 fp-core = { path = "../fp-core" }
+# `EPOCH_LEN_DAYS` for the keyring schedule math — the single cross-repo home of the
+# window constants (spec-0001 §5); already in this crate's cone via fp-state.
+fp-canonical = { path = "../fp-canonical" }
 fp-state = { path = "../fp-state" } # all state machines: management + dedup + fs
 # `MAX_MSG` (the authenticated-p2p frame limit) — the single source of truth the block-size
 # cap in `marshal` budgets against. fp-types depends only on fp-core + commonware, no cycle.

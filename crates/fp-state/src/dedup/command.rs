@@ -1,14 +1,14 @@
-//! `DedupCommand` — the totally-ordered inputs to the dedup state machine.
+//! The dedup claim payload + decode bounds of the ordered command log.
 //!
-//! These are the only mutations to the canonical dedup set. The FS Simplex
-//! carries them **inline in each block** (real dissemination), and the same
-//! encoding is what the WAL persists, so `Write`/`Read`/`EncodeSize` must be
-//! deterministic and self-describing (no host-endian, no map order). Commands are
-//! **not** suite-generic: every payload is plain bytes (`F` and `loader_context`
-//! are opaque 32-byte values, amounts are opaque commitments), so a single
-//! `DedupCommand` type serves every suite.
+//! The totally-ordered dedup mutations (Claim/Seal/Evict) are variants of the unified
+//! `FsCommand` (`crate::fs::command`) — the ONE wire codec, pinned by its golden vectors —
+//! and the state machine applies them through `DedupState::{apply_claim_batch, apply_seal,
+//! apply_evict}`. What lives here is the payload vocabulary those variants carry: the
+//! fixed-layout [`ClaimEntry`] and the [`MAX_CLAIMS_PER_BATCH`] decode bound. Payloads are
+//! **not** suite-generic: `F` and `loader_context` are opaque 32-byte values, so a single
+//! entry type serves every suite.
 
-use commonware_codec::{Error as CodecError, FixedSize, RangeCfg, Read, ReadExt, Write};
+use commonware_codec::{Error as CodecError, FixedSize, Read, ReadExt, Write};
 
 use super::context::{LoaderContext, CONTEXT_LEN};
 
@@ -57,153 +57,21 @@ impl FixedSize for ClaimEntry {
     const SIZE: usize = CONTEXT_LEN + LoaderContext::SIZE;
 }
 
-/// Command variant tags — fixed on the wire (a new variant appends a tag; never
-/// renumber, or old logs mis-decode).
-const TAG_CLAIM_BATCH: u8 = 0;
-const TAG_SEAL: u8 = 1;
-const TAG_EVICT: u8 = 2;
-
-/// A dedup state mutation that FS consensus totally-orders.
-///
-/// `submit_height` is deliberately **not** a field: a claim's applied height is
-/// the height of the finalized block carrying it, stamped by the applier — it is
-/// not known when the command is built. `Hash`/`Eq` let the consensus actor
-/// correlate a finalized command back to the request that submitted it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum DedupCommand {
-    /// Claim a page of fingerprints under one batch cursor (`FR-2`, page-batched
-    /// per `NFR-1`). Each `(fs_epoch, F)` is deduped independently; per-entry
-    /// outcomes (claimed / idempotent / duplicate) are decided at apply time.
-    ClaimBatch {
-        /// The FS fingerprint-epoch bucket (`⌊settlement_secs / 604800⌋`).
-        fs_epoch: u32,
-        /// The page's claims `(F, loader_context)`.
-        claims: Vec<ClaimEntry>,
-    },
-    /// Finalize a sealed batch (`FR-3`). `cfold`/`total_c` are BDP-attested and
-    /// stored **opaquely** (the FS has no `C` and cannot recompute them).
-    Seal {
-        /// The batch cursor being sealed.
-        ctx: LoaderContext,
-        /// BDP-attested chained fold over the batch's records.
-        cfold: [u8; 32],
-        /// BDP-attested `ΣC` (opaque commitment).
-        total_c: [u8; 32],
-        /// BDP-attested record count. Apply requires it nonzero and equal to the
-        /// ctx's finalized first-claim pool for a single fs-epoch (the count binding,
-        /// `FR-3` weak form), else the deterministic `SealCountMismatch` rejection.
-        count: u64,
-    },
-    /// Drop a whole fs-epoch bucket past its retention window (`ST-6`). Ordered so
-    /// every node evicts the same bucket at the same height; primary eviction is
-    /// height-driven in the applier, this makes an explicit drop orderable/testable.
-    Evict {
-        /// The fs-epoch bucket to drop.
-        fs_epoch: u32,
-    },
-}
-
-impl Write for DedupCommand {
-    fn write(&self, buf: &mut impl bytes::BufMut) {
-        match self {
-            DedupCommand::ClaimBatch { fs_epoch, claims } => {
-                TAG_CLAIM_BATCH.write(buf);
-                fs_epoch.write(buf);
-                claims.write(buf);
-            }
-            DedupCommand::Seal { ctx, cfold, total_c, count } => {
-                TAG_SEAL.write(buf);
-                ctx.write(buf);
-                cfold.write(buf);
-                total_c.write(buf);
-                count.write(buf);
-            }
-            DedupCommand::Evict { fs_epoch } => {
-                TAG_EVICT.write(buf);
-                fs_epoch.write(buf);
-            }
-        }
-    }
-}
-
-impl commonware_codec::EncodeSize for DedupCommand {
-    fn encode_size(&self) -> usize {
-        1 + match self {
-            DedupCommand::ClaimBatch { claims, .. } => 4 + claims.encode_size(),
-            DedupCommand::Seal { .. } => LoaderContext::SIZE + 32 + 32 + 8,
-            DedupCommand::Evict { .. } => 4,
-        }
-    }
-}
-
-impl Read for DedupCommand {
-    type Cfg = ();
-    fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
-        let tag = u8::read(buf)?;
-        match tag {
-            TAG_CLAIM_BATCH => {
-                let fs_epoch = u32::read(buf)?;
-                let range: RangeCfg<usize> = (0..=MAX_CLAIMS_PER_BATCH).into();
-                let claims = Vec::<ClaimEntry>::read_cfg(buf, &(range, ()))?;
-                Ok(DedupCommand::ClaimBatch { fs_epoch, claims })
-            }
-            TAG_SEAL => {
-                let ctx = LoaderContext::read(buf)?;
-                let cfold = <[u8; 32]>::read(buf)?;
-                let total_c = <[u8; 32]>::read(buf)?;
-                let count = u64::read(buf)?;
-                Ok(DedupCommand::Seal { ctx, cfold, total_c, count })
-            }
-            TAG_EVICT => {
-                let fs_epoch = u32::read(buf)?;
-                Ok(DedupCommand::Evict { fs_epoch })
-            }
-            _ => Err(CodecError::Invalid("DedupCommand", "unknown variant tag")),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_codec::{DecodeExt, Encode, EncodeSize};
+    use commonware_codec::{DecodeExt, Encode};
 
-    fn ctx(n: u8) -> LoaderContext {
-        LoaderContext::new([n; 32])
-    }
-
+    /// `ClaimEntry` keeps its exact 64-byte `F ‖ loader_context` layout — the unit the
+    /// `FsCommand::ClaimBatch` golden vectors (`crate::fs::command`) are built from.
     #[test]
-    fn claim_batch_round_trips() {
-        let cmd = DedupCommand::ClaimBatch {
-            fs_epoch: 12345,
-            claims: vec![ClaimEntry::new([1; 32], ctx(9)), ClaimEntry::new([2; 32], ctx(9))],
-        };
-        let bytes = cmd.encode();
-        assert_eq!(bytes.len(), cmd.encode_size());
-        assert_eq!(DedupCommand::decode(bytes).unwrap(), cmd);
-    }
-
-    #[test]
-    fn seal_and_evict_round_trip() {
-        for cmd in [
-            DedupCommand::Seal { ctx: ctx(3), cfold: [7; 32], total_c: [8; 32], count: 42 },
-            DedupCommand::Evict { fs_epoch: 99 },
-        ] {
-            let bytes = cmd.encode();
-            assert_eq!(bytes.len(), cmd.encode_size());
-            assert_eq!(DedupCommand::decode(bytes).unwrap(), cmd);
-        }
-    }
-
-    #[test]
-    fn empty_claim_batch_round_trips() {
-        let cmd = DedupCommand::ClaimBatch { fs_epoch: 0, claims: vec![] };
-        assert_eq!(DedupCommand::decode(cmd.encode()).unwrap(), cmd);
-    }
-
-    #[test]
-    fn unknown_tag_is_rejected() {
-        let bad = bytes::Bytes::from_static(&[0xff, 0x00]);
-        assert!(DedupCommand::decode(bad).is_err());
+    fn claim_entry_is_64_bytes_and_round_trips() {
+        let e = ClaimEntry::new([1; 32], LoaderContext::new([9; 32]));
+        let bytes = e.encode();
+        assert_eq!(bytes.len(), ClaimEntry::SIZE);
+        assert_eq!(ClaimEntry::SIZE, 64);
+        assert_eq!(&bytes[..32], &[1u8; 32], "F first");
+        assert_eq!(&bytes[32..], &[9u8; 32], "loader_context second");
+        assert_eq!(ClaimEntry::decode(bytes).unwrap(), e);
     }
 }

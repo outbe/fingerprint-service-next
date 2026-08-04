@@ -1,14 +1,16 @@
 //! `FsCommand` — the unified, totally-ordered input to the one FS state machine.
 //!
 //! Folds the management plane's `Command` (DKG agreement + epoch lifecycle) and the dedup
-//! plane's `DedupCommand` (Claim/Seal/Evict) into one enum carried inline in each block.
+//! mutations (Claim/Seal/Evict) into one enum carried inline in each block — the ONE
+//! ordered-log wire codec (the parallel `DedupCommand` enum it superseded is deleted).
 //!
-//! Wire tags are a single flat space `0..=5`: the dedup variants keep `0/1/2` and the
-//! management variants are **renumbered** `0/1/2 → 3/4/5`. This is a fresh codec (not a
-//! verbatim reuse of the mgmt codec) — safe because the transient mgmt plane persists no
-//! log, so no old frame can mis-decode. The dedup variants stay byte-identical to
-//! `DedupCommand` (asserted by test). `Finalize` gains a `generation` field for the
-//! proactive-reshare model (same `PK_e`, refreshed shares → new per-node `Y_i`).
+//! Wire tags are a single flat space `0..=5`: the dedup variants keep `0/1/2` (their
+//! encoding is unchanged from the pre-unification dedup codec, now pinned by this module's
+//! **golden vectors** — the sole byte anchor) and the management variants are **renumbered**
+//! `0/1/2 → 3/4/5`. This is a fresh codec (not a verbatim reuse of the mgmt codec) — safe
+//! because the transient mgmt plane persists no log, so no old frame can mis-decode.
+//! `Finalize` gains a `generation` field for the proactive-reshare model (same `PK_e`,
+//! refreshed shares → new per-node `Y_i`).
 
 use std::num::NonZeroU32;
 
@@ -31,9 +33,10 @@ const TAG_DESTRUCTION_ACK: u8 = 4;
 const TAG_AGREE_QUALIFIED: u8 = 5;
 
 /// A single mutation the FS Simplex totally-orders — the union of the committee/key
-/// lifecycle (from the mgmt `Command`) and the dedup mutations (from `DedupCommand`).
+/// lifecycle (from the mgmt `Command`) and the dedup mutations (Claim/Seal/Evict, applied
+/// by `DedupState::{apply_claim_batch, apply_seal, apply_evict}`).
 pub enum FsCommand<S: FpSuite> {
-    // ── dedup (tags 0..=2, byte-identical to `DedupCommand`) ─────────────────────
+    // ── dedup (tags 0..=2, byte-pinned by the golden vectors below) ───────────────
     /// Claim a page of fingerprints under one batch cursor.
     ClaimBatch {
         /// The FS fingerprint-epoch bucket.
@@ -241,7 +244,6 @@ mod tests {
     use commonware_cryptography::Signer;
     use commonware_math::algebra::Random as _;
     use fp_core::{ed25519, PsoFpV1};
-    use crate::dedup::DedupCommand;
     use crate::management::dkg::{DealtKey, LocalCommittee};
     use rand::{rngs::StdRng, SeedableRng};
 
@@ -346,22 +348,79 @@ mod tests {
         assert!(Cmd::decode(bytes::Bytes::from_static(&[0x06, 0x00])).is_err());
     }
 
+    /// **Golden vectors — the sole byte anchor of the ordered-log codec.** Captured from the
+    /// pre-Phase-5 encoding (identical to the deleted `DedupCommand`'s bytes, whose
+    /// byte-identity test these vectors replace and subsume) plus the fixed-width
+    /// `DestructionAck`. If this test fails, the CODE changed the wire format — fix the code;
+    /// re-pin these bytes only for a deliberate, fresh-genesis wire break (plan rule 4).
+    ///
+    /// Layout being pinned: `tag(1B) ‖ payload`, u32/u64 big-endian, `Vec` length as a
+    /// commonware-codec varint, `ClaimEntry = F(32B) ‖ loader_context(32B)`.
     #[test]
-    fn dedup_variants_are_wire_identical_to_dedup_command() {
-        // The dedup variants MUST be byte-identical to `DedupCommand` so the existing dedup
-        // wire format (and any log semantics) survive unification unchanged.
-        let claims = vec![ClaimEntry::new([1; 32], ctx(9)), ClaimEntry::new([2; 32], ctx(9))];
+    fn golden_vectors_pin_the_wire_bytes() {
+        fn hex(b: &[u8]) -> String {
+            b.iter().map(|x| format!("{x:02x}")).collect()
+        }
+        let cases: [(Cmd, &str, &str); 5] = [
+            (
+                Cmd::ClaimBatch {
+                    fs_epoch: 42,
+                    claims: vec![ClaimEntry::new([1; 32], ctx(9)), ClaimEntry::new([2; 32], ctx(9))],
+                },
+                "000000002a02\
+                 0101010101010101010101010101010101010101010101010101010101010101\
+                 0909090909090909090909090909090909090909090909090909090909090909\
+                 0202020202020202020202020202020202020202020202020202020202020202\
+                 0909090909090909090909090909090909090909090909090909090909090909",
+                "ClaimBatch: tag 00, epoch 42 BE, varint len 2, two 64B entries",
+            ),
+            (
+                Cmd::ClaimBatch { fs_epoch: 0, claims: vec![] },
+                "000000000000",
+                "empty ClaimBatch: tag 00, epoch 0, varint len 0",
+            ),
+            (
+                Cmd::Seal { ctx: ctx(3), cfold: [7; 32], total_c: [8; 32], count: 42 },
+                "01\
+                 0303030303030303030303030303030303030303030303030303030303030303\
+                 0707070707070707070707070707070707070707070707070707070707070707\
+                 0808080808080808080808080808080808080808080808080808080808080808\
+                 000000000000002a",
+                "Seal: tag 01, ctx, cfold, total_c, count 42 BE u64",
+            ),
+            (Cmd::Evict { fs_epoch: 99 }, "0200000063", "Evict: tag 02, epoch 99 BE u32"),
+            (
+                Cmd::DestructionAck { epoch: 7, node_id: 3 },
+                "040000000700000003",
+                "DestructionAck: tag 04, epoch 7, node_id 3 (both BE u32)",
+            ),
+        ];
+        for (cmd, want, what) in &cases {
+            let want: String = want.split_whitespace().collect();
+            assert_eq!(hex(&cmd.encode()), want, "{what}");
+        }
+        // `Finalize`/`AgreeQualifiedLogs` carry crypto payloads whose bytes come from the
+        // committee fixture, not from this codec — their tag bytes are pinned by
+        // `tags_are_zero_through_five` and their layout by the byte-stable round-trips above;
+        // pin the fixed-width `Finalize` header here so a field reorder/width change is
+        // caught without tying the vector to the crypto fixture.
+        let d = dealt();
+        let finalize = Cmd::Finalize {
+            epoch: 3,
+            generation: 2,
+            opens_day: 10,
+            expires_day: 40,
+            sharing: d.sharing.clone(),
+            members: members_of(&d),
+        };
         assert_eq!(
-            Cmd::ClaimBatch { fs_epoch: 42, claims: claims.clone() }.encode(),
-            DedupCommand::ClaimBatch { fs_epoch: 42, claims }.encode(),
-        );
-        assert_eq!(
-            Cmd::Seal { ctx: ctx(3), cfold: [7; 32], total_c: [8; 32], count: 42 }.encode(),
-            DedupCommand::Seal { ctx: ctx(3), cfold: [7; 32], total_c: [8; 32], count: 42 }.encode(),
-        );
-        assert_eq!(
-            Cmd::Evict { fs_epoch: 99 }.encode(),
-            DedupCommand::Evict { fs_epoch: 99 }.encode(),
+            hex(&finalize.encode()[..25]),
+            "03\
+             00000003\
+             00000002\
+             000000000000000a\
+             0000000000000028",
+            "Finalize header: tag 03, epoch/generation BE u32, opens/expires BE u64"
         );
     }
 }

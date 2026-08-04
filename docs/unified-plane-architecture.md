@@ -23,11 +23,14 @@ One always-on FS plane; DKG dealing and OPRF evaluation off-log.
   `bin/src/engine/wiring.rs`). Signs under
   `FS_NAMESPACE` (`crates/fp-types/src/lib.rs:22`).
 - **Command** — `FsCommand` (`crates/fp-state/src/fs/command.rs:35`): dedup `ClaimBatch`/`Seal`/
-  `Evict` (tags 0–2, byte-identical to the old `DedupCommand`) + committee `Finalize`/
-  `DestructionAck`/`AgreeQualifiedLogs` (tags 3–5).
+  `Evict` (tags 0–2) + committee `Finalize`/`DestructionAck`/`AgreeQualifiedLogs` (tags 3–5).
+  The wire bytes are pinned by standalone golden hex vectors
+  (`fs::command::tests::golden_vectors_pin_the_wire_bytes`) — the sole codec anchor.
 - **Block** — `FsBlock` with inline `commands` (`crates/fp-consensus/src/block.rs:27`); the digest
   binds the full payload.
-- **State** — `FsState` (`crates/fp-state/src/fs/state.rs:36`) composes the two halves as fields:
+- **State** — `FsState` (`crates/fp-state/src/fs/state.rs:46`) composes the two halves as
+  **private** fields behind a read facade (accessors like `directory()`/`committed_root()`;
+  mutation only via `apply`/`apply_block`/`evict_expired`, durability only via `FsState::sync`):
   `ManagementState` (directory · acks · destroyed · dkg_agreements; in-memory, snapshotted into the
   dedup checkpoint sidecar on change and restored at boot) + `DedupState` (freezer bucket per
   fs-epoch · `SumAccumulator` · `committed_root`; on disk). One `apply(FsCommand, height)`
@@ -87,7 +90,7 @@ enum FsCommand<S: FpSuite> {
                members: Vec<(u32, String, IdentityPublic<S>)> }, // (node_id, endpoint, p2p key)
     /// S4 key-erasure quorum: node_id confirms it destroyed s_e,i.
     DestructionAck { epoch: u32, node_id: u32 },
-    // ── dedup  (from DedupCommand, semantics unchanged) ──────────────────────────
+    // ── dedup ────────────────────────────────────────────────────────────────────
     ClaimBatch { fs_epoch: u32, claims: Vec<ClaimEntry> },       // ClaimEntry = f‖ctx (64B)
     Seal { ctx: LoaderContext, cfold: [u8;32], total_c: [u8;32], count: u64 },
     Evict { fs_epoch: u32 },
@@ -110,7 +113,8 @@ binds the full inline payload, so no digest/relay change.
 ### 3.3 One state — `FsState` (merge the two reducers)
 
 ```rust
-// crates/fp-state/src/fs/state.rs:36 — the two halves stay whole, composed as fields ("lenses"):
+// crates/fp-state/src/fs/state.rs:46 — the two halves stay whole, composed as PRIVATE fields
+// ("lenses"; readers go through the facade accessors, mutation through apply/apply_block):
 struct FsState<S: FpSuite, E: StoreContext> {
     mgmt: ManagementState<S>,   // directory (epoch,gen → PK_e, Y_i, members, window) · acks · destroyed · dkg_agreements
     dedup: DedupState<S, E>,    // freezer claim/seal buckets (each with its SumAccumulator) · checkpoint metadata · applied_height
