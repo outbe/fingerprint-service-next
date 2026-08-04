@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use fp_core::{EpochStatus, FpSuite};
 use crate::dedup::{
     ApplyError, ApplyResult, DedupConfig, DedupError, DedupState, DedupValue, LoaderContext,
-    SealRecord, SidecarRecord, StoreContext, MGMT_SNAPSHOT_SIDECAR,
+    PoolSum, SealRecord, SidecarRecord, StoreContext, MGMT_SNAPSHOT_SIDECAR,
 };
 use crate::management::{
     Changed, Command, CommitteeError, EpochDirectory, ManagementState, MgmtSnapshot,
@@ -462,6 +462,16 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
         self.dedup.seal_of(ctx).await.map_err(FsApplyError::from)
     }
 
+    /// The `(ctx, fs_epoch)` pool's accumulator digest + first-claim count + honesty flag
+    /// (dedup half — Phase 7's per-pool read model, what the applier's `PoolSum` ingress read
+    /// serves beside [`Self::committed_root`]). `None` when the bucket is not live or holds no
+    /// visible pool for the cursor; see `DedupState::pool_sum` for the unsound-recovery caveat
+    /// (an invisible pre-restart pool answers `None`, and the seal path refuses instead of
+    /// consulting this read).
+    pub fn pool_sum(&self, ctx: &LoaderContext, fs_epoch: u32) -> Option<PoolSum> {
+        self.dedup.pool_sum(ctx, fs_epoch)
+    }
+
     /// The highest finalized height applied so far (dedup half's cursor — every block passes
     /// through it, so it is the block cursor).
     pub fn applied_height(&self) -> u64 {
@@ -550,6 +560,40 @@ mod tests {
             // dedup half mutated (F claimed, root non-empty).
             assert!(s.dedup.is_claimed(0, &[1; 32]).await.unwrap().is_some());
             assert_ne!(s.dedup.committed_root(), [0u8; 32]);
+        });
+    }
+
+    /// The `pool_sum` facade read (Phase 7's per-pool read model, beside `committed_root`):
+    /// visible after claims, absent for a foreign cursor/bucket, and a `Seal` whose bindings
+    /// fail is a deterministic REJECTION VALUE through `apply_block` — replay-convergent,
+    /// never a `Storage` halt.
+    #[test]
+    fn pool_sum_reads_through_the_facade_and_seal_bindings_reject_as_values() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = open(context.child("ps"), "ps").await;
+            s.apply(claim(1), 1).await.unwrap();
+            s.apply(claim(2), 2).await.unwrap();
+
+            let p = s.pool_sum(&ctx(9), 0).expect("the claimed pool is readable");
+            assert_eq!((p.fs_epoch, p.count, p.sound), (0, 2, true));
+            assert_ne!(p.sum, [0u8; 32], "two claims folded into the pool accumulator");
+            assert!(s.pool_sum(&ctx(8), 0).is_none(), "a foreign cursor holds no pool");
+            assert!(s.pool_sum(&ctx(9), 1).is_none(), "a non-live bucket holds none");
+
+            // A binding failure is a value in the block fold (slot-positional), not a halt.
+            let bad = FsCommand::Seal { ctx: ctx(9), cfold: [1; 32], total_c: [2; 32], count: 5 };
+            let outcomes = s.apply_block(vec![bad], 3).await.expect("no storage fault");
+            assert!(
+                matches!(
+                    outcomes.as_slice(),
+                    [Err(FsRejection::Dedup(DedupError::SealCountMismatch { declared: 5, counted: 2, .. }))]
+                ),
+                "a failed binding is a deterministic rejection value in its command slot"
+            );
+
+            // The correctly-bound seal (count == the pool's 2) passes both bindings.
+            let good = FsCommand::Seal { ctx: ctx(9), cfold: [1; 32], total_c: [2; 32], count: 2 };
+            assert!(matches!(s.apply(good, 4).await, Ok(FsOutcome::Dedup(ApplyResult::Sealed(_)))));
         });
     }
 

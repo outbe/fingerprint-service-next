@@ -25,7 +25,7 @@ use futures::StreamExt as _;
 use rand_core::Rng;
 
 use fp_core::{EpochStatus, FpSuite};
-use fp_state::dedup::{ClaimEntry, ClaimOutcome, DedupValue, LoaderContext, SealHandle, SealRecord};
+use fp_state::dedup::{ClaimEntry, ClaimOutcome, DedupValue, LoaderContext, PoolSum, SealHandle, SealRecord};
 use fp_state::fs::{FsCommand, FsRejection};
 use fp_state::management::{EpochDirectory, QualifiedLogs};
 
@@ -104,6 +104,9 @@ pub enum FsStoreMessage<S: FpSuite> {
     Subscribe { response: oneshot::Sender<mpsc::Receiver<u64>> },
     /// Query the committed state root.
     CommittedRoot { response: oneshot::Sender<[u8; 32]> },
+    /// Query the `(ctx, fs_epoch)` pool sum — Phase 7's per-pool read model, beside
+    /// `CommittedRoot` (see [`FsMailbox::pool_sum`]).
+    PoolSum { ctx: LoaderContext, fs_epoch: u32, response: oneshot::Sender<Option<PoolSum>> },
     /// Query whether `(fs_epoch, F)` is claimed.
     IsClaimed { fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>> },
     /// Query the finalized seal record for a batch cursor, if sealed (`GetSealedBatch`).
@@ -234,6 +237,27 @@ impl<S: FpSuite> FsMailbox<S> {
         let (response, rx) = oneshot::channel();
         self.sender.send_lossy(FsStoreMessage::CommittedRoot { response });
         rx.await.unwrap_or([0u8; 32])
+    }
+
+    /// The `(ctx, fs_epoch)` pool's [`PoolSum`] — accumulator digest + first-claim count +
+    /// honesty flag — or `None` when the bucket is not live, the cursor holds no *visible*
+    /// pool there, or the FS actor has closed. **The Phase 7 read**, served beside
+    /// [`Self::committed_root`] by the state-owning applier (drained in order with block
+    /// applies, so it never observes a partially-applied block).
+    ///
+    /// Consumers: operators, tests, and future attestation flows ONLY. Seal validation does
+    /// NOT go through this read — the sum binding (`seal_sum_binding`, beside `PL-255`'s
+    /// count binding) runs INSIDE the apply fold (`fp_state`'s `DedupState::apply_seal`,
+    /// reached through the applier's one `FsState::apply_block` call), where it is
+    /// deterministic on every node; a read-then-seal here would race the very claims it
+    /// checks. Note the unsound-recovery caveat on `DedupState::pool_sum`: in a bucket whose
+    /// pools were not recovered trustworthily, a pre-restart cursor's pool answers `None`
+    /// even though claims may exist — the seal path refuses (`SealPoolUnsound`) instead of
+    /// consulting this read.
+    pub async fn pool_sum(&self, ctx: LoaderContext, fs_epoch: u32) -> Option<PoolSum> {
+        let (response, rx) = oneshot::channel();
+        self.sender.send_lossy(FsStoreMessage::PoolSum { ctx, fs_epoch, response });
+        rx.await.ok().flatten()
     }
 
     /// Whether `(fs_epoch, F)` is claimed, and under which cursor.

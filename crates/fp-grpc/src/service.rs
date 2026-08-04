@@ -150,6 +150,15 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         }))
     }
 
+    /// `SealBatch`: submit the BDP-attested aggregates and await the finalized handle.
+    ///
+    /// Server-side validation happens INSIDE the consensus apply, not here: the seal's
+    /// `(ctx, fs_epoch)` pool must pass BOTH the `PL-255` count binding and the Phase-7
+    /// sum binding (pool accumulator sound + consistent with the bucket's indexed claims)
+    /// before a `SealRecord` is cut. Any failed binding surfaces through the one
+    /// [`DedupBackendError::Failed`](crate::dedup::DedupBackendError::Failed) →
+    /// `DedupRejectedError` / `Aborted` path — deterministic on every node, no new wire
+    /// shape (the gRPC API is frozen; the bindings use only fields `Seal` already carries).
     async fn seal_batch(
         &self,
         req: Request<pb::SealBatchRequest>,

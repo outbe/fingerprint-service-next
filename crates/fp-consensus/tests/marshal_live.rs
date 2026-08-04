@@ -129,6 +129,30 @@ fn live_marshal_fs_converges() {
             dup[0].status
         );
 
+        // The Phase-7 `PoolSum` read surface (served beside `CommittedRoot` by the
+        // state-owning applier): every replica answers the IDENTICAL pool sum for the
+        // winning cursor — one first-claim, folded live, sound — and `None` for the losing
+        // cursor, whose duplicate never entered a pool. (Seal validation itself runs inside
+        // apply, not through this read — see `FsMailbox::pool_sum`.)
+        let mut pool_sums = Vec::new();
+        for h in &fs_handles {
+            pool_sums.push(h.pool_sum(LoaderContext::new([10; 32]), 0).await);
+        }
+        let winner_pool = pool_sums[0].expect("the winning cursor's pool is readable");
+        assert_eq!(
+            (winner_pool.fs_epoch, winner_pool.count, winner_pool.sound),
+            (0, 1, true),
+            "one finalized first-claim, folded live in this process"
+        );
+        assert!(
+            pool_sums.iter().all(|p| *p == pool_sums[0]),
+            "replicas diverged on the pool sum: {pool_sums:?}"
+        );
+        assert!(
+            fs_handles[0].pool_sum(LoaderContext::new([20; 32]), 0).await.is_none(),
+            "the losing cursor holds no pool (its only record lost)"
+        );
+
         // Seal count binding (FR-3 weak form), over the replicated log. Seal-before-claims:
         // a cursor with no finalized first-claims is deterministically rejected.
         let premature = fs_handles[0].seal(LoaderContext::new([30; 32]), [7; 32], [8; 32], 1).await;
@@ -482,6 +506,62 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
             "a pre-restart F must still lose to its original cursor, got {:?}",
             dup[0].status
         );
+
+        // ── Phase 7: the recovery closure, through the real engine ─────────────────────────
+        // The restart above interrupted cursor [10]'s pool mid-life (claimed at height H,
+        // node crashed, reopened from durable state). The restarted node's pool table came
+        // back from the `CKPT_POOLS` record committed atomically with its bucket's
+        // checkpoint, cross-checked against the `BucketMeta` — so the pre-restart pool is
+        // VISIBLE and SOUND again, byte-identical to a node that never restarted.
+        let recovered = restarted.pool_sum(LoaderContext::new([10; 32]), 0).await;
+        assert_eq!(
+            recovered.map(|p| (p.count, p.sound)),
+            Some((1, true)),
+            "the pre-restart pool must be recovered trustworthily, got {recovered:?}"
+        );
+        assert_eq!(
+            recovered,
+            fs_handles[0].pool_sum(LoaderContext::new([10; 32]), 0).await,
+            "the recovered pool sum must match a node that never restarted"
+        );
+
+        // A mis-declared seal of the recovered pool is rejected DETERMINISTICALLY — the same
+        // typed rejection whether submitted through the restarted node or a survivor (the
+        // bindings run inside the replicated apply, so every node computes it identically).
+        let wrong = restarted.seal(LoaderContext::new([10; 32]), [7; 32], [8; 32], 5).await;
+        assert!(
+            matches!(
+                wrong,
+                Err(FsSubmitError::Rejected(FsRejection::Dedup(DedupError::SealCountMismatch {
+                    declared: 5,
+                    counted: 1,
+                    ..
+                })))
+            ),
+            "a mis-declared seal must be rejected after the restart, got {wrong:?}"
+        );
+        let wrong_peer = fs_handles[0].seal(LoaderContext::new([10; 32]), [7; 32], [8; 32], 5).await;
+        assert!(
+            matches!(
+                wrong_peer,
+                Err(FsSubmitError::Rejected(FsRejection::Dedup(DedupError::SealCountMismatch {
+                    declared: 5,
+                    counted: 1,
+                    ..
+                })))
+            ),
+            "a survivor must compute the identical rejection, got {wrong_peer:?}"
+        );
+
+        // A post-restart Seal of the PRE-restart cursor now BINDS (both bindings — sum and
+        // count — validate against the recovered pool). Before Phase 7 this was the
+        // documented loud liveness gap: the pool was not rebuilt on recovery, so this exact
+        // seal was rejected `SealCountMismatch { counted: 0 }`.
+        let sealed = restarted
+            .seal(LoaderContext::new([10; 32]), [7; 32], [8; 32], 1)
+            .await
+            .expect("a post-restart seal of a pre-restart cursor must bind");
+        assert_eq!(sealed.record.count, 1);
 
         // Every replica (restarted one included) agrees on the committed root — which covers the
         // dedup half ONLY. The management half is deliberately not in the digest, so this also

@@ -26,7 +26,10 @@ pub enum DedupBackendError {
     #[error("dedup overloaded (retry later)")]
     Busy,
     /// The claim/seal could not complete (a consensus rejection or closure), stringified at
-    /// this transport boundary.
+    /// this transport boundary. Every deterministic `FsRejection` value lands here — the
+    /// `PL-255` `SealCountMismatch` and the Phase-7 seal sum binding's `SealSumMismatch` /
+    /// `SealPoolUnsound` alike (all `Aborted` + `DedupRejectedError` detail downstream) —
+    /// so a new server-side rejection never needs a new variant or a proto change.
     #[error("{0}")]
     Failed(String),
 }

@@ -27,6 +27,14 @@ impl FsBackendAdapter {
 /// Map the consensus layer's typed [`FsSubmitError`] to the gRPC seam's
 /// [`DedupBackendError`] — overload stays typed (`Busy` → `ResourceExhausted` upstream);
 /// rejections/closure stringify here, at the transport boundary.
+///
+/// The catch-all arm is deliberate: EVERY deterministic `FsRejection` — the `PL-255`
+/// `SealCountMismatch` and the Phase-7 seal sum binding's `SealSumMismatch` /
+/// `SealPoolUnsound` alike — rides `FsSubmitError::Rejected` and becomes
+/// [`DedupBackendError::Failed`] here (→ `DedupRejectedError` / `Aborted` in fp-grpc's BDP
+/// error module). A new rejection variant therefore needs NO change in this adapter or on
+/// the wire: the gRPC API is frozen, and the seal bindings run server-side inside the apply
+/// fold, so the client sees a coded rejection whose message carries the variant's Display.
 fn to_backend_error(e: FsSubmitError) -> DedupBackendError {
     match e {
         FsSubmitError::Busy => DedupBackendError::Busy,

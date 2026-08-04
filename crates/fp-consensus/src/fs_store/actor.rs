@@ -242,6 +242,9 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
                     FsStoreMessage::CommittedRoot { response } => {
                         self.applier.committed_root(response);
                     }
+                    FsStoreMessage::PoolSum { ctx, fs_epoch, response } => {
+                        self.applier.pool_sum(ctx, fs_epoch, response);
+                    }
                     FsStoreMessage::IsClaimed { fs_epoch, f, response } => {
                         self.applier.is_claimed(fs_epoch, f, response);
                     }

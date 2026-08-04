@@ -72,6 +72,42 @@ pub enum DedupError {
         counted: u64,
     },
 
+    /// A new `Seal` refused because a live claim bucket's per-`(ctx, fs_epoch)` pool table was
+    /// **not recovered trustworthily** (the Phase-7 `acc_sound`-style honesty arm): the bucket
+    /// holds claims but no durable pool decomposition vouched for by its committed `BucketMeta`
+    /// (a pre-Phase-7 store, or a decomposition that failed the recovery cross-check and was
+    /// dropped). While ANY live bucket is in that state, pool membership is unknowable — the
+    /// cursor might hold invisible pre-restart claims there — so the sum binding fails closed
+    /// rather than validate garbage. Deterministic: soundness is a pure function of the
+    /// replicated durable state every honest node restarted from; a node that never restarted
+    /// mid-epoch simply never has an unsound bucket. Fresh genesis makes this arm test-only.
+    #[error("loader_context {ctx:?}: seal refused — fs_epoch {fs_epoch}'s pool accumulators were not recovered trustworthily")]
+    SealPoolUnsound {
+        /// The batch cursor being sealed.
+        ctx: LoaderContext,
+        /// The live bucket whose pool table is unsound.
+        fs_epoch: u32,
+    },
+
+    /// A new `Seal` whose `(ctx, fs_epoch)` pool fails the **sum binding** (Phase 7, beside
+    /// `PL-255`'s count binding): the bucket's per-pool accumulator decomposition does not
+    /// re-fold to the bucket accumulator — the server's indexed truth, committed atomically
+    /// with the claims themselves. The seal's own `cfold`/`total_c` are deliberately NOT the
+    /// compared values: they are opaque BDP commitments over `C`, which the FS never holds
+    /// (`SEC-2`), so the binding is server-side consistency of the pool sum with the indexed
+    /// claim set. Fail-closed and deterministic on every node.
+    #[error("loader_context {ctx:?}: seal refused — fs_epoch {fs_epoch}'s pool sums fold to {pools_root:02x?} but the bucket accumulator is {bucket_root:02x?}")]
+    SealSumMismatch {
+        /// The batch cursor being sealed.
+        ctx: LoaderContext,
+        /// The bucket holding the cursor's single live pool.
+        fs_epoch: u32,
+        /// The field-sum of every per-ctx pool accumulator in the bucket.
+        pools_root: [u8; 32],
+        /// The bucket accumulator's root (the committed indexed truth).
+        bucket_root: [u8; 32],
+    },
+
     /// An explicit `Evict` was ordered for a bucket that is not yet past its
     /// retention window at the current height — refused so eviction stays
     /// height-deterministic (`ST-6`, `NFR-5`).

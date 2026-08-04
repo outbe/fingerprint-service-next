@@ -18,7 +18,8 @@
 //!   management commands ride); there is no separate dedup command codec.
 //! - [`accumulator`] — the order-independent per-bucket state-root accumulator.
 //! - [`decision`] — the **pure** claim/seal verdicts (claim status, `PL-255` seal count
-//!   binding): table-tested, no storage runtime.
+//!   binding, the Phase-7 seal sum binding + its [`PoolSum`] read model): table-tested, no
+//!   storage runtime.
 //! - [`error`] — [`DedupError`], the typed divergence signals.
 //! - [`value`] — the persistent [`DedupValue`]/[`SealRecord`] records.
 //! - [`window`] — height-deterministic time & retention arithmetic.
@@ -59,7 +60,7 @@ pub mod context {
 pub use accumulator::{committed_root, BucketAccumulator, SumAccumulator};
 pub use command::{ClaimEntry, MAX_CLAIMS_PER_BATCH};
 pub use context::LoaderContext;
-pub use decision::{claim_decision, seal_count_binding};
+pub use decision::{claim_decision, seal_count_binding, seal_sum_binding, BucketSums, PoolSum};
 pub use error::DedupError;
 pub use state::{
     ApplyError, ApplyResult, ClaimOutcome, ClaimStatus, DedupConfig, DedupState, SealHandle,

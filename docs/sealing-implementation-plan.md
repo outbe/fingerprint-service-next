@@ -58,6 +58,49 @@ into that document.
    caller identity that arrives with the identity-on-the-wire milestone; validators/L2 read
    finalized state directly regardless.
 
+**Seal sum binding + per-pool read model** ✅ **landed** (refactoring-plan Phase 7,
+extending `PL-255` — server-side only, gRPC API frozen, no proto change):
+
+- **Per-pool accumulator, folded at claim time.** Each `(ctx, fs_epoch)` pool now carries
+  its own order-independent `SumAccumulator` over the pool's `(F, ctx)` leaves beside the
+  `PL-255` count (`fp-state`'s `CtxPool`): O(1) per claim, no `C`, no amounts
+  (`SEC-2`-clean), and no new `fp-canonical` domain tags — a pool sum is a sub-sum of the
+  same `PSO-FP-v1-DEDUP-LEAF` leaves the bucket accumulator folds, so cross-repo
+  verification semantics are unchanged. This is the accumulator-maintenance half of phase
+  3's item 5; the `ProposeSeal` message comparison (`f_fold` against client-supplied
+  material) remains phase 3.
+- **The sum binding** (`seal_sum_binding`, a pure decision beside `seal_count_binding`)
+  runs FIRST in the `Seal` apply: every live claim bucket's pool table must be trustworthy
+  (else the new deterministic rejection `SealPoolUnsound` — fail-closed, because pool
+  membership in an untrustworthy bucket is unknowable), and the single live pool's bucket
+  decomposition must re-fold — `SumAccumulator::merge` over all pools — to the bucket
+  accumulator, the committed indexed truth (else `SealSumMismatch`). Its pool-shape arm
+  deliberately emits the IDENTICAL `SealCountMismatch` for the zero-/multi-pool cursors,
+  so `PL-255`-observable behavior is byte-for-byte unchanged. The seal's own
+  `cfold`/`total_c` are deliberately not compared: they are opaque BDP commitments over
+  `C`, which the FS never holds (`SEC-2`/`T-9`). Both new refusals are deterministic
+  `FsRejection` values (never a `Storage` halt — replay stays convergent) and ride the
+  existing `DedupRejectedError`/`Aborted` gRPC mapping.
+- **Durability + the closed restart gap.** The per-bucket pool decomposition persists as
+  an epoch-keyed `CKPT_POOLS` record in the SAME atomic metadata commit as its
+  `BucketMeta` (and retires with the bucket's key on eviction); recovery cross-checks it
+  against the committed `BucketMeta` before trusting it. A post-restart `Seal` of a
+  pre-restart cursor therefore now BINDS — the previously documented loud
+  `SealCountMismatch` liveness gap is closed. A store with claims but no verifiable pool
+  table (pre-Phase-7 durable state) recovers `pools_sound = false` and refuses new seals
+  touching that bucket (`SealPoolUnsound`) instead of validating garbage; fresh genesis
+  makes that arm test-only.
+- **Read surface.** `FsMailbox::pool_sum(ctx, fs_epoch)` → the applier's `PoolSum` read
+  (count + accumulator digest + honesty flag) beside `CommittedRoot`, answered by the
+  state-owning applier in order with block applies. For operators, tests and future
+  attestation flows only — seal validation runs inside the apply fold, never through this
+  read.
+- **Tests:** the `seal_sum_binding` decision table + recovery cross-check and
+  crash-window units (fp-state), the `pool_sum` facade read, and the live engine cases —
+  replicas answer identical pool sums, a mis-declared seal rejects identically on a
+  restarted node and a survivor, and a post-restart seal of a pre-restart cursor binds
+  (`marshal_live.rs`).
+
 **Phase 2 — attester ownership + the `AttestationVerifier` seam** (FR-2/FR-3):
 
 4. An attester registry (config-provisioned first; the L2 registry read replaces the

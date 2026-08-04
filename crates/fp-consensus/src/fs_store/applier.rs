@@ -16,7 +16,7 @@ use commonware_utils::channel::{mpsc, oneshot};
 use commonware_utils::Acknowledgement;
 
 use fp_core::{EpochStatus, FpSuite};
-use fp_state::dedup::{DedupValue, LoaderContext, SealRecord, StoreContext};
+use fp_state::dedup::{DedupValue, LoaderContext, PoolSum, SealRecord, StoreContext};
 use fp_state::fs::{FsApplyError, FsOutcome, FsRejection, FsState};
 use fp_state::management::{EpochDirectory, QualifiedLogs};
 
@@ -38,6 +38,10 @@ pub(crate) enum ApplierMessage<S: FpSuite> {
     IsDestroyed { epoch: u32, response: oneshot::Sender<bool> },
     Directory { response: oneshot::Sender<EpochDirectory<S>> },
     CommittedRoot { response: oneshot::Sender<[u8; 32]> },
+    /// The `(ctx, fs_epoch)` pool-sum read (Phase 7's per-pool read model, beside
+    /// `CommittedRoot`) — served from `FsState::pool_sum`. See
+    /// [`FsMailbox::pool_sum`](super::ingress::FsMailbox::pool_sum) for who this read is for.
+    PoolSum { ctx: LoaderContext, fs_epoch: u32, response: oneshot::Sender<Option<PoolSum>> },
     IsClaimed { fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>> },
     SealOf { ctx: LoaderContext, response: oneshot::Sender<Option<SealRecord>> },
 }
@@ -80,6 +84,10 @@ impl<S: FpSuite> ApplierMailbox<S> {
     /// Route the committed state-root query.
     pub(crate) fn committed_root(&self, response: oneshot::Sender<[u8; 32]>) {
         self.sender.send_lossy(ApplierMessage::CommittedRoot { response });
+    }
+    /// Route the `(ctx, fs_epoch)` pool-sum query.
+    pub(crate) fn pool_sum(&self, ctx: LoaderContext, fs_epoch: u32, response: oneshot::Sender<Option<PoolSum>>) {
+        self.sender.send_lossy(ApplierMessage::PoolSum { ctx, fs_epoch, response });
     }
     /// Route the `(fs_epoch, f)` claimed-lookup.
     pub(crate) fn is_claimed(&self, fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>>) {
@@ -190,6 +198,9 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
                     }
                     ApplierMessage::CommittedRoot { response } => {
                         response.send_lossy(self.state.committed_root());
+                    }
+                    ApplierMessage::PoolSum { ctx, fs_epoch, response } => {
+                        response.send_lossy(self.state.pool_sum(&ctx, fs_epoch));
                     }
                     ApplierMessage::IsClaimed { fs_epoch, f, response } => {
                         let v = self.state.is_claimed(fs_epoch, &f).await.ok().flatten();

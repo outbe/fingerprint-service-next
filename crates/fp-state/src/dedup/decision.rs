@@ -83,6 +83,104 @@ pub fn seal_count_binding(
     Ok(())
 }
 
+/// The per-`(ctx, fs_epoch)` **pool sum** — the read model the Phase-7 sum binding (and the
+/// applier's `PoolSum` ingress read) is served from: the pool's order-independent accumulator
+/// digest (`Σ leaf(F, ctx)` over the cursor's finalized first-claims in one fs-epoch bucket),
+/// its first-claim count, and the honesty flag saying whether the digest was recovered
+/// trustworthily (from the same atomic commit as the bucket's `BucketMeta`) or built live.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PoolSum {
+    /// The fs-epoch bucket holding the pool.
+    pub fs_epoch: u32,
+    /// The pool's finalized first-claim count (only `Claimed` outcomes populate it).
+    pub count: u64,
+    /// The pool accumulator's root as canonical 32 bytes.
+    pub sum: [u8; 32],
+    /// Whether the digest is trustworthy: built live in this process, or restored from a
+    /// decomposition the bucket's committed `BucketMeta` vouches for. `false` only for a
+    /// bucket recovered from pre-Phase-7 durable state (or a failed recovery cross-check).
+    pub sound: bool,
+}
+
+/// One live claim bucket as [`seal_sum_binding`] sees it — pure, already-read state (the
+/// storage owner assembles these; the verdict below is a pure function of them).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BucketSums {
+    /// The bucket's fs-epoch.
+    pub fs_epoch: u32,
+    /// Whether the bucket's per-ctx pool table is trustworthy (see [`PoolSum::sound`]).
+    /// `false` means pool membership in this bucket is UNKNOWABLE — the sealing cursor might
+    /// hold invisible pre-restart claims here.
+    pub pools_sound: bool,
+    /// The sealing cursor's pool in this bucket, if it holds one: `(count, sum)`.
+    pub pool: Option<(u64, [u8; 32])>,
+    /// The field-sum of EVERY per-ctx pool accumulator in the bucket (the pool decomposition,
+    /// re-folded — `SumAccumulator::merge` over all pools).
+    pub pools_root: [u8; 32],
+    /// The bucket accumulator's root — the server's indexed truth, folded claim-by-claim and
+    /// committed atomically with the claims themselves.
+    pub bucket_root: [u8; 32],
+}
+
+/// The `Seal` **sum binding** (Phase 7, beside [`seal_count_binding`]/`PL-255`): the seal's
+/// `(ctx, fs_epoch)` pool accumulator must be **sound** and **consistent with the bucket's
+/// indexed claims** before a `SealRecord` is cut. Fail-closed, per-(ctx, fs_epoch), never a
+/// cross-epoch aggregate. Rules, in order over the cursor's live claim buckets:
+///
+/// 1. **Any unsound bucket refuses** ([`DedupError::SealPoolUnsound`]) — while a live bucket's
+///    pool table was not recovered trustworthily, the cursor's pool membership there is
+///    unknowable (it might hold invisible pre-restart first-claims), so no new seal can bind.
+///    Checked before the pool-shape rule so the honest "cannot know" refusal is never masked
+///    as a benign zero-pool count mismatch. Fresh genesis makes this arm test-only.
+/// 2. **Exactly one live pool**, exactly as `PL-255`: zero or multiple visible pools reject
+///    with the IDENTICAL [`DedupError::SealCountMismatch`] the count binding produces (same
+///    `declared`, same cross-pool `counted` diagnostic), so the observable multi-pool /
+///    pre-claim behavior is unchanged by this binding running first.
+/// 3. **Decomposition consistency**: the single pool's bucket must satisfy
+///    `Σ(field) pool sums == bucket accumulator root` — every claim leaf lands in exactly one
+///    pool, so the union of pool accumulators re-folds to the bucket accumulator (the
+///    committed indexed truth). Mismatch is [`DedupError::SealSumMismatch`].
+///
+/// What is deliberately NOT compared: the seal's own `cfold`/`total_c`. Those are opaque
+/// BDP-attested commitments over `C`, which the FS never holds (`SEC-2`/`T-9` — see
+/// [`SealRecord`](super::value::SealRecord)), so no server-side recomputation can exist; the
+/// protocol-level fold check (`f_fold`, sealing phases 2–3) slots in beside this when the
+/// external sealing protocol defines it. The count-vs-declared equality also stays
+/// [`seal_count_binding`]'s job — the two bindings are independent checks over the same pool.
+pub fn seal_sum_binding(
+    ctx: LoaderContext,
+    declared: u64,
+    live_buckets: impl IntoIterator<Item = BucketSums>,
+) -> Result<(), DedupError> {
+    let mut pools: u32 = 0;
+    let mut counted: u64 = 0;
+    let mut bound: Option<BucketSums> = None;
+    for b in live_buckets {
+        if !b.pools_sound {
+            return Err(DedupError::SealPoolUnsound { ctx, fs_epoch: b.fs_epoch });
+        }
+        if let Some((count, _)) = b.pool {
+            pools += 1;
+            counted = counted.saturating_add(count);
+            bound = Some(b);
+        }
+    }
+    match bound {
+        Some(b) if pools == 1 => {
+            if b.pools_root != b.bucket_root {
+                return Err(DedupError::SealSumMismatch {
+                    ctx,
+                    fs_epoch: b.fs_epoch,
+                    pools_root: b.pools_root,
+                    bucket_root: b.bucket_root,
+                });
+            }
+            Ok(())
+        }
+        _ => Err(DedupError::SealCountMismatch { ctx, declared, counted }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +276,111 @@ mod tests {
                 expected,
                 "{why}"
             );
+        }
+    }
+
+    /// A sound bucket where the sealing cursor holds a pool of `count`, with a CONSISTENT
+    /// decomposition (`pools_root == bucket_root`).
+    fn sound_bucket(fs_epoch: u32, count: u64, root: u8) -> BucketSums {
+        BucketSums {
+            fs_epoch,
+            pools_sound: true,
+            pool: Some((count, [root; 32])),
+            pools_root: [root; 32],
+            bucket_root: [root; 32],
+        }
+    }
+
+    /// A sound bucket in which the sealing cursor holds NO pool.
+    fn sound_foreign_bucket(fs_epoch: u32, root: u8) -> BucketSums {
+        BucketSums { fs_epoch, pools_sound: true, pool: None, pools_root: [root; 32], bucket_root: [root; 32] }
+    }
+
+    /// The seal sum-binding table (Phase 7): binds the single live pool's bucket to a
+    /// consistent pool decomposition; fails closed on an unsound bucket (even one the cursor
+    /// holds no visible pool in), on the multi-/zero-pool shapes (identically to `PL-255`),
+    /// and on a decomposition that does not re-fold to the bucket accumulator.
+    #[test]
+    fn seal_sum_binding_table() {
+        let c = ctx(7);
+        let count_mismatch = |declared: u64, counted: u64| {
+            Err(DedupError::SealCountMismatch { ctx: c, declared, counted })
+        };
+        // One row: (live buckets, declared, expected, why).
+        type Row<'a> = (Vec<BucketSums>, u64, Result<(), DedupError>, &'a str);
+        let table: Vec<Row> = vec![
+            (
+                vec![sound_bucket(3, 4, 0xAA)],
+                4,
+                Ok(()),
+                "match: one sound pool whose bucket decomposition re-folds to the bucket root",
+            ),
+            (
+                vec![sound_foreign_bucket(2, 0x11), sound_bucket(3, 4, 0xAA)],
+                4,
+                Ok(()),
+                "foreign sound buckets (no pool for this cursor) do not disturb the binding",
+            ),
+            (
+                vec![BucketSums { pools_root: [0xBB; 32], ..sound_bucket(3, 4, 0xAA) }],
+                4,
+                Err(DedupError::SealSumMismatch {
+                    ctx: c,
+                    fs_epoch: 3,
+                    pools_root: [0xBB; 32],
+                    bucket_root: [0xAA; 32],
+                }),
+                "mismatch: the pool decomposition does not re-fold to the bucket accumulator",
+            ),
+            (
+                vec![sound_bucket(3, 2, 0xAA), sound_bucket(4, 4, 0xCC)],
+                6,
+                count_mismatch(6, 6),
+                "multi-pool: fails closed for the cross-epoch sum, identically to PL-255",
+            ),
+            (
+                vec![sound_bucket(3, 2, 0xAA), sound_bucket(4, 4, 0xCC)],
+                2,
+                count_mismatch(2, 6),
+                "multi-pool: a single-pool substitution is rejected identically",
+            ),
+            (
+                vec![sound_foreign_bucket(3, 0x11)],
+                1,
+                count_mismatch(1, 0),
+                "zero visible pools: fails closed (pre-claim / all-lost / evicted)",
+            ),
+            (vec![], 1, count_mismatch(1, 0), "no live bucket at all: fails closed"),
+            (
+                vec![BucketSums { pools_sound: false, pool: None, ..sound_foreign_bucket(2, 0x11) }],
+                1,
+                Err(DedupError::SealPoolUnsound { ctx: c, fs_epoch: 2 }),
+                "unsound recovery arm: refused even though the cursor holds no VISIBLE pool — \
+                 membership in the unsound bucket is unknowable",
+            ),
+            (
+                vec![
+                    BucketSums { pools_sound: false, pool: None, ..sound_foreign_bucket(2, 0x11) },
+                    sound_bucket(3, 4, 0xAA),
+                ],
+                4,
+                Err(DedupError::SealPoolUnsound { ctx: c, fs_epoch: 2 }),
+                "an unsound bucket refuses even when a sound single pool would otherwise bind \
+                 (the cursor might hold invisible claims in the unsound bucket)",
+            ),
+            (
+                vec![BucketSums {
+                    pools_sound: false,
+                    pools_root: [0xBB; 32],
+                    ..sound_bucket(3, 4, 0xAA)
+                }],
+                4,
+                Err(DedupError::SealPoolUnsound { ctx: c, fs_epoch: 3 }),
+                "unsound precedes the consistency check: never validate garbage",
+            ),
+        ];
+        for (buckets, declared, expected, why) in table {
+            assert_eq!(&seal_sum_binding(c, declared, buckets), &expected, "{why}");
         }
     }
 
