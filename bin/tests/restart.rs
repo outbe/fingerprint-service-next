@@ -56,7 +56,8 @@ const EPOCH_EXPIRING: u32 = 2904;
 /// `RUST_LOG` filter is deliberately narrow — a blanket `info` turns on `commonware_runtime`'s
 /// per-blob-write span timings (`FmtSpan::CLOSE`), which on a four-process loopback cluster is
 /// ~10 MB of log per node per minute and enough extra I/O to blow the DKG phase deadlines.
-/// These three targets carry every line these tests match.
+/// These four targets carry every line these tests match (`fp_p2p` because the ceremony now
+/// owns the persist, so [`PERSIST_LINE`] is its line).
 const BASE: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: 0,
@@ -75,7 +76,7 @@ const BASE: ClusterOpts = ClusterOpts {
     // files" count below. Rollover has its own gate (`multiprocess_epoch_rollover`).
     rollover_lead_days: Some(0),
     log_to_files: true,
-    rust_log: Some("warn,node_full=info,fp_bin=info,fp_consensus=info"),
+    rust_log: Some("warn,node_full=info,fp_bin=info,fp_consensus=info,fp_p2p=info"),
     client_name: "fp-restart",
 };
 
@@ -270,8 +271,11 @@ const BOOT_ROUND_LINE: &str = "gen-0 boot round complete";
 /// The engine's ONE aggregate rejoin line per boot (it names every rejoined epoch in one line,
 /// so it counts once per boot, not once per epoch).
 const REJOIN_LINE: &str = "REJOINED on the durable DKG share";
-/// One line per persisted round (`CeremonyRound`) — four on a fresh store's first boot.
-const PERSIST_LINE: &str = "persisted this host's DKG share";
+/// One line per persisted round — four on a fresh store's first boot. Logged by
+/// `Ceremony::run` itself now (durability is the ceremony's own invariant, still BEFORE the
+/// driver submits `Finalize` or installs anything), which is why the `RUST_LOG` filter
+/// carries `fp_p2p=info`.
+const PERSIST_LINE: &str = "dkg share persisted";
 /// The S4 disk erase (`Expiry::expiry_action`).
 const ERASE_LINE: &str = "erased this host's persisted DKG shares from DISK";
 /// The driver's directory-recovered-but-no-chain warning. A rejoined epoch must NOT trip it —
@@ -679,22 +683,15 @@ async fn a_restart_without_the_fs_store_halts_naming_both() {
 }
 
 // =====================================================================================
-// 6. RESHARE, THEN RESTART — deliberately NOT here.
+// 6. RESHARE — covered by its own gates.
 // =====================================================================================
 //
-// The remaining property ("reshare then restart: the restarted node installs a generation the
-// committee still serves") is covered deterministically in `bin/tests/rejoin_after_reshare.rs`,
-// not by another process cluster here — because a proactive reshare does not currently COMPLETE
-// over the real multi-process network on this box, independently of share durability. A 4-node
-// `node-full` cluster with `reshare_interval_blocks = 40` fails its first reshare round inside
-// `dkg_run` with `player finalize: DkgFailed`, and every retry then fails with
-// `dkg agreement: could not fetch 4 agreed dealer log(s) before the deadline` (the round number is
-// the generation, so the retry inherits the FIRST attempt's already-agreed qualified set, whose
-// dealer logs no longer exist anywhere). That reproduces identically with no share-durability
-// code in the loop, so it is a pre-existing defect in the real-network reshare path rather than
-// something this change can fix or work around. An e2e here would be a test that can never pass.
-//
-// `rejoin_after_reshare.rs` covers what this change is actually responsible for, and covers it
-// through the real code: the reshare driver's own `ShareStore` writes generations 0 and 1, the
-// files are read back off disk, the real `BootPlan::decide` picks the generation the directory
-// still records, and a committee rebuilt FROM THOSE FILES serves it.
+// The proactive reshare completing over the real multi-process network — once a documented
+// impossibility (the first round failed player-finalize on a dropped priv frame and every
+// retry then starved on `could not fetch N agreed dealer log(s)`: the agreement had pinned
+// the qualified set forever while the logs behind those digests died with round memory) —
+// is `bin/tests/reshare_multiprocess.rs`, the acceptance gate for the ceremony's durable
+// transcripts + retry-from-store + deal re-sends. The deterministic
+// write→read→decide→serve rejoin chain stays in `bin/tests/rejoin_after_reshare.rs`, and
+// the pinned-retry mechanics in isolation are fp-p2p's
+// `dkg_pinned_round_retry_completes_from_durable_transcripts`.

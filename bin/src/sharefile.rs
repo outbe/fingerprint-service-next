@@ -55,6 +55,29 @@
 //! snapshot's `SNAPSHOT_FORMAT`.
 //!
 //! **No error in this module ever names a byte of a file's contents** — only its path.
+//!
+//! # Dealer-log transcripts (`transcript-r{round}-{digest}.bin`)
+//!
+//! The same directory also holds the round's **dealer-log transcripts** — the durable half of
+//! [`fp_p2p::ShareStore::persist_log`]: the raw `SignedDealerLog` bytes whose SHA-256 digest the
+//! FS agreement pinned (S6, forever). A pinned round must be completable from these files after
+//! the attempt that pinned it has returned — that is the whole reason they exist (the ceremony
+//! seeds a retry's gathered set from them and serves peers' fetches from them).
+//!
+//! Unlike the share record, a transcript is **broadcast material** — a dealer's commitments plus
+//! per-player *encrypted* shares, already sent to every peer during the round — so its bytes are
+//! deliberately **not** zeroized on the write or read path (the `ShareStore::persist_log`
+//! contract states the same). Every other rule of this module applies verbatim: owner-only
+//! `0o600` at `open` time, permission-gate **before** the read, atomic tmp → fsync → rename
+//! publication, fsynced directory. A transcript's identity IS its digest (the name carries it,
+//! and the ceremony re-verifies every loaded entry end-to-end before trusting it), so the body
+//! is the raw bytes with no version byte or codec of its own — store what you serve,
+//! byte-for-byte.
+//!
+//! Transcripts retire with their **epoch**, never with their round: `round` is the packed
+//! `fp_types::key_round(epoch, generation)` (epoch in the high 32 bits), so [`delete_epoch`]
+//! parses the epoch back out of every transcript name and sweeps them together with the epoch's
+//! share files in the one S4 erase call.
 
 use std::fs;
 use std::io::Write as _;
@@ -80,6 +103,9 @@ pub const SHARE_FORMAT: u8 = 1;
 
 /// Filename prefix of a persisted share, and the `.tmp` suffix an interrupted write leaves.
 const NAME_PREFIX: &str = "share-e";
+/// Filename prefix of a persisted dealer-log transcript:
+/// `transcript-r{round}-{digest-hex}.bin` (see the module doc's transcript section).
+const LOG_PREFIX: &str = "transcript-r";
 /// Filename suffix of a complete persisted share.
 const NAME_SUFFIX: &str = ".bin";
 /// Suffix of the staging file the atomic write renames from.
@@ -407,13 +433,18 @@ pub fn prune_shares(dir: &Path, epoch: u32, keep: usize) -> anyhow::Result<Vec<u
     Ok(removed)
 }
 
-/// **S4 forward secrecy on disk**: delete every persisted generation of `epoch`, matching
-/// `FpNode::forget_epoch`'s whole-epoch removal so no generation is left behind. Returns the
-/// generations deleted.
+/// **S4 forward secrecy on disk**: delete every persisted generation of `epoch` — matching
+/// `FpNode::forget_epoch`'s whole-epoch removal so no generation is left behind — **and sweep
+/// the epoch's dealer-log transcripts** (every `transcript-r{round}-…` file whose round's high
+/// 32 bits name this epoch — the packed `fp_types::key_round` parsed back out of the name).
+/// Returns the generations deleted.
 ///
 /// An absent file (or an absent directory) is `Ok` with nothing deleted — the point is the
 /// post-condition, not the transition. The directory is fsynced, so the unlink cannot be undone
-/// by a crash.
+/// by a crash. A share-file delete failure is an error (the caller withholds the epoch's expiry
+/// verdict and retries — the file is key material); a transcript delete failure is only logged:
+/// a transcript is broadcast material, and failing the erase over a PUBLIC leftover would keep
+/// the epoch's SECRET share alive in memory — the exact inversion of the risk.
 pub fn delete_epoch(dir: &Path, epoch: u32) -> anyhow::Result<Vec<u32>> {
     let present = list_shares(dir, epoch)?;
     let mut removed = Vec::new();
@@ -430,14 +461,215 @@ pub fn delete_epoch(dir: &Path, epoch: u32) -> anyhow::Result<Vec<u32>> {
             }
         }
     }
-    if !removed.is_empty() {
+    let swept = sweep_epoch_transcripts(dir, epoch);
+    if !removed.is_empty() || swept {
         sync_dir(dir)?;
     }
     Ok(removed)
 }
 
-/// The `fp_p2p::ShareStore` over one node's storage directory — what the reshare driver persists
-/// each new generation through.
+/// The transcript half of [`delete_epoch`]: remove every transcript (complete or `.tmp`) whose
+/// round belongs to `epoch`. Best-effort — a failure is logged, never returned (see
+/// [`delete_epoch`] for why) — and returns whether anything was unlinked (so the caller knows
+/// to fsync the directory).
+fn sweep_epoch_transcripts(dir: &Path, epoch: u32) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else { return false };
+    let mut swept = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(LOG_PREFIX) {
+            continue;
+        }
+        // An interrupted transcript write retires with its epoch too.
+        let clean = name.strip_suffix(TMP_SUFFIX).unwrap_or(name);
+        let Some((round, _)) = parse_transcript_name(clean) else { continue };
+        if (round >> 32) as u32 != epoch {
+            continue;
+        }
+        let path = entry.path();
+        match fs::remove_file(&path) {
+            Ok(()) => swept = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                epoch,
+                path = %path.display(),
+                error = %e,
+                "could not delete an expired epoch's DKG transcript (broadcast material — the \
+                 share erase proceeds; the leftover is harmless)"
+            ),
+        }
+    }
+    swept
+}
+
+// ----- dealer-log transcripts (the fp_p2p::ShareStore round-durability half) -----
+
+/// The path of the transcript file for `(round, digest)` under `dir`.
+pub fn transcript_path(dir: &Path, round: u64, digest: &[u8; 32]) -> PathBuf {
+    dir.join(format!("{LOG_PREFIX}{round}-{}{NAME_SUFFIX}", hex::encode(digest)))
+}
+
+/// `(round, digest)` if `name` is a complete transcript-file name. Anything else — a `.tmp`
+/// straggler, a truncated or non-hex digest — is `None`, and every caller skips it: the
+/// ceremony re-verifies each loaded entry end-to-end, so a misnamed file can only ever be
+/// ignored, never trusted.
+fn parse_transcript_name(name: &str) -> Option<(u64, [u8; 32])> {
+    let rest = name.strip_prefix(LOG_PREFIX)?.strip_suffix(NAME_SUFFIX)?;
+    let (round, digest_hex) = rest.split_once('-')?;
+    let digest: [u8; 32] = hex::decode(digest_hex).ok()?.try_into().ok()?;
+    Some((round.parse().ok()?, digest))
+}
+
+/// Persist one dealer-log transcript durably and atomically — the filesystem behind
+/// [`fp_p2p::ShareStore::persist_log`].
+///
+/// **Idempotent**: the digest names the content (the ceremony computes it over exactly these
+/// bytes and the agreement pins it), so an existing file for `(round, digest)` already IS this
+/// record and the call is an `Ok` no-op. **Atomic**: same staging discipline as
+/// [`write_share`] — `0o600` at `open`, staging file → `sync_all` → `rename` → directory
+/// fsync — so `Ok` means durable under the final name and a torn write can only be a
+/// `{TMP_SUFFIX}` file (swept by [`load_transcripts`]). Deliberately **no zeroizing buffer**,
+/// unlike [`write_share`]: a dealer log is broadcast material (commitments + per-player
+/// *encrypted* shares, already sent to every peer), per the `ShareStore::persist_log` contract.
+pub fn write_transcript(
+    dir: &Path,
+    round: u64,
+    digest: &[u8; 32],
+    raw: &[u8],
+) -> anyhow::Result<()> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("creating the node storage directory {}", dir.display()))?;
+    let final_path = transcript_path(dir, round, digest);
+    if final_path.exists() {
+        return Ok(()); // the digest names the content: an existing record is this record
+    }
+    let tmp_path = final_path.with_extension(format!("bin{TMP_SUFFIX}"));
+    {
+        let mut file = open_owner_only(&tmp_path)?;
+        file.write_all(raw)
+            .with_context(|| format!("writing the DKG transcript file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("fsyncing the DKG transcript file {}", tmp_path.display()))?;
+    }
+    fs::rename(&tmp_path, &final_path).with_context(|| {
+        format!("renaming {} into place as {}", tmp_path.display(), final_path.display())
+    })?;
+    sync_dir(dir)?;
+    Ok(())
+}
+
+/// Every transcript persisted for `round` under `dir`, as `(digest, raw signed-log bytes)`
+/// pairs — the filesystem behind [`fp_p2p::ShareStore::load_logs`].
+///
+/// Failure-tolerant by that contract: an entry that fails the permission gate (the same
+/// gate-before-read as the share file — a transcript is written `0o600` and served back to
+/// peers, so a file some other account can tamper with is skipped, not trusted) or the read
+/// itself is logged and skipped, a stray `.tmp` is swept, a malformed name is skipped, and a
+/// missing directory is simply empty. The ceremony re-verifies every returned entry
+/// end-to-end (decode + signature + digest + dealer-set membership) before trusting it.
+pub fn load_transcripts(dir: &Path, round: u64) -> Vec<([u8; 32], Vec<u8>)> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    error = %e,
+                    "could not list the node storage directory for DKG transcripts"
+                );
+            }
+            return Vec::new();
+        }
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(LOG_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        // A staging file is garbage by construction: the rename is what publishes a record.
+        if name.ends_with(TMP_SUFFIX) {
+            tracing::warn!(path = %path.display(), "sweeping an interrupted DKG transcript write");
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let Some((r, digest)) = parse_transcript_name(name) else {
+            tracing::warn!(
+                path = %path.display(),
+                "skipping a DKG transcript file with an unparseable name"
+            );
+            continue;
+        };
+        if r != round {
+            continue;
+        }
+        if let Err(err) = check_permissions_of(&path, "DKG transcript file") {
+            tracing::warn!(
+                path = %path.display(),
+                error = %format!("{err:#}"),
+                "skipping a DKG transcript readable beyond its owner"
+            );
+            continue;
+        }
+        match fs::read(&path) {
+            Ok(raw) => found.push((digest, raw)),
+            Err(err) => tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "skipping an unreadable DKG transcript"
+            ),
+        }
+    }
+    found
+}
+
+/// Delete every transcript persisted for `round` — the filesystem behind
+/// [`fp_p2p::ShareStore::prune_round`]. Best-effort-durable per that contract: removals are
+/// followed by a directory fsync, failures are logged and swallowed (a stale transcript
+/// re-verifies or is ignored). The ceremony never calls this — transcripts retire with their
+/// epoch through [`delete_epoch`] — so the fn exists for operational tooling and the seam's
+/// completeness.
+pub fn prune_transcripts(dir: &Path, round: u64) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let mut swept = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let clean = name.strip_suffix(TMP_SUFFIX).unwrap_or(name);
+        let Some((r, _)) = parse_transcript_name(clean) else { continue };
+        if r != round {
+            continue;
+        }
+        let path = entry.path();
+        match fs::remove_file(&path) {
+            Ok(()) => swept = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                round,
+                path = %path.display(),
+                error = %e,
+                "could not prune a DKG transcript (best-effort; the leftover is harmless)"
+            ),
+        }
+    }
+    if swept {
+        if let Err(err) = sync_dir(dir) {
+            tracing::warn!(
+                round,
+                error = %format!("{err:#}"),
+                "could not fsync the storage directory after pruning DKG transcripts"
+            );
+        }
+    }
+}
+
+/// The `fp_p2p::ShareStore` over one node's storage directory — what the DKG **ceremony
+/// itself** persists through: each round's dealer-log transcripts as they become proposable /
+/// pinned / fetched, and the completed `(share, output)` before `run` returns (the one owner
+/// of durability — bin's `CeremonyRound` adapter only supplies this store, it never persists).
 ///
 /// The trait lives in `fp-p2p` beside `DkgShare`; the filesystem path lives here, because a
 /// consensus/p2p crate has no business knowing one.
@@ -486,6 +718,18 @@ impl fp_p2p::ShareStore for ShareFileStore {
             ),
         }
         Ok(())
+    }
+
+    fn persist_log(&self, round: u64, digest: &[u8; 32], raw: &[u8]) -> Result<(), String> {
+        write_transcript(&self.dir, round, digest, raw).map_err(|e| format!("{e:#}"))
+    }
+
+    fn load_logs(&self, round: u64) -> Vec<([u8; 32], Vec<u8>)> {
+        load_transcripts(&self.dir, round)
+    }
+
+    fn prune_round(&self, round: u64) {
+        prune_transcripts(&self.dir, round);
     }
 }
 
@@ -698,5 +942,156 @@ mod tests {
         assert_eq!(parse_share_name("node.key"), None);
         let p = share_path(Path::new("/data/node1"), 2907, 3);
         assert_eq!(p.file_name().unwrap().to_str().unwrap(), "share-e2907-g3.bin");
+    }
+
+    // ----- dealer-log transcripts -----
+
+    use fp_p2p::ShareStore as _;
+
+    /// A distinct 32-byte "digest" fixture (the ceremony computes real SHA-256s; the store
+    /// only ever treats the digest as an opaque name component).
+    fn a_digest(seed: u8) -> [u8; 32] {
+        [seed; 32]
+    }
+
+    /// Round-trip through the trait: what `persist_log` wrote, `load_logs` returns
+    /// byte-for-byte, keyed by digest and scoped to the round; a fresh file is owner-only.
+    #[test]
+    fn transcripts_round_trip_through_the_trait() {
+        let dir = scratch("transcript-roundtrip");
+        let store = ShareFileStore::new(dir.clone());
+        let round = fp_types::key_round(2907, 3);
+
+        store.persist_log(round, &a_digest(1), b"signed dealer log one").expect("persist");
+        store.persist_log(round, &a_digest(2), b"signed dealer log two").expect("persist");
+        store.persist_log(round + 1, &a_digest(3), b"another round's log").expect("persist");
+
+        let mut logs = store.load_logs(round);
+        logs.sort_by_key(|(d, _)| *d);
+        assert_eq!(
+            logs,
+            vec![
+                (a_digest(1), b"signed dealer log one".to_vec()),
+                (a_digest(2), b"signed dealer log two".to_vec()),
+            ],
+            "load_logs must return exactly this round's records, byte-for-byte"
+        );
+        assert_eq!(store.load_logs(round + 1).len(), 1, "rounds are disjoint");
+        assert!(store.load_logs(round + 2).is_empty(), "an unknown round is simply empty");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = transcript_path(&dir, round, &a_digest(1));
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "a fresh transcript file must be owner-only"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `persist_log` is idempotent (the digest names the content): re-persisting an existing
+    /// `(round, digest)` is `Ok`, leaves ONE file, and the bytes are untouched.
+    #[test]
+    fn re_persisting_a_transcript_is_an_ok_no_op() {
+        let dir = scratch("transcript-idempotent");
+        let store = ShareFileStore::new(dir.clone());
+        let round = fp_types::key_round(7, 0);
+
+        store.persist_log(round, &a_digest(9), b"the pinned bytes").expect("first persist");
+        store.persist_log(round, &a_digest(9), b"the pinned bytes").expect("re-persist is Ok");
+
+        let files: Vec<_> = fs::read_dir(&dir)
+            .expect("list")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(LOG_PREFIX))
+            .collect();
+        assert_eq!(files.len(), 1, "idempotent re-persist must not multiply files");
+        assert_eq!(store.load_logs(round), vec![(a_digest(9), b"the pinned bytes".to_vec())]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// **S4 sweeps transcripts with the epoch**: `delete_epoch` removes every transcript whose
+    /// round's high 32 bits name the epoch (all generations, and `.tmp` stragglers too),
+    /// leaving other epochs' transcripts untouched. `prune_round` clears exactly one round.
+    #[test]
+    fn delete_epoch_sweeps_the_epochs_transcripts() {
+        let dir = scratch("transcript-expiry");
+        let store = ShareFileStore::new(dir.clone());
+        write_share(&dir, &a_record(5, 0, 4)).expect("share fixture");
+        store.persist_log(fp_types::key_round(5, 0), &a_digest(1), b"gen-0 log").expect("persist");
+        store.persist_log(fp_types::key_round(5, 2), &a_digest(2), b"gen-2 log").expect("persist");
+        store.persist_log(fp_types::key_round(6, 0), &a_digest(3), b"other epoch").expect("persist");
+        // An interrupted transcript write of the expiring epoch retires with it.
+        let stray = dir.join(format!(
+            "{LOG_PREFIX}{}-{}{NAME_SUFFIX}{TMP_SUFFIX}",
+            fp_types::key_round(5, 1),
+            hex::encode(a_digest(4))
+        ));
+        fs::write(&stray, b"torn").expect("stray fixture");
+
+        assert_eq!(delete_epoch(&dir, 5).expect("delete"), vec![0]);
+        assert!(store.load_logs(fp_types::key_round(5, 0)).is_empty(), "gen-0 transcript survives");
+        assert!(store.load_logs(fp_types::key_round(5, 2)).is_empty(), "gen-2 transcript survives");
+        assert!(!stray.exists(), "the epoch's .tmp straggler must be swept");
+        assert_eq!(
+            store.load_logs(fp_types::key_round(6, 0)).len(),
+            1,
+            "another epoch's transcripts are untouched"
+        );
+        assert!(delete_epoch(&dir, 5).expect("second delete").is_empty(), "idempotent");
+
+        store.prune_round(fp_types::key_round(6, 0));
+        assert!(store.load_logs(fp_types::key_round(6, 0)).is_empty(), "prune_round clears it");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A malformed transcript name is skipped everywhere — never loaded, never attributed to
+    /// an epoch, and a `.tmp` straggler is swept on load, not decoded.
+    #[test]
+    fn a_malformed_transcript_name_is_skipped() {
+        let dir = scratch("transcript-malformed");
+        let store = ShareFileStore::new(dir.clone());
+        let round = fp_types::key_round(3, 1);
+        store.persist_log(round, &a_digest(6), b"the real record").expect("persist");
+        for bad in [
+            format!("{LOG_PREFIX}{round}-nothex.bin"),                      // non-hex digest
+            format!("{LOG_PREFIX}{round}-{}.bin", hex::encode([7u8; 16])),  // short digest
+            format!("{LOG_PREFIX}notanumber-{}.bin", hex::encode(a_digest(8))), // bad round
+            format!("{LOG_PREFIX}{round}.bin"),                             // no digest at all
+        ] {
+            fs::write(dir.join(&bad), b"garbage").expect("bad fixture");
+        }
+        let tmp = dir.join(format!(
+            "{LOG_PREFIX}{round}-{}{NAME_SUFFIX}{TMP_SUFFIX}",
+            hex::encode(a_digest(9))
+        ));
+        fs::write(&tmp, b"torn").expect("tmp fixture");
+
+        let logs = store.load_logs(round);
+        assert_eq!(
+            logs,
+            vec![(a_digest(6), b"the real record".to_vec())],
+            "only the well-named record may load"
+        );
+        assert!(!tmp.exists(), "the .tmp must be swept on load");
+        // The malformed names are not attributable to any epoch, so the S4 sweep leaves them
+        // and, crucially, does not fail over them.
+        assert_eq!(delete_epoch(&dir, 3).expect("delete must not trip on garbage"), Vec::<u32>::new());
+        assert!(store.load_logs(round).is_empty(), "the real record retired with its epoch");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcript_names_round_trip_through_the_parser() {
+        let round = fp_types::key_round(2907, 3);
+        let p = transcript_path(Path::new("/data/node1"), round, &a_digest(0xAB));
+        let name = p.file_name().unwrap().to_str().unwrap().to_owned();
+        assert_eq!(parse_transcript_name(&name), Some((round, a_digest(0xAB))));
+        assert_eq!(parse_transcript_name("transcript-r12-zz.bin"), None);
+        assert_eq!(parse_transcript_name(&format!("{name}.tmp")), None, "a .tmp never parses");
+        assert_eq!(parse_transcript_name("share-e0-g0.bin"), None);
     }
 }

@@ -224,13 +224,16 @@ only via the driver (reliably), verdict-gated by the directory's
 `EpochStatus`; the pinned view rolls only after the crossover grace.
 
 Share durability (P2) rides this flow with **no new channel and no new
-mailbox** — two synchronous filesystem calls at existing hops: the round
-executor (`CeremonyRound`, bin's `DkgRound` adapter) persists every completed
-round through `fp_p2p::ShareStore` → `fp_bin::sharefile::ShareFileStore`
-BEFORE returning it to the driver (so a share is durable before its `Finalize`
-is even submitted, let alone installed/served), and the lifecycle bridge
+mailbox** — synchronous filesystem calls at existing hops: the ceremony
+itself (`fp_p2p::Ceremony::run`, through its required `fp_p2p::ShareStore` →
+`fp_bin::sharefile::ShareFileStore`, supplied by the `CeremonyRound` adapter)
+persists every round's pinned dealer-log transcripts and the completed
+`(share, output)` BEFORE `run` returns to the driver (so a share is durable
+before its `Finalize` is even submitted, let alone installed/served, and a
+pinned round's retry is completable from disk), and the lifecycle bridge
 routes every verdict map through `boot::Expiry::expiry_action`, which deletes
-an `Expired` epoch's share files from DISK before the view retire and the
+an `Expired` epoch's share files (and its rounds' dealer-log transcripts —
+the same `delete_epoch` sweep) from DISK before the view retire and the
 share-erasing `apply_statuses` forward reach the eval actor (S4; a failed
 erase withholds that epoch's verdict until a later ping succeeds). At boot,
 `Engine::boot_decision` reads the same store back and hands rejoined epochs to

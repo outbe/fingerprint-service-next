@@ -1,7 +1,8 @@
-//! The keyring's two consumer-side seams (§3.5): [`GenerationSink`] (install a generation /
-//! install a view — the key-material plane) and [`DkgRound`] (execute one ceremony round).
+//! The keyring's consumer-side seams (§3.5): [`GenerationSink`] (install a generation /
+//! install a view — the key-material plane), [`DkgRound`] (execute one ceremony round), and
+//! [`StrayFetchResponder`] (serve stored transcripts for rounds this node is not running).
 //!
-//! Both traits are expressed ONLY in types this crate already sees — commonware
+//! All three traits are expressed ONLY in types this crate already sees — commonware
 //! `Share`/`Sharing`/Feldman–Desmedt `Output`, ed25519 keys, `commonware_p2p` sender bounds,
 //! and the [`RoundReceiver`](super::channel::RoundReceiver) handed out by the driver's own
 //! [`KeyringDkgChannel`](super::channel::KeyringDkgChannel) — so the
@@ -132,10 +133,51 @@ pub enum RoundError {
     Task(String),
 }
 
+/// Answers DKG-channel traffic for rounds this node is NOT currently running — the standing
+/// serve path for a **lone straggler** retrying a pinned round after every peer completed
+/// it. A completed peer's ceremony reader is torn down with its round, and the channel's
+/// persistent `keyring_reader` drops frames for rounds it is not running — yet the pinned
+/// transcripts sit durable on every completed node's disk. This seam makes them servable
+/// for the transcript's life: the reader consults the responder with the frame's round tag
+/// and its tag-stripped bytes whenever a frame cannot be admitted to the active round's
+/// inbox (no round installed, another round's tag, or the round's receiver already gone);
+/// `Some(reply)` is unicast back to the requesting peer over the SAME channel, re-tagged
+/// with `round` — existing frame bytes only, never a new frame kind.
+///
+/// **Bounding the work** — the reader stays dumb and consults for EVERY non-admitted frame,
+/// so an implementation must decide cheaply whether the frame is fetch-shaped and answer
+/// `None` for everything else (production: `fp_bin::keyring_adapter::StrayTranscriptServer`
+/// answers only the fixed-33-byte fetch-request frame, from the durable round store — the
+/// shape check runs before any disk read). Total inbound rate is already quota-bounded
+/// upstream by the DKG channel's ingress limit (`fp_types::DKG_QUOTA_PER_S` = 1024/s per
+/// peer + `fp_types::BACKLOG`), which bounds the responder's disk reads exactly as it
+/// bounds ceremony traffic.
+///
+/// Like every seam here, it speaks raw bytes only (the frame codec is fp-p2p's), so the
+/// driver keeps its no-fp-p2p-dependency invariant.
+pub trait StrayFetchResponder: Send + Sync + 'static {
+    /// The reply frame (tag-stripped wire bytes, same codec) to unicast back to the peer
+    /// that sent `frame` tagged for `round` — or `None` to drop the frame, exactly the
+    /// pre-seam behavior.
+    fn respond(&self, round: u64, frame: &[u8]) -> Option<Vec<u8>>;
+}
+
+/// The no-op responder: every stray frame is dropped (the original reader behavior). For
+/// harnesses and drivers that hold no durable transcripts to serve.
+impl StrayFetchResponder for () {
+    fn respond(&self, _round: u64, _frame: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
+
 /// Executes one DKG / reshare ceremony round: the driver's seam onto fp-p2p's `Ceremony`
-/// (production adapter constructs the ceremony from [`RoundParams`] verbatim and spawns it
-/// `.shared(true)` on its own captured context). Rounds are serialized by the driver — a
-/// `run` call never overlaps another on the same driver.
+/// (production adapter constructs the ceremony from [`RoundParams`] verbatim — plus the
+/// adapter's own durable `fp_p2p::ShareStore` and retention window, the ceremony's required
+/// persistence seam: the ceremony itself persists the round's dealer-log transcripts and the
+/// completed share before `run` returns, so a pinned agreement is completable on retry and a
+/// returned share always survives a restart — and spawns it `.shared(true)` on its own
+/// captured context). Rounds are serialized by the driver — a `run` call never overlaps
+/// another on the same driver.
 pub trait DkgRound {
     /// Run one round to completion (bounded by the ceremony's phase deadlines + the
     /// agreement timeout inside `params.agreement` — the driver never hangs here).

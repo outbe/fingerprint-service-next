@@ -194,6 +194,8 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
                 previous: None,
                 phase_timeout: PHASE_TIMEOUT,
                 agreement: LocalAgreement,
+                store: common::MemShareStore::default(),
+                keep: 2,
                 min_acks: 0,
             }
             .run()
@@ -339,7 +341,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         };
         let initial = std::collections::BTreeMap::from([(EPOCH, common::to_round_output(share))]);
         context.child("keyring").with_attribute("node", idx).spawn(move |c| async move {
-            let dkg = common::CeremonyRound { ctx: c.child("dkg_round") };
+            let dkg = common::CeremonyRound { ctx: c.child("dkg_round"), store: common::MemShareStore::default(), keep: 2 };
             KeyringDriver {
                 ctx: c,
                 fs_handle: handle,
@@ -352,6 +354,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
                 // The gen-0 ceremonies above ran externally (LocalAgreement, before the
                 // engines) — this scenario exercises exactly the reshare path.
                 boot: None,
+                stray: (), // no durable transcripts to serve in this harness
             }
             .run()
             .await

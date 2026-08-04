@@ -17,7 +17,7 @@ use fp_state::management::{canonical_window, AgreementError, DkgAgreement, Quali
 
 use super::channel::KeyringDkgChannel;
 use super::schedule;
-use super::seam::{DkgRound, GenerationSink, RoundOutput, RoundParams};
+use super::seam::{DkgRound, GenerationSink, RoundOutput, RoundParams, StrayFetchResponder};
 use crate::agreement::FsConsensusAgreement;
 use crate::fs_store::FsMailbox;
 
@@ -140,13 +140,17 @@ enum BootStep {
 ///
 /// Two reasons, both boot-specific:
 /// - a gen-0 boot must birth a share on EVERY member — a partial set would permanently
-///   strand the missing members (shares are memory-only, the P2 sealed-share gap);
-/// - `AgreeQualifiedLogs` pins a round's canonical set forever (S6), so a half-connected
-///   attempt that proposed its partial gather would poison `key_round(epoch, 0)` for every
-///   retry (the retry's fresh dealings can never match the pinned stale digests). Failing
+///   strand the missing members;
+/// - `AgreeQualifiedLogs` pins a round's canonical set forever (S6). The ceremony's durable
+///   transcripts (its `ShareStore` seam: every proposable/pinned/fetched dealer log is on
+///   disk before the propose, and a retry seeds its gather from the store and serves peers'
+///   fetches from it) fix retry-AFTER-agreement — a pinned round is completable from disk —
+///   but they cannot fix pinning a PARTIAL set: in a half-connected attempt's gather the
+///   unreached players sit in the logs only as reveals, and a log carrying more than `f`
+///   reveals can never pass finalize — no durability makes invalid bytes valid. Failing
 ///   BEFORE the submit keeps the round clean, so a later attempt on a fully-connected mesh
-///   still pins the full set — this is what lets a cold-boot ceremony fail fail-safe and
-///   converge once peers finish connecting.
+///   still pins the full set — the gate is still what lets a cold-boot ceremony fail
+///   fail-safe and converge once peers finish connecting.
 struct GatedAgreement<A> {
     inner: A,
     min_dealers: usize,
@@ -196,7 +200,7 @@ struct EpochChain {
 /// [`GenerationSink`] (production: the host's ONE Evaluate actor), `D` the [`DkgRound`]
 /// executor (production: fp-p2p's `Ceremony` behind bin's adapter) — fp-consensus itself
 /// carries no fp-p2p dependency.
-pub struct KeyringDriver<S, R, E, G, D> {
+pub struct KeyringDriver<S, R, E, G, D, F = ()> {
     /// The driver's long-lived spawn/clock context.
     pub ctx: E,
     /// The FS plane: applied-height ping subscription + `Finalize` submission + agreement.
@@ -228,15 +232,23 @@ pub struct KeyringDriver<S, R, E, G, D> {
     /// Gen-0 boot-round inputs ([`BootParams`]) — `Some` on a production full node, `None`
     /// where the gen-0 ceremonies are run externally (test harnesses).
     pub boot: Option<BootParams>,
+    /// The stray-fetch seam ([`StrayFetchResponder`]) handed to the channel's persistent
+    /// reader: serves the durable transcripts of rounds this driver is NOT currently
+    /// running, so a lone straggler retrying a pinned round after this node completed it
+    /// can still fetch (production: bin's `StrayTranscriptServer` over the same
+    /// `ShareFileStore` the ceremonies persist through; `()` — the default — drops every
+    /// stray frame, the pre-seam behavior).
+    pub stray: F,
 }
 
-impl<S, R, E, G, D> KeyringDriver<S, R, E, G, D>
+impl<S, R, E, G, D, F> KeyringDriver<S, R, E, G, D, F>
 where
     S: Sender<PublicKey = PublicKey>,
     R: Receiver<PublicKey = PublicKey>,
     E: Spawner + Clock + Send + Sync + 'static,
     G: GenerationSink,
     D: DkgRound,
+    F: StrayFetchResponder,
 {
     /// Run the keyring driver forever (until the FS plane closes): one boot pass on start,
     /// then, on each applied-height ping, prune expired chains and run at most **one**
@@ -268,6 +280,7 @@ where
             params,
             initial,
             boot,
+            stray,
         } = self;
         let r = params.reshare_interval_blocks;
         let lead = params.rollover_lead_days;
@@ -281,8 +294,10 @@ where
         };
 
         // THE DKG channel (0+10 merge): ONE registration serves every ceremony — boot,
-        // rollover, reshare — with per-round `key_round` tagging as the isolation.
-        let mut channel = KeyringDkgChannel::new(&ctx, keyring_sender, keyring_receiver);
+        // rollover, reshare — with per-round `key_round` tagging as the isolation. The
+        // stray-fetch responder keeps completed pinned rounds servable between/after
+        // ceremonies (the lone-straggler retry path).
+        let mut channel = KeyringDkgChannel::new(&ctx, keyring_sender, keyring_receiver, stray);
         // The boot half (§6.1): the FIXED D5 in-window set — genesis-day math, so it never
         // grows at runtime.
         let mut boot = boot.map(|bp| BootRounds {
@@ -438,6 +453,11 @@ where
                     None => {
                         // Retryable (e.g. agreement timeout): the cursor stays, so the next ping
                         // retries the SAME round number. The round is bounded, so we never hang.
+                        // If the failed attempt already PINNED its agreement, the retry completes
+                        // from the durable transcripts (the ceremony persisted every proposable/
+                        // pinned/fetched dealer log through its ShareStore before the pin; the
+                        // retry seeds its gather from that store and serves peers' fetches from
+                        // it) — the pinned logs no longer die with the attempt's round memory.
                         tracing::warn!(epoch, "rollover round failed; retrying at the next ping");
                     }
                 }
@@ -478,6 +498,12 @@ where
                     None => {
                         // Retryable (e.g. agreement timeout): leave the chain unchanged and try
                         // again at the next ping. The round is bounded, so we never hang here.
+                        // A retry of a round whose agreement is already PINNED (S6) is
+                        // completable: the pinned dealer logs are durable in the ceremony's
+                        // ShareStore (persisted at the propose choke point and on fetch receipt),
+                        // seeded back into the retry's gather and served to peers from the store
+                        // — they no longer exist only in the failed attempt's round memory and
+                        // its serve-grace window.
                         tracing::warn!(epoch, generation, "reshare round failed; retrying");
                     }
                 }

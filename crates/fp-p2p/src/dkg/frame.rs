@@ -28,7 +28,7 @@ use crate::Var;
 
 /// SHA-256 of `bytes` as a fixed 32-byte array — the stable identity of a
 /// `SignedDealerLog` that the agreement compares across nodes.
-pub(super) fn digest32(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn digest32(bytes: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(bytes);
     let d = h.finalize();
@@ -76,11 +76,36 @@ impl DkgFrame {
     /// and trivially digest-faithful. Byte-equal to `DkgFrame::FetchResp(log).encode()` for
     /// the same log — asserted by the golden-vector tests.
     pub(super) fn fetch_resp_raw(signed_log_bytes: &[u8]) -> Bytes {
-        let mut b = Vec::with_capacity(1 + signed_log_bytes.len());
-        b.push(TAG_FETCH_RESP);
-        b.extend_from_slice(signed_log_bytes);
-        Bytes::from(b)
+        Bytes::from(encode_fetch_response(signed_log_bytes))
     }
+}
+
+/// Decode a fetch-by-digest request: `Some(digest)` iff `frame` is EXACTLY a `FetchReq`
+/// (`"Q"` tag + 32-byte digest, nothing else — the same exact-consumption contract as
+/// [`DkgFrame`]'s codec, over the same frozen bytes; no new wire shape).
+///
+/// Public for the standing stray-round transcript server (`fp-consensus`'s
+/// `StrayFetchResponder` seam, implemented bin-side): a reader that holds a round's durable
+/// transcripts but runs no ceremony for it must recognize a peer's fetch — and ONLY a fetch,
+/// cheaply, before any storage read — without pulling in the full committee-bounded codec
+/// (every other frame kind is dropped exactly as before).
+pub fn decode_fetch_request(frame: &[u8]) -> Option<[u8; 32]> {
+    match frame {
+        [TAG_FETCH_REQ, digest @ ..] => digest.try_into().ok(),
+        _ => None,
+    }
+}
+
+/// Frame stored raw `SignedDealerLog` bytes as a fetch reply (`"R"` tag ‖ bytes) — the
+/// public face of [`DkgFrame::fetch_resp_raw`], byte-identical to
+/// `DkgFrame::FetchResp(log).encode()` for the same log (golden-vector pinned). Pairs with
+/// [`decode_fetch_request`] on the stray-round serve path; the fetching ceremony verifies
+/// the reply end-to-end (decode + signature + digest + membership) regardless of who served.
+pub fn encode_fetch_response(signed_log_bytes: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(1 + signed_log_bytes.len());
+    b.push(TAG_FETCH_RESP);
+    b.extend_from_slice(signed_log_bytes);
+    b
 }
 
 impl Write for DkgFrame {
@@ -292,6 +317,46 @@ mod tests {
         };
         assert_eq!(decoded.encode().as_ref(), enc.as_ref(), "SignedDealerLog re-encode not byte-stable");
         assert_eq!(digest32(decoded.encode().as_ref()), digest32(enc.as_ref()), "digest identity broken");
+    }
+
+    /// The stray-serve helpers speak the SAME frozen bytes as the typed codec: a fetch
+    /// request the ceremony encodes is exactly what [`decode_fetch_request`] accepts (and
+    /// the ONLY thing it accepts — every other frame kind, plus the malformed shapes the
+    /// codec rejects, is `None`), and [`encode_fetch_response`] is byte-equal to the typed
+    /// `FetchResp` encoding.
+    #[test]
+    fn stray_serve_helpers_match_the_frozen_codec() {
+        let p = payloads();
+        let digest = digest32(p.log.encode().as_ref());
+
+        // Request side: typed encode → helper decode round-trips…
+        let req = DkgFrame::FetchReq(digest).encode();
+        assert_eq!(decode_fetch_request(req.as_ref()), Some(digest), "a real FetchReq must decode");
+        // …and NOTHING else decodes: wrong tag (even with a 32-byte payload), every other
+        // frame kind, short/long digests, empty.
+        assert_eq!(decode_fetch_request(frame(b'R', &digest).as_ref()), None, "wrong tag");
+        assert_eq!(decode_fetch_request(frame(b'Q', &digest[..31]).as_ref()), None, "short digest");
+        let mut trailing = frame(b'Q', &digest).to_vec();
+        trailing.push(0);
+        assert_eq!(decode_fetch_request(&trailing), None, "trailing bytes (exact consumption)");
+        assert_eq!(decode_fetch_request(&[]), None, "empty");
+        for (name, bytes) in [
+            ("DealerPub", DkgFrame::DealerPub(p.pub_msg.clone()).encode()),
+            ("DealerPriv", DkgFrame::DealerPriv(p.priv_msg.clone()).encode()),
+            ("PlayerAck", DkgFrame::PlayerAck(p.ack.clone()).encode()),
+            ("DealerLog", DkgFrame::DealerLog(p.log.clone()).encode()),
+            ("FetchResp", DkgFrame::FetchResp(p.log.clone()).encode()),
+        ] {
+            assert_eq!(decode_fetch_request(bytes.as_ref()), None, "{name} must not decode as a fetch");
+        }
+
+        // Response side: byte-equal to the typed FetchResp encoding of the same log.
+        let enc = p.log.encode();
+        assert_eq!(
+            encode_fetch_response(enc.as_ref()),
+            DkgFrame::FetchResp(p.log.clone()).encode().to_vec(),
+            "raw fetch-resp helper diverged from the typed codec"
+        );
     }
 
     /// Rejection behavior the old per-tag demux enforced: unknown tag, an empty buffer, a

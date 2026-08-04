@@ -179,7 +179,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         let (dtx, drx) = dkgs[idx].take().unwrap();
         let (k, dset, nsc, epochs) = (key.clone(), node_set.clone(), dkg_ns.clone(), boot_epochs.clone());
         boot_handles.push(context.child("boot_dkg").with_attribute("node", idx).spawn(move |c| async move {
-            let mut channel = KeyringDkgChannel::new(&c, dtx, drx);
+            let mut channel = KeyringDkgChannel::new(&c, dtx, drx, ());
             let mut shares: BTreeMap<u32, DkgShare> = BTreeMap::new();
             for e in epochs {
                 // Pre-install the round's (tagged) inbox, then settle — deals are one-shot,
@@ -200,6 +200,8 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                     previous: None,
                     phase_timeout: PHASE_TIMEOUT,
                     agreement: LocalAgreement,
+                    store: common::MemShareStore::default(),
+                    keep: 2,
                     min_acks: 0,
                 }
                 .run()
@@ -406,7 +408,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
             .map(|(e, s)| (e, common::to_round_output(s)))
             .collect::<BTreeMap<_, _>>();
         context.child("keyring").with_attribute("node", idx).spawn(move |c| async move {
-            let dkg = common::CeremonyRound { ctx: c.child("dkg_round") };
+            let dkg = common::CeremonyRound { ctx: c.child("dkg_round"), store: common::MemShareStore::default(), keep: 2 };
             KeyringDriver {
                 ctx: c,
                 fs_handle: handle,
@@ -419,6 +421,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                 // The D5 gen-0 ceremonies above ran externally (LocalAgreement, before the
                 // engines) — this scenario exercises the rollover/reshare/expiry paths.
                 boot: None,
+                stray: (), // no durable transcripts to serve in this harness
             }
             .run()
             .await
