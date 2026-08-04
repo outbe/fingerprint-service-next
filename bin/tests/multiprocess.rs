@@ -194,8 +194,12 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // settle + phases + serve-linger), and this cluster's aggressive 32-block reshare
     // cadence interleaves ~2 reshare rounds into the boot (§6.1 boot/recurring alternation)
     // — ~80 s alone, more when `multiprocess_epoch_rollover`'s cluster shares the box.
+    // Budget: 2400 tries ≈ 8 min ceiling, exiting on first success (~80 s on a healthy
+    // box). 900 was measured exhausted on the 2-core CI runner once the boot gained
+    // per-round transcript+share fsyncs and the interleaved reshare rounds (the same
+    // margin the rollover gate already needed — 05cea41 lineage).
     let mut fp_a = None;
-    for _ in 0..900 {
+    for _ in 0..2400 {
         if let Some(v) = try_fp(&c0, 12).await {
             fp_a = Some(v);
             break;
