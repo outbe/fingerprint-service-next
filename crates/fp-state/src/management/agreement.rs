@@ -8,7 +8,7 @@
 //! dealer equivocates or a slow log races a deadline.
 //!
 //! The trait lives here (not in the transport crate) because the qualified-log
-//! agreement is a management-plane concept: `fp-p2p`'s `dkg_run` **consumes** it,
+//! agreement is a management-plane concept: `fp-p2p`'s DKG `Ceremony` **consumes** it,
 //! and `fp-consensus` **provides** a Simplex-backed implementation — both depend on
 //! this crate, so neither depends on the other.
 

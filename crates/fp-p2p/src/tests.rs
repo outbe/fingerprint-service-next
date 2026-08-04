@@ -34,10 +34,10 @@ use fp_core::{csprng, EpochStatus, FpSuite, Point, PsoFpV1, Scalar, Share};
 
 use crate::frame::Frame;
 use crate::{
-    directory_refresh_channel, directory_serve, directory_serve_refreshing, dkg_run, DirectGateway,
-    DirectoryClient, DkgAgreement, DkgShare, GatewayClient, LocalAgreement, OprfBackend,
+    directory_refresh_channel, Ceremony, DirectGateway, DirectoryClient, DirectoryServer,
+    DkgShare, GatewayClient,
 };
-use fp_state::management::QualifiedLogs;
+use fp_state::management::{DkgAgreement, LocalAgreement, QualifiedLogs};
 
 type Suite = PsoFpV1;
 type Var = <Suite as FpSuite>::Variant;
@@ -111,8 +111,22 @@ async fn start_merged(
 ) -> (crate::EvalMailbox, Handle) {
     let quota = Quota::per_second(NonZeroU32::MAX);
     let (tx, rx) = oracle.control(me.clone()).register(0, quota).await.unwrap();
-    let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
-    crate::eval_spawn(context.child("host"), tx, rx, me, node, epoch, sharing, members, need, timeout, 3, erased_tx)
+    let (mailbox, handle, _erased_rx) = crate::EvalActor::start(
+        context.child("host"),
+        crate::EvalConfig {
+            sender: tx,
+            receiver: rx,
+            me,
+            node,
+            epoch,
+            sharing,
+            members,
+            need,
+            timeout,
+            active_generations: 3,
+        },
+    );
+    (mailbox, handle)
 }
 
 /// A share ring holding exactly one `(epoch, generation)` share, installed `Live`.
@@ -630,7 +644,7 @@ fn directory_get_epoch_over_p2p() {
         oracle.add_link(dir_pk.clone(), client_pk.clone(), link.clone()).await.unwrap();
         oracle.add_link(client_pk.clone(), dir_pk.clone(), link).await.unwrap();
 
-        context.child("dir").spawn(move |_| directory_serve(dir_tx, dir_rx, dir));
+        context.child("dir").spawn(move |_| DirectoryServer::serve_static(dir_tx, dir_rx, dir));
         let client = DirectoryClient::start(context.child("cli"), dir_pk, Duration::from_secs(5), cli_tx, cli_rx);
 
         // A day inside the window → Live, with the full committee published.
@@ -659,7 +673,7 @@ fn directory_get_epoch_over_p2p() {
     });
 }
 
-/// Reshare-aware `directory_serve`: the served `GetEpoch` record REFRESHES as generations
+/// Reshare-aware serving ([`DirectoryServer`]): the served `GetEpoch` record REFRESHES as generations
 /// advance. A client fetches the gen-0 committee; a reshare's gen-1 directory (same `k_e`/`PK_e`,
 /// refreshed `Y_i`) is pushed through the refresh feed; the client's next fetch sees the
 /// new-generation committee — `PK_e` unchanged, `Y_i` refreshed — proving a light node that
@@ -717,7 +731,7 @@ fn directory_serve_refresh_advances_generation() {
 
         // Serve the REFRESHING directory, starting from the gen-0 snapshot.
         let (mut refresh_tx, refresh_rx) = directory_refresh_channel();
-        context.child("dir").spawn(move |_| directory_serve_refreshing(dir_tx, dir_rx, dir0, refresh_rx));
+        DirectoryServer::start(context.child("dir"), dir_tx, dir_rx, dir0, refresh_rx);
         let client = DirectoryClient::start(context.child("cli"), dir_pk, Duration::from_secs(5), cli_tx, cli_rx);
 
         let day = opens + 1;
@@ -743,12 +757,12 @@ fn directory_serve_refresh_advances_generation() {
     });
 }
 
-/// Distributed DKG (spec-0004 §4): `n` nodes each run [`dkg_run`] over the
+/// Distributed DKG (spec-0004 §4): `n` nodes each run a [`Ceremony`] over the
 /// simulated network — every node is both a Dealer and a Player. They must all
 /// converge to the **same** `PK_e`, each finalize a **distinct** share, and `t`
 /// of those shares must combine to a `[k_e]B` that verifies against `PK_e` — i.e.
 /// the threshold key is usable — **without `k_e` ever being assembled** (each
-/// `dkg_run` only ever computes its own share).
+/// `Ceremony` only ever computes its own share).
 #[test]
 fn distributed_dkg_converges_and_key_is_usable() {
     let executor = deterministic::Runner::timed(Duration::from_secs(120));
@@ -779,13 +793,28 @@ fn distributed_dkg_converges_and_key_is_usable() {
         // Everyone is both a dealer and a player (initial DKG).
         let set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
 
-        // Spawn one dkg_run per node; collect their (sharing, share) results.
+        // Spawn one Ceremony per node; collect their (sharing, share) results.
         let mut handles = Vec::with_capacity(n);
         for key in &keys {
             let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
             let (k, dset, pset) = (key.clone(), set.clone(), set.clone());
             let h = context.child("dkg").spawn(move |ctx| {
-                dkg_run(tx, rx, ctx, k, dset, pset, None, 0, b"pso-fp-dkg-test".to_vec(), None, Duration::from_secs(10), LocalAgreement)
+                Ceremony {
+                    sender: tx,
+                    receiver: rx,
+                    context: ctx,
+                    my_key: k,
+                    dealer_set: dset,
+                    player_set: pset,
+                    prior_share: None,
+                    round: 0,
+                    namespace: b"pso-fp-dkg-test".to_vec(),
+                    previous: None,
+                    phase_timeout: Duration::from_secs(10),
+                    agreement: LocalAgreement,
+                    min_acks: 0,
+                }
+                .run()
             });
             handles.push(h);
         }
@@ -861,9 +890,24 @@ fn distributed_dkg_reshare_preserves_key() {
         for i in 0..4 {
             let (tx, rx) = oracle.control(pks[i].clone()).register(0, quota).await.unwrap();
             let (k, ds, ps, nsc) = (keys[i].clone(), a_set.clone(), a_set.clone(), ns.clone());
-            a_handles.push(
-                context.child("a").spawn(move |c| dkg_run(tx, rx, c, k, ds, ps, None, 0, nsc, None, timeout, LocalAgreement)),
-            );
+            a_handles.push(context.child("a").spawn(move |c| {
+                Ceremony {
+                    sender: tx,
+                    receiver: rx,
+                    context: c,
+                    my_key: k,
+                    dealer_set: ds,
+                    player_set: ps,
+                    prior_share: None,
+                    round: 0,
+                    namespace: nsc,
+                    previous: None,
+                    phase_timeout: timeout,
+                    agreement: LocalAgreement,
+                    min_acks: 0,
+                }
+                .run()
+            }));
         }
         let mut a: Vec<DkgShare> = Vec::with_capacity(4);
         for h in a_handles {
@@ -881,7 +925,22 @@ fn distributed_dkg_reshare_preserves_key() {
             let (k, ds, ps, nsc, prev) =
                 (keys[i].clone(), cont_set.clone(), b_set.clone(), ns.clone(), output_a.clone());
             b_handles.push(context.child("b").spawn(move |c| {
-                dkg_run(tx, rx, c, k, ds, ps, prior, 1, nsc, Some(prev), timeout, LocalAgreement)
+                Ceremony {
+                    sender: tx,
+                    receiver: rx,
+                    context: c,
+                    my_key: k,
+                    dealer_set: ds,
+                    player_set: ps,
+                    prior_share: prior,
+                    round: 1,
+                    namespace: nsc,
+                    previous: Some(prev),
+                    phase_timeout: timeout,
+                    agreement: LocalAgreement,
+                    min_acks: 0,
+                }
+                .run()
             }));
         }
         let mut b: Vec<DkgShare> = Vec::with_capacity(4);
@@ -945,7 +1004,22 @@ fn distributed_dkg_tolerates_absent_node() {
             let (k, dset, pset) = (key.clone(), set.clone(), set.clone());
             // Shorter phase timeout: the missing member's slots time out each phase.
             let h = context.child("dkg").spawn(move |ctx| {
-                dkg_run(tx, rx, ctx, k, dset, pset, None, 0, b"pso-fp-dkg-fault".to_vec(), None, Duration::from_secs(2), LocalAgreement)
+                Ceremony {
+                    sender: tx,
+                    receiver: rx,
+                    context: ctx,
+                    my_key: k,
+                    dealer_set: dset,
+                    player_set: pset,
+                    prior_share: None,
+                    round: 0,
+                    namespace: b"pso-fp-dkg-fault".to_vec(),
+                    previous: None,
+                    phase_timeout: Duration::from_secs(2),
+                    agreement: LocalAgreement,
+                    min_acks: 0,
+                }
+                .run()
             });
             handles.push(h);
         }
@@ -1039,7 +1113,22 @@ fn distributed_dkg_finalizes_over_agreed_qualified_set() {
             let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
             let (k, dset, pset, ag) = (key.clone(), set.clone(), set.clone(), agreement.clone());
             let h = context.child("dkg").spawn(move |ctx| {
-                dkg_run(tx, rx, ctx, k, dset, pset, None, 0, b"pso-fp-dkg-agree".to_vec(), None, Duration::from_secs(10), ag)
+                Ceremony {
+                    sender: tx,
+                    receiver: rx,
+                    context: ctx,
+                    my_key: k,
+                    dealer_set: dset,
+                    player_set: pset,
+                    prior_share: None,
+                    round: 0,
+                    namespace: b"pso-fp-dkg-agree".to_vec(),
+                    previous: None,
+                    phase_timeout: Duration::from_secs(10),
+                    agreement: ag,
+                    min_acks: 0,
+                }
+                .run()
             });
             handles.push(h);
         }
@@ -1083,7 +1172,7 @@ fn distributed_dkg_finalizes_over_agreed_qualified_set() {
 /// Drive the injection topology: 4 identities `{0,1,2,3}` where node 0 is a
 /// non-dealing **injector** that broadcasts `decoys` distinct self-signed logs for
 /// its own key to the first `victim_count` honest nodes, while nodes 1,2,3 run
-/// honest `dkg_run` through a shared agreement. Returns node 0's key, the agreed
+/// honest [`Ceremony`]s through a shared agreement. Returns node 0's key, the agreed
 /// qualified set, every node's proposal, and the honest results.
 ///
 /// - `decoys == 1, victim_count == 3` ⇒ node 0 is a single (bogus) dealer that
@@ -1163,7 +1252,22 @@ async fn run_injection_case(
         let (k, dset, pset, ag, ns) =
             (key.clone(), set.clone(), set.clone(), agreement.clone(), namespace.clone());
         let h = context.child("dkg").spawn(move |ctx| {
-            dkg_run(tx, rx, ctx, k, dset, pset, None, 0, ns, None, Duration::from_secs(1), ag)
+            Ceremony {
+                sender: tx,
+                receiver: rx,
+                context: ctx,
+                my_key: k,
+                dealer_set: dset,
+                player_set: pset,
+                prior_share: None,
+                round: 0,
+                namespace: ns,
+                previous: None,
+                phase_timeout: Duration::from_secs(1),
+                agreement: ag,
+                min_acks: 0,
+            }
+            .run()
         });
         handles.push(h);
     }
@@ -1324,7 +1428,22 @@ fn distributed_dkg_fetches_missing_agreed_log() {
             let (k, dset, pset, ag, ns) =
                 (key.clone(), set.clone(), set.clone(), agreement.clone(), namespace.clone());
             let h = context.child("dkg").spawn(move |ctx| {
-                dkg_run(tx, rx, ctx, k, dset, pset, None, 0, ns, None, Duration::from_secs(1), ag)
+                Ceremony {
+                    sender: tx,
+                    receiver: rx,
+                    context: ctx,
+                    my_key: k,
+                    dealer_set: dset,
+                    player_set: pset,
+                    prior_share: None,
+                    round: 0,
+                    namespace: ns,
+                    previous: None,
+                    phase_timeout: Duration::from_secs(1),
+                    agreement: ag,
+                    min_acks: 0,
+                }
+                .run()
             });
             handles.push(h);
         }
@@ -1806,29 +1925,30 @@ fn gather_uses_in_process_self_shard() {
             }
         });
 
-        let membership = crate::gateway::Membership::new(&dealt.sharing, &mem);
+        let membership = crate::gather::Membership::new(&dealt.sharing, &mem);
         let probe = b"PSO-FP-v1 in-process self shard";
         let blinded = vec![Suite::h1(probe)];
         let gclock = context.child("gather");
-        let sigmas = crate::gateway::gather(
-            &mut me_tx,
-            &mut inbox,
-            &tx,
+        let sigmas = crate::gather::GatherRound {
+            sender: &mut me_tx,
+            inbox: &mut inbox,
+            inbox_tx: &tx,
             // This host's identity — it is excluded from the fan-out on membership alone,
             // whether or not a live share follows.
-            &node_pks[0],
+            me: &node_pks[0],
             // The in-process half: this host's live share for the pinned generation.
-            Some(dealt.shares[0].clone()),
-            &membership,
-            &dealt.sharing,
+            local: Some(dealt.shares[0].clone()),
+            m: &membership,
+            sharing: &dealt.sharing,
             need,
-            &gclock,
-            Duration::from_secs(5),
-            1,
+            clock: &gclock,
+            timeout: Duration::from_secs(5),
+            rid: 1,
             epoch,
-            0,
-            &blinded,
-        )
+            generation: 0,
+            blinded: &blinded,
+        }
+        .run()
         .await
         .expect("need = n is only reachable with the in-process self-shard");
 
@@ -1851,7 +1971,7 @@ fn gather_uses_in_process_self_shard() {
 /// round completes only if host 0's shard came from the in-process path.
 ///
 /// Also, implicitly, the `None => {}` control-close invariant: every other host's
-/// `EvalMailbox` and `CombineHandle` are dropped right after `eval_spawn`, closing their
+/// `EvalMailbox` and `CombineHandle` are dropped right after `EvalActor::start`, closing their
 /// control channels. A `None => break` in the actor loop would kill those hosts' Evaluate
 /// service and this round would time out at 1/4 shards.
 ///

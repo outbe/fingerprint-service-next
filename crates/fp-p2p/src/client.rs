@@ -1,4 +1,9 @@
 //! Client tier (the OPRF client / gRPC front door's backend).
+//!
+//! **Test-support.** The remote-`"C"` topology this client drives (a share-less front door
+//! sending its blinded batch to one serving host's `Combine`) is exercised only by tests
+//! (`tests.rs` here, fp-grpc's `p2p_wiring`); production front doors gather in-process via
+//! [`DirectGateway`](crate::DirectGateway).
 
 use std::time::Duration;
 
@@ -13,17 +18,25 @@ use fp_core::{csprng, FpSuite, GroupKey, Point};
 
 use crate::frame::Frame;
 use crate::oprf::{blind_batch, unblind_finalize};
-use crate::{OprfBackend, OprfError, Suite};
+use crate::{OprfError, Suite};
 
-/// A `Combine` round request to the [`GatewayClient`]'s actor: the blinded batch plus the
-/// round's reply slot. Private protocol — callers use [`GatewayClient::fingerprint_batch`].
-type CombineRequest = (Vec<Point<Suite>>, futures::channel::oneshot::Sender<Result<Vec<Point<Suite>>, OprfError>>);
+/// A request to the [`GatewayClient`]'s actor. Callers use
+/// [`GatewayClient::fingerprint_batch`].
+pub enum FrontdoorMessage {
+    /// A `Combine` round request: the blinded batch plus the round's reply slot.
+    Combine {
+        blinded: Vec<Point<Suite>>,
+        reply: futures::channel::oneshot::Sender<Result<Vec<Point<Suite>>, OprfError>>,
+    },
+}
 
 /// The OPRF client that drives the committee **through a gateway**: it blinds,
 /// sends the blinded batch to one gateway's `Combine`, **verifies the returned
 /// `σ` against `PK_e`** (the trust anchor — a faulty/malicious gateway is caught
-/// here), then unblinds and finalizes. Implements [`OprfBackend`], so the gRPC
-/// front door is identical to the in-process path.
+/// here), then unblinds and finalizes. Its inherent
+/// [`fingerprint_batch`](Self::fingerprint_batch) mirrors
+/// [`DirectGateway`](crate::DirectGateway)'s, so the gRPC front door wraps either
+/// one identically.
 ///
 /// The handle is a plain cloneable mailbox: a spawned **actor owns the `(sender,
 /// receiver)` channel pair** and serves one round at a time (the same one-in-flight
@@ -34,7 +47,7 @@ type CombineRequest = (Vec<Point<Suite>>, futures::channel::oneshot::Sender<Resu
 #[derive(Clone)]
 pub struct GatewayClient {
     epoch: u32,
-    requests: mpsc::UnboundedSender<CombineRequest>,
+    requests: mpsc::UnboundedSender<FrontdoorMessage>,
 }
 
 impl GatewayClient {
@@ -56,6 +69,9 @@ impl GatewayClient {
         R: Receiver<PublicKey = PublicKey>,
         E: Spawner + Clock,
     {
+        // Request mailbox — unbounded; the serial actor is the effective bound: rounds are
+        // served one at a time and every caller awaits its oneshot reply, so depth tracks
+        // the number of concurrent callers, not an unconsumed queue.
         let (requests, requests_rx) = mpsc::unbounded();
         // Detached (`Handle` has no abort-on-drop): the actor exits when the request
         // stream closes (all handles dropped) or the p2p channel dies.
@@ -77,14 +93,14 @@ async fn gateway_client_actor<S, R, E>(
     timeout: Duration,
     mut sender: S,
     mut receiver: R,
-    mut requests: mpsc::UnboundedReceiver<CombineRequest>,
+    mut requests: mpsc::UnboundedReceiver<FrontdoorMessage>,
 ) where
     S: Sender<PublicKey = PublicKey>,
     R: Receiver<PublicKey = PublicKey>,
     E: Clock,
 {
     let mut req_id = 0u64;
-    while let Some((blinded, reply)) = requests.next().await {
+    while let Some(FrontdoorMessage::Combine { blinded, reply }) = requests.next().await {
         req_id += 1;
         let result =
             combine_round(&clock, epoch, &pk_e, &gateway, timeout, &mut sender, &mut receiver, req_id, &blinded)
@@ -150,8 +166,10 @@ where
     }
 }
 
-impl OprfBackend for GatewayClient {
-    async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfError> {
+impl GatewayClient {
+    /// Fingerprint a batch of canonical preimages keyed by `epoch` to their `F` values.
+    /// One OPRF round through the configured gateway's `Combine`.
+    pub async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfError> {
         if epoch != self.epoch {
             return Err(OprfError::UnknownEpoch(epoch));
         }
@@ -160,7 +178,7 @@ impl OprfBackend for GatewayClient {
         // gateway Combine (via the actor) → [k_e]B per point (verified vs PK_e) → unblind → finalize.
         let (tx, rx) = futures::channel::oneshot::channel();
         self.requests
-            .unbounded_send((blinded.clone(), tx))
+            .unbounded_send(FrontdoorMessage::Combine { blinded: blinded.clone(), reply: tx })
             .map_err(|_| OprfError::Transport("gateway client actor closed".into()))?;
         let combined = rx
             .await

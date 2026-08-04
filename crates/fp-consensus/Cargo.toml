@@ -7,14 +7,13 @@ license.workspace = true
 
 [dependencies]
 fp-core = { path = "../fp-core" }
+# `EPOCH_LEN_DAYS` for the keyring schedule math — the single cross-repo home of the
+# window constants (spec-0001 §5); already in this crate's cone via fp-state.
+fp-canonical = { path = "../fp-canonical" }
 fp-state = { path = "../fp-state" } # all state machines: management + dedup + fs
 # `MAX_MSG` (the authenticated-p2p frame limit) — the single source of truth the block-size
 # cap in `marshal` budgets against. fp-types depends only on fp-core + commonware, no cycle.
 fp-types = { path = "../fp-types" }
-# The proactive-reshare driver (`reshare` module) reuses fp-p2p's `dkg_run` (reshare mode),
-# `NodeControl` (share install), and the gateway `GatewayInstaller`. fp-p2p does NOT depend on
-# fp-consensus, so this adds no cycle.
-fp-p2p = { path = "../fp-p2p" }
 commonware-consensus = { version = "2026.7.0", features = ["mocks"] }
 commonware-broadcast = "2026.7.0"
 commonware-resolver = "2026.7.0"
@@ -37,6 +36,10 @@ bytes = "1"
 tracing = "0.1"
 
 [dev-dependencies]
+# TEST adapters only (tests/common): the live suites implement the §3.5 keyring seams
+# (`GenerationSink` / `DkgRound`) over the REAL `EvalMailbox` / `Ceremony` — the same
+# adapter shape bin wires in production. src/ carries NO fp-p2p dependency (Phase 6).
+fp-p2p = { path = "../fp-p2p" }
 rand.workspace = true
 hex.workspace = true
 commonware-math.workspace = true

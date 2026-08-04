@@ -8,6 +8,10 @@ license.workspace = true
 [dependencies]
 fp-core = { path = "../fp-core" }
 fp-canonical = { path = "../fp-canonical" }
+# The dedup outcome vocabulary (`ClaimEntry`/`ClaimOutcome`/`ClaimStatus`/`LoaderContext`/
+# `SealHandle`/`SealRecord`) lives in fp-types since Phase 6 (so fp-grpc can name it without
+# this crate's storage cone); `dedup` re-exports it at the old paths.
+fp-types = { path = "../fp-types" }
 commonware-codec.workspace = true
 commonware-cryptography.workspace = true
 commonware-math.workspace = true

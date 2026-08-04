@@ -21,9 +21,8 @@ use volo::net::Address;
 use volo_grpc::server::{Server, ServiceBuilder};
 use volo_grpc::BoxError;
 
-use fp_p2p::OprfBackend;
-
 use crate::dedup::DedupBackend;
+use crate::oprf_backend::OprfBackend;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceServer as ComputeServer;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceServer as FingerprintServer;
 use crate::{ComputeService, FingerprintService};

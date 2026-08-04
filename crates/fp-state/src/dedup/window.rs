@@ -40,9 +40,10 @@ impl TimeAnchor {
 
 /// The last day bucket `fs_epoch` is retained: `e_end + W = 7e + 6 + 21 = 7e + 27`.
 ///
-/// Matches `crate::management::canonical_window(fs_epoch).1` (the `expires_day`); both
-/// derive from the single `fp_canonical` `EPOCH_LEN_DAYS`/`WINDOW_DAYS` constants,
-/// so they cannot drift.
+/// Equal by construction to `crate::management::canonical_window(fs_epoch).1` (the
+/// `expires_day`) — both derive from `fp_canonical`'s `EPOCH_LEN_DAYS`/`WINDOW_DAYS`, the
+/// single window-arithmetic home, and the agreement is pinned by the
+/// `expiry_agrees_with_the_directorys_canonical_window` cross-check test below.
 const fn bucket_expires_day(fs_epoch: u32) -> u64 {
     let l = EPOCH_LEN_DAYS as u64;
     let w = WINDOW_DAYS as u64;
@@ -89,5 +90,33 @@ mod tests {
         assert_eq!(epoch_of_day(0), 0);
         assert_eq!(epoch_of_day(6), 0);
         assert_eq!(epoch_of_day(7), 1);
+    }
+
+    /// The two window computations that MUST agree — this module's retention expiry and the
+    /// management directory's `canonical_window` — checked over a representative epoch grid.
+    /// Both derive from `fp_canonical`'s `EPOCH_LEN_DAYS`/`WINDOW_DAYS` (the single home); this
+    /// table is what makes drift a test failure instead of a comment's promise: a bucket that
+    /// outlives (or dies before) its directory record would silently desynchronize eviction
+    /// from key expiry.
+    #[test]
+    fn expiry_agrees_with_the_directorys_canonical_window() {
+        use crate::management::canonical_window;
+        // Epochs across the whole u32 range the day arithmetic must stay exact over:
+        // genesis, small, the spec-0002 V1 epoch, year-scale, and the extreme end.
+        let epochs: &[u32] = &[0, 1, 2, 51, 52, 2907, 2908, 10_000, 1_000_000, u32::MAX - 1, u32::MAX];
+        for &e in epochs {
+            let (opens, expires) = canonical_window(e);
+            assert_eq!(
+                bucket_expires_day(e),
+                expires,
+                "epoch {e}: retention expiry must equal the directory's expires_day"
+            );
+            // And the day the bucket opens maps back into the same epoch (the two files also
+            // agree on where an epoch STARTS, not just where it ends).
+            assert_eq!(epoch_of_day(opens), e, "epoch {e}: opens_day maps back");
+            // The boundary semantics stay inclusive-through-expiry on both sides.
+            assert!(!is_expired(e, expires), "epoch {e}: live through expires_day inclusive");
+            assert!(is_expired(e, expires + 1), "epoch {e}: dropped the day after");
+        }
     }
 }

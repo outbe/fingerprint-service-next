@@ -1721,6 +1721,7 @@ name = "fp-bin"
 version = "0.4.2"
 dependencies = [
  "anyhow",
+ "ark-bn254",
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
@@ -1798,6 +1799,7 @@ dependencies = [
  "commonware-runtime",
  "commonware-storage",
  "commonware-utils",
+ "fp-canonical",
  "fp-core",
  "fp-node",
  "fp-p2p",
@@ -1838,7 +1840,6 @@ name = "fp-grpc"
 version = "0.4.2"
 dependencies = [
  "ark-bn254",
- "ark-ff",
  "bs58",
  "commonware-cryptography",
  "commonware-math",
@@ -1850,13 +1851,13 @@ dependencies = [
  "fp-node",
  "fp-p2p",
  "fp-state",
+ "fp-types",
  "futures",
  "pilota",
  "rand 0.10.2",
- "rand_core 0.10.1",
+ "sha2",
  "thiserror 2.0.18",
  "tokio",
- "tokio-stream",
  "tracing",
  "volo",
  "volo-build",
@@ -1918,6 +1919,7 @@ dependencies = [
  "commonware-utils",
  "fp-canonical",
  "fp-core",
+ "fp-types",
  "rand 0.10.2",
  "rand_core 0.10.1",
  "sha2",
@@ -1928,7 +1930,8 @@ dependencies = [
 name = "fp-types"
 version = "0.4.2"
 dependencies = [
- "commonware-consensus",
+ "bytes",
+ "commonware-codec",
  "fp-core",
 ]
 

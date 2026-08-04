@@ -9,17 +9,25 @@
 //!   through a co-located gateway (no key material, no dedup store).
 //! - `cli` (`src/bin/cli.rs`): a thin gRPC client for the `FingerprintService`.
 //!
-//! The boot flow lives inline in each binary; this library exposes what the binaries and
-//! the e2e tests build against: [`config`] (per-process HOCON config), [`fs_adapter`]
-//! (the FS-handle → gRPC `DedupBackend` seam), [`keyfile`] (an ed25519 private key on disk),
-//! [`mesh`] (identity/address derivation and resolution), [`light_sync`] (`node-light`'s
-//! directory-sync actor + decision rules), and [`init_tracing`].
+//! Both binaries are thin — CLI/config parsing plus one call into [`engine`] (the
+//! assembly layer, plan §6: `Engine::run_full` / `Engine::run_light`). This library
+//! exposes what the binaries and the e2e tests build against: [`engine`] (channel
+//! registration + the `Engine` composition type + the named bridge actors), [`config`]
+//! (per-process HOCON config), the three seam adapters — [`fs_adapter`] (FS handle → gRPC
+//! `DedupBackend`), [`oprf_adapter`] (`DirectGateway` → gRPC `OprfBackend`), and
+//! [`keyring_adapter`] (`EvalMailbox`/`Ceremony` → the keyring driver's
+//! `GenerationSink`/`DkgRound`) — [`keyfile`] (an ed25519 private key on disk), [`mesh`]
+//! (identity/address derivation and resolution), [`light_sync`] (`node-light`'s boot
+//! fetch/probe + directory-sync actor + decision rules), and [`init_tracing`].
 
 pub mod config;
+pub mod engine;
 pub mod fs_adapter;
 pub mod keyfile;
+pub mod keyring_adapter;
 pub mod light_sync;
 pub mod mesh;
+pub mod oprf_adapter;
 
 /// Install the tracing subscriber both binaries boot with. `RUST_LOG` wins when set (so a
 /// traced benchmark can dial in per-component targets like

@@ -2,9 +2,9 @@
 //! unification, `docs/unified-plane-architecture.md`).
 //!
 //! Implements the [`DkgAgreement`](fp_state::management::DkgAgreement) contract by bridging to the
-//! always-on [`FsStore`](crate::marshal::FsStore) via its [`FsHandle`]: a node proposes its
+//! always-on [`FsStore`](crate::fs_store::FsStore) via its [`FsMailbox`]: a node proposes its
 //! qualified set by submitting a `FsCommand::AgreeQualifiedLogs`, then awaits the
-//! consensus-finalized canonical set for the round via [`FsHandle::dkg_qualified`]. No
+//! consensus-finalized canonical set for the round via [`FsMailbox::dkg_qualified`]. No
 //! `remove_agreed` step is needed — the `FsStore` mempool self-prunes a command once it is applied.
 //!
 //! ## Outer deadline (Stage 5)
@@ -25,14 +25,14 @@ use fp_state::fs::FsCommand;
 use fp_state::management::{AgreementError, DkgAgreement, QualifiedLogs};
 use futures::FutureExt;
 
-use crate::marshal::FsHandle;
+use crate::fs_store::FsMailbox;
 
 /// A [`DkgAgreement`] backed by the always-on unified FS Simplex actor: submit the proposed
 /// qualified set as a totally-ordered command and read back the one set consensus finalized
 /// for the round, bounded by an outer `timeout` so a boundary that never finalizes is
 /// surfaced (retryably) rather than hanging.
 pub struct FsConsensusAgreement<E: Clock> {
-    handle: FsHandle<PsoFpV1>,
+    handle: FsMailbox<PsoFpV1>,
     clock: E,
     timeout: Duration,
 }
@@ -49,7 +49,7 @@ impl<E: Clock> FsConsensusAgreement<E> {
     /// Bridge over a node's FS actor handle (submit + poll finalized state), bounded by
     /// `timeout`. Use a generous `timeout` at the boot call site (one-shot, behind warmup) and
     /// a tighter one — margin over a real agreement round — for the recurring reshare driver.
-    pub fn new(handle: FsHandle<PsoFpV1>, clock: E, timeout: Duration) -> Self {
+    pub fn new(handle: FsMailbox<PsoFpV1>, clock: E, timeout: Duration) -> Self {
         Self { handle, clock, timeout }
     }
 }
@@ -84,6 +84,8 @@ impl<E: Clock> DkgAgreement for FsConsensusAgreement<E> {
             }
             let next_ping = pings.recv().fuse();
             futures::pin_mut!(next_ping);
+            // Unbiased `select!` (not the house `select_biased!`): a 2-way deadline-vs-ping
+            // race where either winner is re-checked next iteration, so bias is immaterial.
             futures::select! {
                 _ = deadline => return Err(AgreementError::Timeout(round)),
                 ping = next_ping => {

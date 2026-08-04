@@ -2,8 +2,8 @@
 //! + simulated p2p — the reliable acceptance bar (the co-located e2e is thermally saturated).
 //!
 //! It stands up a faithful slice of `node-full` for every node — the always-on unified FS
-//! engine, a real generation-0 distributed DKG, the merged Evaluate actor ([`eval_spawn`]) with
-//! its control mailbox, and the [`run_keyring_driver`] (whose ROLLOVER half stays inert here —
+//! engine, a real generation-0 distributed DKG, the merged Evaluate actor ([`EvalActor`]) with
+//! its control mailbox, and the [`KeyringDriver`] (whose ROLLOVER half stays inert here —
 //! `rollover_lead_days: 0`, the kill switch — so this scenario exercises exactly the reshare
 //! path). Exactly as in production there is **one p2p identity per host**: node 0 is both a
 //! share-holding committee member AND the host whose front door computes the fingerprints.
@@ -29,7 +29,7 @@
 //! The scenario is parameterized by `keep = active_generations`, the **single** retention window
 //! threaded through all THREE consumers exactly as `node-full` does: the node share-ring
 //! (`FpNode::with_generations_retained`), the FS directory (`FsState::open_with_keep_generations`),
-//! and the Evaluate actor's pinned-view window (`eval_spawn`'s `active_generations`). Run at the
+//! and the Evaluate actor's pinned-view window (`EvalActor::start`'s `active_generations`). Run at the
 //! default `keep = 3` AND at a non-default `keep = 2` — proving the crossover holds and the
 //! directory retains exactly `keep` generations when `N ≠ 3`, end-to-end.
 
@@ -37,6 +37,8 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
+mod common;
+
 use commonware_cryptography::ed25519;
 use commonware_cryptography::Signer;
 use commonware_math::algebra::Random as _;
@@ -44,12 +46,11 @@ use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
 use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Supervisor};
 use commonware_utils::ordered::Set;
 
-use fp_consensus::keyring::{run_keyring_driver, KeyringParams};
-use fp_consensus::marshal::FsEngine;
+use fp_consensus::keyring::{KeyringDriver, KeyringParams};
+use fp_consensus::{FsEngine, FsEngineConfig};
 use fp_core::{EpochStatus, PsoFpV1};
-use fp_p2p::{
-    dkg_run, eval_spawn, DirectGateway, DkgShare, LocalAgreement, OprfBackend,
-};
+use fp_p2p::{Ceremony, DirectGateway, DkgShare, EvalActor, EvalConfig};
+use fp_state::management::LocalAgreement;
 use fp_state::dedup::{DedupConfig, TimeAnchor};
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
 use fp_state::management::canonical_window;
@@ -180,7 +181,22 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         let (dtx, drx) = dkgs[idx].take().unwrap();
         let (k, dset, pset, nsc) = (key.clone(), node_set.clone(), node_set.clone(), dkg_ns.clone());
         dkg_handles.push(context.child("dkg").with_attribute("node", idx).spawn(move |c| {
-            dkg_run(dtx, drx, c, k, dset, pset, None, 0, nsc, None, PHASE_TIMEOUT, LocalAgreement)
+            Ceremony {
+                sender: dtx,
+                receiver: drx,
+                context: c,
+                my_key: k,
+                dealer_set: dset,
+                player_set: pset,
+                prior_share: None,
+                round: 0,
+                namespace: nsc,
+                previous: None,
+                phase_timeout: PHASE_TIMEOUT,
+                agreement: LocalAgreement,
+                min_acks: 0,
+            }
+            .run()
         }));
     }
     let mut shares: Vec<DkgShare> = Vec::with_capacity(N);
@@ -202,14 +218,16 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         .unwrap();
         let engine = FsEngine::new(
             context.child("node").with_attribute("node", idx),
-            pk.clone(),
             schemes[idx].clone(),
             state,
-        MgmtRestore::Restore,
             oracle.manager(),
             oracle.control(pk.clone()),
-            NonZeroU64::new(1_000_000).unwrap(),
-            format!("rs{idx}"),
+            FsEngineConfig::new(
+                pk.clone(),
+                MgmtRestore::Restore,
+                NonZeroU64::new(1_000_000).unwrap(),
+                format!("rs{idx}"),
+            ),
             backfills[idx].take().unwrap(),
         )
         .await
@@ -256,21 +274,21 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         let mut node = FpNode::<Suite>::with_generations_retained(keep as usize);
         node.install_epoch(EPOCH, 0, share.share.clone(), EpochStatus::Live);
         // Actor pinned-generation window = `keep` (the third of the aligned windows). The
-        // erased-share feed is unused here (no expiry) — receiver dropped, sends ignored.
-        let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
-        let (mailbox, combine) = eval_spawn(
+        // erased-share feed is unused here (no expiry) — its receiver is dropped, sends ignored.
+        let (mailbox, combine, _erased_rx) = EvalActor::start(
             context.child("eval").with_attribute("node", idx),
-            etx,
-            erx,
-            node_pks[idx].clone(),
-            node,
-            EPOCH,
-            gen0_sharing.clone(),
-            members.clone(),
-            N, // need = N
-            COMBINE_TIMEOUT,
-            keep as usize,
-            erased_tx,
+            EvalConfig {
+                sender: etx,
+                receiver: erx,
+                me: node_pks[idx].clone(),
+                node,
+                epoch: EPOCH,
+                sharing: gen0_sharing.clone(),
+                members: members.clone(),
+                need: N,
+                timeout: COMBINE_TIMEOUT,
+                active_generations: keep as usize,
+            },
         );
         mailboxes.push(mailbox);
         if idx == 0 {
@@ -319,9 +337,24 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
             finalize_members: finalize_members.clone(),
             next_epoch_floor: 0, // nothing recovered — a fresh scenario
         };
-        let initial = std::collections::BTreeMap::from([(EPOCH, share)]);
-        context.child("keyring").with_attribute("node", idx).spawn(move |c| {
-            run_keyring_driver(c, handle, rtx, rrx, mailbox, params, initial)
+        let initial = std::collections::BTreeMap::from([(EPOCH, common::to_round_output(share))]);
+        context.child("keyring").with_attribute("node", idx).spawn(move |c| async move {
+            let dkg = common::CeremonyRound { ctx: c.child("dkg_round") };
+            KeyringDriver {
+                ctx: c,
+                fs_handle: handle,
+                keyring_sender: rtx,
+                keyring_receiver: rrx,
+                sink: common::EvalSink(mailbox),
+                dkg,
+                params,
+                initial,
+                // The gen-0 ceremonies above ran externally (LocalAgreement, before the
+                // engines) — this scenario exercises exactly the reshare path.
+                boot: None,
+            }
+            .run()
+            .await
         });
     }
 
@@ -388,7 +421,7 @@ where
 /// Poll the directory until its latest finalized generation reaches `target` (or the budget runs
 /// out). Sleeps between polls so the deterministic runtime advances virtual time (letting the
 /// engines produce blocks and the drivers run their reshare rounds).
-async fn wait_for_generation<E>(ctx: &E, handle: &fp_consensus::marshal::FsHandle<Suite>, target: u32) -> bool
+async fn wait_for_generation<E>(ctx: &E, handle: &fp_consensus::FsMailbox<Suite>, target: u32) -> bool
 where
     E: Clock,
 {

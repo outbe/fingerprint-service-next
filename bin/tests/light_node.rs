@@ -8,9 +8,9 @@
 //! over its ONE identity:
 //!
 //! ```text
-//!   gRPC FingerprintService  ──direct──▶  DirectGateway/CombineHandle  ──"Q"/"S" (ch1)──▶  N committee nodes (eval_spawn)
+//!   gRPC FingerprintService  ──direct──▶  DirectGateway/CombineHandle  ──"Q"/"S" (ch1)──▶  N committee nodes (EvalActor)
 //!                                                     ▲
-//!                                                     └── the light node also does DirectoryClient.fetch("G"/"F", ch2) ──▶ directory_serve
+//!                                                     └── the light node also does DirectoryClient.fetch("G"/"F", ch2) ──▶ DirectoryServer
 //! ```
 //!
 //! The light node builds its half ENTIRELY from the fetched directory record (PK_e, the
@@ -41,9 +41,10 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintS
 use fp_grpc::ComputeService;
 use fp_node::FpNode;
 use fp_bin::light_sync;
+use fp_bin::oprf_adapter::OprfBackendAdapter;
 use fp_p2p::{
-    directory_refresh_channel, directory_serve, directory_serve_refreshing, eval_spawn, DirectGateway,
-    DirectoryClient, OprfBackend, OprfError,
+    directory_refresh_channel, DirectGateway, DirectoryClient, DirectoryServer, EvalActor, EvalConfig,
+    OprfError,
 };
 use fp_state::management::dkg::LocalCommittee;
 use fp_state::management::{canonical_window, EpochDirectory};
@@ -104,7 +105,7 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
             .collect();
         assert!(dir.finalize_epoch(epoch, 0, &dealt.sharing, &dir_members, opens, expires).unwrap().is_yes());
         let (dir_tx, dir_rx) = oracle.control(dir_pk.clone()).register(DIR_CH, quota).await.unwrap();
-        context.child("dir").spawn(move |_| directory_serve(dir_tx, dir_rx, dir));
+        context.child("dir").spawn(move |_| DirectoryServer::serve_static(dir_tx, dir_rx, dir));
 
         // ----- the committee nodes (Evaluate, ch1), each holding its own share, installed Live.
         // Each runs the merged actor over its ONE identity, exactly as `node-full` does; here
@@ -117,21 +118,21 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
             let mut node = FpNode::<Suite>::new();
             node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
             // No expiry in THIS test (added by a later one below) — the erased feed is
-            // unused, receiver dropped.
-            let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
-            let (mailbox, _combine) = eval_spawn(
+            // unused, its returned receiver dropped.
+            let (mailbox, _combine, _erased_rx) = EvalActor::start(
                 context.child("node"),
-                tx,
-                rx,
-                pk.clone(),
-                node,
-                epoch,
-                dealt.sharing.clone(),
-                committee.clone(),
-                need,
-                Duration::from_secs(5),
-                1, // active generations
-                erased_tx,
+                EvalConfig {
+                    sender: tx,
+                    receiver: rx,
+                    me: pk.clone(),
+                    node,
+                    epoch,
+                    sharing: dealt.sharing.clone(),
+                    members: committee.clone(),
+                    need,
+                    timeout: Duration::from_secs(5),
+                    active_generations: 1,
+                },
             );
             node_mailboxes.push(mailbox); // held for the test's lifetime
         }
@@ -175,23 +176,23 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
         // `fetched_need` shards must arrive over the wire.
         let members: Vec<(ed25519::PublicKey, u32)> =
             fetched.members.iter().map(|m| (m.p2p_key.clone(), m.node_id)).collect();
-        let (light_erased_tx, _light_erased_rx) = futures::channel::mpsc::unbounded();
-        let (_light_mailbox, combine) = eval_spawn(
+        let (_light_mailbox, combine, _light_erased_rx) = EvalActor::start(
             context.child("light_eval"),
-            light_ev_tx,
-            light_ev_rx,
-            light_pk.clone(),
-            FpNode::<Suite>::new(),
-            epoch,
-            fetched.sharing.clone(),
-            members,
-            fetched_need,
-            Duration::from_secs(5),
-            1, // active generations
-            light_erased_tx,
+            EvalConfig {
+                sender: light_ev_tx,
+                receiver: light_ev_rx,
+                me: light_pk.clone(),
+                node: FpNode::<Suite>::new(),
+                epoch,
+                sharing: fetched.sharing.clone(),
+                members,
+                need: fetched_need,
+                timeout: Duration::from_secs(5),
+                active_generations: 1,
+            },
         );
         let backend = DirectGateway::new(combine);
-        let service = ComputeService::new(backend);
+        let service = ComputeService::new(OprfBackendAdapter::new(backend));
 
         // ----- a `dbc` transaction settling in epoch 1 -----
         let data = pb::TransactionFingerprintData {
@@ -282,20 +283,20 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
             for (e, d) in dealt.iter().enumerate() {
                 node.install_epoch(e as u32, 0, d.shares[i].clone(), EpochStatus::Live);
             }
-            let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
-            let (mailbox, _combine) = eval_spawn(
+            let (mailbox, _combine, _erased_rx) = EvalActor::start(
                 context.child("node"),
-                tx,
-                rx,
-                pk.clone(),
-                node,
-                0,
-                dealt[0].sharing.clone(),
-                committee.clone(),
-                need,
-                Duration::from_secs(5),
-                1, // active generations
-                erased_tx,
+                EvalConfig {
+                    sender: tx,
+                    receiver: rx,
+                    me: pk.clone(),
+                    node,
+                    epoch: 0,
+                    sharing: dealt[0].sharing.clone(),
+                    members: committee.clone(),
+                    need,
+                    timeout: Duration::from_secs(5),
+                    active_generations: 1,
+                },
             );
             node_mailboxes.push(mailbox); // held for the test's lifetime
         }
@@ -322,7 +323,7 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
 
         let (srv_tx, srv_rx) = oracle.control(dir_pk.clone()).register(DIR_CH, quota).await.unwrap();
         let (mut refresh_tx, refresh_rx) = directory_refresh_channel();
-        context.child("dir").spawn(move |_| directory_serve_refreshing(srv_tx, srv_rx, dir, refresh_rx));
+        DirectoryServer::start(context.child("dir"), srv_tx, srv_rx, dir, refresh_rx);
 
         // ----- the light node's channels + links -----
         let (light_ev_tx, light_ev_rx) = oracle.control(light_pk.clone()).register(EVAL_CH, quota).await.unwrap();
@@ -342,20 +343,20 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
         let gw_members = |e: usize| -> Vec<(ed25519::PublicKey, u32)> {
             node_pks.iter().cloned().zip(dealt[e].shares.iter().map(|s| s.index.get())).collect()
         };
-        let (light_erased_tx, _light_erased_rx) = futures::channel::mpsc::unbounded();
-        let (mailbox, combine) = eval_spawn(
+        let (mailbox, combine, _light_erased_rx) = EvalActor::start(
             context.child("light_eval"),
-            light_ev_tx,
-            light_ev_rx,
-            light_pk.clone(),
-            FpNode::<Suite>::new(),
-            3,
-            dealt[3].sharing.clone(),
-            gw_members(3),
-            need,
-            Duration::from_secs(5),
-            3, // active generations
-            light_erased_tx,
+            EvalConfig {
+                sender: light_ev_tx,
+                receiver: light_ev_rx,
+                me: light_pk.clone(),
+                node: FpNode::<Suite>::new(),
+                epoch: 3,
+                sharing: dealt[3].sharing.clone(),
+                members: gw_members(3),
+                need,
+                timeout: Duration::from_secs(5),
+                active_generations: 3,
+            },
         );
         for (e, d) in dealt.iter().enumerate().take(3) {
             mailbox.install_view(e as u32, 0, d.sharing.clone());

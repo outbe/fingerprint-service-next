@@ -6,7 +6,8 @@ use commonware_cryptography::Signer;
 use commonware_math::algebra::Random as _;
 use fp_core::{ed25519, EpochStatus, IdentityPublic, MinSig, PsoFpV1};
 use fp_state::management::dkg::{Ceremony, DealtKey};
-use fp_state::management::{canonical_window, CommitteeError, EpochDirectory, WINDOW_DAYS};
+use fp_canonical::WINDOW_DAYS;
+use fp_state::management::{canonical_window, CommitteeError, EpochDirectory};
 use rand::{rngs::StdRng, SeedableRng};
 
 const EPOCH: u32 = 2907; // spec-0002 V1 epoch
@@ -62,8 +63,8 @@ fn finalize_and_serve_with_day_status() {
         assert!(m.endpoint.starts_with("node-"));
     }
 
-    // Window math: expires = e_end + W.
-    assert_eq!(expires, opens + 7 - 1 + WINDOW_DAYS);
+    // Window math: expires = e_end + W (constants from fp_canonical, the single home).
+    assert_eq!(expires, opens + 7 - 1 + WINDOW_DAYS as u64);
 }
 
 /// S6: a second, different PK_e for the same epoch is rejected (split-brain),

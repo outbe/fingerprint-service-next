@@ -10,7 +10,7 @@
 //! which is why it is one function here rather than a hand-synced copy in each binary.
 //!
 //! **One host, one identity.** There is exactly one key and one address per host: a committee
-//! node's `Evaluate` plane and its gRPC front door are the same peer (see `fp_p2p::eval_spawn`),
+//! node's `Evaluate` plane and its gRPC front door are the same peer (see `fp_p2p::EvalActor`),
 //! so the port budget is `n + light`, not `2n + light`.
 //!
 //! # Two modes, one [`Resolved`]
@@ -193,8 +193,8 @@ pub struct Resolved {
 /// [`Resolved`] picture, dispatching on [`Config::mode`] — the presence of `mesh { }` and nothing
 /// else.
 ///
-/// Every rejection happens here, at startup, before a socket is opened and before the
-/// `committee.mesh_warmup_secs` sleep: [`Config::mode`] rejects a half-configured *document* (a
+/// Every rejection happens here, at startup, before a socket is opened:
+/// [`Config::mode`] rejects a half-configured *document* (a
 /// seed-mode scalar beside a `mesh { }` block, or a missing one without it) and [`resolve_mesh`]
 /// rejects a half-configured *mesh* (a key that is not in this role's peer list, a duplicate peer,
 /// an unparseable address). Nothing downstream can tell the two modes apart, so the share index,
@@ -495,8 +495,8 @@ fn parse_peer(
 /// seed mode produces.
 ///
 /// Pure apart from reading `mesh.private_key_file`: no socket is opened and no address is
-/// resolved, so every rejection below lands in milliseconds at startup — before the
-/// `committee.mesh_warmup_secs` sleep — rather than looking like a network fault minutes later.
+/// resolved, so every rejection below lands in milliseconds at startup — before any p2p
+/// bring-up — rather than looking like a network fault minutes later.
 /// That matters because a mesh mismatch is otherwise INVISIBLE: each process builds its own peer
 /// map locally, nothing is gossiped, and a link that never authenticates is logged at `debug!`.
 ///
@@ -819,8 +819,8 @@ mod tests {
             assert_eq!(r.node_set, m.node_set);
             assert_eq!(r.directory_server, m.node_pks[0], "seed mode's directory server is node 0");
             assert_eq!(r.p2p, P2pPolicy::Local, "seed mode keeps upstream's local profile");
-            // The published endpoint text is exactly what `submit_gen0_finalize` used to build
-            // inline from the (pubkey, address) pair.
+            // The published endpoint text is exactly what the engine builds the gen-0
+            // `Finalize.members` from (the (pubkey, address) pair, enumerated sorted).
             assert_eq!(r.endpoint_of.len(), N, "only committee members are published");
             for j in 0..N {
                 assert_eq!(

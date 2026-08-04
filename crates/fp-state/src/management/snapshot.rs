@@ -40,7 +40,7 @@ use crate::wire::{
     MAX_PARTICIPANTS, MAX_QUALIFIED, MAX_SNAPSHOT_EPOCHS, MAX_SNAPSHOT_GENERATIONS,
 };
 
-use super::management::QualifiedLogs;
+use super::state::QualifiedLogs;
 
 /// The snapshot body format this build writes and understands. **Never renumber** (the same
 /// discipline as the `Command` wire tags): a restore that mis-reads a body would serve a wrong

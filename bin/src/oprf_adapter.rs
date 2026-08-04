@@ -1,0 +1,52 @@
+//! Adapts the in-process OPRF gateway ([`DirectGateway`]) to the gRPC
+//! [`fp_grpc::OprfBackend`] seam (refactoring plan §3.5) — the same move [`crate::fs_adapter`]
+//! makes for `FsMailbox` → `DedupBackend`, keeping `fp-grpc` free of an fp-p2p dependency.
+//! The passthrough is inherent-method to trait-method; the only logic here is the error
+//! mapping onto the seam's typed [`OprfBackendError`] classes (each of which the central
+//! `FpError` funnel maps to its own gRPC status).
+
+use ark_bn254::Fr;
+use commonware_cryptography::ed25519::PublicKey;
+use commonware_p2p::Sender;
+use commonware_runtime::{Clock, Spawner};
+
+use fp_grpc::{OprfBackend, OprfBackendError};
+use fp_p2p::{DirectGateway, OprfError};
+
+/// An [`OprfBackend`] over the host's in-process [`DirectGateway`] (both binaries' one
+/// production eval path: blind → gather+combine → verify σ vs `PK_e` → unblind → finalize).
+pub struct OprfBackendAdapter<S, E>(DirectGateway<S, E>);
+
+impl<S, E> OprfBackendAdapter<S, E> {
+    /// Wrap the assembled gateway as the gRPC seam's backend.
+    pub fn new(gateway: DirectGateway<S, E>) -> Self {
+        Self(gateway)
+    }
+}
+
+/// Map fp-p2p's transport-level [`OprfError`] onto the seam's three status classes:
+/// `UnknownEpoch` stays typed (`FailedPrecondition` upstream — don't retry with the same tx),
+/// `Transport` becomes `Unavailable` (retryable), and the computation failures
+/// (`Combine`/`VerificationFailed`/`Finalize`) stringify into `Failed` (`Aborted` upstream)
+/// at this transport boundary.
+fn to_backend_error(e: OprfError) -> OprfBackendError {
+    match e {
+        OprfError::UnknownEpoch(epoch) => OprfBackendError::UnknownEpoch { epoch },
+        OprfError::Transport(msg) => OprfBackendError::Unavailable(msg),
+        other => OprfBackendError::Failed(other.to_string()),
+    }
+}
+
+impl<S, E> OprfBackend for OprfBackendAdapter<S, E>
+where
+    S: Sender<PublicKey = PublicKey>,
+    E: Spawner + Clock + Send + Sync + 'static,
+{
+    async fn fingerprint_batch(
+        &self,
+        epoch: u32,
+        preimages: Vec<Vec<u8>>,
+    ) -> Result<Vec<Fr>, OprfBackendError> {
+        self.0.fingerprint_batch(epoch, preimages).await.map_err(to_backend_error)
+    }
+}

@@ -3,13 +3,13 @@
 //!
 //! `light_node.rs` covers the same wiring on the simulated network, but it cannot see this
 //! test's subject: a light node shares the mesh with full nodes that run an always-on Simplex,
-//! and Simplex broadcasts votes (channel 5) and certificates (6) — and the marshal proposes
-//! blocks (9) — with `Recipients::All`, which the router fans out to every *connected* peer
-//! with no primary/secondary filter. The marshal's resolver (7) and backfill (8) address peers
+//! and Simplex broadcasts votes (channel 3) and certificates (4) — and the marshal proposes
+//! blocks (7) — with `Recipients::All`, which the router fans out to every *connected* peer
+//! with no primary/secondary filter. The marshal's resolver (5) and backfill (6) address peers
 //! drawn from the p2p oracle, which likewise knows the light node. A receiving peer builds its
 //! rate-limiter map only from the channels it registered, so an unregistered channel is
 //! `Error::InvalidChannel` and tears the WHOLE connection down — including the Evaluate link
-//! the light node needs. Before `node-light` registered drain sinks on 5-9 its links churned at
+//! the light node needs. Before `node-light` registered drain sinks on the FS ids its links churned at
 //! the Simplex vote rate; the simulated network in `light_node.rs` runs no Simplex at all, so
 //! nothing caught it.
 //!
@@ -17,7 +17,7 @@
 //!   1. the light node's `F` equals a full node's, **repeatedly** over a sustained window, and
 //!   2. its p2p log shows one connection per committee peer, not a reconnect loop.
 //!
-//! Heavy (spawns 5 binaries + p2p warmup + live DKG), so `#[ignore]`d like the other
+//! Heavy (spawns 5 binaries + p2p mesh formation + live DKG), so `#[ignore]`d like the other
 //! multi-process tests — run with `cargo test -p fp-bin --test light_multiprocess --release --
 //! --ignored`.
 
@@ -94,10 +94,11 @@ async fn light_node_joins_a_real_committee_and_keeps_its_links() {
     std::fs::create_dir_all(&dir).unwrap();
     let _cluster = common::spawn_cluster(&dir, &OPTS);
 
-    // The committee boots (mesh warmup + distributed DKG + the gen-0 Finalize a light node
-    // fetches).
+    // The committee boots (mesh formation + the gen-0 driver rounds + the Finalize a light
+    // node fetches). Budget: 4 serialized gen-0 rounds (~12 s each) plus one boot-retry
+    // grid wave (~30-60 s) if the first round catches the 5-process mesh still forming.
     let full = OPTS.client(0);
-    let fp_full = fp_until(&full, 12, 400, "node0").await;
+    let fp_full = fp_until(&full, 12, 900, "node0").await;
     assert_eq!(fp_full.len(), 32, "F is a 32-byte field element");
 
     // The light node fetches the epoch directory from a full node and gathers `t` shards over

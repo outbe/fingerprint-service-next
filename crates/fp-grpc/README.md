@@ -48,7 +48,7 @@ The generated wire code lives under `src/net/**` and is not documented here.
 | Item | Role |
 |---|---|
 | `FingerprintService<B, D>` | The single gRPC service, generic over an OPRF backend `B` and a dedup backend `D`. `build_preimage` maps each tx → `(key_epoch, canonical(tx))`; the batch handler groups items by epoch, runs one OPRF round per epoch via `B`, then claims that epoch's `F`s via `D`. Maps failures to `Status` (`InvalidArgument` bad input, `FailedPrecondition` unknown epoch, `Unavailable` committee unreachable, `Aborted` failed compute/dedup). |
-| `OprfBackend` (trait) | The OPRF seam (re-exported from `fp-p2p`): `fingerprint_batch(epoch, preimages) → Vec<Fr>`. Implemented by `fp-p2p`'s `GatewayClient` / `DirectGateway` (distributed) and by the test-only in-process `InProcessOprf` reference gateway. Keeps this crate off the p2p mesh. |
+| `OprfBackend` (trait) / `OprfBackendError` | The OPRF seam, **defined here** beside `DedupBackend` (plan §3.5): `fingerprint_batch(epoch, preimages) → Vec<Fr>` — one round, one `F` per preimage in input order, combined signatures verified against `PK_e` before returning. The binary adapts `fp-p2p`'s `GatewayClient` / `DirectGateway` onto it at wiring time; the test-only in-process `InProcessOprf` reference gateway implements it directly. `OprfBackendError` (`UnknownEpoch` / `Unavailable` / `Failed`) funnels into `FpError` → `FailedPrecondition` / `Unavailable` / `Aborted`. Keeps this crate off the p2p mesh. |
 | `DedupBackend` (trait) / `NoDedup` | The dedup seam: `claim` (page of `ClaimEntry` under one cursor) and `seal` both **submit to the consensus log and await finalization**. Defined here so the transport crate has no dependency on the consensus engine (the binary adapts an `FsHandle`, avoiding an `fp-grpc → fp-consensus` cycle). `NoDedup` is the compute-only stub — never called on the empty-context path, errors if invoked. |
 | `serve` / `serve_mtls` | Bind the volo `FingerprintServiceServer` on a TCP socket. `serve` = plaintext h2c; `serve_mtls` (behind the `tls` feature → `volo-grpc/rustls`) takes a `ServerTlsConfig` for the mutually-authenticated public edge. Cert provisioning is a deployment concern outside this crate. |
 
@@ -74,12 +74,14 @@ The generated wire code lives under `src/net/**` and is not documented here.
 
 ## Dependencies & consumers
 
-- **Depends on:** `fp-core` (`PsoFpV1` suite, `fr_to_be32`, group types), `fp-canonical`
-  (`canonical_with_policy` / `SchemePolicy` / `epoch_of` / `Direction`), `fp-state` (dedup `ClaimEntry` /
-  `ClaimStatus` / `LoaderContext` / `SealHandle`, and management-plane DKG in tests),
-  `fp-p2p` (the `OprfBackend` seam + `GatewayClient`), `fp-node` (`FpNode`, for the in-process
-  reference gateway), `volo` / `volo-grpc` / `pilota` (transport), `bs58`, `tokio`,
-  `thiserror`; `volo-build` at build time.
+- **Depends on:** type crates only (plan §3.5) — `fp-core` (`PsoFpV1` suite, `fr_to_be32`,
+  group types), `fp-canonical` (`canonical_with_policy` / `SchemePolicy` / `epoch_of` /
+  `Direction`), `fp-types` (dedup vocabulary: `ClaimEntry` / `ClaimStatus` /
+  `LoaderContext` / `SealHandle` / `SealRecord`), `ark-bn254` (`Fr`),
+  `volo` / `volo-grpc` / `pilota` (transport), `bs58`, `thiserror`; `volo-build` at build
+  time. Dev-only: `fp-p2p` (`GatewayClient` / `EvalActor`, adapted onto `OprfBackend` by a
+  test adapter), `fp-state` (`LocalCommittee` test DKG), `fp-node` (`FpNode`, for the
+  in-process reference gateway), `tokio`.
 - **Used by:** the FS node binaries — `node-full` wires a distributed/co-located
   `OprfBackend` + the `FsBackendAdapter` (an `FsHandle` → `DedupBackend` adapter) and calls
   `serve`; `node-light` wires an `OprfBackend` + `NoDedup` for the compute-only deployment.

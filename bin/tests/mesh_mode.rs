@@ -19,7 +19,7 @@
 //!      submissions dedup to one command *only* if those bytes agree, and the endpoint text in
 //!      them comes straight from each host's own copy of `committee_peers`.
 //!
-//! Heavy (spawns 4 binaries + p2p warmup + live DKG + dedup finalization), so `#[ignore]`d like
+//! Heavy (spawns 4 binaries + p2p mesh formation + live DKG + dedup finalization), so `#[ignore]`d like
 //! the other multi-process tests — run with
 //! `cargo test -p fp-bin --test mesh_mode --profile ci -- --ignored` (the profile CI builds the
 //! gates with: `release` optimisation without its fat-LTO link — see `[profile.ci]` in the root
@@ -140,7 +140,8 @@ async fn claim_until(
 
 /// The `(share index, endpoint text, p2p key)` vector host `i` will submit in its generation-0
 /// `Finalize`, rebuilt from the config file that host is actually running — the same two lines
-/// `node-full::submit_gen0_finalize` builds it from (`node_set` enumerated, `endpoint_of`).
+/// the engine builds `KeyringParams::finalize_members` from (`node_set` enumerated,
+/// `endpoint_of`; `fp_bin::engine::wiring`).
 fn gen0_members(cfg_path: &Path) -> Vec<(u32, String, String)> {
     let cfg = Config::load(cfg_path.to_str().expect("utf8 path")).expect("the node's own config");
     let r = resolve(&cfg, Role::Full).expect("the node's own resolution");
@@ -165,12 +166,12 @@ async fn a_declared_mesh_committee_boots_and_dedups_across_processes() {
     // 1. The committee boots over DECLARED addresses: four processes that know each other only
     // through `mesh.committee_peers` complete the distributed DKG.
     let c0 = OPTS.client(0);
-    // 1200 attempts = 240 s, against a boot that costs ~65 s here (12 s fixed mesh warmup, then
-    // the DKG). The old 400 (80 s) left ~15 s of margin and CI spent it: the gate failed having
-    // burned the budget exactly (80.60 s), on a runner with a fraction of the cores. The boot is
-    // not CPU-bound — measured at 65.05 s on `[profile.ci]` against 63.20 s on `release`, so the
-    // margin is what was wrong, not the profile. A budget only costs wall clock when the test is
-    // already failing; on success this returns as soon as the committee serves.
+    // 1200 attempts = 240 s, against a boot measured at ~65 s under the OLD 12 s fixed warmup
+    // + one-shot DKG shape (the warmup is gone — boot rounds now start as soon as consensus
+    // finalizes, so the boot should only get faster; the margin stays because CI once burned
+    // an 80 s budget exactly, on a runner with a fraction of the cores). A budget only costs
+    // wall clock when the test is already failing; on success this returns as soon as the
+    // committee serves.
     let fp_a = fp_until(&c0, 12, 1200, "node0 (mesh mode)").await;
     assert_eq!(fp_a.len(), 32, "F is a 32-byte field element");
     assert_eq!(fp_a, try_fp(&c0, 12).await.expect("second"), "same tx ⇒ same F");

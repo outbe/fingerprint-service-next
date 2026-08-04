@@ -1,13 +1,20 @@
-//! # fp-types — shared FS constants + type aliases
+//! # fp-types — shared FS constants, type aliases + the dedup outcome vocabulary
 //!
 //! The single source of truth for what the FS binaries (`node-full`, `node-light`)
 //! previously duplicated with "must match" comments: the p2p **namespaces**, the multiplexed
-//! **channel ids**, and the shared **scheme / suite** type aliases. Centralizing them here
-//! mirrors alto's `types/` crate (`NAMESPACE` + channel/epoch consts + `Scheme` aliases) and
+//! **channel ids**, and the shared **suite** type alias. Centralizing them here
+//! mirrors alto's `types/` crate (`NAMESPACE` + channel/epoch consts + aliases) and
 //! makes the "must match" invariant a compile-time fact instead of a hand-kept comment.
 //!
-//! Only the truly-shared *constants* + *aliases* live here; the consensus block
-//! (`FsBlock`) stays in `fp-consensus`.
+//! [`dedup`] holds the dedup **outcome vocabulary** (`ClaimEntry`/`ClaimOutcome`/
+//! `ClaimStatus`/`LoaderContext`/`SealHandle`/`SealRecord`) so transport-facing crates can
+//! speak it without an fp-state (and thus commonware-storage/runtime) dependency.
+//!
+//! Otherwise only the truly-shared *constants* + *aliases* live here; the consensus block
+//! (`FsBlock`) stays in `fp-consensus`. This crate deliberately depends on nothing heavier
+//! than `fp-core` + `commonware-codec` — it is the leaf every plane can share.
+
+pub mod dedup;
 
 /// The authenticated-p2p handshake namespace for the whole FS mesh (DKG, Evaluate,
 /// directory, and the unified FS consensus data plane). Every peer — full or light — must
@@ -16,36 +23,55 @@ pub const P2P_NAMESPACE: &[u8] = b"pso-fp-fs-p2p-v1";
 
 /// The Simplex/marshal certificate namespace for the always-on unified FS consensus plane.
 /// Only full nodes (which run consensus) use this.
-pub const DEDUP_NAMESPACE: &[u8] = b"pso-fp-fs-dedup-v1";
+///
+/// Renamed (`DEDUP_NAMESPACE`) + rebyted (`b"pso-fp-fs-dedup-v1"`) 2026-08-03 under the
+/// no-fleet freedom; the value is frozen at first production deployment.
+pub const FS_NAMESPACE: &[u8] = b"pso-fp-fs-v1";
 
 // ----- Multiplexed p2p channel ids (shared across the binaries; MUST match) -----
+//
+// The full registry: 8 contiguous ids, 0–7, constantinople-style. One DKG channel (the
+// boot/reshare split and its historical id gaps were erased in the Phase 6 fresh-genesis
+// renumber). Adding a channel is a hard-rule violation (§10.1): a new wire payload is a
+// new frame kind on an existing channel.
 
-/// Distributed DKG (Feldman–Desmedt over p2p) — the one-shot generation-0 birth.
+/// Distributed DKG (Feldman–Desmedt over p2p) — **every** ceremony rides this one channel:
+/// gen-0 boot rounds, proactive reshares, and epoch-rollover DKGs alike.
+///
+/// One channel is safe because there is **one owner**: the keyring driver runs every
+/// ceremony through the persistent `KeyringDkgChannel` primitive (fresh receiver per round)
+/// and serializes its own rounds, tagging every frame with the packed
+/// [`key_round`]`(epoch, generation)` namespace and rejecting frames for a round it is not
+/// running. That single-owner serialization + `key_round` tagging is the cross-round
+/// isolation story that previously justified a second id (`DKG_RESHARE_CHANNEL` = 10,
+/// deleted in the Phase 6 merge, when boot's raw one-shot receiver still consumed this
+/// channel directly).
 pub const DKG_CHANNEL: u64 = 0;
 /// OPRF `Evaluate` (gateway → nodes; the hot data-plane path).
 pub const EVAL_CHANNEL: u64 = 1;
-/// Proactive-reshare DKG (Feldman–Desmedt, `previous`-carrying) — a **dedicated, persistent**
-/// channel so the recurring reshare driver can own it for the process lifetime and hand each
-/// round a fresh receiver (the boot DKG's `DKG_CHANNEL` receiver is consumed once). Every full
-/// node must agree on this id, exactly as `DKG_CHANNEL`.
-pub const DKG_RESHARE_CHANNEL: u64 = 10;
 /// `GetEpoch` directory service — a light node fetches the finalized
 /// `(PK_e, committee incl. ed25519 keys, window, sharing)` record here.
 pub const DIRECTORY_CHANNEL: u64 = 2;
 /// Unified FS Simplex vote channel.
-pub const DEDUP_VOTE_CHANNEL: u64 = 5;
+pub const FS_VOTE_CHANNEL: u64 = 3;
 /// Unified FS Simplex certificate channel.
-pub const DEDUP_CERT_CHANNEL: u64 = 6;
+pub const FS_CERT_CHANNEL: u64 = 4;
 /// Unified FS Simplex resolver channel.
-pub const DEDUP_RESOLVER_CHANNEL: u64 = 7;
+pub const FS_RESOLVER_CHANNEL: u64 = 5;
 /// Unified FS marshal block-backfill channel.
-pub const DEDUP_BACKFILL_CHANNEL: u64 = 8;
+pub const FS_BACKFILL_CHANNEL: u64 = 6;
 /// Unified FS buffered block-broadcast channel.
-pub const DEDUP_BROADCAST_CHANNEL: u64 = 9;
+pub const FS_BROADCAST_CHANNEL: u64 = 7;
 
 /// Maximum authenticated-p2p frame size (1 MiB).
 pub const MAX_MSG: u32 = 1 << 20;
-/// Per-channel inbound message backlog before backpressure.
+/// Per-channel inbound mailbox capacity — a DROP threshold, not backpressure (verified
+/// against commonware-p2p 2026.7, `authenticated/lookup`): each registered channel gets a
+/// bounded mailbox of this size; the peer actor enqueues inbound frames non-blocking and
+/// the channel's overflow policy rejects at capacity (`Inbound::handle` returns `false`),
+/// so a frame arriving at a full mailbox is silently discarded — deliberate upstream, as
+/// blocking would stall the same read loop that services keep-alive pings. The per-channel
+/// quota (below) is the actual backpressure: exceeding it sleeps that peer's read loop.
 pub const BACKLOG: usize = 256;
 
 // ----- Per-channel inbound quotas, messages/second (shared across the binaries; MUST match).
@@ -92,8 +118,11 @@ pub const fn key_round(epoch: u32, generation: u32) -> u64 {
 /// The production OPRF suite: BLS12-381 MinSig, `N3f1`, BN254 Poseidon2 finalization.
 pub type Suite = fp_core::PsoFpV1;
 
-/// The Simplex/marshal certificate scheme (ed25519) — the FS validator set's signing scheme.
-pub type Scheme = commonware_consensus::simplex::scheme::ed25519::Scheme;
+// NOTE (Phase 6): the `Scheme` alias (ed25519 Simplex certificate scheme) was deleted — it
+// had zero consumers (fp-consensus/bin name `commonware_consensus::simplex::scheme::ed25519`
+// directly) and its `commonware-consensus` dependency was the only thing dragging the
+// commonware storage/runtime subtree into this crate's cone, defeating the leaf-crate
+// purpose of hosting [`dedup`] here.
 
 /// Cooperative tokio worker threads for the FS binaries (shared by `node-full` and
 /// `node-light`). 4 (not the default 2): the always-on FS consensus engine's ~8 async loops

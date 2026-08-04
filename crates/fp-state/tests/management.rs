@@ -64,11 +64,15 @@ fn same_log_yields_identical_state() {
     let mut node1 = ManagementState::<PsoFpV1>::new();
     let mut node2 = ManagementState::<PsoFpV1>::new();
 
-    // Apply the same log in two different chunkings but the same order.
+    // Apply the same log per command (the consensus path: one `apply` per ordered command)
+    // in two different chunkings but the same order — every command applies cleanly.
     let (first, second) = log.split_at(2);
-    assert!(node1.apply_log(first.iter().cloned()).is_empty());
-    assert!(node1.apply_log(second.iter().cloned()).is_empty());
-    assert!(node2.apply_log(log).is_empty());
+    for cmd in first.iter().cloned().chain(second.iter().cloned()) {
+        let _ = node1.apply(cmd).expect("clean log");
+    }
+    for cmd in log {
+        let _ = node2.apply(cmd).expect("clean log");
+    }
 
     let day = canonical_window(A).0;
     for n in [&node1, &node2] {
@@ -270,7 +274,9 @@ fn snapshot_restore_preserves_everything_served() {
     let mut rng = StdRng::seed_from_u64(0x54);
     let (log, pk_e) = sample_log(&mut rng);
     let mut state = ManagementState::<PsoFpV1>::new();
-    assert!(state.apply_log(log).is_empty(), "the sample log applies cleanly");
+    for cmd in log {
+        let _ = state.apply(cmd).expect("the sample log applies cleanly");
+    }
     // …plus a DKG agreement, so the round-trip covers all three command families.
     let agreed: Vec<(IdentityPublic<PsoFpV1>, [u8; 32])> =
         (1..=3u64).map(|i| (p2p_key(i), [i as u8; 32])).collect();

@@ -9,16 +9,24 @@
 //! node reproduces byte-identically.
 //!
 //! ## What lives here
-//! - [`command`] — [`DedupCommand`], the totally-ordered inputs (Claim/Seal/Evict),
-//!   carried inline in each FS consensus block as variants of the unified
-//!   `FsCommand` (the same log the management commands ride).
-//! - [`context`] — [`LoaderContext`], the opaque 32-byte dedup discriminator.
+//! - The **outcome vocabulary** — [`ClaimEntry`] (+ decode bounds), [`LoaderContext`],
+//!   [`ClaimOutcome`]/[`ClaimStatus`], [`SealHandle`], [`SealRecord`] — is defined in
+//!   [`fp_types::dedup`] since Phase 6 (so transport crates can name it without this
+//!   crate's storage cone) and re-exported here at the old paths ([`command`]/[`context`]
+//!   are path-stability shims). The ordered inputs (Claim/Seal/Evict) themselves are
+//!   variants of the unified `FsCommand` (`crate::fs::command`, the same log the
+//!   management commands ride); there is no separate dedup command codec.
 //! - [`accumulator`] — the order-independent per-bucket state-root accumulator.
+//! - [`decision`] — the **pure** claim/seal verdicts (claim status, `PL-255` seal count
+//!   binding, the Phase-7 seal sum binding + its [`PoolSum`] read model): table-tested, no
+//!   storage runtime.
 //! - [`error`] — [`DedupError`], the typed divergence signals.
 //! - [`value`] — the persistent [`DedupValue`]/[`SealRecord`] records.
 //! - [`window`] — height-deterministic time & retention arithmetic.
-//! - [`state`] — [`DedupState`], the deterministic [`DedupCommand`]-driven state
-//!   machine composing the disk-resident `freezer` store directly (generic over the
+//! - `bloom` — the per-bucket negative cache (claim fast path) and its honesty contract.
+//! - [`state`] — [`DedupState`], the deterministic state machine
+//!   (`apply_claim_batch`/`apply_seal`/`apply_evict`, dispatched by `FsState::apply`)
+//!   composing the disk-resident `freezer` store directly (generic over the
 //!   runtime context `E`; no store-abstraction layer). Its per-block durability commit also
 //!   carries an application [`SidecarRecord`] (the FS management half's snapshot) in the SAME
 //!   atomic metadata commit, so the two halves of `FsState` are never durable at different
@@ -31,20 +39,32 @@
 //! those live in L2, which reads this module's finalized state.
 
 pub mod accumulator;
-pub mod command;
-pub mod context;
+mod bloom;
+pub mod decision;
 pub mod error;
 pub mod state;
 pub mod value;
 pub mod window;
 
+/// Path-stability shim (Phase 6): the [`ClaimEntry`] payload + decode bound moved to
+/// [`fp_types::dedup`]; the pre-move `dedup::command::*` paths keep resolving here.
+pub mod command {
+    pub use fp_types::dedup::{ClaimEntry, MAX_CLAIMS_PER_BATCH};
+}
+/// Path-stability shim (Phase 6): [`LoaderContext`] moved to [`fp_types::dedup`]; the
+/// pre-move `dedup::context::*` paths keep resolving here.
+pub mod context {
+    pub use fp_types::dedup::{LoaderContext, CONTEXT_LEN};
+}
+
 pub use accumulator::{committed_root, BucketAccumulator, SumAccumulator};
-pub use command::{ClaimEntry, DedupCommand, MAX_CLAIMS_PER_BATCH};
+pub use command::{ClaimEntry, MAX_CLAIMS_PER_BATCH};
 pub use context::LoaderContext;
+pub use decision::{claim_decision, seal_count_binding, seal_sum_binding, BucketSums, PoolSum};
 pub use error::DedupError;
 pub use state::{
     ApplyError, ApplyResult, ClaimOutcome, ClaimStatus, DedupConfig, DedupState, SealHandle,
-    SidecarRecord, StoreContext,
+    SidecarRecord, StoreContext, MGMT_SNAPSHOT_SIDECAR,
 };
 pub use value::{DedupValue, SealRecord};
 pub use window::TimeAnchor;

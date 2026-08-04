@@ -41,12 +41,14 @@ use thiserror::Error;
 pub const DST: &[u8] = b"PSO-FP-v1";
 /// Preimage layout version. Bumping this is a new spec (`PSO-FP-v2`).
 pub const SPEC_VERSION: u8 = 1;
-/// Canonical epoch length in days (`L`, spec-0001 §5) — MUST match
-/// `fp_state::management::EPOCH_LEN_DAYS`.
+/// Canonical epoch length in days (`L`, spec-0001 §5) — the **single** cross-repo home of
+/// this constant: `fp_state`'s window/directory arithmetic derives from it (no local twin),
+/// pinned by fp-state's `expiry_agrees_with_the_directorys_canonical_window` cross-check.
 pub const EPOCH_LEN_DAYS: u32 = 7;
 /// Epoch length in seconds (`L · 86400`) — the granularity of key selection.
 pub const EPOCH_LEN_SECS: u64 = EPOCH_LEN_DAYS as u64 * 86_400;
-/// Settlement-lag acceptance window in days (`W`, spec-0001 §5).
+/// Settlement-lag acceptance window in days (`W`, spec-0001 §5) — single home, as with
+/// [`EPOCH_LEN_DAYS`].
 pub const WINDOW_DAYS: u32 = 21;
 /// The financial-institution identifier schemes accepted when a deployment configures none:
 /// `dbc` + `aba` (see [`SchemePolicy`]).

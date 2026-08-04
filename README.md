@@ -36,7 +36,7 @@ is `index` and the gRPC port. Write one config per node and start them:
 for i in 0 1 2 3; do
   cat > node$i.conf <<EOF
 node        { seed = 7, size = 4, index = $i, epoch = 2907, base_port = 18100 }
-committee   { combine_timeout_ms = 8000, mesh_warmup_secs = 12 }
+committee   { combine_timeout_ms = 8000 }
 dedup       { enabled = true, genesis_secs = 1758628800, block_interval_secs = 1 }
 fingerprint { financial_institution_id_schemes = ["dbc", "aba"] }
 grpc        { listen = "127.0.0.1:1800$i" }
@@ -98,7 +98,7 @@ is a startup error, never a silently defaulted one.
 |---|---|
 | `node` | `index`, `epoch` in both modes; `seed`, `size`, `base_port`, `light_nodes` in **seed mode** only — node `i` binds `base_port + i`, light slot `i` binds `base_port + n + i` |
 | `mesh` | **mesh mode**: `listen`, `private_key_file`, `committee_peers`, `light_peers`, `profile`, `allow_private_ips`, `bypass_ip_check` — declared identities and addresses, for a committee spread across hosts |
-| `committee` | `combine_timeout_ms`, `mesh_warmup_secs`, DKG/reshare phase and agreement deadlines |
+| `committee` | `combine_timeout_ms`, DKG/reshare phase and agreement deadlines (no mesh-warmup knob: gen-0 boot DKGs are height-anchored, fail-safe keyring-driver rounds) |
 | `dedup` | `enabled`, `genesis_secs`, `block_interval_secs`, `blocks_per_epoch`, `reshare_interval_blocks` (`0` disables proactive resharing), `rollover_lead_days` (days of DKG lead before each new week opens; default `2`, `0` = **kill switch** back to single-epoch behavior), `active_generations` |
 | `fingerprint` | `financial_institution_id_schemes` — the accepted `{scheme}:{value}` identifier schemes, default `["dbc", "aba"]` |
 | `grpc` | `listen` |

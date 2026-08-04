@@ -54,11 +54,6 @@ impl From<bool> for Changed {
     }
 }
 
-/// Canonical epoch length in days (`L`, spec-0001 §5). `e = ⌊day / L⌋`.
-pub const EPOCH_LEN_DAYS: u64 = 7;
-/// Settlement-lag window in days (`W`, spec-0004 §4): a key lives until `e_end + W`.
-pub const WINDOW_DAYS: u64 = 21;
-
 /// How many reshare generations of an epoch the directory retains by default. A
 /// proactive reshare publishes a new generation's `Y_i` (same `PK_e`); the last few
 /// are kept so an in-flight OPRF round pinned to a generation still finds its `Y_i`
@@ -67,10 +62,20 @@ pub const DEFAULT_KEEP_GENERATIONS: usize = 3;
 
 /// The canonical `[opens_day, expires_day]` validity window for an epoch:
 /// `[e·L, e·L + L − 1 + W]` in absolute days (`absday = days since 1970-01-01`).
+///
+/// `L`/`W` come from [`fp_canonical`] — the single cross-repo home of the window
+/// constants (spec-0001 §5 / spec-0004 §4). Day arithmetic is `u64` (absolute days
+/// exceed `u32` well within the design horizon of `epoch: u32`), so the `u32`
+/// constants are widened exactly (`as u64` on values ≤ 21 is lossless); the whole
+/// expression stays overflow-free for every `u32` epoch (`max ≈ 3·10^10 ≪ 2^64`).
+/// Agreement with the dedup retention arithmetic is pinned by
+/// `dedup::window`'s `expiry_agrees_with_the_directorys_canonical_window` test.
 pub fn canonical_window(epoch: u32) -> (u64, u64) {
-    let opens = epoch as u64 * EPOCH_LEN_DAYS;
-    let e_end = opens + EPOCH_LEN_DAYS - 1;
-    (opens, e_end + WINDOW_DAYS)
+    let l = fp_canonical::EPOCH_LEN_DAYS as u64;
+    let w = fp_canonical::WINDOW_DAYS as u64;
+    let opens = epoch as u64 * l;
+    let e_end = opens + l - 1;
+    (opens, e_end + w)
 }
 
 /// One committee member as published in the directory: its participant index,

@@ -1,5 +1,5 @@
 //! One-process wiring of the full topology: the gRPC `FingerprintService` →
-//! `GatewayClient` → the committee's **merged Evaluate actors** (`eval_spawn`), all over
+//! `GatewayClient` → the committee's **merged Evaluate actors** (`EvalActor`), all over
 //! commonware-p2p on one deterministic runtime. The client sends a remote `"C"` to host 0,
 //! which gathers the round — contributing its own shard in-process — and answers `"R"`. The
 //! service's async handler awaits that round trip; the resulting `F` matches a direct
@@ -24,16 +24,39 @@ use fp_canonical::{canonical, epoch_of, Direction};
 use fp_state::management::dkg::LocalCommittee;
 use fp_core::{ed25519, EpochStatus, FpSuite, PsoFpV1, N3f1};
 use fp_node::FpNode;
-use fp_p2p::{eval_spawn, GatewayClient};
+use fp_p2p::{EvalActor, EvalConfig, GatewayClient};
 
 use crate::net::pso::transaction_fingerprinting::common::v1 as common;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 // The generated v1 service trait (brings `compute_*` into scope) + our compute-only struct.
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintService as _;
 use fp_core::fr_to_be32;
+use crate::oprf_backend::{OprfBackend, OprfBackendError};
 use crate::ComputeService;
 
 type Suite = PsoFpV1;
+
+/// Test adapter: bridge fp-p2p's remote committee client onto the crate-local
+/// [`OprfBackend`] seam — the same adaptation the binary performs at wiring time
+/// (fp-p2p is a dev-dependency only; the trait is local and the impl lives here,
+/// so no orphan-rule friction). Error classes map exactly as the production
+/// adapter must: `UnknownEpoch` → `UnknownEpoch`, `Transport` → `Unavailable`,
+/// everything else → `Failed`.
+struct P2pOprf(GatewayClient);
+
+impl OprfBackend for P2pOprf {
+    async fn fingerprint_batch(
+        &self,
+        epoch: u32,
+        preimages: Vec<Vec<u8>>,
+    ) -> Result<Vec<ark_bn254::Fr>, OprfBackendError> {
+        self.0.fingerprint_batch(epoch, preimages).await.map_err(|e| match e {
+            fp_p2p::OprfError::UnknownEpoch(epoch) => OprfBackendError::UnknownEpoch { epoch },
+            fp_p2p::OprfError::Transport(msg) => OprfBackendError::Unavailable(msg),
+            other => OprfBackendError::Failed(other.to_string()),
+        })
+    }
+}
 
 #[test]
 fn grpc_front_door_over_p2p_committee() {
@@ -84,21 +107,21 @@ fn grpc_front_door_over_p2p_committee() {
             // Pure-OPRF wiring test: the epoch is installed Live directly, so the lifecycle
             // mailbox is left idle (both handles are dropped immediately — the actor must keep
             // serving with its control channel closed). The erased-share feed is likewise
-            // unused (receiver dropped, sends ignored).
-            let (erased_tx, _erased_rx) = futures::channel::mpsc::unbounded();
-            drop(eval_spawn(
+            // unused (the returned receiver is dropped with the rest, sends ignored).
+            drop(EvalActor::start(
                 context.child("host"),
-                tx,
-                rx,
-                pk.clone(),
-                node,
-                epoch,
-                dealt.sharing.clone(),
-                g_members.clone(),
-                need,
-                Duration::from_secs(5),
-                1, // single-generation test committee
-                erased_tx,
+                EvalConfig {
+                    sender: tx,
+                    receiver: rx,
+                    me: pk.clone(),
+                    node,
+                    epoch,
+                    sharing: dealt.sharing.clone(),
+                    members: g_members.clone(),
+                    need,
+                    timeout: Duration::from_secs(5),
+                    active_generations: 1, // single-generation test committee
+                },
             ));
         }
         let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
@@ -120,7 +143,7 @@ fn grpc_front_door_over_p2p_committee() {
             client_tx,
             client_rx,
         );
-        let service = ComputeService::new(client);
+        let service = ComputeService::new(P2pOprf(client));
 
         // A `dbc` transaction settling in epoch 1.
         let data = pb::TransactionFingerprintData {

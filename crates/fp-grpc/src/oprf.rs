@@ -16,16 +16,17 @@ use commonware_utils::Participant;
 
 use fp_core::{csprng, EpochStatus, FpSuite, GroupKey, PartialSignature, Point, PsoFpV1, Scalar, Sharing};
 use fp_node::FpNode;
-use fp_p2p::{OprfBackend, OprfError};
 use fp_state::management::dkg::DealtKey;
+
+use crate::oprf_backend::{OprfBackend, OprfBackendError};
 
 type Suite = PsoFpV1;
 type Var = <Suite as FpSuite>::Variant;
 
 /// Why an in-process `Combine` failed (availability / well-formedness only — a wrong
 /// result is caught by the BDP's `PK_e` pairing, not here).
-// Diagnostic-only (formatted via `{:?}` into an `OprfError::Combine` string); the fields
-// are read solely by the derived `Debug`, which the dead-code lint doesn't count.
+// Diagnostic-only (formatted via `{:?}` into an `OprfBackendError::Failed` string); the
+// fields are read solely by the derived `Debug`, which the dead-code lint doesn't count.
 #[derive(Debug)]
 #[allow(dead_code)]
 enum GatewayError {
@@ -114,8 +115,9 @@ struct EpochCommittee {
     gateway: Gateway<Suite, LocalNode>,
 }
 
-/// The in-process OPRF reference backend: one committee per served epoch. Its async
-/// [`OprfBackend`] seam is the same one the distributed committee implements.
+/// The in-process OPRF reference backend: one committee per served epoch. It
+/// implements the crate-local [`OprfBackend`] seam — the same one the binary adapts
+/// the distributed committee onto.
 pub struct InProcessOprf {
     committees: BTreeMap<u32, EpochCommittee>,
 }
@@ -144,8 +146,9 @@ impl InProcessOprf {
     /// One OS-seeded [`csprng`] is minted per call and its stream drives every `rho` in the
     /// batch. Even though this backend is test-only, `rho` must stay unpredictable for it to
     /// be a faithful reference for the deployed path — never seed it deterministically.
-    fn fingerprint_batch_sync(&self, epoch: u32, preimages: &[Vec<u8>]) -> Result<Vec<Fr>, OprfError> {
-        let committee = self.committees.get(&epoch).ok_or(OprfError::UnknownEpoch(epoch))?;
+    fn fingerprint_batch_sync(&self, epoch: u32, preimages: &[Vec<u8>]) -> Result<Vec<Fr>, OprfBackendError> {
+        let committee =
+            self.committees.get(&epoch).ok_or(OprfBackendError::UnknownEpoch { epoch })?;
         let mut rng = csprng();
         let mut rhos = Vec::with_capacity(preimages.len());
         let mut blinded = Vec::with_capacity(preimages.len());
@@ -158,16 +161,17 @@ impl InProcessOprf {
         let combined = committee
             .gateway
             .combine(&committee.sharing, epoch, &blinded)
-            .map_err(|e| OprfError::Combine(format!("{e:?}")))?;
+            .map_err(|e| OprfBackendError::Failed(format!("combine failed: {e:?}")))?;
         let pk_e: &GroupKey<Suite> = committee.sharing.public();
         let mut out = Vec::with_capacity(preimages.len());
         for (j, sigma) in combined.iter().enumerate() {
             // The aggregator is untrusted — re-check σ against the finalized PK_e.
             if !Suite::verify_combined(pk_e, &blinded[j], sigma) {
-                return Err(OprfError::VerificationFailed);
+                return Err(OprfBackendError::Failed("combined signature failed PK_e verification".into()));
             }
             let kp = Suite::unblind(sigma, &rhos[j]);
-            let f = Suite::finalize(&kp).map_err(|e| OprfError::Finalize(format!("{e:?}")))?;
+            let f =
+                Suite::finalize(&kp).map_err(|e| OprfBackendError::Failed(format!("finalize failed: {e:?}")))?;
             out.push(f);
         }
         Ok(out)
@@ -177,7 +181,7 @@ impl InProcessOprf {
 impl OprfBackend for InProcessOprf {
     // Wholly synchronous (the in-process gateway needs no I/O); an immediately-ready
     // future satisfies the async seam.
-    async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfError> {
+    async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfBackendError> {
         self.fingerprint_batch_sync(epoch, &preimages)
     }
 }

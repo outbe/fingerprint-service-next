@@ -2,14 +2,15 @@
 //! to record computed fingerprints into the replicated dedup store — in the batch's
 //! context — and await the finalized first/duplicate outcome.
 //!
-//! Defined as a trait here (like `fp_p2p::OprfBackend`) so this transport crate has
-//! no dependency on the consensus engine: the binary adapts a
-//! `fp_consensus::FsHandle` to this trait (avoiding an `fp-grpc → fp-consensus`
-//! cycle). The outcome types come from the lightweight state crate.
+//! Defined as a trait here (beside its OPRF sibling, [`crate::oprf_backend`] —
+//! plan §3.5's co-location) so this transport crate has no dependency on the
+//! consensus engine: the binary adapts a `fp_consensus::FsMailbox` to this trait
+//! (avoiding an `fp-grpc → fp-consensus` cycle). The outcome vocabulary comes from
+//! the `fp_types::dedup` leaf, so no storage/runtime subtree rides along.
 
 use std::future::Future;
 
-use fp_state::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord};
+use fp_types::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord};
 
 /// Why a dedup backend could not produce an outcome — **typed** so the service maps each
 /// class to its own gRPC status code instead of a blanket `Aborted`:
@@ -25,7 +26,10 @@ pub enum DedupBackendError {
     #[error("dedup overloaded (retry later)")]
     Busy,
     /// The claim/seal could not complete (a consensus rejection or closure), stringified at
-    /// this transport boundary.
+    /// this transport boundary. Every deterministic `FsRejection` value lands here — the
+    /// `PL-255` `SealCountMismatch` and the Phase-7 seal sum binding's `SealSumMismatch` /
+    /// `SealPoolUnsound` alike (all `Aborted` + `DedupRejectedError` detail downstream) —
+    /// so a new server-side rejection never needs a new variant or a proto change.
     #[error("{0}")]
     Failed(String),
 }

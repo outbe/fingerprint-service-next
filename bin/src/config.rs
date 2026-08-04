@@ -15,6 +15,16 @@
 //! because there is no cross-node agreement protocol on the mesh at all: each process builds its
 //! own peer map locally, and a divergence surfaces only as a connection that never
 //! authenticates, logged at `debug!`.
+//!
+//! CHANGE (2026-08, fresh-genesis): `committee.mesh_warmup_secs` is DELETED — gen-0 boot
+//! DKGs are keyring-driver rounds now (height-anchored, retryable, fail-safe; plan §6.1),
+//! so there is no warmup constant to tune. A config still carrying the key is rejected
+//! (`deny_unknown_fields`) — remove it.
+//!
+//! DECISION (Phase 6, settled): the top-level [`Config`] stays bin-side. Its mode dispatch
+//! (`mesh { }` presence, `node { }` identity, committee peers) is binary-specific assembly
+//! policy with no consumer outside the two binaries; `fp-config` owns the shared sections
+//! (`dedup`/`fingerprint`/`grpc`/`log`, re-exported above) plus the HOCON loader.
 
 use serde::Deserialize;
 
@@ -149,7 +159,7 @@ pub struct MeshConfig {
     pub directory_server: Option<String>,
     /// **Cluster-wide.** The base p2p timing/limits profile: `"recommended"` (the default —
     /// upstream's production profile) or `"local"` (upstream's demo profile; **dev/test only**).
-    #[serde(default = "default_mesh_profile")]
+    #[serde(default = "MeshConfig::default_profile")]
     pub profile: String,
     /// **Cluster-wide.** Whether non-global source/destination IPs are usable. `is_global`
     /// excludes far more than loopback — RFC1918, CGNAT (Tailscale's range), link-local,
@@ -165,9 +175,11 @@ pub struct MeshConfig {
     pub bypass_ip_check: bool,
 }
 
-/// Default mesh profile (`recommended` — upstream's production timings).
-fn default_mesh_profile() -> String {
-    "recommended".to_string()
+impl MeshConfig {
+    /// Default mesh profile (`recommended` — upstream's production timings).
+    fn default_profile() -> String {
+        "recommended".to_string()
+    }
 }
 
 /// The seed-mode scalars, once [`Config::mode`] has confirmed all of them are present.
@@ -197,72 +209,75 @@ pub enum IdentityMode<'a> {
 #[serde(deny_unknown_fields)]
 pub struct CommitteeConfig {
     /// Gateway combine deadline per round.
-    #[serde(default = "fp_config::default_combine_timeout_ms")]
+    #[serde(default = "CommitteeConfig::default_combine_timeout_ms")]
     pub combine_timeout_ms: u64,
-    /// p2p mesh warmup before the DKG runs.
-    #[serde(default = "fp_config::default_mesh_warmup_secs")]
-    pub mesh_warmup_secs: u64,
     /// Per-phase deadline of a DKG / reshare round (deal, ack, log, gather, fetch, serve).
-    #[serde(default = "default_dkg_phase_timeout_secs")]
+    #[serde(default = "CommitteeConfig::default_dkg_phase_timeout_secs")]
     pub dkg_phase_timeout_secs: u64,
-    /// The gen-0 boot DKG agreement's outer bound: generous (one-shot, behind mesh warmup) so
-    /// it keeps the effectively-unbounded boot behavior while still not hanging forever.
-    #[serde(default = "default_boot_agreement_timeout_secs")]
+    /// A gen-0 boot round's agreement outer bound (`BootParams::agreement_timeout`):
+    /// generous — a boot round that times out is retried fail-safe at a later finalized
+    /// height, so this only bounds each single attempt, never the boot itself.
+    #[serde(default = "CommitteeConfig::default_boot_agreement_timeout_secs")]
     pub boot_agreement_timeout_secs: u64,
     /// The recurring reshare agreement's outer bound: a boundary that wedges surfaces a
     /// retryable `Timeout` (retried at the next boundary) rather than hanging generation
     /// rollover forever. Margin over one real agreement round, padded for a slow box.
-    #[serde(default = "default_reshare_agreement_timeout_secs")]
+    #[serde(default = "CommitteeConfig::default_reshare_agreement_timeout_secs")]
     pub reshare_agreement_timeout_secs: u64,
     /// How many times a light node retries the initial `GetEpoch` directory fetch (spaced
     /// 500 ms apart) before giving up. Full nodes ignore this.
-    #[serde(default = "default_directory_fetch_attempts")]
+    #[serde(default = "CommitteeConfig::default_directory_fetch_attempts")]
     pub directory_fetch_attempts: usize,
     /// Per-lookup deadline of a light node's directory fetch. Full nodes ignore this.
-    #[serde(default = "default_directory_fetch_timeout_secs")]
+    #[serde(default = "CommitteeConfig::default_directory_fetch_timeout_secs")]
     pub directory_fetch_timeout_secs: u64,
     /// How often a light node's directory-sync actor re-probes the committee for reshares
     /// (newer generations) and rollovers (new epochs). Full nodes ignore this.
-    #[serde(default = "default_directory_refresh_secs")]
+    #[serde(default = "CommitteeConfig::default_directory_refresh_secs")]
     pub directory_refresh_secs: u64,
 }
 
-/// Default DKG/reshare per-phase deadline (`5`s).
-fn default_dkg_phase_timeout_secs() -> u64 {
-    5
-}
-/// Default boot-DKG agreement outer bound (`300`s).
-fn default_boot_agreement_timeout_secs() -> u64 {
-    300
-}
-/// Default reshare agreement outer bound (`30`s).
-fn default_reshare_agreement_timeout_secs() -> u64 {
-    30
-}
-/// Default light-node directory-fetch attempts (`120`).
-fn default_directory_fetch_attempts() -> usize {
-    120
-}
-/// Default light-node directory-fetch per-lookup deadline (`10`s).
-fn default_directory_fetch_timeout_secs() -> u64 {
-    10
-}
-/// Default light-node directory-sync period (`30`s).
-fn default_directory_refresh_secs() -> u64 {
-    30
+impl CommitteeConfig {
+    /// Default gateway combine deadline in ms (`5_000`).
+    fn default_combine_timeout_ms() -> u64 {
+        5_000
+    }
+    /// Default DKG/reshare per-phase deadline (`5`s).
+    fn default_dkg_phase_timeout_secs() -> u64 {
+        5
+    }
+    /// Default boot-DKG agreement outer bound (`300`s).
+    fn default_boot_agreement_timeout_secs() -> u64 {
+        300
+    }
+    /// Default reshare agreement outer bound (`30`s).
+    fn default_reshare_agreement_timeout_secs() -> u64 {
+        30
+    }
+    /// Default light-node directory-fetch attempts (`120`).
+    fn default_directory_fetch_attempts() -> usize {
+        120
+    }
+    /// Default light-node directory-fetch per-lookup deadline (`10`s).
+    fn default_directory_fetch_timeout_secs() -> u64 {
+        10
+    }
+    /// Default light-node directory-sync period (`30`s).
+    fn default_directory_refresh_secs() -> u64 {
+        30
+    }
 }
 
 impl Default for CommitteeConfig {
     fn default() -> Self {
         Self {
-            combine_timeout_ms: fp_config::default_combine_timeout_ms(),
-            mesh_warmup_secs: fp_config::default_mesh_warmup_secs(),
-            dkg_phase_timeout_secs: default_dkg_phase_timeout_secs(),
-            boot_agreement_timeout_secs: default_boot_agreement_timeout_secs(),
-            reshare_agreement_timeout_secs: default_reshare_agreement_timeout_secs(),
-            directory_fetch_attempts: default_directory_fetch_attempts(),
-            directory_fetch_timeout_secs: default_directory_fetch_timeout_secs(),
-            directory_refresh_secs: default_directory_refresh_secs(),
+            combine_timeout_ms: Self::default_combine_timeout_ms(),
+            dkg_phase_timeout_secs: Self::default_dkg_phase_timeout_secs(),
+            boot_agreement_timeout_secs: Self::default_boot_agreement_timeout_secs(),
+            reshare_agreement_timeout_secs: Self::default_reshare_agreement_timeout_secs(),
+            directory_fetch_attempts: Self::default_directory_fetch_attempts(),
+            directory_fetch_timeout_secs: Self::default_directory_fetch_timeout_secs(),
+            directory_refresh_secs: Self::default_directory_refresh_secs(),
         }
     }
 }
@@ -290,8 +305,7 @@ impl Config {
     /// cluster ends up in two mutually-unauthenticated halves with nothing but `debug!` logs to
     /// show for it.
     ///
-    /// Cheap and side-effect-free, so both binaries can call it before opening a socket and
-    /// before the `committee.mesh_warmup_secs` sleep.
+    /// Cheap and side-effect-free, so both binaries can call it before opening a socket.
     pub fn mode(&self) -> anyhow::Result<IdentityMode<'_>> {
         match &self.mesh {
             Some(mesh) => {
@@ -389,7 +403,7 @@ mod tests {
     #[test]
     fn parses_hocon_node_template() {
         let src = "node { seed = 7, size = 4, index = 2, epoch = 2907, base_port = 29000 }\n\
-                   committee { combine_timeout_ms = 5000, mesh_warmup_secs = 12 }\n\
+                   committee { combine_timeout_ms = 5000 }\n\
                    dedup { enabled = true, genesis_secs = 1758628800, block_interval_secs = 1 }\n\
                    grpc { listen = \"127.0.0.1:53000\" }\n\
                    log { level = \"warn\" }\n";
@@ -411,6 +425,24 @@ mod tests {
         assert_eq!(cfg.committee.directory_refresh_secs, 30);
         assert_eq!(cfg.grpc.listen.port(), 53000);
         assert_eq!(cfg.log.level, "warn");
+    }
+
+    /// Every `committee { }` default VALUE pinned — the config-default packing (free fns →
+    /// associated fns, including the two that used to reach back into `fp_config`) must not
+    /// move a single number. An omitted section and an omitted key take the same path.
+    #[test]
+    fn committee_defaults_pin_every_value() {
+        let src = "node { seed = 7, size = 4, index = 2, epoch = 2907, base_port = 29000 }\n\
+                   grpc { listen = \"127.0.0.1:53000\" }\n";
+        let cfg: Config = fp_config::load_str(src).unwrap();
+        let c = &cfg.committee;
+        assert_eq!(c.combine_timeout_ms, 5_000);
+        assert_eq!(c.dkg_phase_timeout_secs, 5);
+        assert_eq!(c.boot_agreement_timeout_secs, 300);
+        assert_eq!(c.reshare_agreement_timeout_secs, 30);
+        assert_eq!(c.directory_fetch_attempts, 120);
+        assert_eq!(c.directory_fetch_timeout_secs, 10);
+        assert_eq!(c.directory_refresh_secs, 30);
     }
 
     /// `node.epoch` must be in-window at `dedup.genesis_secs`'s day (bootstrap validation):
@@ -447,8 +479,8 @@ mod tests {
     }
 
     /// A typo'd key must be a parse error, not a silent fall-through to the serde default —
-    /// the timing knobs (`combine_timeout_ms`, `mesh_warmup_secs`, …) are exactly the fields
-    /// where a silently-defaulted misspelling would look like a live-config mystery.
+    /// the timing knobs (`combine_timeout_ms`, `dkg_phase_timeout_secs`, …) are exactly the
+    /// fields where a silently-defaulted misspelling would look like a live-config mystery.
     #[test]
     fn typoed_key_is_rejected_not_defaulted() {
         let src = "node { seed = 7, size = 4, index = 2, epoch = 2907, base_port = 29000 }\n\

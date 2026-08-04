@@ -4,7 +4,7 @@
 //!
 //! - [`dkg`] — the committee key lifecycle: initial DKG **and resharing** (the
 //!   same `k_e` re-split to a changed committee, `PK_e` preserved). **Test-support
-//!   simulation only** — production uses `fp_p2p::dkg_run` (see the module doc).
+//!   simulation only** — production uses `fp_p2p::Ceremony` (see the module doc).
 //! - [`EpochDirectory`] — the canonical `(epoch → PK_e, committee, window)` map
 //!   (the S6 network-uniformity anchor) with the day-derived
 //!   [`EpochStatus`](fp_core::EpochStatus) lifecycle.
@@ -25,16 +25,15 @@ pub mod agreement;
 pub mod dkg;
 mod directory;
 mod error;
-#[allow(clippy::module_inception)] // `management::management` holds ManagementState; the outer is the plane
-mod management;
 mod snapshot;
+mod state;
 
 pub use agreement::{AgreementError, DkgAgreement, LocalAgreement};
-pub use directory::{
-    canonical_window, Changed, EpochDirectory, EpochInfo, Member, EPOCH_LEN_DAYS, WINDOW_DAYS,
-};
+// NOTE: the `EPOCH_LEN_DAYS`/`WINDOW_DAYS` constants live in `fp_canonical` (the single
+// cross-repo window-arithmetic home) — this module deliberately re-exports no local twins.
+pub use directory::{canonical_window, Changed, EpochDirectory, EpochInfo, Member};
 pub use error::CommitteeError;
-pub use management::{Command, ManagementState, QualifiedLogs};
+pub use state::{Command, ManagementState, QualifiedLogs};
 pub use snapshot::{
     MgmtSnapshot, SnapshotEpoch, SnapshotError, SnapshotGeneration, SNAPSHOT_FORMAT,
 };

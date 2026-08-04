@@ -87,8 +87,6 @@ pub trait BucketAccumulator<S: FpSuite>: Clone {
     fn empty() -> Self;
     /// Fold `(f, ctx)` into the set. Commutative and O(1).
     fn add(&mut self, f: &[u8; 32], ctx: &LoaderContext);
-    /// Remove `(f, ctx)` from the set (inverse of [`add`](Self::add)).
-    fn remove(&mut self, f: &[u8; 32], ctx: &LoaderContext);
     /// The bucket root as a field element.
     fn root(&self) -> S::Field;
     /// The bucket root as canonical 32 bytes.
@@ -119,6 +117,20 @@ impl<S: FpSuite> Default for SumAccumulator<S> {
     }
 }
 
+impl<S: FpSuite> SumAccumulator<S> {
+    /// Fold another sum accumulator into this one — the multiset **union** (`root = Σ both`).
+    ///
+    /// This is what makes a per-`(ctx, fs_epoch)` *pool* decomposition checkable against its
+    /// bucket: every claim leaf lands in exactly one pool, so the union of a bucket's pool
+    /// accumulators must reproduce the bucket accumulator itself (the Phase-7 sum-binding
+    /// consistency check, and the recovery cross-check on a restored pool table). Inherent to
+    /// the sum construction on purpose — a tree accumulator has no O(1) union, so this is not
+    /// a [`BucketAccumulator`] obligation.
+    pub fn merge(&mut self, other: &Self) {
+        self.sum += other.sum;
+    }
+}
+
 impl<S: FpSuite> BucketAccumulator<S> for SumAccumulator<S> {
     fn empty() -> Self {
         Self { sum: field_zero::<S>() }
@@ -126,10 +138,6 @@ impl<S: FpSuite> BucketAccumulator<S> for SumAccumulator<S> {
 
     fn add(&mut self, f: &[u8; 32], ctx: &LoaderContext) {
         self.sum += leaf::<S>(f, ctx);
-    }
-
-    fn remove(&mut self, f: &[u8; 32], ctx: &LoaderContext) {
-        self.sum -= leaf::<S>(f, ctx);
     }
 
     fn root(&self) -> S::Field {
@@ -183,16 +191,6 @@ mod tests {
     }
 
     #[test]
-    fn add_then_remove_is_identity() {
-        let mut a = SumAccumulator::<S>::empty();
-        let empty = a.root_bytes();
-        a.add(&[5; 32], &ctx(1));
-        assert_ne!(a.root_bytes(), empty);
-        a.remove(&[5; 32], &ctx(1));
-        assert_eq!(a.root_bytes(), empty);
-    }
-
-    #[test]
     fn distinct_entries_change_the_root() {
         let mut a = SumAccumulator::<S>::empty();
         a.add(&[1; 32], &ctx(1));
@@ -205,6 +203,31 @@ mod tests {
         let mut c = SumAccumulator::<S>::empty();
         c.add(&[1; 32], &ctx(2));
         assert_ne!(r1, c.root_bytes());
+    }
+
+    #[test]
+    fn merge_is_the_multiset_union() {
+        // The union of disjoint pool accumulators reproduces the flat fold of all entries —
+        // the identity the sum-binding consistency check (and recovery cross-check) rests on.
+        let mut pool_a = SumAccumulator::<S>::empty();
+        pool_a.add(&[1; 32], &ctx(1));
+        pool_a.add(&[2; 32], &ctx(1));
+        let mut pool_b = SumAccumulator::<S>::empty();
+        pool_b.add(&[3; 32], &ctx(2));
+
+        let mut flat = SumAccumulator::<S>::empty();
+        for (f, c) in [([1u8; 32], ctx(1)), ([2; 32], ctx(1)), ([3; 32], ctx(2))] {
+            flat.add(&f, &c);
+        }
+
+        let mut union = SumAccumulator::<S>::empty();
+        union.merge(&pool_a);
+        union.merge(&pool_b);
+        assert_eq!(union.root_bytes(), flat.root_bytes());
+
+        // Merging an empty accumulator is the identity.
+        union.merge(&SumAccumulator::<S>::empty());
+        assert_eq!(union.root_bytes(), flat.root_bytes());
     }
 
     #[test]
