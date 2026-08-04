@@ -28,16 +28,21 @@
 //!    on every node and a `need = N` gather proves all four nodes (including the late
 //!    joiner) installed the generation. No operator tuning, no `mesh_warmup_secs`.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use commonware_codec::Encode;
 use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
+use commonware_cryptography::bls12381::dkg::feldman_desmedt::{Dealer, Info};
+use commonware_cryptography::bls12381::primitives::sharing::Mode;
 use commonware_cryptography::ed25519;
 use commonware_cryptography::Signer;
 use commonware_math::algebra::Random as _;
 use commonware_p2p::simulated::{Config as NetConfig, Link, Network, Oracle};
+use commonware_p2p::{Recipients, Sender as _};
 use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Supervisor};
 use commonware_utils::ordered::Set;
 use futures::channel::mpsc as fmpsc;
@@ -46,7 +51,7 @@ use fp_consensus::keyring::{BootParams, KeyringDriver, KeyringParams};
 use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_node::FpNode;
-use fp_p2p::{DirectGateway, EvalActor, EvalConfig, EvalMailbox, OprfBackend};
+use fp_p2p::{DirectGateway, EvalActor, EvalConfig, EvalMailbox};
 use fp_state::dedup::{DedupConfig, TimeAnchor};
 use fp_state::fs::{FsState, MgmtRestore};
 use fp_state::management::dkg::LocalCommittee;
@@ -63,15 +68,15 @@ const BOOT_AGREE_TIMEOUT: Duration = Duration::from_secs(30);
 const CROSSOVER_GRACE: Duration = Duration::from_secs(1);
 const COMBINE_TIMEOUT: Duration = Duration::from_secs(3);
 
-// p2p channel ids (arbitrary but consistent across peers).
+// p2p channel ids (arbitrary but consistent across peers). ONE DKG channel — the 0+10
+// merge: boot AND recurring rounds ride the driver's single `KeyringDkgChannel`.
 const CH_EVAL: u64 = 0;
 const CH_VOTE: u64 = 1;
 const CH_CERT: u64 = 2;
 const CH_RES: u64 = 3;
 const CH_BACKFILL: u64 = 4;
 const CH_BROADCAST: u64 = 5;
-const CH_BOOT: u64 = 6;
-const CH_KEYRING: u64 = 7;
+const CH_KEYRING: u64 = 6;
 
 /// A seed epoch far outside any in-window set: the Evaluate actor's `EvalConfig` needs SOME
 /// seed `(epoch, sharing)` at construction, but at a §6.1 cold boot no real sharing exists
@@ -91,7 +96,7 @@ fn live_boot_rounds_complete_cold_boot() {
         .with_test_writer()
         .try_init();
     let executor = deterministic::Runner::timed(Duration::from_secs(1800));
-    executor.start(|context| boot_scenario(context, /* delay node 3's links */ false));
+    executor.start(|context| boot_scenario(context, /* delay node 3's links */ false, false));
 }
 
 /// The §1.8 cold-boot race as a deterministic scenario: first attempt fails fail-safe on a
@@ -105,15 +110,38 @@ fn live_boot_survives_cold_mesh_and_retries() {
         .with_test_writer()
         .try_init();
     let executor = deterministic::Runner::timed(Duration::from_secs(1800));
-    executor.start(|context| boot_scenario(context, /* delay node 3's links */ true));
+    executor.start(|context| boot_scenario(context, /* delay node 3's links */ true, false));
+}
+
+/// The 0+10-merge isolation case: while the committee is mid-boot-round on THE one DKG
+/// channel, a committee member keeps injecting **well-formed frames tagged for a round
+/// nobody is running** — a hand-dealt `DealerPub`/`DealerPriv` pair for
+/// `key_round(999, 7)`, hand-encoded to the byte-frozen `tag(u8) ‖ payload` frame layout
+/// behind the 8-byte round tag. Deals are UNSIGNED and round-unbound for fresh rounds
+/// (verified in `keyring/channel.rs`'s module doc), so absent the reader's round-tag
+/// filter these frames would be mis-acked, mark the dealer done, and drop its REAL deal —
+/// stalling the full-coverage boot gate forever. The assertion is simply the happy path:
+/// every boot round still completes and serves.
+#[test]
+fn live_boot_ignores_wrong_round_frames() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("commonware_consensus=warn,fp_consensus=debug,warn")
+        .with_test_writer()
+        .try_init();
+    let executor = deterministic::Runner::timed(Duration::from_secs(1800));
+    executor.start(|context| boot_scenario(context, false, /* inject wrong-round frames */ true));
 }
 
 /// The shared scenario. `delay_last_links = false`: genesis day 25, boot set {0, 1, 2, 3},
 /// all links up front. `delay_last_links = true`: genesis day 0, boot set {0}, node 3's
-/// links withheld through a failure window, then healed.
-async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bool) {
+/// links withheld through a failure window, then healed. `inject_wrong_round = true`:
+/// node 1 floods the (single, merged) DKG channel with valid-looking frames tagged for a
+/// foreign round throughout the boot window.
+async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bool, inject_wrong_round: bool) {
     let namespace = if delay_last_links {
         b"pso-fp-boot-live-retry".to_vec()
+    } else if inject_wrong_round {
+        b"pso-fp-boot-live-inject".to_vec()
     } else {
         b"pso-fp-boot-live".to_vec()
     };
@@ -158,7 +186,6 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
     let mut ress = Vec::with_capacity(N);
     let mut backfills = Vec::with_capacity(N);
     let mut broadcasts = Vec::with_capacity(N);
-    let mut boots = Vec::with_capacity(N);
     let mut keyrings = Vec::with_capacity(N);
     for pk in &node_pks {
         let c = oracle.control(pk.clone());
@@ -168,7 +195,6 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
         ress.push(Some(c.register(CH_RES, quota).await.unwrap()));
         backfills.push(Some(c.register(CH_BACKFILL, quota).await.unwrap()));
         broadcasts.push(Some(c.register(CH_BROADCAST, quota).await.unwrap()));
-        boots.push(Some(c.register(CH_BOOT, quota).await.unwrap()));
         keyrings.push(Some(c.register(CH_KEYRING, quota).await.unwrap()));
     }
 
@@ -289,14 +315,21 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
     }
     let backend = DirectGateway::new(node0_combine.expect("node 0 combine handle"));
 
-    // ---- the keyring drivers, each OWNING its host's gen-0 boot rounds (BootParams: the
-    // boot channel + genesis day + the generous boot agreement bound). Rollover + reshare
-    // stay inert (kill switches) — these scenarios exercise exactly the boot half. Each
-    // driver signals `exit_tx` if it ever returns: assertion (a) is that it never does. ----
+    // ---- the keyring drivers, each OWNING its host's gen-0 boot rounds (BootParams:
+    // genesis day + the generous boot agreement bound — NO channel of its own since the
+    // 0+10 merge; boot and recurring rounds share the ONE keyring channel). Rollover +
+    // reshare stay inert (kill switches) — these scenarios exercise exactly the boot half.
+    // Each driver signals `exit_tx` if it ever returns: assertion (a) is that it never
+    // does. ----
     let (exit_tx, mut exit_rx) = fmpsc::unbounded::<usize>();
+    let mut injector_tx = None;
     for idx in 0..N {
-        let (btx, brx) = boots[idx].take().unwrap();
         let (ktx, krx) = keyrings[idx].take().unwrap();
+        if idx == 1 && inject_wrong_round {
+            // The injector shares node 1's REAL, authenticated keyring sender: its frames
+            // arrive exactly like a committee member's cross-round traffic would.
+            injector_tx = Some(ktx.clone());
+        }
         let handle = fs_handles[idx].clone();
         let mailbox = mailboxes[idx].clone();
         let params = KeyringParams {
@@ -314,24 +347,72 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
         };
         let exit = exit_tx.clone();
         context.child("keyring").with_attribute("node", idx).spawn(move |c| async move {
+            let dkg = common::CeremonyRound { ctx: c.child("dkg_round") };
             KeyringDriver {
                 ctx: c,
                 fs_handle: handle,
                 keyring_sender: ktx,
                 keyring_receiver: krx,
-                mailbox,
+                sink: common::EvalSink(mailbox),
+                dkg,
                 params,
                 initial: BTreeMap::new(), // no pre-run ceremonies: the driver births every chain
-                boot: Some(BootParams {
-                    sender: btx,
-                    receiver: brx,
-                    genesis_day,
-                    agreement_timeout: BOOT_AGREE_TIMEOUT,
-                }),
+                boot: Some(BootParams { genesis_day, agreement_timeout: BOOT_AGREE_TIMEOUT }),
             }
             .run()
             .await;
             let _ = exit.unbounded_send(idx);
+        });
+    }
+
+    // ---- the wrong-round injector (isolation case): node 1 deals a WELL-FORMED gen-0
+    // round for `key_round(999, 7)` — a round nobody is running — and floods the shared
+    // DKG channel with its `P`/`V` frames (hand-encoded to the byte-frozen
+    // `tag(u8) ‖ payload` layout behind the 8-byte round tag) for the whole boot window.
+    // The ceremony CANNOT reject these (deals are unsigned and, for a fresh round, only
+    // degree/consistency-checked); only the channel reader's round-tag filter keeps them
+    // out of the live rounds' inboxes. ----
+    if let Some(mut tx) = injector_tx.take() {
+        type Faults = <Suite as fp_core::FpSuite>::Faults;
+        type Var = <Suite as fp_core::FpSuite>::Variant;
+        let wrong_round = fp_types::key_round(999, 7);
+        let info = Info::<Var, ed25519::PublicKey>::new::<Faults>(
+            &namespace,
+            wrong_round,
+            None,
+            Mode::default(),
+            node_set.clone(),
+            node_set.clone(),
+        )
+        .expect("wrong-round info");
+        let (_dealer, pub_msg, priv_msgs) = Dealer::<Var, ed25519::PrivateKey>::start::<Faults>(
+            fp_core::csprng(),
+            info,
+            node_keys[1].clone(),
+            None,
+        )
+        .expect("wrong-round dealer start");
+        let victim = node_pks[0].clone();
+        let mut pub_frame = wrong_round.to_be_bytes().to_vec();
+        pub_frame.push(b'P');
+        pub_frame.extend_from_slice(pub_msg.encode().as_ref());
+        let mut priv_frame = None;
+        for (player_pk, priv_msg) in priv_msgs {
+            if player_pk == victim {
+                let mut f = wrong_round.to_be_bytes().to_vec();
+                f.push(b'V');
+                f.extend_from_slice(priv_msg.encode().as_ref());
+                priv_frame = Some(f);
+            }
+        }
+        let priv_frame = priv_frame.expect("victim's priv msg dealt");
+        context.child("injector").spawn(move |c| async move {
+            // ~60 s of simulated time at 200 ms cadence — spans every boot round.
+            for _ in 0..300 {
+                tx.send(Recipients::All, pub_frame.clone(), false);
+                tx.send(Recipients::One(victim.clone()), priv_frame.clone(), false);
+                c.sleep(Duration::from_millis(200)).await;
+            }
         });
     }
 

@@ -3,13 +3,13 @@
 //!
 //! `light_node.rs` covers the same wiring on the simulated network, but it cannot see this
 //! test's subject: a light node shares the mesh with full nodes that run an always-on Simplex,
-//! and Simplex broadcasts votes (channel 5) and certificates (6) — and the marshal proposes
-//! blocks (9) — with `Recipients::All`, which the router fans out to every *connected* peer
-//! with no primary/secondary filter. The marshal's resolver (7) and backfill (8) address peers
+//! and Simplex broadcasts votes (channel 3) and certificates (4) — and the marshal proposes
+//! blocks (7) — with `Recipients::All`, which the router fans out to every *connected* peer
+//! with no primary/secondary filter. The marshal's resolver (5) and backfill (6) address peers
 //! drawn from the p2p oracle, which likewise knows the light node. A receiving peer builds its
 //! rate-limiter map only from the channels it registered, so an unregistered channel is
 //! `Error::InvalidChannel` and tears the WHOLE connection down — including the Evaluate link
-//! the light node needs. Before `node-light` registered drain sinks on 5-9 its links churned at
+//! the light node needs. Before `node-light` registered drain sinks on the FS ids its links churned at
 //! the Simplex vote rate; the simulated network in `light_node.rs` runs no Simplex at all, so
 //! nothing caught it.
 //!

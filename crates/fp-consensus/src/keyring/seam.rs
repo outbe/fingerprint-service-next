@@ -1,0 +1,149 @@
+//! The keyring's two consumer-side seams (§3.5): [`GenerationSink`] (install a generation /
+//! install a view — the key-material plane) and [`DkgRound`] (execute one ceremony round).
+//!
+//! Both traits are expressed ONLY in types this crate already sees — commonware
+//! `Share`/`Sharing`/Feldman–Desmedt `Output`, ed25519 keys, `commonware_p2p` sender bounds,
+//! and the [`RoundReceiver`](super::channel::RoundReceiver) handed out by the driver's own
+//! [`KeyringDkgChannel`](super::channel::KeyringDkgChannel) — so the
+//! [`KeyringDriver`](super::KeyringDriver) needs **no fp-p2p dependency**. The production
+//! adapters live in `bin`'s wiring (over fp-p2p's `EvalMailbox` and `Ceremony`); the
+//! live tests carry the same adapter shape in `tests/common`. (The `DkgAgreement` seam is
+//! NOT here: its home stays [`fp_state::management::DkgAgreement`], which this crate already
+//! depends on.)
+
+use std::future::Future;
+use std::time::Duration;
+
+use commonware_cryptography::bls12381::dkg::feldman_desmedt::Output;
+use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use commonware_p2p::Sender;
+use commonware_utils::ordered::Set;
+
+use fp_core::{FpSuite, PsoFpV1, Share, Sharing};
+use fp_state::management::DkgAgreement;
+
+use super::channel::RoundReceiver;
+
+/// The keyring's OPRF suite variant (the one production suite — the seams are deliberately
+/// monomorphic, like the driver they serve).
+pub type Variant = <PsoFpV1 as FpSuite>::Variant;
+
+/// The full Feldman–Desmedt round output for our suite: carries `PK_e` + the players.
+/// Feed a round's `output` back as [`RoundParams::previous`] (with its share as
+/// [`RoundParams::prior_share`]) to reshare the same `k_e`.
+pub type RoundDkgOutput = Output<Variant, PublicKey>;
+
+/// The generation sink is gone (the host's Evaluate actor closed) — a reliable install can
+/// no longer land, so the round must fail loudly.
+#[derive(Debug, thiserror::Error)]
+#[error("generation sink closed")]
+pub struct SinkClosed;
+
+/// What the keyring driver needs from the key-material plane (production: the host's ONE
+/// Evaluate actor behind fp-p2p's `EvalMailbox`) — mirror of the driver's exact two calls.
+///
+/// The two methods are deliberately asymmetric, mirroring the rollout contract:
+///
+/// - [`install_generation`](Self::install_generation) is **reliable** — an `Err` means the
+///   sink is gone, never that the message was shed for capacity. A lost install (unlike an
+///   idempotent, re-sent status verdict) would silently leave the host unable to serve the
+///   new share for good, so the driver fails the round loudly on `Err`.
+/// - [`install_view`](Self::install_view) is **fire-and-forget** — it rolls the
+///   `(epoch, generation)` this host's own gathers pin, and if the sink is gone the host is
+///   dead anyway and every round fails loudly on its own.
+pub trait GenerationSink {
+    /// Install a freshly-dealt share for `(epoch, generation)` into the host's share ring.
+    /// Reliable: `Err(SinkClosed)` only when the sink is gone.
+    fn install_generation(
+        &mut self,
+        epoch: u32,
+        generation: u32,
+        share: Share,
+    ) -> impl Future<Output = Result<(), SinkClosed>> + Send;
+
+    /// Publish the pinned members-view for `(epoch, generation)` — the public `sharing`
+    /// (`PK_e` + each `Y_{e,i}`); the sink pairs it with its own retained committee list.
+    /// Called only after the crossover grace that follows a successful
+    /// [`install_generation`](Self::install_generation).
+    fn install_view(&mut self, epoch: u32, generation: u32, sharing: Sharing<Variant>);
+}
+
+/// One ceremony round's inputs — the exact payload the driver hands the round executor
+/// (production adapter: field-for-field into fp-p2p's `Ceremony`, which is spawned
+/// `.shared(true)` so its BLS work stays off the cooperative pool).
+///
+/// `sender`/`receiver` are the per-round halves of the driver's single persistent
+/// [`KeyringDkgChannel`](super::channel::KeyringDkgChannel) — the sender already tags every
+/// frame with `round` and the channel's reader admits only current-`round` frames (see
+/// [`channel`](super::channel) for the verified isolation story).
+pub struct RoundParams<S, A> {
+    /// The keyring channel's per-round sender (round-tagging; cheap clone of the real one).
+    pub sender: S,
+    /// The keyring channel's fresh per-round receiver (round-filtered inbox).
+    pub receiver: RoundReceiver,
+    /// This host's ed25519 identity (p2p + DKG).
+    pub my_key: PrivateKey,
+    /// The dealer committee (public, identical across nodes).
+    pub dealer_set: Set<PublicKey>,
+    /// The player committee (public, identical across nodes; == dealers for our fleet).
+    pub player_set: Set<PublicKey>,
+    /// `Some` only for a reshare: this node's share of the prior generation.
+    pub prior_share: Option<Share>,
+    /// The round number: the packed [`fp_types::key_round`]`(epoch, generation)` namespace
+    /// (D1) — commits into the ceremony's round transcript AND tags the channel frames.
+    pub round: u64,
+    /// The DKG namespace (`P2P_NAMESPACE`).
+    pub namespace: Vec<u8>,
+    /// `Some` only for a reshare: the prior round's full output (same `k_e` carried
+    /// forward). A fresh-key round (gen-0 boot, rollover) passes `None`.
+    pub previous: Option<RoundDkgOutput>,
+    /// Per-phase deadline inside the ceremony.
+    pub phase_timeout: Duration,
+    /// The agreement seam settling the round's canonical qualified-log set (the driver
+    /// passes its consensus-backed, boot-gated implementation).
+    pub agreement: A,
+    /// Ack-coverage gate: drop any gathered log variant acked by fewer than this many
+    /// players before it can be proposed or served (`0` = off; boot rounds pass the full
+    /// committee size — see the driver's full-committee gate).
+    pub min_acks: usize,
+}
+
+/// A completed round's result — mirror of fp-p2p's `DkgShare`. Deliberately NOT `Clone`
+/// (it carries this node's secret share); the driver clones field-wise where needed.
+pub struct RoundOutput {
+    /// `PK_e` + each `Y_{e,i}` (identical across honest nodes).
+    pub sharing: Sharing<Variant>,
+    /// This node's secret share `s_{e,i}`.
+    pub share: Share,
+    /// The full round output — feeds the next reshare as [`RoundParams::previous`].
+    pub output: RoundDkgOutput,
+}
+
+/// Why a round failed for this node. Every variant is retryable from the driver's point of
+/// view (WARN + retry at a later trigger); the split only preserves the two log flavors.
+#[derive(Debug, thiserror::Error)]
+pub enum RoundError {
+    /// The ceremony itself failed (config / protocol / agreement — the adapter flattens
+    /// fp-p2p's `DkgError` here).
+    #[error("dkg ceremony: {0}")]
+    Ceremony(String),
+    /// The task running the ceremony failed to join (runtime teardown).
+    #[error("dkg round task: {0}")]
+    Task(String),
+}
+
+/// Executes one DKG / reshare ceremony round: the driver's seam onto fp-p2p's `Ceremony`
+/// (production adapter constructs the ceremony from [`RoundParams`] verbatim and spawns it
+/// `.shared(true)` on its own captured context). Rounds are serialized by the driver — a
+/// `run` call never overlaps another on the same driver.
+pub trait DkgRound {
+    /// Run one round to completion (bounded by the ceremony's phase deadlines + the
+    /// agreement timeout inside `params.agreement` — the driver never hangs here).
+    fn run<S, A>(
+        &mut self,
+        params: RoundParams<S, A>,
+    ) -> impl Future<Output = Result<RoundOutput, RoundError>> + Send
+    where
+        S: Sender<PublicKey = PublicKey>,
+        A: DkgAgreement + 'static;
+}

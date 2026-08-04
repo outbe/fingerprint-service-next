@@ -4,7 +4,7 @@
 //! The shape: one domain error enum ([`FpError`]) with no transport knowledge; one
 //! central mapping function ([`fp_error_to_status`]) that is the *only* place a
 //! `(Code, message, typed-detail)` triple is chosen; `From` funnels from the
-//! backend error types ([`OprfError`], [`DedupBackendError`]); and a thin
+//! backend error types ([`OprfBackendError`], [`DedupBackendError`]); and a thin
 //! [`invalid_argument`] constructor for the transport layer's own
 //! input validation. There is deliberately **no** `From<FpError> for Status` and no
 //! interceptor — handlers call [`fp_error_to_status`] explicitly inside `.map_err`,
@@ -21,10 +21,9 @@ use pilota::FastStr;
 use volo_grpc::codegen::Bytes;
 use volo_grpc::{Code, Status};
 
-use fp_p2p::OprfError;
-
 use crate::dedup::DedupBackendError;
 use crate::net::pso::transaction_fingerprinting::common::v1 as errpb;
+use crate::oprf_backend::OprfBackendError;
 
 /// The `type.googleapis.com/<fqmn>` prefix for the error-detail messages (all in
 /// `common.v1`). Hardcoded rather than descriptor-derived — the package is fixed.
@@ -64,12 +63,12 @@ pub enum FpError {
     Internal(String),
 }
 
-impl From<OprfError> for FpError {
-    fn from(e: OprfError) -> Self {
+impl From<OprfBackendError> for FpError {
+    fn from(e: OprfBackendError) -> Self {
         match e {
-            OprfError::UnknownEpoch(epoch) => FpError::KeyUnavailable { epoch },
-            OprfError::Transport(msg) => FpError::CommitteeUnavailable(msg),
-            other => FpError::ComputationAborted(other.to_string()),
+            OprfBackendError::UnknownEpoch { epoch } => FpError::KeyUnavailable { epoch },
+            OprfBackendError::Unavailable(msg) => FpError::CommitteeUnavailable(msg),
+            OprfBackendError::Failed(msg) => FpError::ComputationAborted(msg),
         }
     }
 }
@@ -184,15 +183,20 @@ mod tests {
         }
     }
 
-    // OprfError → FpError → Status codes match the pre-split `oprf_status` mapping.
+    // OprfBackendError → FpError → Status codes match the pre-seam `OprfError` mapping
+    // (UnknownEpoch → FailedPrecondition, Unavailable → Unavailable, Failed → Aborted).
     #[test]
     fn oprf_error_conversions() {
-        assert_eq!(fp_error_to_status(OprfError::UnknownEpoch(3).into()).code(), Code::FailedPrecondition);
-        assert_eq!(fp_error_to_status(OprfError::Transport("x".into()).into()).code(), Code::Unavailable);
+        assert_eq!(
+            fp_error_to_status(OprfBackendError::UnknownEpoch { epoch: 3 }.into()).code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(
+            fp_error_to_status(OprfBackendError::Unavailable("x".into()).into()).code(),
+            Code::Unavailable
+        );
         // Every non-transport/non-epoch OPRF failure is the "aborted" class.
-        for e in [OprfError::Combine("x".into()), OprfError::VerificationFailed, OprfError::Finalize("x".into())] {
-            assert_eq!(fp_error_to_status(FpError::from(e)).code(), Code::Aborted);
-        }
+        assert_eq!(fp_error_to_status(OprfBackendError::Failed("x".into()).into()).code(), Code::Aborted);
     }
 
     // DedupBackendError → FpError → Status codes match the pre-split `dedup_backend_status`.

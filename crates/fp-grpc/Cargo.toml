@@ -15,11 +15,14 @@ volo = "0.12"
 volo-grpc = "0.12"
 pilota = "0.13"
 bs58 = "0.5"
-# OPRF stack — the front door drives the in-process committee (increment A).
+# OPRF + dedup vocabulary — type crates only (plan §3.5): the committee transport
+# (fp-p2p) and the state machine (fp-state) are adapted to this crate's seam traits
+# (`OprfBackend`, `DedupBackend`) by the binary at wiring time, keeping the
+# commonware storage/runtime and p2p subtrees out of this crate's normal cone.
 fp-core = { path = "../fp-core" }
 fp-canonical = { path = "../fp-canonical" }
-fp-state = { path = "../fp-state" }
-fp-p2p = { path = "../fp-p2p" }
+fp-types = { path = "../fp-types" }
+ark-bn254.workspace = true # `Fr` — the `OprfBackend` result element (fp-core already pulls it)
 thiserror.workspace = true
 tracing = "0.1"
 
@@ -30,9 +33,13 @@ commonware-p2p = "2026.7.0"
 commonware-cryptography.workspace = true
 commonware-utils.workspace = true # Participant, for the folded in-process reference gateway (tests)
 # In-process committee tests (`oprf.rs`, `p2p_wiring.rs`) + `#[tokio::test]` servers.
+# fp-p2p/fp-state are dev-only: the tests exercise the real committee (`GatewayClient`,
+# `EvalActor`) through a local test adapter onto this crate's `OprfBackend`, and deal
+# test keys with `fp_state::management::dkg::LocalCommittee`.
 fp-node = { path = "../fp-node" }
+fp-p2p = { path = "../fp-p2p" }
+fp-state = { path = "../fp-state" }
 commonware-math.workspace = true
-ark-bn254.workspace = true
 rand.workspace = true
 futures = "0.3"
 tokio = { version = "1", features = ["full"] }

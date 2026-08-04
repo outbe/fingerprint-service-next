@@ -1,12 +1,18 @@
-//! Persistent record types: the dedup-store value and the sealed-batch record.
+//! Persistent record types: the dedup-store value (plus the sealed-batch record,
+//! re-exported from its Phase-6 home in [`fp_types::dedup`]).
 //!
 //! Both are fixed-layout, big-endian, codec-serializable (they are `freezer`
 //! values). **Neither contains `C`, `ρ`, or any amount plaintext** — only the
 //! opaque BDP-attested commitments the FS is allowed to hold (`SEC-2`/`T-9`).
+//! [`SealRecord`] doubles as caller-facing vocabulary (fp-grpc returns it), so it
+//! lives in fp-types; [`DedupValue`] is a pure storage detail and stays here.
 
 use commonware_codec::{Error as CodecError, FixedSize, Read, ReadExt, Write};
 
-use super::context::LoaderContext;
+use fp_types::dedup::LoaderContext;
+// Re-exported at its pre-Phase-6 path: `SealRecord` moved to `fp_types::dedup` so
+// transport crates can name it without fp-state's storage cone.
+pub use fp_types::dedup::SealRecord;
 
 /// Bit: the fingerprint is claimed (present in the dedup set).
 const FLAG_CLAIMED: u8 = 0b0000_0001;
@@ -52,47 +58,6 @@ impl FixedSize for DedupValue {
     const SIZE: usize = LoaderContext::SIZE + 8 + 1;
 }
 
-/// A sealed-batch record (`FR-3`): the BDP-attested aggregates plus the height the
-/// seal finalized at. Stored opaquely — the FS cannot recompute `cfold`/`total_c`
-/// (it has no `C`). The sealed *handle* L2 reads is `(ctx, this record)`; the
-/// threshold attestation is the FS block's finalization certificate (FS = the
-/// validators), not a separate signature.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct SealRecord {
-    /// BDP-attested chained fold over the batch's records.
-    pub cfold: [u8; 32],
-    /// BDP-attested `ΣC` (opaque commitment).
-    pub total_c: [u8; 32],
-    /// BDP-attested record count.
-    pub count: u64,
-    /// The finalized FS block height the seal was applied at.
-    pub applied_height: u64,
-}
-
-impl Write for SealRecord {
-    fn write(&self, buf: &mut impl bytes::BufMut) {
-        self.cfold.write(buf);
-        self.total_c.write(buf);
-        self.count.write(buf);
-        self.applied_height.write(buf);
-    }
-}
-
-impl Read for SealRecord {
-    type Cfg = ();
-    fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
-        let cfold = <[u8; 32]>::read(buf)?;
-        let total_c = <[u8; 32]>::read(buf)?;
-        let count = u64::read(buf)?;
-        let applied_height = u64::read(buf)?;
-        Ok(Self { cfold, total_c, count, applied_height })
-    }
-}
-
-impl FixedSize for SealRecord {
-    const SIZE: usize = 32 + 32 + 8 + 8;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,12 +68,5 @@ mod tests {
         let v = DedupValue::claimed(LoaderContext::new([3; 32]), 7);
         assert_eq!(v.encode().len(), DedupValue::SIZE);
         assert_eq!(DedupValue::decode(v.encode()).unwrap(), v);
-    }
-
-    #[test]
-    fn seal_record_round_trips() {
-        let r = SealRecord { cfold: [1; 32], total_c: [2; 32], count: 9, applied_height: 100 };
-        assert_eq!(r.encode().len(), SealRecord::SIZE);
-        assert_eq!(SealRecord::decode(r.encode()).unwrap(), r);
     }
 }

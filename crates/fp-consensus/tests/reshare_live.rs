@@ -37,6 +37,8 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
+mod common;
+
 use commonware_cryptography::ed25519;
 use commonware_cryptography::Signer;
 use commonware_math::algebra::Random as _;
@@ -47,9 +49,8 @@ use commonware_utils::ordered::Set;
 use fp_consensus::keyring::{KeyringDriver, KeyringParams};
 use fp_consensus::{FsEngine, FsEngineConfig};
 use fp_core::{EpochStatus, PsoFpV1};
-use fp_p2p::{
-    Ceremony, DirectGateway, DkgShare, EvalActor, EvalConfig, LocalAgreement, OprfBackend,
-};
+use fp_p2p::{Ceremony, DirectGateway, DkgShare, EvalActor, EvalConfig};
+use fp_state::management::LocalAgreement;
 use fp_state::dedup::{DedupConfig, TimeAnchor};
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
 use fp_state::management::canonical_window;
@@ -336,14 +337,16 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
             finalize_members: finalize_members.clone(),
             next_epoch_floor: 0, // nothing recovered — a fresh scenario
         };
-        let initial = std::collections::BTreeMap::from([(EPOCH, share)]);
-        context.child("keyring").with_attribute("node", idx).spawn(move |c| {
+        let initial = std::collections::BTreeMap::from([(EPOCH, common::to_round_output(share))]);
+        context.child("keyring").with_attribute("node", idx).spawn(move |c| async move {
+            let dkg = common::CeremonyRound { ctx: c.child("dkg_round") };
             KeyringDriver {
                 ctx: c,
                 fs_handle: handle,
                 keyring_sender: rtx,
                 keyring_receiver: rrx,
-                mailbox,
+                sink: common::EvalSink(mailbox),
+                dkg,
                 params,
                 initial,
                 // The gen-0 ceremonies above ran externally (LocalAgreement, before the
@@ -351,6 +354,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
                 boot: None,
             }
             .run()
+            .await
         });
     }
 

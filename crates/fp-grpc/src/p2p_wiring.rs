@@ -31,9 +31,32 @@ use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 // The generated v1 service trait (brings `compute_*` into scope) + our compute-only struct.
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintService as _;
 use fp_core::fr_to_be32;
+use crate::oprf_backend::{OprfBackend, OprfBackendError};
 use crate::ComputeService;
 
 type Suite = PsoFpV1;
+
+/// Test adapter: bridge fp-p2p's remote committee client onto the crate-local
+/// [`OprfBackend`] seam — the same adaptation the binary performs at wiring time
+/// (fp-p2p is a dev-dependency only; the trait is local and the impl lives here,
+/// so no orphan-rule friction). Error classes map exactly as the production
+/// adapter must: `UnknownEpoch` → `UnknownEpoch`, `Transport` → `Unavailable`,
+/// everything else → `Failed`.
+struct P2pOprf(GatewayClient);
+
+impl OprfBackend for P2pOprf {
+    async fn fingerprint_batch(
+        &self,
+        epoch: u32,
+        preimages: Vec<Vec<u8>>,
+    ) -> Result<Vec<ark_bn254::Fr>, OprfBackendError> {
+        self.0.fingerprint_batch(epoch, preimages).await.map_err(|e| match e {
+            fp_p2p::OprfError::UnknownEpoch(epoch) => OprfBackendError::UnknownEpoch { epoch },
+            fp_p2p::OprfError::Transport(msg) => OprfBackendError::Unavailable(msg),
+            other => OprfBackendError::Failed(other.to_string()),
+        })
+    }
+}
 
 #[test]
 fn grpc_front_door_over_p2p_committee() {
@@ -120,7 +143,7 @@ fn grpc_front_door_over_p2p_committee() {
             client_tx,
             client_rx,
         );
-        let service = ComputeService::new(client);
+        let service = ComputeService::new(P2pOprf(client));
 
         // A `dbc` transaction settling in epoch 1.
         let data = pb::TransactionFingerprintData {

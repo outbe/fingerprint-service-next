@@ -31,7 +31,7 @@ fp-client = { path = "../crates/fp-client" }
 fp-consensus = { path = "../crates/fp-consensus" }
 fp-state = { path = "../crates/fp-state" } # all state machines: management + dedup + fs
 fp-config = { path = "../crates/fp-config" }
-fp-types = { path = "../crates/fp-types" } # shared namespaces + channel ids + Suite/Scheme aliases
+fp-types = { path = "../crates/fp-types" } # shared namespaces + channel ids + the Suite alias
 # commonware runtime (tokio) + real authenticated p2p + identities + Simplex.
 commonware-runtime = "2026.7.0"
 commonware-p2p = "2026.7.0"
@@ -40,6 +40,7 @@ commonware-cryptography.workspace = true
 commonware-codec.workspace = true # the ONLY public path between a `PrivateKey` and its 32 raw bytes
 commonware-math.workspace = true
 commonware-utils.workspace = true
+ark-bn254.workspace = true # `Fr` — the fingerprint element the OprfBackend adapter passes through
 # Binary glue.
 tokio = { version = "1", features = ["full"] }
 futures = "0.3" # the Evaluate actor's erased-share feed + lifecycle-bridge channels

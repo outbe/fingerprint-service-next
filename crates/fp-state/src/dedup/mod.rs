@@ -9,11 +9,13 @@
 //! node reproduces byte-identically.
 //!
 //! ## What lives here
-//! - [`command`] — the [`ClaimEntry`] payload + decode bounds. The ordered inputs
-//!   (Claim/Seal/Evict) themselves are variants of the unified `FsCommand`
-//!   (`crate::fs::command`, the same log the management commands ride); there is no
-//!   separate dedup command codec.
-//! - [`context`] — [`LoaderContext`], the opaque 32-byte dedup discriminator.
+//! - The **outcome vocabulary** — [`ClaimEntry`] (+ decode bounds), [`LoaderContext`],
+//!   [`ClaimOutcome`]/[`ClaimStatus`], [`SealHandle`], [`SealRecord`] — is defined in
+//!   [`fp_types::dedup`] since Phase 6 (so transport crates can name it without this
+//!   crate's storage cone) and re-exported here at the old paths ([`command`]/[`context`]
+//!   are path-stability shims). The ordered inputs (Claim/Seal/Evict) themselves are
+//!   variants of the unified `FsCommand` (`crate::fs::command`, the same log the
+//!   management commands ride); there is no separate dedup command codec.
 //! - [`accumulator`] — the order-independent per-bucket state-root accumulator.
 //! - [`decision`] — the **pure** claim/seal verdicts (claim status, `PL-255` seal count
 //!   binding): table-tested, no storage runtime.
@@ -37,13 +39,22 @@
 
 pub mod accumulator;
 mod bloom;
-pub mod command;
-pub mod context;
 pub mod decision;
 pub mod error;
 pub mod state;
 pub mod value;
 pub mod window;
+
+/// Path-stability shim (Phase 6): the [`ClaimEntry`] payload + decode bound moved to
+/// [`fp_types::dedup`]; the pre-move `dedup::command::*` paths keep resolving here.
+pub mod command {
+    pub use fp_types::dedup::{ClaimEntry, MAX_CLAIMS_PER_BATCH};
+}
+/// Path-stability shim (Phase 6): [`LoaderContext`] moved to [`fp_types::dedup`]; the
+/// pre-move `dedup::context::*` paths keep resolving here.
+pub mod context {
+    pub use fp_types::dedup::{LoaderContext, CONTEXT_LEN};
+}
 
 pub use accumulator::{committed_root, BucketAccumulator, SumAccumulator};
 pub use command::{ClaimEntry, MAX_CLAIMS_PER_BATCH};

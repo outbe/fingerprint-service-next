@@ -7,7 +7,7 @@
 use pilota::{Bytes, FastStr};
 
 use fp_canonical::{canonical_with_policy, epoch_of, Direction, SchemePolicy};
-use fp_state::dedup::LoaderContext;
+use fp_types::dedup::LoaderContext;
 
 use crate::error::FpError;
 use crate::net::pso::transaction_fingerprinting::common::v1 as common;

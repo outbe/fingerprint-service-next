@@ -1721,6 +1721,7 @@ name = "fp-bin"
 version = "0.4.2"
 dependencies = [
  "anyhow",
+ "ark-bn254",
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
@@ -1850,6 +1851,7 @@ dependencies = [
  "fp-node",
  "fp-p2p",
  "fp-state",
+ "fp-types",
  "futures",
  "pilota",
  "rand 0.10.2",
@@ -1917,6 +1919,7 @@ dependencies = [
  "commonware-utils",
  "fp-canonical",
  "fp-core",
+ "fp-types",
  "rand 0.10.2",
  "rand_core 0.10.1",
  "sha2",
@@ -1927,7 +1930,8 @@ dependencies = [
 name = "fp-types"
 version = "0.4.2"
 dependencies = [
- "commonware-consensus",
+ "bytes",
+ "commonware-codec",
  "fp-core",
 ]
 

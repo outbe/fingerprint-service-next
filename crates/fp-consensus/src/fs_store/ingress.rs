@@ -214,7 +214,7 @@ impl<S: FpSuite> FsMailbox<S> {
 
     /// A snapshot clone of the current canonical [`EpochDirectory`] — the finalized
     /// `(epoch → PK_e, committee incl. ed25519 p2p keys, window, sharing)` map. Feeds
-    /// `fp_p2p::DirectoryServer` so a storage-less light node can fetch the epoch directory
+    /// the p2p directory server so a storage-less light node can fetch the epoch directory
     /// and gateway to the committee. `None` only if the FS actor has already closed.
     pub async fn directory(&self) -> Option<EpochDirectory<S>> {
         let (response, rx) = oneshot::channel();

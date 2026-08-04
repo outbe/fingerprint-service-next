@@ -34,46 +34,56 @@
 //! numbers are the packed [`fp_types::key_round`]`(epoch, generation)` namespace (D1), so
 //! concurrent epochs' rounds can never collide on the shared agreement log.
 //!
-//! ## How the DKG channel is supplied per round
+//! ## The seams (§3.5) — no fp-p2p dependency
 //!
-//! A ceremony ([`fp_p2p::Ceremony`]) consumes its `Receiver` for a single round (its internal
-//! demux reader is torn down when the round returns). A recurring driver therefore owns ONE
-//! dedicated persistent keyring p2p channel and hands each round a **fresh** receiver: a
-//! persistent `keyring_reader` actor (owned by [`KeyringDkgChannel`], see [`channel`]) owns
-//! the real receiver and forwards each message to the current round's inbox; a
-//! [`RoundReceiver`] adapter (`commonware_p2p::Receiver`) drains that inbox. The `Sender` is
-//! simply cloned per round (`LimitedSender: Clone`). This works identically on the real
-//! `authenticated::lookup` network and the deterministic simulated network — the channel is
-//! registered once, up front. The driver owns **two** such channels: the recurring one over
-//! the reshare registration, and — when [`BootParams`] is supplied — a boot one over the
-//! `DKG_CHANNEL` registration, serving up to four serialized gen-0 rounds (one per
-//! in-window epoch, D5). [`KeyringDkgChannel`] stays **public** for harnesses that run
-//! gen-0 ceremonies externally.
+//! The driver needs three capabilities, not a crate dependency: install a generation,
+//! install a view, run a DKG round. The first two are [`GenerationSink`] (production: the
+//! host's ONE Evaluate actor behind fp-p2p's `EvalMailbox`), the third is [`DkgRound`]
+//! (production: fp-p2p's `Ceremony`, spawned `.shared(true)` so its BLS-heavy
+//! `Dealer::start`/`player.finalize` stays off the cooperative pool). `bin`'s wiring
+//! implements both adapters at assembly time; the live tests carry the identical adapter
+//! shape in `tests/common`. Rollout stays reliable + ordered: a new share reaches the ring
+//! first ([`GenerationSink::install_generation`], whose `Err` means the sink is gone — not
+//! a lossy drop), and only then, after a crossover grace, does this host roll the
+//! `(epoch, generation)` its own gathers PIN ([`GenerationSink::install_view`]). Never pin
+//! before enough hosts can answer for it, or the pinned gather finds too few answerers.
+//! `N ≥ 2` keeps the old generation serving throughout a reshare crossover; a rollover's
+//! new epoch serves only from its `opens_day`, so its grace merely paces the pinned-view
+//! publish. (The agreement seam is NOT new here: it stays
+//! [`fp_state::management::DkgAgreement`].)
+//!
+//! ## ONE DKG channel, supplied per round (the 0+10 merge)
+//!
+//! A ceremony consumes its `Receiver` for a single round (its internal demux reader is
+//! torn down when the round returns). The driver therefore owns ONE persistent DKG p2p
+//! channel — `DKG_CHANNEL`, id 0, carrying **every** ceremony: gen-0 boot, rollover,
+//! reshare — and hands each round a **fresh** receiver: a persistent `keyring_reader`
+//! actor (owned by [`KeyringDkgChannel`], see [`channel`]) owns the real receiver and
+//! forwards each current-round frame to the round's inbox; a [`RoundReceiver`] adapter
+//! (`commonware_p2p::Receiver`) drains that inbox. The `Sender` is cloned per round behind
+//! the round's tag ([`TaggedSender`]). Cross-round isolation is the driver's own
+//! serialization plus the per-frame `key_round` tag the reader filters on — see
+//! [`channel`] for the verified analysis of what the ceremony's signature checks do and do
+//! not reject. This works identically on the real `authenticated::lookup` network and the
+//! deterministic simulated network — the channel is registered once, up front.
+//! [`KeyringDkgChannel`] stays **public** for harnesses that run gen-0 ceremonies
+//! externally.
 //!
 //! ## Serialization + crypto placement (hardening)
 //!
-//! Only ONE round is ever in flight — rollover or reshare, at most one per applied-height
-//! ping: the loop `await`s the round to completion before it will act on the next trigger.
-//! The round's ceremony — BLS-heavy `Dealer::start` / `player.finalize` (Lagrange +
-//! pairings) — is spawned `.shared(true)` onto the runtime's blocking pool, so it never
+//! Only ONE round is ever in flight — boot, rollover or reshare, at most one per
+//! applied-height ping: the loop `await`s the round to completion before it will act on
+//! the next trigger. The round's BLS-heavy ceremony work belongs on the runtime's blocking
+//! pool (the production [`DkgRound`] adapter spawns it `.shared(true)`), so it never
 //! starves the cooperative OPRF `gather` + Simplex timers.
-//!
-//! ## Reliable + ordered rollout
-//!
-//! Both halves of a rollover/reshare land on the host's ONE Evaluate actor
-//! ([`EvalMailbox`](fp_p2p::EvalMailbox)) — but they remain two distinct, ORDERED steps. A
-//! new share reaches the share ring **reliably**
-//! ([`EvalMailbox::install_generation`](fp_p2p::EvalMailbox::install_generation), whose
-//! `Err` means the actor is gone — not the lossy, idempotent status verdicts), and only
-//! then, after a crossover grace, does this host roll the `(epoch, generation)` its own
-//! gathers PIN ([`EvalMailbox::install_view`](fp_p2p::EvalMailbox::install_view)). Never pin
-//! before enough hosts can answer for it, or the pinned gather finds too few answerers.
-//! `N ≥ 2` keeps the old generation serving throughout a reshare crossover; a rollover's new
-//! epoch serves only from its `opens_day`, so its grace merely paces the pinned-view publish.
 
 pub mod channel;
 pub mod driver;
 pub mod schedule;
+pub mod seam;
 
-pub use channel::{ChannelClosed, KeyringDkgChannel, RoundReceiver};
+pub use channel::{ChannelClosed, KeyringDkgChannel, RoundReceiver, TaggedSender, ROUND_TAG_LEN};
 pub use driver::{BootParams, KeyringDriver, KeyringParams};
+pub use seam::{
+    DkgRound, GenerationSink, RoundDkgOutput, RoundError, RoundOutput, RoundParams, SinkClosed,
+};

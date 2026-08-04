@@ -16,12 +16,12 @@ use volo_grpc::{Request, Response, Status};
 
 use fp_canonical::SchemePolicy;
 use fp_core::fr_to_be32;
-use fp_p2p::OprfBackend;
-use fp_state::dedup::{ClaimEntry, ClaimStatus};
+use fp_types::dedup::{ClaimEntry, ClaimStatus};
 
 use crate::convert::{fingerprint_parts, fixed32, preimage_from, require_loader_context};
 use crate::dedup::DedupBackend;
 use crate::error::{fp_error_to_status, invalid_argument, FpError};
+use crate::oprf_backend::OprfBackend;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2 as pb;
 
 /// The v2 service: computes fingerprints over any [`OprfBackend`] AND
@@ -203,8 +203,8 @@ mod tests {
     use rand::{rngs::StdRng, SeedableRng};
     use volo_grpc::Code;
 
-    use fp_state::dedup::{ClaimOutcome, LoaderContext, SealHandle, SealRecord};
     use fp_state::management::dkg::LocalCommittee;
+    use fp_types::dedup::{ClaimOutcome, LoaderContext, SealHandle, SealRecord};
     use fp_core::PsoFpV1;
 
     use crate::dedup::{DedupBackend, DedupBackendError, NoDedup};

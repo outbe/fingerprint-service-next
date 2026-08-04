@@ -1,6 +1,7 @@
 //! The gRPC front door's **in-process** OPRF backend ([`DirectGateway`]) — the production
-//! [`OprfBackend`] implementation, over the host's own [`CombineHandle`]. (Its remote,
-//! test-support twin [`GatewayClient`](crate::GatewayClient) lives in `client.rs`.)
+//! eval path, over the host's own [`CombineHandle`]. The front door's `OprfBackend` seam
+//! (co-located with `DedupBackend` in fp-grpc) adapts over [`DirectGateway::fingerprint_batch`].
+//! (Its remote, test-support twin [`GatewayClient`](crate::GatewayClient) lives in `client.rs`.)
 
 use std::time::Instant;
 
@@ -12,12 +13,12 @@ use fp_core::{csprng, FpSuite};
 
 use crate::eval::CombineHandle;
 use crate::oprf::{blind_batch, unblind_finalize};
-use crate::{OprfBackend, OprfError, Suite};
+use crate::{OprfError, Suite};
 
 /// The gRPC front door's **in-process** OPRF backend: blind → gather+combine → **verify σ vs
-/// `PK_e`** → unblind → finalize, over this host's own [`CombineHandle`]. Implements
-/// [`OprfBackend`], so the gRPC service is identical to the remote-`"C"` [`GatewayClient`]
-/// path.
+/// `PK_e`** → unblind → finalize, over this host's own [`CombineHandle`]. Its inherent
+/// [`fingerprint_batch`](Self::fingerprint_batch) mirrors the remote-`"C"` [`GatewayClient`]
+/// path, so the gRPC service wraps either one identically.
 ///
 /// Epoch-agnostic (D3): it holds no `epoch`/`PK_e` pin — each round's `PK_e` is the one
 /// `combine` returns from the pinned view, so this one backend serves every epoch the host
@@ -35,14 +36,16 @@ impl<S, E> DirectGateway<S, E> {
     }
 }
 
-impl<S, E> OprfBackend for DirectGateway<S, E>
+impl<S, E> DirectGateway<S, E>
 where
     // `S: Sender` already implies `Clone + Send + Sync + 'static` (LimitedSender), so many
     // concurrent rounds share `&self` with no lock anywhere.
     S: Sender<PublicKey = PublicKey>,
     E: Spawner + Clock + Send + Sync + 'static,
 {
-    async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfError> {
+    /// Fingerprint a batch of canonical preimages keyed by `epoch` to their `F` values.
+    /// One OPRF round: blind → gather+combine → verify σ vs `PK_e` → unblind → finalize.
+    pub async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfError> {
         let batch_start = Instant::now();
         let (blinded, rhos) = blind_batch(&preimages);
         let blind_ms = batch_start.elapsed().as_millis() as u64;

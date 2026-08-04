@@ -49,7 +49,7 @@
 //! commitment with our own received share). The honest dealers still form a usable
 //! threshold key.
 //!
-//! The seam's strength is the agreement impl. With [`LocalAgreement`](crate::LocalAgreement) a node
+//! The seam's strength is the agreement impl. With [`LocalAgreement`](fp_state::management::LocalAgreement) a node
 //! trusts its **own** gathered set — fine on the happy path (same logs ⇒ same
 //! set), but a *silent fork* is still possible if a deadline fires before a slow
 //! dealer's log arrives, so honest nodes finalize over **different** dealer sets;

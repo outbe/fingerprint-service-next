@@ -2,16 +2,15 @@
 //! to record computed fingerprints into the replicated dedup store — in the batch's
 //! context — and await the finalized first/duplicate outcome.
 //!
-//! Defined as a trait here (like `fp_p2p::OprfBackend`) so this transport crate has
-//! no dependency on the consensus engine: the binary adapts a
-//! `fp_consensus::FsMailbox` to this trait (avoiding an `fp-grpc → fp-consensus`
-//! cycle). The outcome types come from `fp_state` — which is NOT lightweight (it pulls
-//! commonware-storage/runtime); these plain-data types are slated to move to `fp-types`
-//! in Phase 6 of the refactoring plan, dropping that weight from this crate's tree.
+//! Defined as a trait here (beside its OPRF sibling, [`crate::oprf_backend`] —
+//! plan §3.5's co-location) so this transport crate has no dependency on the
+//! consensus engine: the binary adapts a `fp_consensus::FsMailbox` to this trait
+//! (avoiding an `fp-grpc → fp-consensus` cycle). The outcome vocabulary comes from
+//! the `fp_types::dedup` leaf, so no storage/runtime subtree rides along.
 
 use std::future::Future;
 
-use fp_state::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord};
+use fp_types::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord};
 
 /// Why a dedup backend could not produce an outcome — **typed** so the service maps each
 /// class to its own gRPC status code instead of a blanket `Aborted`:

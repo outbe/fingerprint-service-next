@@ -20,6 +20,11 @@
 //! DKGs are keyring-driver rounds now (height-anchored, retryable, fail-safe; plan §6.1),
 //! so there is no warmup constant to tune. A config still carrying the key is rejected
 //! (`deny_unknown_fields`) — remove it.
+//!
+//! DECISION (Phase 6, settled): the top-level [`Config`] stays bin-side. Its mode dispatch
+//! (`mesh { }` presence, `node { }` identity, committee peers) is binary-specific assembly
+//! policy with no consumer outside the two binaries; `fp-config` owns the shared sections
+//! (`dedup`/`fingerprint`/`grpc`/`log`, re-exported above) plus the HOCON loader.
 
 use serde::Deserialize;
 

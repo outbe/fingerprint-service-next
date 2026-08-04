@@ -37,12 +37,14 @@ pub mod dedup;
 pub mod error;
 #[cfg(test)]
 mod oprf;
+pub mod oprf_backend;
 mod server;
 mod service;
 
 pub use compute::ComputeService;
 pub use dedup::{DedupBackend, DedupBackendError, NoDedup};
 pub use error::{fp_error_to_status, FpError};
+pub use oprf_backend::{OprfBackend, OprfBackendError};
 pub use server::{serve, serve_compute};
 #[cfg(feature = "tls")]
 pub use server::{serve_compute_mtls, serve_mtls};

@@ -35,9 +35,9 @@ use fp_core::{csprng, EpochStatus, FpSuite, Point, PsoFpV1, Scalar, Share};
 use crate::frame::Frame;
 use crate::{
     directory_refresh_channel, Ceremony, DirectGateway, DirectoryClient, DirectoryServer,
-    DkgAgreement, DkgShare, GatewayClient, LocalAgreement, OprfBackend,
+    DkgShare, GatewayClient,
 };
-use fp_state::management::QualifiedLogs;
+use fp_state::management::{DkgAgreement, LocalAgreement, QualifiedLogs};
 
 type Suite = PsoFpV1;
 type Var = <Suite as FpSuite>::Variant;

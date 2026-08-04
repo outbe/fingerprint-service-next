@@ -153,7 +153,7 @@ where
 /// are the agreed committees (public, identical across nodes). `prior_share` +
 /// `previous` are `Some` only for a reshare (carry the same `k_e` forward).
 /// `phase_timeout` bounds each of the four phases. `agreement` settles the
-/// canonical qualified-dealer-log set (pass [`LocalAgreement`](crate::LocalAgreement) for the legacy
+/// canonical qualified-dealer-log set (pass [`LocalAgreement`](fp_state::management::LocalAgreement) for the legacy
 /// trust-your-own-set behavior, or a consensus-backed impl to prevent forks).
 ///
 /// **Precondition — the mesh must already be connected.** Real p2p DROPS a send to a

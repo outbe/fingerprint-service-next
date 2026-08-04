@@ -41,9 +41,10 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintS
 use fp_grpc::ComputeService;
 use fp_node::FpNode;
 use fp_bin::light_sync;
+use fp_bin::oprf_adapter::OprfBackendAdapter;
 use fp_p2p::{
     directory_refresh_channel, DirectGateway, DirectoryClient, DirectoryServer, EvalActor, EvalConfig,
-    OprfBackend, OprfError,
+    OprfError,
 };
 use fp_state::management::dkg::LocalCommittee;
 use fp_state::management::{canonical_window, EpochDirectory};
@@ -191,7 +192,7 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
             },
         );
         let backend = DirectGateway::new(combine);
-        let service = ComputeService::new(backend);
+        let service = ComputeService::new(OprfBackendAdapter::new(backend));
 
         // ----- a `dbc` transaction settling in epoch 1 -----
         let data = pb::TransactionFingerprintData {

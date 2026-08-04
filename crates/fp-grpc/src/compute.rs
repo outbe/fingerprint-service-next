@@ -13,10 +13,9 @@ use volo_grpc::{Request, Response, Status};
 
 use fp_canonical::SchemePolicy;
 use fp_core::fr_to_be32;
-use fp_p2p::OprfBackend;
-
 use crate::convert::{fingerprint_parts, preimage_from};
 use crate::error::{fp_error_to_status, invalid_argument, FpError};
+use crate::oprf_backend::OprfBackend;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 
 /// The v1 compute-only service over any [`OprfBackend`]. Cheap to clone (the backend

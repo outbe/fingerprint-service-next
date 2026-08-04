@@ -18,7 +18,7 @@ use fp_core::{csprng, FpSuite, GroupKey, Point};
 
 use crate::frame::Frame;
 use crate::oprf::{blind_batch, unblind_finalize};
-use crate::{OprfBackend, OprfError, Suite};
+use crate::{OprfError, Suite};
 
 /// A request to the [`GatewayClient`]'s actor. Callers use
 /// [`GatewayClient::fingerprint_batch`].
@@ -33,8 +33,10 @@ pub enum FrontdoorMessage {
 /// The OPRF client that drives the committee **through a gateway**: it blinds,
 /// sends the blinded batch to one gateway's `Combine`, **verifies the returned
 /// `σ` against `PK_e`** (the trust anchor — a faulty/malicious gateway is caught
-/// here), then unblinds and finalizes. Implements [`OprfBackend`], so the gRPC
-/// front door is identical to the in-process path.
+/// here), then unblinds and finalizes. Its inherent
+/// [`fingerprint_batch`](Self::fingerprint_batch) mirrors
+/// [`DirectGateway`](crate::DirectGateway)'s, so the gRPC front door wraps either
+/// one identically.
 ///
 /// The handle is a plain cloneable mailbox: a spawned **actor owns the `(sender,
 /// receiver)` channel pair** and serves one round at a time (the same one-in-flight
@@ -164,8 +166,10 @@ where
     }
 }
 
-impl OprfBackend for GatewayClient {
-    async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfError> {
+impl GatewayClient {
+    /// Fingerprint a batch of canonical preimages keyed by `epoch` to their `F` values.
+    /// One OPRF round through the configured gateway's `Combine`.
+    pub async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfError> {
         if epoch != self.epoch {
             return Err(OprfError::UnknownEpoch(epoch));
         }

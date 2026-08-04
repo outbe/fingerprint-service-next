@@ -9,9 +9,10 @@ The FS node runs **one always-on ed25519 Simplex log** carrying a union command 
 Claim/Seal/Evict, over one committee, one set of identities, one p2p mesh. The DKG's *dealing*
 (secret, interactive) and the *OPRF evaluation* stay off-log. The key lifecycle includes **proactive
 resharing every `R` blocks** (refresh shares, keep `k_e`/`F` stable), which adds a per-generation
-dimension (§3.7). The merge took the p2p channel ids in use from 11 to 9 (§5), two engines and two
-apply loops to one, and removed the mgmt plane's nullification-recovery gap — the one log rides the
-commonware **marshal** (ordering, durability, dissemination, backfill).
+dimension (§3.7). The merge took the p2p channel ids in use from 11 to 9, and the refactor's
+Phase 6 channel merge + renumber to the final **8 contiguous ids 0–7** (§5); two engines and two
+apply loops became one, and the mgmt plane's nullification-recovery gap was removed — the one log
+rides the commonware **marshal** (ordering, durability, dissemination, backfill).
 
 ## 2. As-built architecture
 
@@ -21,7 +22,7 @@ One always-on FS plane; DKG dealing and OPRF evaluation off-log.
   (`crates/fp-consensus/src/fs_store/` + `engine.rs`), driven through the cloneable `FsMailbox`;
   booted *before* any ceremony and never aborted (`Engine::start_fs_engine`,
   `bin/src/engine/wiring.rs`). Signs under
-  `FS_NAMESPACE` (`crates/fp-types/src/lib.rs:22`).
+  `FS_NAMESPACE` (`crates/fp-types/src/lib.rs:29`).
 - **Command** — `FsCommand` (`crates/fp-state/src/fs/command.rs:35`): dedup `ClaimBatch`/`Seal`/
   `Evict` (tags 0–2) + committee `Finalize`/`DestructionAck`/`AgreeQualifiedLogs` (tags 3–5).
   The wire bytes are pinned by standalone golden hex vectors
@@ -35,8 +36,9 @@ One always-on FS plane; DKG dealing and OPRF evaluation off-log.
   dedup checkpoint sidecar on change and restored at boot) + `DedupState` (freezer bucket per
   fs-epoch · `SumAccumulator` · `committed_root`; on disk). One `apply(FsCommand, height)`
   dispatches by tag.
-- **Off-log channels** — DKG dealing ch 0 (boot) / ch 10 (reshare), OPRF Evaluate ch 1, directory
-  serving to light nodes ch 2; the FS Simplex + marshal uses ch 5–9 (§5).
+- **Off-log channels** — DKG dealing ch 0 (ONE channel for every ceremony — boot, rollover,
+  reshare — with per-round `key_round` frame tagging), OPRF Evaluate ch 1, directory serving to
+  light nodes ch 2; the FS Simplex + marshal uses ch 3–7 (§5).
 - **Lifecycle wiring** — the DKG `Ceremony` agrees via `FsConsensusAgreement` over the `FsMailbox`
   (`crates/fp-consensus/src/agreement.rs`); the keyring driver
   (`crates/fp-consensus/src/keyring/`) schedules the gen-0 boot rounds AND rollover/reshare off
@@ -51,13 +53,13 @@ set. The mgmt engine, its body-relay, its `Finalizer`, and its 4 channels are de
 ```mermaid
 flowchart TB
   subgraph offlog["OFF-LOG"]
-    DKG["dkg Ceremony — ch 0 boot / ch 10 reshare (dealing, secret shares)"]
+    DKG["dkg Ceremony — ch 0, every ceremony, key_round-tagged (dealing, secret shares)"]
     EVAL["OPRF Evaluate/Combine — ch 1 (pure compute)"]
   end
 
   subgraph fs["ONE FS plane — ALWAYS-ON"]
     ENG["start_fs_engine<br/>Simplex + commonware marshal<br/>(leader per view, quorum-certified)"]
-    FCH["ch 5 vote · 6 cert · 7 resolver · 8 backfill · 9 broadcast"]
+    FCH["ch 3 vote · 4 cert · 5 resolver · 6 backfill · 7 broadcast"]
     BLK["FsBlock { parent, height, commands: Vec&lt;FsCommand&gt; }"]
     APPLY["apply(FsState, cmd, height) — deterministic reducer"]
     STATE["FsState<br/>directory + dkg_agreements (per-gen Y_i)<br/>freezer buckets + accumulator + committed_root"]
@@ -308,23 +310,22 @@ Steps 1–6 and 8 are DONE; step 7 is the one OPEN item.
 | 3 | DONE | `FsState` composes `ManagementState` + `DedupState` (two lenses, one `apply` match); directory has the `(epoch, gen)` axis; waiters/mempool key by command-id (§3.4) | `crates/fp-state/src/fs/state.rs` |
 | 4 | DONE | the DKG agreement holds the pre-booted `FsMailbox` (submit `AgreeQualifiedLogs`, inspect `dkg_qualified`) | `crates/fp-consensus/src/agreement.rs` |
 | 5 | DONE | epoch lifecycle driven: the keyring driver proposes `Finalize` for the gen-0 boot rounds, rollover boundaries and each reshare; `apply_status` wired via the lifecycle bridge (Expired-erase + `DestructionAck`); shards generation-tagged, gateway version-matches | `crates/fp-consensus/src/keyring/`, `bin/src/engine/wiring.rs`, `crates/fp-p2p/src/eval/` |
-| 6 | DONE | unified plane inherits the dedup namespace (renamed `FS_NAMESPACE` in refactor Phase 2) + the dedup genesis; `MGMT_NAMESPACE`/`mgmt_genesis` deleted; the DKG agreement signs/orders under the FS namespace | `crates/fp-types/src/lib.rs:22` |
+| 6 | DONE | unified plane inherits the dedup namespace (renamed `FS_NAMESPACE` in refactor Phase 2) + the dedup genesis; `MGMT_NAMESPACE`/`mgmt_genesis` deleted; the DKG agreement signs/orders under the FS namespace | `crates/fp-types/src/lib.rs:29` |
 | 7 | **OPEN** | wire real per-epoch **consensus** rotation — today hardcoded `Epoch::new(0)` + `Floor::Genesis` (`crates/fp-consensus/src/engine.rs:373-374`); `Start::Floor` sync for long-run liveness/catch-up | `crates/fp-consensus/src/engine.rs` |
-| 8 | DONE | `start_mgmt_engine`, `MgmtStore`, body-relay task, `Finalizer`, `CmdBlock` deleted; the mgmt channel ids freed (2 reused for DIRECTORY, 10 for DKG_RESHARE, 3/4 unused); OPRF (ch 0, 1) untouched; `LocalAgreement` kept for tests | — |
+| 8 | DONE | `start_mgmt_engine`, `MgmtStore`, body-relay task, `Finalizer`, `CmdBlock` deleted; the mgmt channel ids freed (2 reused for DIRECTORY; the interim reuse of 10 for a separate reshare channel, and the 3/4 gaps, were later erased by the refactor Phase 6 merge + renumber below); OPRF (ch 0, 1) untouched; `LocalAgreement` kept for tests | — |
 
-**Channels: 11 ids → 9 in use (as built)**
+**Channels: 11 ids → 8 in use (as built — the refactor Phase 6 merge + renumber)**
 
 | id | channel |
 |---|---|
-| 0 | DKG dealing (boot) |
+| 0 | DKG dealing — EVERY ceremony (gen-0 boot, rollover, proactive reshare); one owner (the keyring driver) serializing its rounds, every frame tagged with the packed `key_round(epoch, generation)` id |
 | 1 | OPRF Evaluate |
 | 2 | directory serve (`GetEpoch`, light-node sync — the freed mgmt-vote id, reused) |
-| 5–9 | FS Simplex + marshal: vote · cert · resolver · backfill · broadcast |
-| 10 | DKG dealing (recurring reshare/rollover — the freed mgmt-body id, reused) |
+| 3–7 | FS Simplex + marshal: vote · cert · resolver · backfill · broadcast |
 
-Ids 3/4 are unused gaps; the design-time "renumber FS to 2–6, 7 channels" end-state was not built.
-A planned follow-up merges the registry to 8 contiguous ids (see `docs/refactoring-plan.md`,
-Phase 6).
+The registry is 8 contiguous ids, constantinople parity, pinned literal in
+`bin/src/engine/channels.rs`'s assertion test; the full semantic table (codecs, quotas, bounds,
+overflow) is `docs/channels.md` §1.
 
 ## 6. Settled decisions
 

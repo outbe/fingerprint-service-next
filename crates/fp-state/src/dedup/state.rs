@@ -329,40 +329,10 @@ impl DedupConfig {
     }
 }
 
-/// The per-entry result of a claim.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ClaimStatus {
-    /// First claim of this `(fs_epoch, F)` — recorded under the given cursor.
-    Claimed,
-    /// Re-claimed under the **same** cursor — idempotent, no state change (`FR-7`).
-    Idempotent,
-    /// Claimed under a **different** cursor — a cross-batch duplicate (`FR-7`); the
-    /// winning cursor is reported so the page can reject the record and continue.
-    Duplicate {
-        /// The cursor that already holds this `F`.
-        winning_ctx: LoaderContext,
-    },
-}
-
-/// The outcome for one fingerprint in a `ClaimBatch`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ClaimOutcome {
-    /// The fingerprint (32-byte big-endian `F`).
-    pub f: [u8; 32],
-    /// Its dedup status.
-    pub status: ClaimStatus,
-}
-
-/// The handle returned for a sealed batch (`FR-3`). L2 (same validators) verifies
-/// it by reading FS-finalized state; the threshold attestation is the FS block's
-/// finalization certificate, not a separate signature.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct SealHandle {
-    /// The sealed batch cursor.
-    pub ctx: LoaderContext,
-    /// The recorded aggregates + finalize height.
-    pub record: SealRecord,
-}
+// The per-entry claim verdict, the per-fingerprint outcome, and the sealed-batch handle
+// are caller-facing vocabulary; they moved to `fp_types::dedup` (Phase 6) and are
+// re-exported at their pre-move paths here.
+pub use fp_types::dedup::{ClaimOutcome, ClaimStatus, SealHandle};
 
 /// What a successfully-applied command produced.
 #[derive(Clone, Debug, PartialEq, Eq)]

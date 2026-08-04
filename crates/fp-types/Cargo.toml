@@ -6,7 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-# Suite alias (the production OPRF selection) + the Simplex certificate scheme alias,
-# mirroring alto's `types/` crate (NAMESPACE + channel consts + Scheme aliases).
+# Suite alias (the production OPRF selection), mirroring alto's `types/` crate
+# (NAMESPACE + channel consts + aliases).
 fp-core = { path = "../fp-core" }
-commonware-consensus = "2026.7.0"
+# The dedup outcome vocabulary's fixed-layout wire codecs (`dedup` module) — codec traits
+# only, no storage/runtime: this crate stays the leaf every plane can depend on. (The
+# unused `Scheme` alias and its commonware-consensus dep were dropped in Phase 6 for
+# exactly that reason.)
+commonware-codec.workspace = true
+bytes = "1"

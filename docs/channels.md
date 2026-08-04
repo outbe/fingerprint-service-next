@@ -1,59 +1,87 @@
 # Channel registry
 
-Every channel in the system: the nine registered p2p channels, every internal
+Every channel in the system: the eight registered p2p channels, every internal
 mailbox construction site (bound + overflow policy), and the three
 communication flows they compose. Companion to `docs/actors.md` (the actor
 convention and inventory). Line references are a snapshot of branch
-`refactor/phase-4-engine-boot-unification` (2026-08-04); symbols are the stable
+`refactor/phase-6-seams-channel-merge` (2026-08-04); symbols are the stable
 anchor if lines drift.
 
 Registry rule: **no new p2p channels.** A new wire payload is a new frame kind
-on an existing channel, documented here.
+on an existing channel, documented here. The registered set is pinned to the
+literal ids `{0..=7}` by `registry_is_exactly_ids_zero_through_seven`
+(`bin/src/engine/channels.rs`) — the §10.1 enforcement artifact.
+
+**Phase 6 renumber + merge (fresh-genesis wire break, sanctioned).** The old
+`DKG_RESHARE_CHANNEL` (10) merged into `DKG_CHANNEL` (0): since §6.1 the
+keyring driver is the single owner of every ceremony (boot, rollover,
+reshare), serializes its own rounds, and tags every frame with the packed
+`key_round(epoch, generation)` id — that single-owner-plus-tagging story is
+the cross-round isolation two ids used to provide. With one DKG channel the
+historical id gaps (3–4, retired by the unified-plane migration) were erased
+too: the FS-plane ids moved down. Old → new, one line each:
+
+- `DKG_CHANNEL` 0 → 0, `EVAL_CHANNEL` 1 → 1, `DIRECTORY_CHANNEL` 2 → 2 (unchanged)
+- `FS_VOTE_CHANNEL` 5 → 3, `FS_CERT_CHANNEL` 6 → 4, `FS_RESOLVER_CHANNEL` 7 → 5
+- `FS_BACKFILL_CHANNEL` 8 → 6, `FS_BROADCAST_CHANNEL` 9 → 7
+- `DKG_RESHARE_CHANNEL` 10 → **deleted** (merged into 0)
 
 ## 1. P2P channels
 
 Constants, quotas, `MAX_MSG` (1 MiB) and `BACKLOG` (256) all live in one block
-in `crates/fp-types/src/lib.rs` (ids `:27-47`, framing `:50-58`, quotas
-`:69-83`). Registration happens exactly twice, both in
+in `crates/fp-types/src/lib.rs` (ids `:31-64`, framing `:66-75`, quotas
+`:77-100`). Registration happens exactly twice, both in
 `bin/src/engine/channels.rs`: `NodeChannels::register_all` (a full node — all
-nine) and `LightChannels::register` + `drain_fs_plane` (a light node —
+eight) and `LightChannels::register` + `drain_fs_plane` (a light node —
 Evaluate + directory, plus the five FS-plane drain sinks).
 
 | id | const (`fp-types`) | purpose | payload / frame codec | quota (msgs/s/peer) | backlog | producer → consumer | registered |
 |---|---|---|---|---|---|---|---|
-| 0 | `DKG_CHANNEL` | Gen-0 boot DKG ceremonies (one serialized round per in-window epoch, D5) | DKG tag frames `P`/`V`/`A`/`L`/`Q`/`R` — the `DkgFrame` enum codec (`dkg/frame.rs:57`; 1-byte tag + commonware-codec payload, byte-identical to the retired hand framing, pinned by that module's golden-vector tests), demuxed by `dkg_reader` (`dkg/ceremony.rs:113-142`) | 1,024 (`DKG_QUOTA_PER_S`) | 256 | committee full nodes ↔ each other (dealers and players); the keyring driver's BOOT half owns the single registration (`BootParams`, `keyring/driver.rs`) through a `KeyringDkgChannel` handing each serialized gen-0 round a fresh receiver | `engine/channels.rs` (`NodeChannels::register_all`) |
+| 0 | `DKG_CHANNEL` | **Every** DKG ceremony: gen-0 boot rounds (one serialized round per in-window epoch, D5), epoch-rollover DKGs, proactive reshares | `key_round(u64 BE)` tag (8 bytes, `ROUND_TAG_LEN`) ‖ DKG tag frame `P`/`V`/`A`/`L`/`Q`/`R` — the `DkgFrame` enum codec (`dkg/frame.rs:57`; 1-byte tag + commonware-codec payload, pinned by that module's golden-vector tests, unchanged by the merge). The round tag is added/stripped by `keyring/channel.rs` (`TaggedSender` / `keyring_reader`); the ceremony's `dkg_reader` (`dkg/ceremony.rs:113-142`) demuxes the untagged frame | 1,024 (`DKG_QUOTA_PER_S`) | 256 | committee full nodes ↔ each other (dealers and players); the keyring driver owns the single registration for the process lifetime through its `KeyringDkgChannel`, which hands each serialized round a fresh round-tagged `(TaggedSender, RoundReceiver)` pair and drops any frame tagged for a round it is not running | `engine/channels.rs` (`NodeChannels::register_all`) |
 | 1 | `EVAL_CHANNEL` | OPRF `Evaluate` — the hot data plane | OPRF `Frame` `Q`/`S`/`C`/`R`/`E` (`fp-p2p/src/frame.rs:36-40`, commonware-codec; `C`/`R`/`E` remote-combine sub-protocol is test-support topology) | 10,000 (`EVAL_QUOTA_PER_S`) | 256 | every host's one Evaluate actor ↔ committee peers (`Q` fan-out, `S` shard replies) | `engine/channels.rs` (`NodeChannels::register_all`, `LightChannels::register`) |
 | 2 | `DIRECTORY_CHANNEL` | `GetEpoch` directory serve/fetch (light-node bootstrap) | `DirFrame` `G`/`F`/`N` (`fp-p2p/src/directory/ingress.rs:148`, commonware-codec) | 128 (`DIRECTORY_QUOTA_PER_S`) | 256 | light `DirectoryClient` → full node's refreshing `DirectoryServer` (replies `Recipients::One`) | `engine/channels.rs` (`NodeChannels::register_all`, `LightChannels::register`) |
-| 5 | `FS_VOTE_CHANNEL` | Simplex votes — unified FS plane | commonware-internal (Simplex vote types) | 128 (`VOTE_QUOTA_PER_S`) | 256 | Simplex engine ↔ Simplex engine on every full node (`Recipients::All`) | `engine/channels.rs`; drained on light (`drain_fs_plane`) |
-| 6 | `FS_CERT_CHANNEL` | Simplex certificates | commonware-internal | 128 (`CERT_QUOTA_PER_S`) | 256 | same | `engine/channels.rs`; drained on light |
-| 7 | `FS_RESOLVER_CHANNEL` | Simplex resolver (catch-up fetch) | commonware-internal | 128 (`RESOLVER_QUOTA_PER_S`) | 256 | Simplex resolver ↔ peers drawn from the p2p oracle `Provider` | `engine/channels.rs`; drained on light |
-| 8 | `FS_BACKFILL_CHANNEL` | Marshal block backfill (ancestry repair) | commonware-internal (marshal resolver) | 32 (`BACKFILL_QUOTA_PER_S`) | 256 | marshal resolver ↔ peers (consumed at `FsEngine::new` assembly, `Engine::start_fs_engine`) | `engine/channels.rs`; drained on light |
-| 9 | `FS_BROADCAST_CHANNEL` | Buffered block broadcast (~1/block) | commonware-internal (buffered broadcast of `FsBlk`) | 16 (`BROADCAST_QUOTA_PER_S`) | 256 | leader's buffered-broadcast engine → all connected peers | `engine/channels.rs`; drained on light |
-| 10 | `DKG_RESHARE_CHANNEL` | Recurring keyring rounds: epoch rollover + proactive reshare | DKG tag frames `P`/`V`/`A`/`L`/`Q`/`R` (same `DkgFrame` codec as channel 0) | 1,024 (`DKG_QUOTA_PER_S`) | 256 | committee ↔ committee; owned for the process lifetime by the keyring driver's `KeyringDkgChannel` (spawned by the engine, `engine/wiring.rs`; `keyring/driver.rs`) | `engine/channels.rs` (`NodeChannels::register_all`) |
-
-Ids 3–4 are a historical gap: the pre-unification management plane used them;
-they were retired by the unified-plane migration and never reused.
+| 3 | `FS_VOTE_CHANNEL` (was 5) | Simplex votes — unified FS plane | commonware-internal (Simplex vote types) | 128 (`VOTE_QUOTA_PER_S`) | 256 | Simplex engine ↔ Simplex engine on every full node (`Recipients::All`) | `engine/channels.rs`; drained on light (`drain_fs_plane`) |
+| 4 | `FS_CERT_CHANNEL` (was 6) | Simplex certificates | commonware-internal | 128 (`CERT_QUOTA_PER_S`) | 256 | same | `engine/channels.rs`; drained on light |
+| 5 | `FS_RESOLVER_CHANNEL` (was 7) | Simplex resolver (catch-up fetch) | commonware-internal | 128 (`RESOLVER_QUOTA_PER_S`) | 256 | Simplex resolver ↔ peers drawn from the p2p oracle `Provider` | `engine/channels.rs`; drained on light |
+| 6 | `FS_BACKFILL_CHANNEL` (was 8) | Marshal block backfill (ancestry repair) | commonware-internal (marshal resolver) | 32 (`BACKFILL_QUOTA_PER_S`) | 256 | marshal resolver ↔ peers (consumed at `FsEngine::new` assembly, `Engine::start_fs_engine`) | `engine/channels.rs`; drained on light |
+| 7 | `FS_BROADCAST_CHANNEL` (was 9) | Buffered block broadcast (~1/block) | commonware-internal (buffered broadcast of `FsBlk`) | 16 (`BROADCAST_QUOTA_PER_S`) | 256 | leader's buffered-broadcast engine → all connected peers | `engine/channels.rs`; drained on light |
 
 ### The constantinople mapping (why five consensus channels are not a dedup smell)
 
-The five `FS_*` channels (5–9) are the **Simplex + marshal transport of the
+The five `FS_*` channels (3–7) are the **Simplex + marshal transport of the
 ONE unified FS plane** — one-to-one with constantinople's channel set
 (PENDING/RECOVERED/RESOLVER ↔ vote/cert/resolver; BROADCASTER/MARSHAL ↔
 broadcast/backfill). They are not dedup-specific: dedup has no consensus
 identity of its own — `Claim`/`Seal`/`Evict` are generic `FsCommand`s inside
 blocks, applied by every participant as ordinary state application. The
 pre-unification `DEDUP_` prefix (and `DEDUP_NAMESPACE`) was renamed to `FS_*`
-(and `FS_NAMESPACE`, `fp-types/src/lib.rs:22`) in Phase 2 under the
-fresh-genesis freedom.
+(and `FS_NAMESPACE`, `fp-types/src/lib.rs:29`) in Phase 2 under the
+fresh-genesis freedom; the Phase 6 merge brought the registry to 8 ids —
+constantinople parity.
+
+### Why one DKG channel is safe (the merge's concurrency analysis)
+
+The two-id split guarded one hazard: a rejoining node's boot round overlapping
+a fleet reshare round, with the channel reader forwarding into a single
+current inbox. The ceremony's own signatures reject most cross-round traffic
+(acks and logs are signed over the round transcript), but **deals are
+unsigned** — a well-formed deal from a committee member's *other* fresh-key
+round would be mis-acked, mark that dealer done, and leak liveness (the full
+analysis, verified against commonware-cryptography 2026.7 `feldman_desmedt`,
+is the `keyring/channel.rs` module doc). The merge closes it structurally:
+one owner (the driver serializes every round) plus the explicit 8-byte
+`key_round` frame tag, filtered and stripped by `keyring_reader` before the
+ceremony's decoder runs — wrong-round frames, including unsigned deals, die at
+the reader.
 
 ### Tag-letter reuse is namespace-scoped
 
 The OPRF frames use `Q`(Evaluate) / `S`(Shards) / `C`(Combine) / `R`(Combined)
 / `E`(Failed) on channel 1; the DKG frames use `P`(dealer pub) / `V`(dealer
 priv) / `A`(player ack) / `L`(signed log) / `Q`(fetch-by-digest request) /
-`R`(fetch reply) on channels 0 and 10. `Q` and `R` appearing in both sets is
+`R`(fetch reply) on channel 0. `Q` and `R` appearing in both sets is
 **not** accidental reuse: a tag byte is only ever interpreted by the reader of
-its own channel (`EvalActor::run` for 1, `dkg_reader` for 0/10), so the letter
+its own channel (`EvalActor::run` for 1, `dkg_reader` for 0), so the letter
 spaces are disjoint by construction.
 
 ### Quota and BACKLOG semantics (verified against commonware-p2p 2026.7.0)
@@ -75,7 +103,7 @@ receive handler):
   than blocking" (blocking would also stall Ping processing and kill the
   connection).
 - **Unregistered channel**: `Error::InvalidChannel` tears down the **whole
-  connection**. This is why a light node registers channels 5–9 as no-op
+  connection**. This is why a light node registers channels 3–7 as no-op
   drain sinks (`drain_fs_plane`, `bin/src/engine/channels.rs`): Simplex/marshal emit to
   `Recipients::All`, which includes light peers, and a single stray vote
   frame would otherwise take the Evaluate link down at the vote rate,
@@ -100,9 +128,9 @@ the bound is enforced elsewhere; the parenthetical is the real cap.
 | `fp-p2p/src/client.rs:73` (`GatewayClient::start`) | `FrontdoorMessage::Combine` (`client.rs:25`) | unbounded | The serial actor is the effective bound: one round in flight, callers await their oneshot. | `GatewayClient::fingerprint_batch` | `gateway_client_actor` (`client.rs:86`) |
 | `fp-p2p/src/directory/ingress.rs:319` (`DirectoryClient::start`) | `DirectoryMessage::Fetch` (`directory/ingress.rs:285`) | unbounded | Same: serial actor, one lookup at a time. | `DirectoryClient::fetch` | `DirectoryClient::client_actor` (`directory/ingress.rs:343`) |
 | `fp-p2p/src/directory/ingress.rs:278` (`directory_refresh_channel`) | `EpochDirectory` snapshot | **bounded 4** (`REFRESH_CAPACITY`, `:255`) | `try_send`; on full the offer is refused and the caller re-offers on its next height ping (refreshes are idempotent-latest). The template mailbox. | the `DirectoryServerBridge`'s refresh feed (`bin/src/engine/wiring.rs`) | `DirectoryServer::run` (`directory/actor.rs:79`) |
-| `fp-p2p/src/dkg/ceremony.rs:96-107` (`dkg_channels`, ×6) | typed `(PublicKey, msg)` per DKG message kind | unbounded | Out-of-phase buffering is the point: a phase-3 frame arriving during phase 2 waits in its channel instead of being dropped. Real cap lives upstream: p2p quota 1,024/s on channels 0/10 × the per-phase deadlines. | `dkg_reader` (`dkg/ceremony.rs:113`) demuxes on the decoded `DkgFrame` variant | the `Ceremony`'s phases (`dkg/phases.rs`) drain per phase |
-| `fp-consensus/src/keyring/channel.rs:96` (set-inbox) | `UnboundedSender<ChannelMessage>` (round-inbox installs) | unbounded | ~1 message per round; rounds are strictly serialized by the driver. | `KeyringDkgChannel::round` (`keyring/channel.rs:104`) | `keyring_reader` (`keyring/channel.rs:47`) |
-| `fp-consensus/src/keyring/channel.rs:108` (per-round inbox) | `ChannelMessage = (PublicKey, IoBuf)` | unbounded | Quota-bounded upstream (1,024/s); between rounds `current` is `None` and stray traffic is dropped at the reader. | `keyring_reader` forwards the live round's frames | `RoundReceiver` → the `Ceremony`'s inner reader |
+| `fp-p2p/src/dkg/ceremony.rs:96-107` (`dkg_channels`, ×6) | typed `(PublicKey, msg)` per DKG message kind | unbounded | Out-of-phase buffering is the point: a phase-3 frame arriving during phase 2 waits in its channel instead of being dropped. Real cap lives upstream: p2p quota 1,024/s on channel 0 × the per-phase deadlines. | `dkg_reader` (`dkg/ceremony.rs:113`) demuxes on the decoded `DkgFrame` variant | the `Ceremony`'s phases (`dkg/phases.rs`) drain per phase |
+| `fp-consensus/src/keyring/channel.rs:201` (set-inbox) | `(u64, UnboundedSender<ChannelMessage>)` (round-id-keyed inbox installs) | unbounded | ~1 message per round; rounds are strictly serialized by the driver. | `KeyringDkgChannel::round` (`keyring/channel.rs:211`) | `keyring_reader` (`keyring/channel.rs:137`) |
+| `fp-consensus/src/keyring/channel.rs:215` (per-round inbox) | `ChannelMessage = (PublicKey, IoBuf)` (round tag already stripped) | unbounded | Quota-bounded upstream (1,024/s); between rounds `current` is `None` and stray traffic is dropped at the reader, as is any frame whose 8-byte `key_round` tag names another round (the 0+10-merge isolation). | `keyring_reader` forwards the live round's frames | `RoundReceiver` → the `Ceremony`'s inner reader |
 | `fp-consensus/src/fs_store/ingress.rs:142` (`FsMailbox::channel`, from `FsStore::new`, `fs_store/actor.rs:79`) | `FsStoreMessage` (`fs_store/ingress.rs:67`) | unbounded (contract below) | Per-arm contract: client-facing `Claim`/`Seal` shed at `MAX_PENDING_COMMANDS = 4096` (`ingress.rs:59`) — the mempool is the real queue, `Busy` → `ResourceExhausted` at the gRPC seam; `Apply` is capped at 1 in flight by marshal's `MAX_PENDING_ACKS = 1` (`engine.rs:103`); internal `Submit`s are low-rate and never shed; queries are uncapped (each carries its own oneshot). | `FsMailbox` clones (gRPC `FsBackendAdapter`, keyring driver, lifecycle/directory bridges, agreement seam) + Simplex `Application` + marshal `Reporter` | `FsStore::run` (`fs_store/actor.rs:163`) |
 | `fp-consensus/src/fs_store/applier.rs:71` (`ApplierMailbox::channel`) | `ApplierMessage` (`fs_store/applier.rs:30`) | unbounded | `Apply` is bound-1 by the marshal ack protocol (block `H+1` is never dispatched before `H` is acked durable); reads drain FIFO behind the in-flight apply. | `FsStore` front actor routes | `FsApplier::run` (`fs_store/applier.rs:143`) |
 | `fp-consensus/src/engine.rs:399` (`to_front`/`from_applier`, built in `FsEngine::new`, handed to `FsStore::new`) | `ApplyDone` (`fs_store/applier.rs:48`) | unbounded | ≤ 1 outstanding, by the same ack protocol. | `FsApplier` after each durable block | `FsStore::run` (waiter replies + subscriber pings) |
@@ -141,7 +169,7 @@ call inside one subsystem.
 ```mermaid
 flowchart LR
   SRA["SRA client"] -->|"gRPC v1/v2 (one socket)"| SVC["ComputeService / FingerprintService"]
-  SVC -->|"OprfBackend::fingerprint_batch (trait call)"| FD["frontdoor (DirectGateway)"]
+  SVC -->|"fp_grpc::OprfBackend::fingerprint_batch (seam; bin's OprfBackendAdapter)"| FD["frontdoor (DirectGateway)"]
   FD -->|"EvalMessage::BeginRound (mailbox)"| EV["eval actor (rid table, share ring)"]
   EV -->|"ch1 EVAL: Q frames to committee"| PEERS(("committee peers"))
   PEERS -->|"ch1 EVAL: S shards"| EV
@@ -161,7 +189,7 @@ combined σ against `PK_e` — the aggregator stays untrusted.
 flowchart LR
   SVC["v2 FingerprintService"] -->|"DedupBackend (fs_adapter)"| FH["FsMailbox"]
   FH -->|"Claim/Seal (shed at 4096 pending)"| FS["fs_store actor: mempool + waiters"]
-  FS -->|"propose: block-budget policy"| SX["Simplex + marshal (ch5-9)"]
+  FS -->|"propose: block-budget policy"| SX["Simplex + marshal (ch3-7)"]
   SX -->|"finalized block + ack"| FS
   FS -->|"Apply (bound 1 via ack)"| AP["applier actor: sole FsState owner"]
   AP -->|"freezer put/get + atomic sync-before-ack"| DISK[("freezer + mgmt sidecar")]
@@ -181,10 +209,10 @@ event, four consumer classes.
 ```mermaid
 flowchart LR
   FS["fs_store height pings"] --> KD["keyring driver"]
-  KD -->|"pure trigger math: rollover due? reshare due?"| KD
-  KD -->|"KeyringDkgChannel round (ch10; ch0 at boot)"| DKG["Ceremony (DKG round)"]
+  KD -->|"pure trigger math: boot due? rollover due? reshare due?"| KD
+  KD -->|"KeyringDkgChannel round (ch0, key_round-tagged frames)"| DKG["DkgRound seam (bin's CeremonyRound -> fp_p2p::Ceremony)"]
   DKG -->|"agreement via DkgAgreement: FsCommand::AgreeQualifiedLogs"| FS
-  KD -->|"GenerationSink: install_generation / install_view (EvalMailbox)"| EV["eval actor"]
+  KD -->|"GenerationSink: install_generation / install_view (bin's EvalSink over EvalMailbox)"| EV["eval actor"]
   DIR["directory server"] -->|"ch2: GetEpoch"| LIGHT["light nodes: DirectoryClient -> light_sync -> own eval actor"]
 ```
 

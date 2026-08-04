@@ -33,6 +33,8 @@ use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
 use commonware_cryptography::ed25519;
 use commonware_cryptography::Signer;
 use commonware_math::algebra::Random as _;
+mod common;
+
 use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
 use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Supervisor};
 use commonware_utils::ordered::Set;
@@ -42,7 +44,8 @@ use fp_consensus::keyring::{KeyringDkgChannel, KeyringDriver, KeyringParams};
 use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_node::FpNode;
-use fp_p2p::{Ceremony, DirectGateway, DkgShare, EvalActor, EvalConfig, LocalAgreement, OprfBackend, OprfError};
+use fp_p2p::{Ceremony, DirectGateway, DkgShare, EvalActor, EvalConfig, OprfError};
+use fp_state::management::LocalAgreement;
 use fp_state::dedup::{DedupConfig, TimeAnchor};
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
 use fp_state::management::canonical_window;
@@ -179,10 +182,10 @@ async fn rollover_scenario(mut context: deterministic::Context) {
             let mut channel = KeyringDkgChannel::new(&c, dtx, drx);
             let mut shares: BTreeMap<u32, DkgShare> = BTreeMap::new();
             for e in epochs {
-                // Pre-install the round's inbox, then settle — deals are one-shot, and a
-                // peer still lingering in the previous round's serve-grace must not miss
-                // them (node-full's boot does the same; see run_boot_dkg).
-                let (tx, rx) = channel.round();
+                // Pre-install the round's (tagged) inbox, then settle — deals are one-shot,
+                // and a peer still lingering in the previous round's serve-grace must not
+                // miss them (the driver's run_round does the same).
+                let (tx, rx) = channel.round(fp_types::key_round(e, 0));
                 c.sleep(PHASE_TIMEOUT).await;
                 let share = Ceremony {
                     sender: tx,
@@ -398,14 +401,19 @@ async fn rollover_scenario(mut context: deterministic::Context) {
             finalize_members: finalize_members.clone(),
             next_epoch_floor: 0, // nothing recovered — a fresh scenario
         };
-        let initial: BTreeMap<u32, DkgShare> = std::mem::take(&mut node_shares[idx]);
-        context.child("keyring").with_attribute("node", idx).spawn(move |c| {
+        let initial = std::mem::take(&mut node_shares[idx])
+            .into_iter()
+            .map(|(e, s)| (e, common::to_round_output(s)))
+            .collect::<BTreeMap<_, _>>();
+        context.child("keyring").with_attribute("node", idx).spawn(move |c| async move {
+            let dkg = common::CeremonyRound { ctx: c.child("dkg_round") };
             KeyringDriver {
                 ctx: c,
                 fs_handle: handle,
                 keyring_sender: ktx,
                 keyring_receiver: krx,
-                mailbox,
+                sink: common::EvalSink(mailbox),
+                dkg,
                 params,
                 initial,
                 // The D5 gen-0 ceremonies above ran externally (LocalAgreement, before the
@@ -413,6 +421,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                 boot: None,
             }
             .run()
+            .await
         });
     }
 

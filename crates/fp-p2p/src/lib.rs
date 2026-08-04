@@ -13,11 +13,12 @@
 //! - [`DirectGateway`] — the front door's **in-process** OPRF backend over a
 //!   [`CombineHandle`]: blind → gather+combine → **verify `σ` against `PK_e`** (the trust
 //!   anchor; the aggregator stays untrusted even though it is co-resident with a share holder)
-//!   → unblind → finalize. Implements [`OprfBackend`].
+//!   → unblind → finalize, via its inherent `fingerprint_batch`.
 //! - [`GatewayClient`] — the **remote** OPRF backend for a host that gathers nothing itself:
 //!   blinds, sends `"C"` to one serving host, verifies the returned `σ` against `PK_e`,
-//!   unblinds, finalizes. Also implements [`OprfBackend`], so the gRPC front door is identical
-//!   either way.
+//!   unblinds, finalizes. Its `fingerprint_batch` mirrors [`DirectGateway`]'s, so the gRPC
+//!   front door's `OprfBackend` seam (which lives with the front door, beside `DedupBackend`)
+//!   wraps either one identically.
 //! - [`DirectoryServer`] / [`DirectoryClient`] — the `GetEpoch` directory surface over p2p:
 //!   peers read the canonical `(epoch → PK_e, committee, window)` record that bootstraps the
 //!   committee endpoints and the front door's `PK_e`.
@@ -34,9 +35,6 @@
 //! `directory`, `dkg`, `client`, `oprf`); everything above is re-exported here at the crate
 //! root.
 
-use std::future::Future;
-
-use ark_bn254::Fr;
 use thiserror::Error;
 
 use fp_core::{FpSuite, PsoFpV1};
@@ -55,9 +53,6 @@ pub use directory::{
 
 pub mod dkg;
 pub use dkg::{Ceremony, DkgError, DkgOutput, DkgShare};
-// The agreement seam lives in `fp-state-management` (a management-plane concept); re-export
-// it here so the [`Ceremony`]'s callers get it alongside the DKG API.
-pub use fp_state::management::{DkgAgreement, LocalAgreement};
 
 pub mod eval;
 pub use eval::{CombineHandle, EvalActor, EvalConfig, EvalMailbox, EvalMessage};
@@ -90,16 +85,4 @@ pub enum OprfError {
     /// p2p send/recv failure, or the channel closed before `t` responders.
     #[error("transport error: {0}")]
     Transport(String),
-}
-
-/// The async OPRF seam the front door drives: evaluate a batch of canonical
-/// preimages (all in one epoch) to their fingerprints `F`. Implemented by both
-/// the in-process committee ([`DirectGateway`]) and the distributed [`GatewayClient`].
-pub trait OprfBackend: Send + Sync + 'static {
-    /// Fingerprint a batch of preimages keyed by `epoch`. One OPRF round.
-    fn fingerprint_batch(
-        &self,
-        epoch: u32,
-        preimages: Vec<Vec<u8>>,
-    ) -> impl Future<Output = Result<Vec<Fr>, OprfError>> + Send;
 }

@@ -31,4 +31,7 @@ pub mod keyring;
 pub use engine::{FsBlk, FsEngine, FsEngineConfig, FsEngineTuning};
 pub use fs_store::{FsMailbox, FsStore, FsStoreMessage, FsSubmitError};
 pub use genesis::fs_genesis_block;
-pub use keyring::{BootParams, KeyringDkgChannel, KeyringDriver, KeyringParams};
+pub use keyring::{
+    BootParams, DkgRound, GenerationSink, KeyringDkgChannel, KeyringDriver, KeyringParams,
+    RoundError, RoundOutput, RoundParams, SinkClosed,
+};

@@ -242,8 +242,9 @@ fn archive_config<C>(
 /// `Deferred` (== alto's `Marshaled`): `verify` returns fast and marshal parks-on-miss +
 /// backfills the parent ancestry. Five p2p channels, as the dedup engine.
 ///
-/// The engine must be started **before** any DKG ceremony
-/// (`fp_p2p::Ceremony`), since the DKG agreement seam blocks on it.
+/// The engine must be started **before** any DKG ceremony (the keyring's
+/// [`DkgRound`](crate::keyring::DkgRound) executor), since the DKG agreement seam blocks
+/// on it.
 pub struct FsEngine<S, E, NP, BL>
 where
     S: fp_core::FpSuite,
@@ -455,11 +456,11 @@ where
     ///
     /// The four `(sender, receiver)` pairs are the FS-plane p2p channels the caller registered
     /// (node-full's channel-registration site), ids + quotas from `fp_types`:
-    /// `vote` = `FS_VOTE_CHANNEL` (5, `VOTE_QUOTA_PER_S`), `certificate` =
-    /// `FS_CERT_CHANNEL` (6, `CERT_QUOTA_PER_S`), `resolver_simplex` =
-    /// `FS_RESOLVER_CHANNEL` (7, `RESOLVER_QUOTA_PER_S`), `broadcast` =
-    /// `FS_BROADCAST_CHANNEL` (9, `BROADCAST_QUOTA_PER_S`). The fifth FS channel —
-    /// `FS_BACKFILL_CHANNEL` (8, `BACKFILL_QUOTA_PER_S`) — was already consumed by
+    /// `vote` = `FS_VOTE_CHANNEL` (3, `VOTE_QUOTA_PER_S`), `certificate` =
+    /// `FS_CERT_CHANNEL` (4, `CERT_QUOTA_PER_S`), `resolver_simplex` =
+    /// `FS_RESOLVER_CHANNEL` (5, `RESOLVER_QUOTA_PER_S`), `broadcast` =
+    /// `FS_BROADCAST_CHANNEL` (7, `BROADCAST_QUOTA_PER_S`). The fifth FS channel —
+    /// `FS_BACKFILL_CHANNEL` (6, `BACKFILL_QUOTA_PER_S`) — was already consumed by
     /// [`FsEngine::new`] as `backfill` (the marshal block-backfill resolver).
     pub fn start(
         self,

@@ -61,7 +61,9 @@ use fp_types::{Suite, FS_NAMESPACE, MAX_MSG, P2P_NAMESPACE};
 
 use crate::config::Config;
 use crate::fs_adapter::FsBackendAdapter;
+use crate::keyring_adapter::{CeremonyRound, EvalSink};
 use crate::light_sync;
+use crate::oprf_adapter::OprfBackendAdapter;
 use crate::mesh::{resolve, P2pPolicy, Resolved, Role};
 
 use super::channels::{
@@ -179,8 +181,8 @@ impl Engine {
         // `node.size`), so nothing downstream reads a seed-mode scalar.
         let n = node_set.len();
 
-        // 2. This node's ONE p2p peer (DKG 0 / Evaluate 1 / directory 2 / FS plane 5-9 /
-        // reshare 10 — see docs/channels.md).
+        // 2. This node's ONE p2p peer — the whole 8-id registry (DKG 0 / Evaluate 1 /
+        // directory 2 / FS plane 3-7 — see docs/channels.md).
         let NodePeer { oracle, channels, handle: node_net_handle } =
             self.start_node_peer(my_key.clone(), listen, p2p, mesh, &quotas);
         let net_handles: Vec<Handle<()>> = vec![node_net_handle];
@@ -188,7 +190,7 @@ impl Engine {
         // index there, so the public key is the field an operator matches against a
         // `mesh.committee_peers` entry.
         tracing::info!(node = me, pk = %my_pk, n, addr = %listen, boot_ms = self.boot_ms(), "node-full peer up");
-        let NodeChannels { dkg, reshare, eval, directory, dedup } = channels;
+        let NodeChannels { dkg, eval, directory, dedup } = channels;
 
         // 3. The always-on unified FS engine — FIRST, before any ceremony (§6.1): Simplex
         // tolerates a cold mesh natively (it finalizes nothing until quorum connects — no
@@ -210,7 +212,7 @@ impl Engine {
         // function of finalized height via the TimeAnchor.
         let genesis_day = self.cfg.dedup.genesis_secs / 86_400;
         let boot_epochs = in_window_epochs(genesis_day);
-        self.spawn_keyring_driver(my_key, &node_set, &endpoint_of, &fs_handle, mailbox.clone(), dkg, reshare, genesis_day)
+        self.spawn_keyring_driver(my_key, &node_set, &endpoint_of, &fs_handle, mailbox.clone(), dkg, genesis_day)
             .await?;
 
         // 6. The wait-for-boot gate: everything below (directory publication, gRPC serving)
@@ -241,7 +243,8 @@ impl Engine {
         // 8. The gRPC front door: v1 compute-only + v2 dedup/seal, one shared backend.
         let schemes = self.cfg.fingerprint.scheme_policy()?;
         tracing::info!(listen = %self.cfg.grpc.listen, dedup = self.cfg.dedup.enabled, financial_institution_id_schemes = %schemes, boot_ms = self.boot_ms(), "node-full ready — serving FingerprintService v1+v2");
-        let compute = ComputeService::new(backend).with_scheme_policy(schemes.clone());
+        let compute =
+            ComputeService::new(OprfBackendAdapter::new(backend)).with_scheme_policy(schemes.clone());
         let fingerprint = FingerprintService::from_arc(
             compute.oprf(),
             FsBackendAdapter::new(fs_handle.clone(), self.cfg.dedup.enabled),
@@ -272,7 +275,7 @@ impl Engine {
     }
 
     /// Phase 3: start the always-on UNIFIED FS engine BEFORE any ceremony (§6.1) — one
-    /// plane on channels 5-9 / FS_NAMESPACE. Never aborted.
+    /// plane on channels 3-7 / FS_NAMESPACE. Never aborted.
     ///
     /// `MgmtRestore::Restore`: the management snapshot IS read back, so a restarted node's
     /// directory reflects every epoch a prior run finalized — the prerequisite for the
@@ -420,13 +423,18 @@ impl Engine {
         EvalPlane { backend, mailbox }
     }
 
-    /// Phase 5: spawn the keyring driver with its boot half armed ([`BootParams`] over the
-    /// gen-0 `DKG_CHANNEL` registration). `initial` is empty — the driver births every
-    /// chain from its own boot rounds — and `finalize_members` is constructed DIRECTLY from
-    /// the resolved mesh (share index = the sorted position of a node's pubkey in
-    /// `node_set`, paired with its published endpoint text + ed25519 p2p key), byte-identical
-    /// on every process so the N `Finalize` submissions command-id-dedup to one.
-    #[allow(clippy::too_many_arguments)] // long-lived resources + per-role channels; the scalars are packed in KeyringParams
+    /// Phase 5: spawn the keyring driver with its boot half armed ([`BootParams`]). The
+    /// driver owns THE one DKG channel (id 0) for the process lifetime — boot, rollover and
+    /// reshare rounds all ride it with per-round `key_round` frame tagging (the Phase 6
+    /// 0+10 merge) — and reaches its two planes through the §3.5 seam adapters:
+    /// [`EvalSink`] (share-ring installs + pinned-view publishes over the [`EvalMailbox`])
+    /// and [`CeremonyRound`] (each round's real `fp_p2p::Ceremony`, spawned `.shared(true)`).
+    /// `initial` is empty — the driver births every chain from its own boot rounds — and
+    /// `finalize_members` is constructed DIRECTLY from the resolved mesh (share index = the
+    /// sorted position of a node's pubkey in `node_set`, paired with its published endpoint
+    /// text + ed25519 p2p key), byte-identical on every process so the N `Finalize`
+    /// submissions command-id-dedup to one.
+    #[allow(clippy::too_many_arguments)] // long-lived resources + THE dkg channel; the scalars are packed in KeyringParams
     async fn spawn_keyring_driver(
         &self,
         my_key: PrivateKey,
@@ -435,7 +443,6 @@ impl Engine {
         fs_handle: &FsMailbox<Suite>,
         mailbox: EvalMailbox,
         dkg: P2pChannel,
-        reshare: P2pChannel,
         genesis_day: u64,
     ) -> anyhow::Result<()> {
         let finalize_members: Vec<(u32, String, PublicKey)> = node_set
@@ -473,21 +480,22 @@ impl Engine {
             next_epoch_floor,
         };
         let handle = fs_handle.clone();
-        let (keyring_tx, keyring_rx) = reshare;
         let (dkg_tx, dkg_rx) = dkg;
         let boot = Some(BootParams {
-            sender: dkg_tx,
-            receiver: dkg_rx,
             genesis_day,
             agreement_timeout: Duration::from_secs(self.cfg.committee.boot_agreement_timeout_secs),
         });
+        // The ceremony executor's own spawn context (each round is spawned `.shared(true)`
+        // off it — BLS work stays off the cooperative pool).
+        let dkg_exec = CeremonyRound { ctx: self.ctx.child("keyring_exec") };
         self.ctx.child("keyring").spawn(move |c| {
             KeyringDriver {
                 ctx: c,
                 fs_handle: handle,
-                keyring_sender: keyring_tx,
-                keyring_receiver: keyring_rx,
-                mailbox,
+                keyring_sender: dkg_tx,
+                keyring_receiver: dkg_rx,
+                sink: EvalSink(mailbox),
+                dkg: dkg_exec,
                 params,
                 // No pre-run ceremonies: the driver births every chain from its boot rounds.
                 initial: std::collections::BTreeMap::new(),
@@ -660,7 +668,8 @@ impl Engine {
         // 5. Serve the gRPC front door (v1 compute-only).
         let schemes = self.cfg.fingerprint.scheme_policy()?;
         tracing::info!(listen = %self.cfg.grpc.listen, financial_institution_id_schemes = %schemes, "node-light ready — serving FingerprintService v1 (compute-only)");
-        let service = ComputeService::new(backend).with_scheme_policy(schemes);
+        let service =
+            ComputeService::new(OprfBackendAdapter::new(backend)).with_scheme_policy(schemes);
         let result = fp_grpc::serve_compute(self.cfg.grpc.listen, service).await;
         drop(net_handles); // keep the p2p peer alive until the server returns
         result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))
