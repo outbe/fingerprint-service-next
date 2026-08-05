@@ -39,6 +39,10 @@ use fp_bin::init_tracing;
 
 fn main() -> anyhow::Result<()> {
     let path = std::env::args().nth(1).context("usage: node-full <config.toml>")?;
+    if path == "--print-default-config" {
+        print!("{}", fp_bin::config::DEFAULT_CONFIG);
+        return Ok(());
+    }
     let cfg = Config::load(&path)?;
     init_tracing(&cfg.log.level);
 

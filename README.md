@@ -28,7 +28,9 @@ host.
 ## How to run
 
 A committee is `n` identical `node-full` processes (`n >= 3f+1`, so 4 is the
-smallest). Every process derives the whole committee — identities, ports, share
+smallest). A config file is an override set against the embedded reference
+defaults — print the complete effective baseline (every field, defaults
+active, required fields marked) with `node-full --print-default-config`. Every process derives the whole committee — identities, ports, share
 indices — from the shared `seed`/`size`/`base_port`, so the only per-node config
 is `index` and the gRPC port. Write one config per node and start them:
 
