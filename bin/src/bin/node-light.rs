@@ -43,11 +43,15 @@ use fp_bin::init_tracing;
 
 fn main() -> anyhow::Result<()> {
     let path = std::env::args().nth(1).context("usage: node-light <config.toml>")?;
+    if path == "--print-default-config" {
+        print!("{}", fp_bin::config::DEFAULT_CONFIG);
+        return Ok(());
+    }
     // Bypass `Config::load`'s committee-index validation (in SEED mode a light node's `index` is
     // a light-slot index, not a committee index); validate the light-node invariants here.
     // `Config::mode` still runs, on both arms, so a half-configured document is rejected here
     // exactly as it is for `node-full`.
-    let cfg: Config = fp_config::load(&path)?;
+    let cfg = Config::parse(&path)?;
     match cfg.mode()? {
         IdentityMode::Seed(seed) => {
             if seed.size < 4 {

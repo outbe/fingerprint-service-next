@@ -33,7 +33,7 @@ use serde::Deserialize;
 pub use fp_config::{DedupConfig, FingerprintConfig, GrpcConfig, LogConfig};
 
 /// One validator process's config.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// This process's node identity (`node { … }`).
@@ -63,7 +63,7 @@ pub struct Config {
 ///
 /// `index` and `epoch` are required in BOTH modes. The other four are **seed-mode only**: each
 /// of them is a hard load error when `mesh { }` is present (see [`Config::mode`]).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
     /// This process's index.
@@ -207,7 +207,7 @@ pub enum IdentityMode<'a> {
 }
 
 /// Committee timing (identity is in `node`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitteeConfig {
     /// Gateway combine deadline per round.
@@ -284,10 +284,25 @@ impl Default for CommitteeConfig {
     }
 }
 
+/// The complete effective default configuration — the embedded reference defaults layered
+/// UNDER the operator's config file by [`Config::parse`] (user values win). Printed
+/// verbatim by both binaries' `--print-default-config`; the tests below pin its written
+/// values to the serde-level defaults, so the reference cannot drift from the code.
+pub const DEFAULT_CONFIG: &str = include_str!("../resources/default.conf");
+
 impl Config {
+    /// Parse the HOCON config at `path` with the embedded [`DEFAULT_CONFIG`] layered
+    /// underneath — **no validation**. The one load seam both binaries share:
+    /// `node-full` goes through [`Config::load`]; `node-light` calls this directly
+    /// because seed mode reads `node.index` as a light-slot index, which
+    /// [`Config::load`]'s committee-index check would reject.
+    pub fn parse(path: &str) -> anyhow::Result<Self> {
+        fp_config::load_with_defaults(path, DEFAULT_CONFIG)
+    }
+
     /// Parse + validate the HOCON config at `path`.
     pub fn load(path: &str) -> anyhow::Result<Self> {
-        let cfg: Config = fp_config::load(path)?;
+        let cfg = Self::parse(path)?;
         // Committee shape: mode-aware, because `size`/`index` mean different things (and are
         // absent) under an explicit `mesh { }` block.
         cfg.validate_committee_index()?;
@@ -656,5 +671,76 @@ mod tests {
         let mut cfg = cfg;
         cfg.node.index = 9;
         cfg.validate_committee_index().expect("mesh mode does not range-check node.index");
+    }
+
+    /// The minimal document every reference-layer test needs: the fields the reference
+    /// deliberately leaves REQUIRED (commented out), so they must come from the user file.
+    const REQUIRED: &str = "node { seed = 7, size = 4, index = 0, epoch = 2907, base_port = 29000 }\n\
+                            grpc { listen = \"127.0.0.1:53000\" }\n";
+
+    /// The reference (`--print-default-config` output) is one of the two places a default
+    /// lives — the other is a serde attribute. Pin them to each other so neither can drift:
+    /// a config parsed WITH the reference layer and one parsed with serde defaults alone
+    /// must be equal, and the printed reference fed back through the loader AS a user
+    /// config must be a no-op override.
+    #[test]
+    fn reference_defaults_match_the_serde_defaults() {
+        let eff: Config =
+            fp_config::load_str_with_defaults(REQUIRED, DEFAULT_CONFIG).expect("layered config");
+        let bare: Config = fp_config::load_str(REQUIRED).expect("bare config");
+        assert_eq!(eff, bare, "a reference default drifted from its serde attribute");
+
+        // Mode-selecting shapes must survive the layer untouched: no active `mesh { }`
+        // (presence would flip every config to mesh mode) and no active seed scalar
+        // (each is rejected by name beside an operator's `mesh { }` block).
+        assert!(eff.mesh.is_none(), "the reference must never activate `mesh {{ }}`");
+        let mesh: Config = fp_config::load_str_with_defaults(&mesh_doc("", ""), DEFAULT_CONFIG)
+            .expect("a mesh-mode config still parses over the reference layer");
+        mesh.mode().expect("the reference must not inject seed scalars beside `mesh {{ }}`");
+
+        // The printed reference, fed back through the loader AS a user config, must be a
+        // pure default set — its active values are exactly the layer underneath.
+        let roundtrip: Config =
+            fp_config::load_str_with_defaults(&format!("{DEFAULT_CONFIG}\n{REQUIRED}"), DEFAULT_CONFIG)
+                .expect("the printed reference must parse as a user config");
+        assert_eq!(roundtrip, eff, "the printed reference is not a pure default set");
+    }
+
+    /// The layer's merge direction: a user value wins over the reference, and the rest of
+    /// the section still fills from it (deep merge, not section replacement).
+    #[test]
+    fn a_user_value_overrides_the_reference_and_the_rest_still_fills() {
+        let src = format!("{REQUIRED}committee {{ combine_timeout_ms = 1234 }}\n");
+        let cfg: Config =
+            fp_config::load_str_with_defaults(&src, DEFAULT_CONFIG).expect("layered config");
+        assert_eq!(cfg.committee.combine_timeout_ms, 1234, "the user file must win");
+        assert_eq!(cfg.committee.dkg_phase_timeout_secs, 5, "siblings fill from the reference");
+        assert_eq!(cfg.log.level, "info", "an omitted section fills from the reference");
+    }
+
+    /// Every field of the config surface must appear in the reference — an option added to
+    /// a struct without documenting it there fails the build.
+    #[test]
+    fn reference_documents_every_field() {
+        const FIELDS: &[&str] = &[
+            // node { … }
+            "index", "epoch", "seed", "size", "base_port", "light_nodes",
+            // mesh { … } (+ peer entries) — documentation-only, commented out
+            "listen", "private_key_file", "committee_peers", "light_peers",
+            "directory_server", "profile", "allow_private_ips", "bypass_ip_check",
+            "public_key", "address", "egress",
+            // committee { … }
+            "combine_timeout_ms", "dkg_phase_timeout_secs", "boot_agreement_timeout_secs",
+            "reshare_agreement_timeout_secs", "directory_fetch_attempts",
+            "directory_fetch_timeout_secs", "directory_refresh_secs",
+            // dedup { … }
+            "enabled", "genesis_secs", "block_interval_secs", "blocks_per_epoch",
+            "reshare_interval_blocks", "rollover_lead_days", "active_generations",
+            // fingerprint / grpc / log
+            "financial_institution_id_schemes", "level",
+        ];
+        for f in FIELDS {
+            assert!(DEFAULT_CONFIG.contains(f), "the reference config does not document `{f}`");
+        }
     }
 }

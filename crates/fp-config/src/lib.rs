@@ -15,7 +15,7 @@ use serde::Deserialize;
 use fp_canonical::{SchemePolicy, DEFAULT_SCHEMES};
 
 /// The dedup + FS-consensus plane knobs (shared by both binaries).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DedupConfig {
     /// Expose the dedup gRPC surface (Claim / Seal). The unified FS engine runs regardless
@@ -85,7 +85,7 @@ impl Default for DedupConfig {
 
 /// The SRA-facing canonicalization policy (`fingerprint { … }`), applied by both the
 /// v1 compute and v2 dedup/seal services.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FingerprintConfig {
     /// Bank-identifier schemes accepted as fingerprintable — the `{scheme}` half of a
@@ -121,7 +121,7 @@ impl FingerprintConfig {
 }
 
 /// The gRPC front-door listener.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrpcConfig {
     /// `host:port` the `FingerprintService` binds.
@@ -129,7 +129,7 @@ pub struct GrpcConfig {
 }
 
 /// Tracing verbosity.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogConfig {
     /// `error` | `warn` | `info` | `debug` | `trace`.
@@ -163,6 +163,31 @@ pub fn load<T: DeserializeOwned>(path: &str) -> anyhow::Result<T> {
 pub fn load_str<T: DeserializeOwned>(src: &str) -> anyhow::Result<T> {
     let cfg = hocon::parse(src).map_err(|e| anyhow::anyhow!("read config: {e}"))?;
     deserialize_qualified(&cfg).map_err(|e| anyhow::anyhow!("parse config: {e}"))
+}
+
+/// [`load`], with `defaults` (a HOCON string — an embedded reference config) layered
+/// UNDERNEATH the user file: a deep object merge in which every user value wins and a
+/// missing key is filled from `defaults`. Same organization as pso-chain-next's
+/// `default.conf` layer.
+pub fn load_with_defaults<T: DeserializeOwned>(path: &str, defaults: &str) -> anyhow::Result<T> {
+    let user = hocon::parse_file(std::path::Path::new(path))
+        .map_err(|e| anyhow::anyhow!("read config {path}: {e}"))?;
+    deserialize_qualified(&user.with_fallback(&parse_defaults(defaults)?))
+        .map_err(|e| anyhow::anyhow!("parse config {path}: {e}"))
+}
+
+/// [`load_str`] with the same defaults layer as [`load_with_defaults`].
+pub fn load_str_with_defaults<T: DeserializeOwned>(src: &str, defaults: &str) -> anyhow::Result<T> {
+    let user = hocon::parse(src).map_err(|e| anyhow::anyhow!("read config: {e}"))?;
+    deserialize_qualified(&user.with_fallback(&parse_defaults(defaults)?))
+        .map_err(|e| anyhow::anyhow!("parse config: {e}"))
+}
+
+/// The defaults layer is compiled in, so a parse failure is a build defect, not an
+/// operator error — but surface it by name rather than panicking, since [`load`]'s
+/// callers are binaries' top-level error paths.
+fn parse_defaults(defaults: &str) -> anyhow::Result<hocon::Config> {
+    hocon::parse(defaults).map_err(|e| anyhow::anyhow!("parse embedded defaults: {e}"))
 }
 
 /// Deserialize a parsed HOCON document with **path-qualified** errors: a failure names
