@@ -88,6 +88,7 @@ const OPTS: ClusterOpts = ClusterOpts {
     // Kill switch: genesis day 20354 == opens_day(2908) − 2, so the DEFAULT 2-day lead would
     // interleave a rollover DKG into the reshare waves under test. Rollover has its own gate.
     rollover_lead_days: Some(0),
+    fold_binding_from_height: None,
     log_to_files: true,
     // The narrow filter restart.rs documents (a blanket `info` drowns the box in
     // commonware_runtime span timings), plus `fp_p2p=info`: the ceremony now owns the

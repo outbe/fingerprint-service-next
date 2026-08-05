@@ -75,6 +75,7 @@ const BASE: ClusterOpts = ClusterOpts {
     // roll a fifth epoch in mid-test and skew every "exactly four ceremonies / four share
     // files" count below. Rollover has its own gate (`multiprocess_epoch_rollover`).
     rollover_lead_days: Some(0),
+    fold_binding_from_height: None,
     log_to_files: true,
     rust_log: Some("warn,node_full=info,fp_bin=info,fp_consensus=info,fp_p2p=info"),
     client_name: "fp-restart",

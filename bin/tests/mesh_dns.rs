@@ -109,6 +109,7 @@ const OPTS: ClusterOpts = ClusterOpts {
     rollover_lead_days: Some(0),
     // The dialer's DNS branch and the listener's source-IP filter are `debug!`-only, so the
     // only way to see either is to keep the children's output.
+    fold_binding_from_height: None,
     log_to_files: true,
     rust_log: Some(NODE_LOG_FILTER),
     client_name: "fp-mesh-dns",

@@ -70,6 +70,7 @@ const OPTS: ClusterOpts = ClusterOpts {
     // Kill switch, as in `multiprocess.rs`: genesis day 20354 == opens_day(2908) − 2, so
     // the default lead would roll mid-test.
     rollover_lead_days: Some(0),
+    fold_binding_from_height: None,
     log_to_files: false,
     rust_log: None,
     client_name: "fp-mesh",

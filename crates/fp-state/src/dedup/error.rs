@@ -108,6 +108,25 @@ pub enum DedupError {
         bucket_root: [u8; 32],
     },
 
+    /// A new `Seal` whose declared `f_fold` does not equal the FS's own fold over the cursor's
+    /// consensus-finalized first-claims — the settled check 4. The folds differ iff the record
+    /// sets do, so this is what a seal that omits, adds, or substitutes a record fails on.
+    ///
+    /// Unlike `cfold`/`total_c` — which range over `C`, the FS holds none of, and so can only be
+    /// echoed — `f_fold` ranges over the `(F, ctx)` pairs the FS finalized itself, which is why
+    /// it is the one declared aggregate a server-side recomputation can refute. Deterministic on
+    /// every node: both sides are folds over the same ordered claim log. Says nothing about
+    /// amounts; the FS is amount-blind by design.
+    #[error("loader_context {ctx:?}: seal refused — declared f_fold {declared:02x?} but the cursor's finalized claims fold to {computed:02x?}")]
+    SealFoldMismatch {
+        /// The batch cursor being sealed.
+        ctx: LoaderContext,
+        /// The fold the seal declared.
+        declared: [u8; 32],
+        /// The fold the FS computed over the cursor's pool.
+        computed: [u8; 32],
+    },
+
     /// An explicit `Evict` was ordered for a bucket that is not yet past its
     /// retention window at the current height — refused so eviction stays
     /// height-deterministic (`ST-6`, `NFR-5`).

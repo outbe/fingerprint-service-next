@@ -168,11 +168,10 @@ impl<S: FpSuite> FsMailbox<S> {
     pub async fn seal(
         &self,
         ctx: LoaderContext,
-        cfold: [u8; 32],
-        total_c: [u8; 32],
         count: u64,
+        f_fold: [u8; 32],
     ) -> Result<SealHandle, FsSubmitError> {
-        let command = FsCommand::Seal { ctx, cfold, total_c, count };
+        let command = FsCommand::Seal { ctx, count, f_fold };
         let (response, rx) = oneshot::channel();
         self.sender.send_lossy(FsStoreMessage::Seal { command, response });
         rx.await.unwrap_or(Err(FsSubmitError::Closed))

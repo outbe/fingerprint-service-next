@@ -121,22 +121,32 @@ impl FixedSize for ClaimEntry {
     const SIZE: usize = CONTEXT_LEN + LoaderContext::SIZE;
 }
 
-/// A sealed-batch record (`FR-3`): the BDP-attested aggregates plus the height the
-/// seal finalized at. Stored opaquely — the FS cannot recompute `cfold`/`total_c`
-/// (it has no `C`; **no `C`, `ρ`, or amount plaintext ever appears here** —
-/// `SEC-2`/`T-9`). The sealed *handle* L2 reads is `(ctx, this record)`; the
-/// threshold attestation is the FS block's finalization certificate (FS = the
-/// validators), not a separate signature.
+/// A sealed-batch record (`FR-3`): what the FS established about a batch, plus the height it
+/// finalized at. The sealed *handle* L2 reads is `(ctx, this record)`; the threshold attestation
+/// is the FS block's finalization certificate (FS = the validators), not a separate signature.
+///
+/// **Every field here is a fact the FS verified itself** — the same principle as the plan's thin
+/// handle, one layer down. `count` is bound to the cursor's finalized first-claim pool, and
+/// `f_fold` is recomputed from the pool's own accumulator. The pre-plan `cfold`/`total_c` are
+/// deliberately absent: they range over `C`, which the FS does not hold, so it could only ever
+/// store them unchecked — and a record of unverifiable assertions is worse than no record, because
+/// a reader cannot tell which of its fields mean anything. The batch's amount aggregate reaches L2
+/// through the enclave's quote, not through here.
+///
+/// No `C`, `ρ`, or amount plaintext appears here (`SEC-2`/`T-9`) — the FS is amount-blind.
 ///
 /// Fixed-layout, big-endian, codec-serializable (it is also a `freezer` value in
 /// fp-state — the codec impl here is the one the store persists with).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SealRecord {
-    /// BDP-attested chained fold over the batch's records.
-    pub cfold: [u8; 32],
-    /// BDP-attested `ΣC` (opaque commitment).
-    pub total_c: [u8; 32],
-    /// BDP-attested record count.
+    /// The batch's fold over its won records, as the FS recomputed it — `Σ Poseidon2(F ‖ ctx)`
+    /// over the cursor's finalized first-claims.
+    ///
+    /// All-zero while the fold binding is inactive (`dedup.fold_binding_from_height` unset): the
+    /// declared value is stored without being compared, so equivocation detection keys on `count`
+    /// alone until activation.
+    pub f_fold: [u8; 32],
+    /// The batch's record count, bound to the cursor's finalized first-claim pool.
     pub count: u64,
     /// The finalized FS block height the seal was applied at.
     pub applied_height: u64,
@@ -144,8 +154,7 @@ pub struct SealRecord {
 
 impl Write for SealRecord {
     fn write(&self, buf: &mut impl bytes::BufMut) {
-        self.cfold.write(buf);
-        self.total_c.write(buf);
+        self.f_fold.write(buf);
         self.count.write(buf);
         self.applied_height.write(buf);
     }
@@ -154,16 +163,15 @@ impl Write for SealRecord {
 impl Read for SealRecord {
     type Cfg = ();
     fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
-        let cfold = <[u8; 32]>::read(buf)?;
-        let total_c = <[u8; 32]>::read(buf)?;
+        let f_fold = <[u8; 32]>::read(buf)?;
         let count = u64::read(buf)?;
         let applied_height = u64::read(buf)?;
-        Ok(Self { cfold, total_c, count, applied_height })
+        Ok(Self { f_fold, count, applied_height })
     }
 }
 
 impl FixedSize for SealRecord {
-    const SIZE: usize = 32 + 32 + 8 + 8;
+    const SIZE: usize = 32 + 8 + 8;
 }
 
 /// The per-entry result of a claim.
@@ -238,7 +246,7 @@ mod tests {
 
     #[test]
     fn seal_record_round_trips() {
-        let r = SealRecord { cfold: [1; 32], total_c: [2; 32], count: 9, applied_height: 100 };
+        let r = SealRecord { f_fold: [1; 32], count: 9, applied_height: 100 };
         assert_eq!(r.encode().len(), SealRecord::SIZE);
         assert_eq!(SealRecord::decode(r.encode()).unwrap(), r);
     }

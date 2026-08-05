@@ -32,9 +32,22 @@ const FROZEN: &[(&str, &str)] = &[
         "net/pso/transaction_fingerprinting/fingerprint/v1/external_service.proto",
         "7d883641b2d0a6a2732f13d4f46b199ef3c3ddf8f2d82fc8350348a474fd0ca0",
     ),
+    // Re-pinned for the deliberate product decision this gate asks to see: the v2 seal now carries
+    // and stores only what the FS can check.
+    //   * `SealBatchRequest.f_fold` (field 5) — the one declared aggregate the FS recomputes and
+    //     refutes. Additive and optional (empty ⇒ absent), with enforcement gated on a configured
+    //     height, so an existing producer is unaffected until a deployment turns it on.
+    //   * `SealBatchRequest.cfold`/`total_c` — REMOVED (2/3 reserved). They ranged over `C`, which
+    //     the FS does not hold, so it could only relay them; the amount aggregate is computed in
+    //     the BDP enclave and reaches L2 through its per-batch quote. A producer still sending them
+    //     is unaffected — v2 is generated with `keep_unknown_fields`.
+    //   * `GetSealedBatchResponse` — returns `f_fold` and reserves 2/3, because the seal record no
+    //     longer stores the two unverifiable aggregates and the read has nothing truthful to say
+    //     about them.
+    // v1 is untouched.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "82e9210098746a0807aeb6479dea30f984bb6361241095c789571c0d940071b2",
+        "5f765e12b257e0839193509296ca2862de8388935285549d8ba9ee620b12de93",
     ),
 ];
 

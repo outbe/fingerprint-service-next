@@ -93,9 +93,41 @@ message ComputeBatchFingerprintResponse {
 // in the replicated store once finalized through consensus.
 message SealBatchRequest {
   bytes loader_context = 1;  // the batch cursor being sealed
-  bytes cfold = 2;           // BDP-attested chained fold (opaque)
-  bytes total_c = 3;         // BDP-attested ΣC (opaque)
   uint64 count = 4;          // BDP-attested record count
+
+  // Removed: the pre-plan `cfold` and `total_c`. Both ranged over `C`, which the FS does not hold,
+  // so it could neither recompute nor refute them — it only relayed them. The batch's amount
+  // aggregate is computed in the BDP enclave and reaches L2 through the enclave's per-batch quote,
+  // so the FS is not in that path at all and has no reason to carry them.
+  //
+  // Reserved so the numbers cannot be reused for something that means anything different. A
+  // producer still sending them is unaffected: v2 is generated with `keep_unknown_fields`, so the
+  // bytes land in the message's unknown-field set instead of erroring.
+  reserved 2, 3;
+  reserved "cfold", "total_c";
+
+  // The batch's fold over its won records — the one aggregate on this message the FS can
+  // **recompute and verify**, because it holds every finalized `F` (unlike `cfold`/`total_c`,
+  // which range over `C` the FS does not hold). Empty ⇒ absent; the FS enforces it from a
+  // configured height (`dedup.fold_binding_from_height`), so a producer can ship it before
+  // any deployment starts requiring it.
+  //
+  // **Cross-repo contract — the producer must match this bit-exactly.** It is the
+  // order-independent sum, over the BN254 scalar field, of one Poseidon2 leaf per won record:
+  //
+  //     f_fold = Σ  Poseidon2( domain, F[0..16], F[16..32], ctx[0..16], ctx[16..32] )
+  //     domain = Field( SHA-256("PSO-FP-v1-DEDUP-LEAF")[0..31] )
+  //
+  // serialized as the 32-byte big-endian field element. Note it folds `(F, ctx)` pairs, not
+  // `F` alone: the cursor is bound into every leaf, so the fold identifies not just which
+  // fingerprints the batch claims but that they were claimed under *this* cursor. That is the
+  // FS's existing per-`(ctx, fs_epoch)` pool accumulator, reused rather than a second
+  // structure — which is why this check costs no extra per-claim state.
+  //
+  // Only **won** records count: a record that lost first-claim to another batch, and a
+  // re-claim of one this batch already holds, contribute nothing. So the fold pins the
+  // batch's deduplicated contents, which is exactly what a seal should be unable to misstate.
+  bytes f_fold = 5;
 
   // OPTIONAL enclave attestation over the seal (identity milestone — carried now,
   // NOT verified yet). Empty ⇒ absent. (Plain `bytes`; see the note in
@@ -120,10 +152,18 @@ message GetSealedBatchRequest {
 
 message GetSealedBatchResponse {
   bool sealed = 1;            // false ⇒ the cursor is not (yet) sealed; the fields below are unset
-  bytes cfold = 2;            // BDP-attested chained fold (opaque)
-  bytes total_c = 3;          // BDP-attested ΣC (opaque)
-  uint64 count = 4;           // BDP-attested record count
+  uint64 count = 4;           // the record count the FS bound to its claim pool
   uint64 applied_height = 5;  // the finalized height the seal was applied at
+
+  // The batch's fold as the FS recomputed it (see SealBatchRequest.f_fold). All-zero while the
+  // fold binding is inactive, since the declared value is then stored without being compared.
+  bytes f_fold = 6;
+
+  // Removed with the seal record's unverifiable fields — the FS never checked these and no longer
+  // stores them, so it has nothing truthful to return here. Reserved so the numbers cannot be
+  // reused for something that means anything different.
+  reserved 2, 3;
+  reserved "cfold", "total_c";
 }
 
 /**

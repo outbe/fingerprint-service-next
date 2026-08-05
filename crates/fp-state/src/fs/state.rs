@@ -335,9 +335,9 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
-            FsCommand::Seal { ctx, cfold, total_c, count } => self
+            FsCommand::Seal { ctx, count, f_fold } => self
                 .dedup
-                .apply_seal(ctx, cfold, total_c, count, height)
+                .apply_seal(ctx, count, f_fold, height)
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
@@ -581,7 +581,7 @@ mod tests {
             assert!(s.pool_sum(&ctx(9), 1).is_none(), "a non-live bucket holds none");
 
             // A binding failure is a value in the block fold (slot-positional), not a halt.
-            let bad = FsCommand::Seal { ctx: ctx(9), cfold: [1; 32], total_c: [2; 32], count: 5 };
+            let bad = FsCommand::Seal { ctx: ctx(9), count: 5, f_fold: [0; 32] };
             let outcomes = s.apply_block(vec![bad], 3).await.expect("no storage fault");
             assert!(
                 matches!(
@@ -592,7 +592,7 @@ mod tests {
             );
 
             // The correctly-bound seal (count == the pool's 2) passes both bindings.
-            let good = FsCommand::Seal { ctx: ctx(9), cfold: [1; 32], total_c: [2; 32], count: 2 };
+            let good = FsCommand::Seal { ctx: ctx(9), count: 2, f_fold: [0; 32] };
             assert!(matches!(s.apply(good, 4).await, Ok(FsOutcome::Dedup(ApplyResult::Sealed(_)))));
         });
     }
