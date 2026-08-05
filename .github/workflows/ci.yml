@@ -4,7 +4,7 @@ name: CI
 # AND the multi-node claim -> seal -> replay + TP-compute e2e, so the "new FS serves the
 # TP's fingerprint call as a drop-in, with hardened seal accounting" property is proven
 # continuously. The `lint`, `standard suite`, and `I0 e2e gate` checks are required in
-# branch protection for `main` (see .github/README.md).
+# branch protection for `main` (see .github/CI.md).
 #
 # Org conventions (cf. psonet/pso-chain-next): toolchain pinned via `mise` (mise.toml);
 # the cross-repo `pso-poseidon` dep is a git dependency in Cargo.toml (the committed
