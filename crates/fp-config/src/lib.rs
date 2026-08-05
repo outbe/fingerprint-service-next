@@ -154,20 +154,36 @@ impl Default for LogConfig {
 /// superset of JSON — `key = value` and `section { ... }` blocks (note: NOT TOML's
 /// `[section]` table headers, which HOCON reads as arrays).
 pub fn load<T: DeserializeOwned>(path: &str) -> anyhow::Result<T> {
-    hocon::HoconLoader::new()
-        .load_file(path)
-        .map_err(|e| anyhow::anyhow!("read config {path}: {e}"))?
-        .resolve::<T>()
-        .map_err(|e| anyhow::anyhow!("parse config {path}: {e}"))
+    let cfg = hocon::parse_file(std::path::Path::new(path))
+        .map_err(|e| anyhow::anyhow!("read config {path}: {e}"))?;
+    deserialize_qualified(&cfg).map_err(|e| anyhow::anyhow!("parse config {path}: {e}"))
 }
 
 /// Parse an in-memory HOCON string into `T` (for tests / embedded configs).
 pub fn load_str<T: DeserializeOwned>(src: &str) -> anyhow::Result<T> {
-    hocon::HoconLoader::new()
-        .load_str(src)
-        .map_err(|e| anyhow::anyhow!("read config: {e}"))?
-        .resolve::<T>()
-        .map_err(|e| anyhow::anyhow!("parse config: {e}"))
+    let cfg = hocon::parse(src).map_err(|e| anyhow::anyhow!("read config: {e}"))?;
+    deserialize_qualified(&cfg).map_err(|e| anyhow::anyhow!("parse config: {e}"))
+}
+
+/// Deserialize a parsed HOCON document with **path-qualified** errors: a failure names
+/// the offending location (`mesh.committee_peers[0].egres: unknown field …`), not just
+/// the leaf message. `Config::deserialize` reports only the leaf, and the root map is
+/// crate-private, so the root object is rebuilt from the public `keys()`/`get()`
+/// surface and the raw deserializer is wrapped in `serde_path_to_error`.
+fn deserialize_qualified<T: DeserializeOwned>(cfg: &hocon::Config) -> Result<T, String> {
+    let mut root = indexmap::IndexMap::new();
+    for key in cfg.keys() {
+        // `get` is a dot-separated path lookup, so a quoted top-level key containing a
+        // literal dot is not addressable — refuse it rather than silently drop it.
+        let value = cfg
+            .get(key)
+            .ok_or_else(|| format!("top-level key `{key}` is not addressable (quoted dotted key?)"))?
+            .clone();
+        root.insert(key.to_string(), value);
+    }
+    let value = hocon::HoconValue::Object(root);
+    serde_path_to_error::deserialize(hocon::serde::HoconDeserializer::new(&value))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -193,7 +209,7 @@ mod tests {
             grpc { listen = "127.0.0.1:50051" }
             dedup { enabled = true, genesis_secs = 1758628800, reshare_interval_blocks = 64, active_generations = 4, rollover_lead_days = 3 }
         "#;
-        let s: Sample = hocon::HoconLoader::new().load_str(src).unwrap().resolve().unwrap();
+        let s: Sample = load_str(src).unwrap();
         assert_eq!(s.grpc.listen.port(), 50051);
         assert!(s.dedup.enabled);
         assert_eq!(s.dedup.genesis_secs, 1_758_628_800);
@@ -211,17 +227,13 @@ mod tests {
     /// keeps the `dbc` + `aba` default.
     #[test]
     fn hocon_financial_institution_id_schemes() {
-        let s: Sample = hocon::HoconLoader::new()
-            .load_str(r#"grpc { listen = "0.0.0.0:1" }, fingerprint { financial_institution_id_schemes = ["dbc", "BIC"] }"#)
-            .unwrap()
-            .resolve()
-            .unwrap();
+        let s: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }, fingerprint { financial_institution_id_schemes = ["dbc", "BIC"] }"#).unwrap();
         let policy = s.fingerprint.scheme_policy().unwrap();
         assert!(policy.accepts("bic"), "configured schemes are lowercased");
         assert!(!policy.accepts("aba"), "the default set is replaced, not extended");
 
         let d: Sample =
-            hocon::HoconLoader::new().load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap().resolve().unwrap();
+            load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap();
         assert_eq!(d.fingerprint.financial_institution_id_schemes, ["dbc", "aba"]);
         let policy = d.fingerprint.scheme_policy().unwrap();
         assert!(policy.accepts("dbc") && policy.accepts("aba"));
@@ -230,11 +242,7 @@ mod tests {
     /// An empty or malformed list is a config error, surfaced with the offending key.
     #[test]
     fn empty_financial_institution_id_schemes_is_an_error() {
-        let s: Sample = hocon::HoconLoader::new()
-            .load_str(r#"grpc { listen = "0.0.0.0:1" }, fingerprint { financial_institution_id_schemes = [] }"#)
-            .unwrap()
-            .resolve()
-            .unwrap();
+        let s: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }, fingerprint { financial_institution_id_schemes = [] }"#).unwrap();
         let err = s.fingerprint.scheme_policy().unwrap_err().to_string();
         assert!(err.contains("fingerprint.financial_institution_id_schemes"), "error should name the key, got: {err}");
     }
@@ -258,11 +266,7 @@ mod tests {
     /// An omitted `[dedup]` section falls back to `DedupConfig::default()` (dedup off, R off).
     #[test]
     fn hocon_omitted_dedup_is_default_off() {
-        let s: Sample = hocon::HoconLoader::new()
-            .load_str(r#"grpc { listen = "0.0.0.0:1" }"#)
-            .unwrap()
-            .resolve()
-            .unwrap();
+        let s: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap();
         assert!(!s.dedup.enabled);
         assert_eq!(s.dedup.reshare_interval_blocks, 0);
         assert_eq!(s.dedup.rollover_lead_days, 2, "rollover defaults ON with a 2-day lead");
