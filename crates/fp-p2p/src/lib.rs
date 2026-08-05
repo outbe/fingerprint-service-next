@@ -52,7 +52,10 @@ pub use directory::{
 };
 
 pub mod dkg;
-pub use dkg::{Ceremony, DkgError, DkgOutput, DkgShare};
+pub use dkg::{
+    decode_fetch_request, encode_fetch_response, Ceremony, DkgError, DkgOutput, DkgShare,
+    ShareStore,
+};
 
 pub mod eval;
 pub use eval::{CombineHandle, EvalActor, EvalConfig, EvalMailbox, EvalMessage};

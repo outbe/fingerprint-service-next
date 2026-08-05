@@ -59,12 +59,15 @@ fn main() -> anyhow::Result<()> {
     //      keep this split and document the accounting here.
     let mut rt_cfg = commonware_runtime::tokio::Config::default()
         .with_worker_threads(fp_types::RUNTIME_WORKER_THREADS);
-    // Optional storage-dir override (e.g. a RAM disk) for the co-located throughput probe —
-    // per-node subdir so the N processes don't collide. Unset ⇒ commonware default (unchanged).
-    if let Ok(base) = std::env::var("FP_STORAGE_DIR") {
-        rt_cfg = rt_cfg.with_storage_directory(
-            std::path::PathBuf::from(base).join(format!("node{}", cfg.node.index)),
-        );
+    // Optional durable storage root (`$FP_STORAGE_DIR/node{index}` — a bind mount in the
+    // deploy image, a RAM disk for the co-located throughput probe, a per-test dir in the
+    // restart e2e), per-node subdir so N processes don't collide. Derived by
+    // `Config::storage_dir` — the ONE derivation the engine's share files share, so the DKG
+    // share files always sit beside the FS partitions they must stay consistent with (the
+    // boot decision halts on half a node). Unset ⇒ commonware default temp dir (unchanged):
+    // nothing survives a restart, every boot is the fresh-network case.
+    if let Some(dir) = cfg.storage_dir() {
+        rt_cfg = rt_cfg.with_storage_directory(dir);
     }
     let runner = commonware_runtime::tokio::Runner::new(rt_cfg);
     commonware_runtime::Runner::start(runner, |ctx| async move { Engine::run_full(ctx, cfg).await })

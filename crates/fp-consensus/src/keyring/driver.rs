@@ -17,7 +17,7 @@ use fp_state::management::{canonical_window, AgreementError, DkgAgreement, Quali
 
 use super::channel::KeyringDkgChannel;
 use super::schedule;
-use super::seam::{DkgRound, GenerationSink, RoundOutput, RoundParams};
+use super::seam::{DkgRound, GenerationSink, RoundOutput, RoundParams, StrayFetchResponder};
 use crate::agreement::FsConsensusAgreement;
 use crate::fs_store::FsMailbox;
 
@@ -140,13 +140,17 @@ enum BootStep {
 ///
 /// Two reasons, both boot-specific:
 /// - a gen-0 boot must birth a share on EVERY member — a partial set would permanently
-///   strand the missing members (shares are memory-only, the P2 sealed-share gap);
-/// - `AgreeQualifiedLogs` pins a round's canonical set forever (S6), so a half-connected
-///   attempt that proposed its partial gather would poison `key_round(epoch, 0)` for every
-///   retry (the retry's fresh dealings can never match the pinned stale digests). Failing
+///   strand the missing members;
+/// - `AgreeQualifiedLogs` pins a round's canonical set forever (S6). The ceremony's durable
+///   transcripts (its `ShareStore` seam: every proposable/pinned/fetched dealer log is on
+///   disk before the propose, and a retry seeds its gather from the store and serves peers'
+///   fetches from it) fix retry-AFTER-agreement — a pinned round is completable from disk —
+///   but they cannot fix pinning a PARTIAL set: in a half-connected attempt's gather the
+///   unreached players sit in the logs only as reveals, and a log carrying more than `f`
+///   reveals can never pass finalize — no durability makes invalid bytes valid. Failing
 ///   BEFORE the submit keeps the round clean, so a later attempt on a fully-connected mesh
-///   still pins the full set — this is what lets a cold-boot ceremony fail fail-safe and
-///   converge once peers finish connecting.
+///   still pins the full set — the gate is still what lets a cold-boot ceremony fail
+///   fail-safe and converge once peers finish connecting.
 struct GatedAgreement<A> {
     inner: A,
     min_dealers: usize,
@@ -196,7 +200,7 @@ struct EpochChain {
 /// [`GenerationSink`] (production: the host's ONE Evaluate actor), `D` the [`DkgRound`]
 /// executor (production: fp-p2p's `Ceremony` behind bin's adapter) — fp-consensus itself
 /// carries no fp-p2p dependency.
-pub struct KeyringDriver<S, R, E, G, D> {
+pub struct KeyringDriver<S, R, E, G, D, F = ()> {
     /// The driver's long-lived spawn/clock context.
     pub ctx: E,
     /// The FS plane: applied-height ping subscription + `Finalize` submission + agreement.
@@ -213,22 +217,38 @@ pub struct KeyringDriver<S, R, E, G, D> {
     pub dkg: D,
     /// Static (process-lifetime) inputs.
     pub params: KeyringParams,
-    /// Seeds one chain per already-held boot epoch (its gen-0 [`RoundOutput`], origin height
-    /// 0). With [`boot`](Self::boot) set this is normally empty — the driver births the
+    /// Seeds one chain per already-held epoch (origin height 0). Two producers: a test
+    /// harness that pre-ran a gen-0 ceremony externally (its [`RoundOutput`], generation 0),
+    /// and a RESTARTED node's sealed-share restore (`fp_bin`'s `BootDecision::initial_chains`
+    /// — per rejoined epoch, the record of the newest generation the recovered directory
+    /// finalizes). The chain's generation number is NOT carried here ([`RoundOutput`] is
+    /// generation-blind): [`run`](Self::run) reads it from the recovered directory's
+    /// `latest_generations` at start, which is the same state the boot decision validated
+    /// each record against — an epoch the directory does not know stays a generation-0 chain
+    /// (the pre-run-ceremony harness case, whose `Finalize` has not applied yet). With
+    /// [`boot`](Self::boot) set and nothing restored this is empty — the driver births the
     /// chains itself as its boot rounds complete.
     pub initial: BTreeMap<u32, RoundOutput>,
     /// Gen-0 boot-round inputs ([`BootParams`]) — `Some` on a production full node, `None`
     /// where the gen-0 ceremonies are run externally (test harnesses).
     pub boot: Option<BootParams>,
+    /// The stray-fetch seam ([`StrayFetchResponder`]) handed to the channel's persistent
+    /// reader: serves the durable transcripts of rounds this driver is NOT currently
+    /// running, so a lone straggler retrying a pinned round after this node completed it
+    /// can still fetch (production: bin's `StrayTranscriptServer` over the same
+    /// `ShareFileStore` the ceremonies persist through; `()` — the default — drops every
+    /// stray frame, the pre-seam behavior).
+    pub stray: F,
 }
 
-impl<S, R, E, G, D> KeyringDriver<S, R, E, G, D>
+impl<S, R, E, G, D, F> KeyringDriver<S, R, E, G, D, F>
 where
     S: Sender<PublicKey = PublicKey>,
     R: Receiver<PublicKey = PublicKey>,
     E: Spawner + Clock + Send + Sync + 'static,
     G: GenerationSink,
     D: DkgRound,
+    F: StrayFetchResponder,
 {
     /// Run the keyring driver forever (until the FS plane closes): one boot pass on start,
     /// then, on each applied-height ping, prune expired chains and run at most **one**
@@ -260,6 +280,7 @@ where
             params,
             initial,
             boot,
+            stray,
         } = self;
         let r = params.reshare_interval_blocks;
         let lead = params.rollover_lead_days;
@@ -273,8 +294,10 @@ where
         };
 
         // THE DKG channel (0+10 merge): ONE registration serves every ceremony — boot,
-        // rollover, reshare — with per-round `key_round` tagging as the isolation.
-        let mut channel = KeyringDkgChannel::new(&ctx, keyring_sender, keyring_receiver);
+        // rollover, reshare — with per-round `key_round` tagging as the isolation. The
+        // stray-fetch responder keeps completed pinned rounds servable between/after
+        // ceremonies (the lone-straggler retry path).
+        let mut channel = KeyringDkgChannel::new(&ctx, keyring_sender, keyring_receiver, stray);
         // The boot half (§6.1): the FIXED D5 in-window set — genesis-day math, so it never
         // grows at runtime.
         let mut boot = boot.map(|bp| BootRounds {
@@ -295,9 +318,28 @@ where
         if let Some(b) = &boot {
             next_epoch = next_epoch.max(b.epochs.last().map_or(0, |&e| e + 1));
         }
+        // A restored chain resumes at the generation the recovered directory records for it
+        // (see the `initial` field doc): gen-0-shaped seeding would make the first reshare
+        // boundary of a rejoined epoch re-drive generation 1 of an epoch already at
+        // generation g — a round no peer is running and whose `Finalize` the directory
+        // already pins. Epochs the directory does not know keep generation 0 (the pre-run
+        // test-harness case, unchanged), as does everything when `initial` is empty (one
+        // less directory read on the common fresh boot). `origin_height` stays 0 for every
+        // restored chain — for the genesis boot set that is exact, and for a recovered
+        // rolled-over epoch it only shifts the next reshare boundary earlier (bounded waste:
+        // the round retries until the peers' own boundary arrives), never a correctness
+        // hazard.
+        let restored_generations: BTreeMap<u32, u32> = if initial.is_empty() {
+            BTreeMap::new()
+        } else {
+            fs_handle.directory().await.map(|d| d.latest_generations()).unwrap_or_default()
+        };
         let mut chains: BTreeMap<u32, EpochChain> = initial
             .into_iter()
-            .map(|(e, share)| (e, EpochChain { generation: 0, origin_height: 0, prior: share }))
+            .map(|(e, share)| {
+                let generation = restored_generations.get(&e).copied().unwrap_or(0);
+                (e, EpochChain { generation, origin_height: 0, prior: share })
+            })
             .collect();
 
         // The START boot pass (§6.1): one attempt before the first ping, so a fully-linked
@@ -411,6 +453,11 @@ where
                     None => {
                         // Retryable (e.g. agreement timeout): the cursor stays, so the next ping
                         // retries the SAME round number. The round is bounded, so we never hang.
+                        // If the failed attempt already PINNED its agreement, the retry completes
+                        // from the durable transcripts (the ceremony persisted every proposable/
+                        // pinned/fetched dealer log through its ShareStore before the pin; the
+                        // retry seeds its gather from that store and serves peers' fetches from
+                        // it) — the pinned logs no longer die with the attempt's round memory.
                         tracing::warn!(epoch, "rollover round failed; retrying at the next ping");
                     }
                 }
@@ -451,6 +498,12 @@ where
                     None => {
                         // Retryable (e.g. agreement timeout): leave the chain unchanged and try
                         // again at the next ping. The round is bounded, so we never hang here.
+                        // A retry of a round whose agreement is already PINNED (S6) is
+                        // completable: the pinned dealer logs are durable in the ceremony's
+                        // ShareStore (persisted at the propose choke point and on fetch receipt),
+                        // seeded back into the retry's gather and served to peers from the store
+                        // — they no longer exist only in the failed attempt's round memory and
+                        // its serve-grace window.
                         tracing::warn!(epoch, generation, "reshare round failed; retrying");
                     }
                 }
@@ -515,19 +568,28 @@ where
         let recovered: BTreeSet<u32> = dir.latest_generations().keys().copied().collect();
         let (to_dkg, already_finalized) = schedule::partition_boot_epochs(&boot.epochs, &recovered);
 
-        // A finalized in-window epoch this process holds no chain for is the KNOWN, LOGGED
-        // restart gap (P2 sealed-share persistence): never re-DKG it — a fresh key would fork
-        // fingerprints, and the directory's SplitBrain guard would reject the Finalize anyway.
+        // A finalized, still-in-window epoch this process holds no chain for is the KNOWN,
+        // LOGGED restart gap: never re-DKG it — a fresh key would fork fingerprints, and the
+        // directory's SplitBrain guard would reject the Finalize anyway. A restored chain
+        // (`initial`, from the sealed-share restore) simply doesn't trigger this; an epoch
+        // already past its window is excluded too — its directory record is the S4
+        // tombstone, its share was deliberately erased, and "cannot serve it" is the point,
+        // not a gap.
+        let day = params.anchor.current_day(height);
         for &e in &already_finalized {
+            if day > canonical_window(e).1 {
+                continue;
+            }
             if !boot.completed.contains(&e) && !chains.contains_key(&e) && boot.shareless_logged.insert(e) {
                 tracing::error!(
                     epoch = e,
                     "RESTART GAP: epoch {e} is already finalized in the directory, but this \
-                     process holds no durable share for it (sealed-share persistence — P2 — is \
-                     not yet implemented). This node CANNOT serve epoch {e}'s Evaluate until it \
-                     re-admits via a reshare round or a sealed-share restore lands; it will \
-                     still gather/relay compute for it if OTHER committee members hold live \
-                     shares. Skipping its boot DKG."
+                     process holds no share for it — the sealed-share restore found nothing \
+                     durable to rejoin from (and booting on with a directory record but no \
+                     share file normally HALTS before this driver even starts). This node \
+                     CANNOT serve epoch {e}'s Evaluate until it re-admits via a reshare \
+                     round; it will still gather/relay compute for it if OTHER committee \
+                     members hold live shares. Skipping its boot DKG."
                 );
             }
         }

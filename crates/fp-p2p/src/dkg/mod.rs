@@ -64,6 +64,19 @@
 //! it below quorum. A fetch that still fails by the deadline fails the round
 //! loudly (retryable) rather than finalizing a divergent key.
 //!
+//! ## Durability (pinned rounds survive round memory)
+//!
+//! The agreement's pin is forever (S6), so the ceremony guarantees **nothing pinned is
+//! unreconstructible or unfinalizable**: a proposable log is persisted BEFORE it can be
+//! proposed *and* must be statically finalizable ([`log_unfinalizable`] — e.g. at most `f`
+//! reveals; the round refuses to propose rather than pin a set below the finalize floor),
+//! a pinned/fetched log is persisted before finalize, and the completed `(share, output)`
+//! before the round returns. A retry of an already-pinned round seeds its gathered set
+//! from the store and serves peers' fetches from memory first, then the store; a pin that
+//! a pre-gate deployment or Byzantine proposer poisoned below the finalize floor fails
+//! with the diagnosable [`DkgError::PinnedUnfinalizable`] instead of spinning — see the
+//! invariant list on [`ceremony`]'s module doc.
+//!
 //! Layout: [`ceremony`] holds the [`Ceremony`] round type (the former `dkg_run` free fn,
 //! packed) plus the demux reader it owns; `phases` holds the per-phase fns; `frame` holds
 //! the typed `DkgFrame` wire codec (byte-frozen `tag ‖ payload` layout — identical to the
@@ -73,7 +86,12 @@ pub mod ceremony;
 mod frame;
 mod phases;
 
-pub use ceremony::{Ceremony, DkgError, DkgOutput, DkgShare};
+pub use ceremony::{Ceremony, DkgError, DkgOutput, DkgShare, ShareStore};
+pub use frame::{decode_fetch_request, encode_fetch_response};
+pub use phases::{log_unfinalizable, Unfinalizable};
+
+#[cfg(test)]
+pub(crate) use frame::digest32;
 
 use fp_core::FpSuite;
 

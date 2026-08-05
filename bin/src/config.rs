@@ -26,6 +26,8 @@
 //! policy with no consumer outside the two binaries; `fp-config` owns the shared sections
 //! (`dedup`/`fingerprint`/`grpc`/`log`, re-exported above) plus the HOCON loader.
 
+use std::path::PathBuf;
+
 use serde::Deserialize;
 
 pub use fp_config::{DedupConfig, FingerprintConfig, GrpcConfig, LogConfig};
@@ -345,6 +347,28 @@ impl Config {
                 }))
             }
         }
+    }
+
+    /// This node's durable storage directory — `$FP_STORAGE_DIR/node{index}` — or `None`
+    /// when the variable is unset (every store is then per-process-temporary and nothing
+    /// survives a restart).
+    ///
+    /// **The single home of that derivation.** Two consumers must agree on it byte-for-byte:
+    /// `node-full` roots the commonware runtime's storage here (the `fs-*` partitions,
+    /// including the `*_ckpt` management snapshot), and the engine roots
+    /// [`crate::sharefile`]'s DKG share files here. The share files live BESIDE the FS
+    /// partitions deliberately — the boot decision ([`crate::boot`]) halts when exactly one
+    /// of the two artifacts is present, so an operator backup/restore of one directory is a
+    /// backup/restore of both, never half of a node. With the variable unset both artifacts
+    /// are equally ephemeral (a fresh temp directory per process), so every boot is the
+    /// fresh-network case — the same posture as before shares were durable.
+    ///
+    /// Environment-derived rather than a `[node]` key so a config file can be byte-identical
+    /// across hosts while the deployment (container image, e2e harness) decides where
+    /// `/data` is mounted — exactly how the FS store has always been rooted.
+    pub fn storage_dir(&self) -> Option<PathBuf> {
+        std::env::var_os("FP_STORAGE_DIR")
+            .map(|base| PathBuf::from(base).join(format!("node{}", self.node.index)))
     }
 
     /// The seed-mode scalars, or an error if this config is in mesh mode.
