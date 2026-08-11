@@ -24,8 +24,16 @@ Package `net.pso.transaction_fingerprinting.fingerprint.v1` (`proto/…/external
   whole batch of blinded points is evaluated in one committee fan-out round per epoch.
   Optional `loader_context` turns on dedup; response is one `ItemFingerprint` per item
   (order not guaranteed).
-- **`SealBatch`** — finalize a sealed batch (BDP-attested aggregates `cfold` / `total_c` /
-  `count`) in the replicated store; returns `sealed` + `applied_height`.
+- **`SealBatch`** — finalize a sealed batch in the replicated store; returns `sealed` +
+  `applied_height`. The seal carries `count` and **`f_fold`**, and the FS checks both: `count`
+  against the cursor's finalized first-claim pool, `f_fold` against the pool's own accumulator.
+  `f_fold` is required and always enforced.
+
+  The pre-plan `cfold` / `total_c` are **gone** (numbers 2/3 reserved). Both ranged over `C`,
+  which the FS does not hold, so it could neither recompute nor refute them — only relay them. The
+  batch's amount aggregate is computed in the BDP enclave and reaches L2 through the enclave's
+  per-batch quote, so the FS is not in that path. A producer still sending them is unaffected: v2
+  is generated with `keep_unknown_fields`, so the bytes land in the unknown-field set.
 
 Message shapes at a glance:
 
@@ -37,6 +45,18 @@ Message shapes at a glance:
 - `Fingerprint` = `fingerprint` (32-byte BE field element `F`) + `compact_fingerprint`
   (Base58).
 - `loader_context` = 32-byte opaque batch cursor; **empty ⇒ compute-only** (dedup skipped).
+- `SealRecord` (what `GetSealedBatch` returns) = `{f_fold, count, applied_height}` — **only facts
+  the FS established itself**, the same principle as the plan's thin handle one layer down. A
+  record of unverifiable assertions is worse than none: a reader cannot tell which of its fields
+  mean anything.
+- `f_fold` = the batch's fold over its **won** records — a cross-repo contract the producer must
+  match bit-exactly: the order-independent field sum of one Poseidon2 leaf per won record,
+  `Σ Poseidon2(domain, F[0..16], F[16..32], ctx[0..16], ctx[16..32])` with
+  `domain = Field(SHA-256("PSO-FP-v1-DEDUP-LEAF")[0..31])`, serialized as a 32-byte big-endian
+  field element. Note it folds `(F, ctx)` **pairs, not `F` alone**: the cursor is bound into
+  every leaf, so a producer folding bare fingerprints computes a different value and its seals
+  are refused. Records lost to another batch, and re-claims of records this batch already holds,
+  contribute nothing.
 - `DedupStatus` = `UNSPECIFIED` (compute-only) · `FIRST` (first claim, recorded) ·
   `DUPLICATE` (already claimed under a *different* context — `winning_context` names it) ·
   `IDEMPOTENT` (re-claim under the *same* context / retry).

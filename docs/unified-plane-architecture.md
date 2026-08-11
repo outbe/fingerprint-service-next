@@ -94,7 +94,7 @@ enum FsCommand<S: FpSuite> {
     DestructionAck { epoch: u32, node_id: u32 },
     // ── dedup ────────────────────────────────────────────────────────────────────
     ClaimBatch { fs_epoch: u32, claims: Vec<ClaimEntry> },       // ClaimEntry = f‖ctx (64B)
-    Seal { ctx: LoaderContext, cfold: [u8;32], total_c: [u8;32], count: u64 },
+    Seal { ctx: LoaderContext, count: u64, f_fold: [u8;32] },  // only what the FS can check
     Evict { fs_epoch: u32 },
 }
 ```

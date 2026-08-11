@@ -32,6 +32,8 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
 use common::ClusterOpts;
+use fp_state::dedup::{BucketAccumulator, LoaderContext, SumAccumulator};
+use fp_types::Suite;
 
 const N: usize = 4;
 const EPOCH: u32 = 2907;
@@ -124,25 +126,53 @@ async fn claim_until(
 }
 
 /// Seal a batch (v2), retrying until it finalizes; returns whether it sealed.
-async fn seal_until(
-    client: &FingerprintServiceClientV2,
-    ctx: [u8; 32],
-    cfold: [u8; 32],
-    total_c: [u8; 32],
-    count: u64,
-    label: &str,
-) -> bool {
-    let req = || pbv2::SealBatchRequest {
+fn seal_req(ctx: [u8; 32], count: u64, f_fold: [u8; 32]) -> pbv2::SealBatchRequest {
+    pbv2::SealBatchRequest {
         loader_context: Bytes::copy_from_slice(&ctx),
-        cfold: Bytes::copy_from_slice(&cfold),
-        total_c: Bytes::copy_from_slice(&total_c),
         count,
+        f_fold: Bytes::copy_from_slice(&f_fold),
         attestation: Bytes::new(),
         bdp_sig: Bytes::new(),
         _unknown_fields: Default::default(),
-    };
+    }
+}
+
+/// One `SealBatch` attempt: `Some(sealed)` if the call completed, `None` if it never answered.
+/// A deterministic refusal (a failed binding) comes back as `Err` from the RPC, so it reads as
+/// `Some(false)` — distinguishable from a call that simply did not land, which matters because a
+/// timeout must not be mistaken for a correct refusal.
+async fn seal_once(
+    client: &FingerprintServiceClientV2,
+    ctx: [u8; 32],
+    count: u64,
+    f_fold: [u8; 32],
+) -> Option<bool> {
+    match tokio::time::timeout(
+        Duration::from_secs(25),
+        client.seal_batch(seal_req(ctx, count, f_fold)),
+    )
+    .await
+    {
+        Ok(Ok(r)) => Some(r.into_inner().sealed),
+        Ok(Err(_)) => Some(false),
+        Err(_) => None,
+    }
+}
+
+async fn seal_until(
+    client: &FingerprintServiceClientV2,
+    ctx: [u8; 32],
+    count: u64,
+    f_fold: [u8; 32],
+    label: &str,
+) -> bool {
     for _ in 0..30 {
-        if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(25), client.seal_batch(req())).await {
+        if let Ok(Ok(r)) = tokio::time::timeout(
+            Duration::from_secs(25),
+            client.seal_batch(seal_req(ctx, count, f_fold)),
+        )
+        .await
+        {
             return r.into_inner().sealed;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -250,17 +280,36 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // Seal ctx_a on node 0, then RECOVER the sealed record via GetSealedBatch on a
     // DIFFERENT node (the read serves finalized state, so a lost SealBatch response is
     // recoverable from any replica). An unsealed cursor reads back sealed=false.
-    let cfold = [0xC1_u8; 32];
-    let total_c = [0xC2_u8; 32];
-    // Setup: seal ctx_a on node 0 (seal_until panics if it never finalizes). The real
-    // assertion is the cross-node recovery below.
-    seal_until(&c0v2, ctx_a, cfold, total_c, 1, "seal@node0").await;
+    // ctx_a won exactly one record — `f_a`. The fold the FS will accept is therefore the fold of
+    // that single `(F, ctx)` leaf, computed here INDEPENDENTLY of the server: if the two agree,
+    // the cross-repo contract on `SealBatchRequest.f_fold` is reproducible by a caller holding
+    // only its own won records, which is the whole point of the field.
+    let mut expected = SumAccumulator::<Suite>::empty();
+    let f_a32: [u8; 32] = f_a.clone().try_into().expect("F is 32 bytes");
+    expected.add(&f_a32, &LoaderContext::new(ctx_a));
+    let f_fold = expected.root_bytes();
+
+    // A fold over a record ctx_a never won must be REFUSED — and must ANSWER: `Some(false)`, not
+    // `!unwrap_or(false)`, so a node that never replied fails the test instead of satisfying it.
+    let mut wrong_acc = SumAccumulator::<Suite>::empty();
+    wrong_acc.add(&f_a32, &LoaderContext::new(ctx_a));
+    wrong_acc.add(&[0xEE; 32], &LoaderContext::new(ctx_a));
+    assert_eq!(
+        seal_once(&c0v2, ctx_a, 1, wrong_acc.root_bytes()).await,
+        Some(false),
+        "a declared fold covering a record the cursor never won must be refused"
+    );
+
+    // The honest fold binds.
+    seal_until(&c0v2, ctx_a, 1, f_fold, "seal@node0").await;
 
     let got = get_sealed_until(&c1v2, ctx_a, "get-sealed@node1").await;
     assert!(got.sealed, "sealed ctx must be recoverable on another node");
-    assert_eq!(got.cfold.as_ref(), &cfold[..], "recovered cfold matches");
-    assert_eq!(got.total_c.as_ref(), &total_c[..], "recovered total_c matches");
     assert_eq!(got.count, 1, "recovered count matches");
+    // The recovered record carries the fold the FS itself computed — and it equals the one this
+    // caller derived independently from its own won records. Everything the record holds is a
+    // fact the FS established; the unverifiable pre-plan aggregates are gone from the wire entirely.
+    assert_eq!(got.f_fold.as_ref(), &f_fold[..], "recovered fold matches the independently computed one");
 
     let unsealed = get_sealed_once(&c1v2, [0xEE_u8; 32]).await.expect("read");
     assert!(!unsealed.sealed, "an unsealed cursor reads back sealed=false");

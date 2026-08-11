@@ -18,10 +18,24 @@ use commonware_runtime::{deterministic, Clock, Quota, Runner, Supervisor};
 
 use fp_consensus::{FsEngine, FsEngineConfig, FsSubmitError};
 use fp_core::{EpochStatus, PsoFpV1};
-use fp_state::dedup::{ClaimEntry, ClaimStatus, DedupConfig, DedupError, LoaderContext, TimeAnchor};
+use fp_state::dedup::{
+    BucketAccumulator, ClaimEntry, ClaimStatus, DedupConfig, DedupError, LoaderContext,
+    SumAccumulator, TimeAnchor,
+};
 use fp_state::fs::{FsCommand, FsRejection, FsState, MgmtRestore};
 use fp_state::management::dkg::LocalCommittee;
 use rand::{rngs::StdRng, SeedableRng};
+
+/// The fold an honest proposer declares for a batch that won exactly `won` — built the way a
+/// caller would, from its own records, with no reference to server state. The FS recomputes the
+/// same value from its finalized claims and refuses a seal that disagrees.
+fn fold_of(won: &[([u8; 32], LoaderContext)]) -> [u8; 32] {
+    let mut acc = SumAccumulator::<PsoFpV1>::empty();
+    for (f, ctx) in won {
+        acc.add(f, ctx);
+    }
+    acc.root_bytes()
+}
 
 const N: u32 = 4;
 
@@ -155,7 +169,7 @@ fn live_marshal_fs_converges() {
 
         // Seal count binding (FR-3 weak form), over the replicated log. Seal-before-claims:
         // a cursor with no finalized first-claims is deterministically rejected.
-        let premature = fs_handles[0].seal(LoaderContext::new([30; 32]), [7; 32], [8; 32], 1).await;
+        let premature = fs_handles[0].seal(LoaderContext::new([30; 32]), 1, [0; 32]).await;
         assert!(
             matches!(
                 premature,
@@ -169,7 +183,7 @@ fn live_marshal_fs_converges() {
         );
 
         // The losing cursor's duplicate never entered its pool — its seal is rejected too.
-        let loser = fs_handles[2].seal(LoaderContext::new([20; 32]), [7; 32], [8; 32], 1).await;
+        let loser = fs_handles[2].seal(LoaderContext::new([20; 32]), 1, [0; 32]).await;
         assert!(
             matches!(
                 loser,
@@ -185,14 +199,14 @@ fn live_marshal_fs_converges() {
         // Seal after all claims: cursor 10 won exactly one first-claim; a matching count
         // seals — submitted on a DIFFERENT node than the one that claimed.
         let sealed = fs_handles[1]
-            .seal(LoaderContext::new([10; 32]), [7; 32], [8; 32], 1)
+            .seal(LoaderContext::new([10; 32]), 1, fold_of(&[([1; 32], LoaderContext::new([10; 32]))]))
             .await
             .expect("seal finalized");
         assert_eq!(sealed.record.count, 1);
 
         // Replay: an identical re-seal is an idempotent no-op returning the same record.
         let replay = fs_handles[0]
-            .seal(LoaderContext::new([10; 32]), [7; 32], [8; 32], 1)
+            .seal(LoaderContext::new([10; 32]), 1, fold_of(&[([1; 32], LoaderContext::new([10; 32]))]))
             .await
             .expect("re-seal finalized");
         assert_eq!(replay, sealed, "identical re-seal must return the original record");
@@ -528,7 +542,7 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         // A mis-declared seal of the recovered pool is rejected DETERMINISTICALLY — the same
         // typed rejection whether submitted through the restarted node or a survivor (the
         // bindings run inside the replicated apply, so every node computes it identically).
-        let wrong = restarted.seal(LoaderContext::new([10; 32]), [7; 32], [8; 32], 5).await;
+        let wrong = restarted.seal(LoaderContext::new([10; 32]), 5, [0; 32]).await;
         assert!(
             matches!(
                 wrong,
@@ -540,7 +554,7 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
             ),
             "a mis-declared seal must be rejected after the restart, got {wrong:?}"
         );
-        let wrong_peer = fs_handles[0].seal(LoaderContext::new([10; 32]), [7; 32], [8; 32], 5).await;
+        let wrong_peer = fs_handles[0].seal(LoaderContext::new([10; 32]), 5, [0; 32]).await;
         assert!(
             matches!(
                 wrong_peer,
@@ -558,7 +572,7 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         // documented loud liveness gap: the pool was not rebuilt on recovery, so this exact
         // seal was rejected `SealCountMismatch { counted: 0 }`.
         let sealed = restarted
-            .seal(LoaderContext::new([10; 32]), [7; 32], [8; 32], 1)
+            .seal(LoaderContext::new([10; 32]), 1, fold_of(&[([1; 32], LoaderContext::new([10; 32]))]))
             .await
             .expect("a post-restart seal of a pre-restart cursor must bind");
         assert_eq!(sealed.record.count, 1);

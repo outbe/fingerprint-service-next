@@ -2,10 +2,15 @@
 //! two-step seal. Per `ComputeBatchFingerprint` it builds the spec-0001
 //! `canonical(tx)`, drives the OPRF to `F`, and records/deduplicates each `F` in the
 //! batch's `loader_context` through consensus (returning the first/duplicate
-//! outcome); `SealBatch` finalizes the BDP-attested aggregates. The optional
+//! outcome); `SealBatch` finalizes the batch, binding its declared `count` and `f_fold`
+//! to the cursor's finalized claim pool. The optional
 //! `bdp_sig`/`page_sig`/`attestation` fields are carried on the wire but not yet
 //! verified (the identity-enforcement milestone). Error handling mirrors the BDP
 //! pattern via `crate::error`.
+//!
+//! The FS is amount-blind and stays that way: the seal carries no amount aggregate, because
+//! the FS could not check one. `Σ C_j` is computed in the BDP enclave and travels to L2 through
+//! its per-batch quote.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -150,25 +155,31 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         }))
     }
 
-    /// `SealBatch`: submit the BDP-attested aggregates and await the finalized handle.
+    /// `SealBatch`: submit the batch's declared contents and await the finalized handle.
     ///
-    /// Server-side validation happens INSIDE the consensus apply, not here: the seal's
-    /// `(ctx, fs_epoch)` pool must pass BOTH the `PL-255` count binding and the Phase-7
-    /// sum binding (pool accumulator sound + consistent with the bucket's indexed claims)
+    /// The seal declares only what the FS can check — `count` and `f_fold`. The pre-plan
+    /// `cfold`/`total_c` are gone: they ranged over `C`, which the FS does not hold, so it could
+    /// only relay them. The batch's amount aggregate is computed in the BDP enclave and reaches L2
+    /// through the enclave's per-batch quote, not through here.
+    ///
+    /// Server-side validation happens INSIDE the consensus apply, not in this handler: the seal's
+    /// `(ctx, fs_epoch)` pool must pass all three bindings — the count binding (`PL-255`), the
+    /// pool-sum binding (decomposition sound and consistent with the bucket's indexed claims), and
+    /// the fold binding (the declared `f_fold` equals the pool's own accumulator, once activated) —
     /// before a `SealRecord` is cut. Any failed binding surfaces through the one
     /// [`DedupBackendError::Failed`](crate::dedup::DedupBackendError::Failed) →
-    /// `DedupRejectedError` / `Aborted` path — deterministic on every node, no new wire
-    /// shape (the gRPC API is frozen; the bindings use only fields `Seal` already carries).
+    /// `DedupRejectedError` / `Aborted` path, deterministic on every node.
     async fn seal_batch(
         &self,
         req: Request<pb::SealBatchRequest>,
     ) -> Result<Response<pb::SealBatchResponse>, Status> {
         let r = req.into_inner();
         let ctx = require_loader_context(r.loader_context.as_ref()).map_err(fp_error_to_status)?;
-        let cfold = fixed32(r.cfold.as_ref(), "cfold").map_err(fp_error_to_status)?;
-        let total_c = fixed32(r.total_c.as_ref(), "total_c").map_err(fp_error_to_status)?;
+        // REQUIRED: the fold binding always runs, so an omitted `f_fold` could only fail as a
+        // mismatch against zeros. Rejecting it here names the actual problem instead.
+        let f_fold = fixed32(r.f_fold.as_ref(), "f_fold").map_err(fp_error_to_status)?;
         info!(count = r.count, "gRPC v2 SealBatch");
-        let handle = self.dedup.seal(ctx, cfold, total_c, r.count).await.map_err(|e| {
+        let handle = self.dedup.seal(ctx, r.count, f_fold).await.map_err(|e| {
             warn!(count = r.count, error = %e, "v2 SealBatch failed");
             fp_error_to_status(FpError::from(e))
         })?;
@@ -190,10 +201,9 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         })? {
             Some(r) => pb::GetSealedBatchResponse {
                 sealed: true,
-                cfold: Bytes::copy_from_slice(&r.cfold),
-                total_c: Bytes::copy_from_slice(&r.total_c),
                 count: r.count,
                 applied_height: r.applied_height,
+                f_fold: Bytes::copy_from_slice(&r.f_fold),
                 _unknown_fields: Default::default(),
             },
             // Unsealed cursor: a normal negative answer, not an error.
@@ -226,7 +236,7 @@ mod tests {
 
     /// The captured argument tuple of a `seal` call (so a test can assert the handler
     /// extracted the wire fields correctly, since the response echoes none of them).
-    type SealArgs = (LoaderContext, [u8; 32], [u8; 32], u64);
+    type SealArgs = (LoaderContext, u64, [u8; 32]);
 
     /// A dedup backend that replays a scripted sequence of [`ClaimStatus`] (one per
     /// claimed entry, in order) so the wire-mapping is tested independently of real
@@ -272,12 +282,11 @@ mod tests {
         async fn seal(
             &self,
             ctx: LoaderContext,
-            cfold: [u8; 32],
-            total_c: [u8; 32],
             count: u64,
+            f_fold: [u8; 32],
         ) -> Result<SealHandle, DedupBackendError> {
-            self.seals.lock().unwrap().push((ctx, cfold, total_c, count));
-            Ok(SealHandle { ctx, record: SealRecord { cfold, total_c, count, applied_height: 7 } })
+            self.seals.lock().unwrap().push((ctx, count, f_fold));
+            Ok(SealHandle { ctx, record: SealRecord { f_fold, count, applied_height: 7 } })
         }
         async fn get_sealed_batch(&self, _ctx: LoaderContext) -> Result<Option<SealRecord>, DedupBackendError> {
             Ok(self.stored_seal)
@@ -381,7 +390,7 @@ mod tests {
     }
 
     // v2 seal_batch echoes the finalized handle AND extracts the wire fields correctly
-    // (cursor, cfold, total_c, count) — verified via the captured backend args, since the
+    // (cursor, count, f_fold) — verified via the captured backend args, since the
     // response echoes none of them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_returns_handle_and_forwards_fields() {
@@ -389,9 +398,8 @@ mod tests {
         let svc = FingerprintService::new(oprf(), mock);
         let req = pb::SealBatchRequest {
             loader_context: Bytes::copy_from_slice(&[0x33; 32]),
-            cfold: Bytes::copy_from_slice(&[1; 32]),
-            total_c: Bytes::copy_from_slice(&[2; 32]),
             count: 5,
+            f_fold: Bytes::copy_from_slice(&[3; 32]),
             attestation: Bytes::new(),
             bdp_sig: Bytes::new(),
             _unknown_fields: Default::default(),
@@ -401,22 +409,21 @@ mod tests {
         assert_eq!(resp.applied_height, 7);
         let captured = seals.lock().unwrap();
         assert_eq!(captured.len(), 1);
-        let (ctx, cfold, total_c, count) = captured[0];
+        let (ctx, count, f_fold) = captured[0];
         assert_eq!(ctx.as_bytes(), &[0x33; 32], "cursor forwarded");
-        assert_eq!(cfold, [1; 32], "cfold forwarded (not swapped)");
-        assert_eq!(total_c, [2; 32], "total_c forwarded (not swapped)");
         assert_eq!(count, 5, "count forwarded");
+        assert_eq!(f_fold, [3; 32], "f_fold forwarded");
     }
 
-    // seal_batch rejects malformed input: empty cursor and non-32-byte cfold/total_c.
+
+    // seal_batch rejects malformed input: an empty cursor, and a present-but-wrong-length f_fold.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_rejects_bad_input() {
         let svc = FingerprintService::new(oprf(), MockDedup::new([]));
         let base = || pb::SealBatchRequest {
             loader_context: Bytes::copy_from_slice(&[0x33; 32]),
-            cfold: Bytes::copy_from_slice(&[1; 32]),
-            total_c: Bytes::copy_from_slice(&[2; 32]),
             count: 5,
+            f_fold: Bytes::copy_from_slice(&[3; 32]),
             attestation: Bytes::new(),
             bdp_sig: Bytes::new(),
             _unknown_fields: Default::default(),
@@ -425,16 +432,21 @@ mod tests {
         let mut r = base();
         r.loader_context = Bytes::new();
         assert_eq!(svc.seal_batch(Request::new(r)).await.expect_err("empty ctx").code(), Code::InvalidArgument);
-        // Short cfold → InvalidArgument.
+
+        // A malformed `f_fold` IS rejected — the FS reads it, so a producer's encoder bug should
+        // surface here rather than as a binding that fails for no visible reason.
         let mut r = base();
-        r.cfold = Bytes::copy_from_slice(&[1; 16]);
-        assert_eq!(svc.seal_batch(Request::new(r)).await.expect_err("short cfold").code(), Code::InvalidArgument);
+        r.f_fold = Bytes::copy_from_slice(&[3; 16]);
+        assert_eq!(
+            svc.seal_batch(Request::new(r)).await.expect_err("short f_fold").code(),
+            Code::InvalidArgument
+        );
     }
 
     // GetSealedBatch returns the finalized record for a sealed cursor.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_get_sealed_batch_returns_record() {
-        let record = SealRecord { cfold: [1; 32], total_c: [2; 32], count: 9, applied_height: 42 };
+        let record = SealRecord { f_fold: [1; 32], count: 9, applied_height: 42 };
         let svc = FingerprintService::new(oprf(), MockDedup::with_stored_seal(record));
         let req = pb::GetSealedBatchRequest {
             loader_context: Bytes::copy_from_slice(&[0x33; 32]),
@@ -442,8 +454,7 @@ mod tests {
         };
         let resp = svc.get_sealed_batch(Request::new(req)).await.expect("read").into_inner();
         assert!(resp.sealed);
-        assert_eq!(resp.cfold.as_ref(), &[1; 32]);
-        assert_eq!(resp.total_c.as_ref(), &[2; 32]);
+        assert_eq!(resp.f_fold.as_ref(), &[1; 32], "the read returns the stored, FS-computed fold");
         assert_eq!(resp.count, 9);
         assert_eq!(resp.applied_height, 42);
     }
@@ -459,7 +470,8 @@ mod tests {
         let resp = svc.get_sealed_batch(Request::new(req)).await.expect("read").into_inner();
         assert!(!resp.sealed);
         assert_eq!(resp.count, 0);
-        assert!(resp.cfold.is_empty());
+        assert_eq!(resp.applied_height, 0);
+        assert!(resp.f_fold.is_empty());
     }
 
     // GetSealedBatch requires a cursor.

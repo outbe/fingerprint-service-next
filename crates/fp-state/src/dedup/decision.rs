@@ -181,6 +181,37 @@ pub fn seal_sum_binding(
     }
 }
 
+/// The `Seal` **fold binding** (the settled check 4): the batch's declared `f_fold` must equal
+/// the FS's own fold over the cursor's consensus-finalized first-claims.
+///
+/// This is the one aggregate on a seal the FS can *recompute*. `cfold` and `total_c` range over
+/// `C`, which the FS does not hold, so they can only ever be echoed; `f_fold` ranges over the
+/// `(F, ctx)` pairs the FS finalized itself, and the pool accumulator that Phase 7 already
+/// maintains **is** that fold — no extra per-claim state, no new construction.
+///
+/// What it establishes: the seal's declared contents are exactly the records the batch won.
+/// A proposal that omits a record, adds one, or substitutes one it lost to another batch folds
+/// to a different value and is refused. Only `Claimed` outcomes populate a pool, so duplicate
+/// losers and idempotent re-claims contribute nothing by construction.
+///
+/// What it does NOT establish: anything about amounts. The FS is amount-blind — it cannot check
+/// what a record is worth, only which records the batch holds. Binding the settled *value* to
+/// this verified set is the enclave quote's job, downstream.
+///
+/// Runs AFTER [`seal_sum_binding`] has established that there is exactly one live pool whose
+/// bucket decomposition re-folds to the committed truth — so by here the accumulator being
+/// compared is vouched for, rather than a value the store merely happens to hold.
+pub fn seal_fold_binding(
+    ctx: LoaderContext,
+    declared: [u8; 32],
+    pool_fold: [u8; 32],
+) -> Result<(), DedupError> {
+    if declared != pool_fold {
+        return Err(DedupError::SealFoldMismatch { ctx, declared, computed: pool_fold });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +413,27 @@ mod tests {
         for (buckets, declared, expected, why) in table {
             assert_eq!(&seal_sum_binding(c, declared, buckets), &expected, "{why}");
         }
+    }
+
+    /// The fold binding (check 4): the declared fold must equal the pool's own. Trivial by
+    /// construction — the substance is in *what* the caller passes as `pool_fold`, which the
+    /// state-level tests cover — so this pins the contract and the diagnostic, nothing more.
+    #[test]
+    fn seal_fold_binding_table() {
+        let c = ctx(7);
+        assert_eq!(seal_fold_binding(c, [0xF0; 32], [0xF0; 32]), Ok(()), "an exact match binds");
+        assert_eq!(
+            seal_fold_binding(c, [0xF1; 32], [0xF0; 32]),
+            Err(DedupError::SealFoldMismatch { ctx: c, declared: [0xF1; 32], computed: [0xF0; 32] }),
+            "a different fold means a different record set"
+        );
+        // The all-zero fold is not special HERE: "absent" is decided by the activation gate in
+        // the apply, not by this decision. Once the binding is on, declaring nothing is declaring
+        // the wrong value — which is what makes the gate the honest place for the rollout.
+        assert!(
+            seal_fold_binding(c, [0; 32], [0xF0; 32]).is_err(),
+            "an undeclared fold does not pass an active binding"
+        );
     }
 
     /// The diagnostic `counted` saturates rather than wraps on absurd pool sums (the binding

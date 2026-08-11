@@ -32,7 +32,9 @@ use super::accumulator::{committed_root as fold_bucket_roots, BucketAccumulator,
 use super::bloom::{absent_is_authoritative, ClaimBloom, NegativeCache};
 use super::command::ClaimEntry;
 use super::context::LoaderContext;
-use super::decision::{claim_decision, seal_count_binding, seal_sum_binding, BucketSums, PoolSum};
+use super::decision::{
+    claim_decision, seal_count_binding, seal_fold_binding, seal_sum_binding, BucketSums, PoolSum,
+};
 use super::error::DedupError;
 use super::value::{DedupValue, SealRecord};
 use super::window::{epoch_of_day, is_expired, TimeAnchor};
@@ -963,16 +965,18 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
     pub async fn apply_seal(
         &mut self,
         ctx: LoaderContext,
-        cfold: [u8; 32],
-        total_c: [u8; 32],
         count: u64,
+        f_fold: [u8; 32],
         height: u64,
     ) -> Result<ApplyResult, ApplyError> {
         let current_day = self.cfg.anchor.current_day(height);
-        let record = SealRecord { cfold, total_c, count, applied_height: height };
+        let record = SealRecord { f_fold, count, applied_height: height };
         let result = match self.seal_lookup(&ctx).await? {
-            Some(existing)
-                if existing.cfold == cfold && existing.total_c == total_c && existing.count == count =>
+            // Equivocation detection keys on what the FS ESTABLISHED — the fold and the count.
+            // While the fold binding is inactive the stored fold is whatever was declared, so a
+            // conflicting re-seal is still caught; once it is active the comparison is against a
+            // verified value.
+            Some(existing) if existing.f_fold == f_fold && existing.count == count =>
             {
                 ApplyResult::Sealed(SealHandle { ctx, record: existing })
             }
@@ -985,12 +989,22 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
                 // evict. Sum binding first: an untrustworthily-recovered bucket must refuse
                 // as `SealPoolUnsound`, not be masked by the count binding reading the same
                 // unknowable pools as "zero".
-                seal_sum_binding(ctx, count, self.bucket_sums_for(&ctx))?;
+                let sums = self.bucket_sums_for(&ctx);
+                seal_sum_binding(ctx, count, sums.iter().copied())?;
                 seal_count_binding(
                     ctx,
                     count,
                     self.claim_buckets.values().filter_map(|b| b.pools.get(&ctx).map(|p| p.count)),
                 )?;
+                // Check 4. Last of the three: it needs the single live pool the sum binding
+                // establishes, and that binding has just confirmed the pool's decomposition
+                // re-folds to the committed truth — so the value compared here is vouched for
+                // rather than merely present.
+                let (_, pool_fold) = sums
+                    .iter()
+                    .find_map(|b| b.pool)
+                    .expect("the sum binding returns Ok only with exactly one visible pool");
+                seal_fold_binding(ctx, f_fold, pool_fold)?;
                 let seal_epoch = epoch_of_day(current_day);
                 self.open_seal_bucket(seal_epoch).await?;
                 let key = FixedBytes::new(*ctx.as_bytes());
@@ -1293,6 +1307,35 @@ mod tests {
         DedupState::init(context, DedupConfig::new(TimeAnchor::new(0, 1), tag)).await.unwrap()
     }
 
+    /// Seal `ctx` declaring the fold the FS itself holds for that cursor's pool.
+    ///
+    /// For the many tests whose subject is something else — the count binding, eviction, the
+    /// post-seal freeze, restart, replay — the fold is a precondition, not the assertion, and
+    /// restating it by hand in each would be noise that drifts. The fold binding's own tests use
+    /// [`fold_of`] instead, deriving the value independently of server state, which is the whole
+    /// point of the check. A cursor with no live pool declares zeros — which is what a
+    /// count-binding rejection test wants anyway, since that binding runs first.
+    async fn seal_own_fold(
+        s: &mut St,
+        ctx: LoaderContext,
+        count: u64,
+        height: u64,
+    ) -> Result<ApplyResult, ApplyError> {
+        // Scans the epochs the fixtures use rather than naming one: some cursors live in epoch 1.
+        let f_fold = (0..4).find_map(|e| s.pool_sum(&ctx, e).map(|p| p.sum)).unwrap_or([0; 32]);
+        s.apply_seal(ctx, count, f_fold, height).await
+    }
+
+    /// The fold an honest proposer declares for a batch that won exactly `won` — computed the way
+    /// a caller would, from its own records, with no reference to server state.
+    fn fold_of(won: &[(u8, u8)]) -> [u8; 32] {
+        let mut acc = SumAccumulator::<fp_core::PsoFpV1>::empty();
+        for (f, c) in won {
+            acc.add(&[*f; 32], &ctx(*c));
+        }
+        acc.root_bytes()
+    }
+
     /// Re-open a store over the SAME partitions and recover it — a process restart of a node
     /// whose block source has never acked a block (resume height 0).
     async fn reopen(context: deterministic::Context, tag: &'static str) -> St {
@@ -1357,6 +1400,90 @@ mod tests {
             assert_eq!(s.live_entries(), 1, "the recovered count is restored, not reset");
         });
     }
+
+    // **The acceptance test check 4 owes.** An honest declaration binds; a fold that omits or
+    // adds a record is refused. The folds agree iff the record sets do, which is what stops a
+    // seal from misstating its own deduplicated contents.
+    #[test]
+    fn a_seal_binds_only_on_the_exact_fold() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("fb"), "fb").await;
+            s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1).await.unwrap();
+
+            for (declared, why) in [
+                (fold_of(&[(1, 7)]), "a fold missing one won record"),
+                (fold_of(&[(1, 7), (2, 7), (3, 7)]), "a fold with a record never claimed"),
+                ([0u8; 32], "an undeclared fold, once the binding is active"),
+            ] {
+                assert!(
+                    matches!(
+                        s.apply_seal(ctx(7), 2, declared, 2).await,
+                        Err(ApplyError::Rejected(DedupError::SealFoldMismatch { .. }))
+                    ),
+                    "{why} must be refused"
+                );
+            }
+
+            assert!(
+                matches!(
+                    s.apply_seal(ctx(7), 2, fold_of(&[(1, 7), (2, 7)]), 2).await,
+                    Ok(ApplyResult::Sealed(_))
+                ),
+                "the exact fold over the cursor's finalized first-claims binds"
+            );
+        });
+    }
+
+    // Winner-set semantics — the part most likely to be got wrong. Only FIRST claims enter the
+    // fold: a `Duplicate` loser must not, and an `Idempotent` re-claim must not double-count.
+    // Either would make an honest proposer, folding over the records it actually won, unable to
+    // seal.
+    #[test]
+    fn only_first_claims_enter_the_fold() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("wf"), "wf").await;
+
+            // ctx 8 takes F=2 first, so ctx 7's later claim of it loses.
+            s.apply_claim_batch(0, entries(&[(2, 8)]), 1).await.unwrap();
+            // ctx 7: F=1 wins; F=2 is a Duplicate loser; F=1 again is Idempotent.
+            let out = s.apply_claim_batch(0, entries(&[(1, 7), (2, 7), (1, 7)]), 2).await.unwrap();
+            let ApplyResult::Claims(out) = out else { panic!("claims") };
+            assert_eq!(out[0].status, ClaimStatus::Claimed);
+            assert!(matches!(out[1].status, ClaimStatus::Duplicate { .. }));
+            assert_eq!(out[2].status, ClaimStatus::Idempotent);
+
+            // So ctx 7's fold is over F=1 alone — not the loser, and not F=1 twice.
+            assert!(
+                matches!(
+                    s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), 3).await,
+                    Ok(ApplyResult::Sealed(_))
+                ),
+                "the fold over the won record alone binds"
+            );
+        });
+    }
+
+    // The cursor is bound into every leaf, so the same fingerprint won under a DIFFERENT cursor
+    // folds to a different value. That is what makes the fold identify this batch's claims rather
+    // than merely a set of fingerprints — and it is the part of the cross-repo contract a
+    // producer folding "F alone" would get wrong.
+    #[test]
+    fn the_fold_binds_the_cursor_not_just_the_fingerprints() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("fc"), "fc").await;
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+            assert_ne!(fold_of(&[(1, 7)]), fold_of(&[(1, 8)]), "same F, different cursor ⇒ different fold");
+            assert!(
+                matches!(
+                    s.apply_seal(ctx(7), 1, fold_of(&[(1, 8)]), 2).await,
+                    Err(ApplyError::Rejected(DedupError::SealFoldMismatch { .. }))
+                ),
+                "a fold computed under the wrong cursor must be refused"
+            );
+        });
+    }
+
+
 
     // `BucketMeta` is FIXED width — what keeps the per-block metadata commit on its cheap
     // in-place-overwrite branch. A variable-length field here would silently turn every
@@ -1427,7 +1554,7 @@ mod tests {
             let mut s = fresh(context.child("ck"), "ck").await;
             s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
             s.apply_claim_batch(1, entries(&[(2, 8)]), 2).await.unwrap();
-            s.apply_seal(ctx(7), [1; 32], [2; 32], 1, 3)
+            seal_own_fold(&mut s, ctx(7), 1, 3)
                 .await
                 .unwrap();
             s.sync().await.unwrap();
@@ -1589,7 +1716,7 @@ mod tests {
             {
                 let mut s = fresh(context.child("sr1"), "sr").await;
                 s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
-                s.apply_seal(ctx(7), [1; 32], [2; 32], 1, 2)
+                seal_own_fold(&mut s, ctx(7), 1, 2)
                     .await
                     .unwrap();
                 s.sync().await.unwrap();
@@ -1605,16 +1732,17 @@ mod tests {
                 "the freeze must survive the restart, got {err:?}"
             );
 
-            // A conflicting re-seal (different cfold).
-            let err = s.apply_seal(ctx(7), [9; 32], [2; 32], 1, 4).await.unwrap_err();
+            // A conflicting re-seal — a DIFFERENT declared fold for the same sealed cursor. The
+            // record now holds only established facts, so equivocation is detected on those: the
+            // fold and the count.
+            let err = s.apply_seal(ctx(7), 1, [9; 32], 4).await.unwrap_err();
             assert!(
                 matches!(err, ApplyError::Rejected(DedupError::SealConflict { .. })),
                 "equivocation detection must survive the restart, got {err:?}"
             );
 
             // The identical re-seal is still answered from the store (idempotent replay).
-            let replay = s
-                .apply_seal(ctx(7), [1; 32], [2; 32], 1, 5)
+            let replay = seal_own_fold(&mut s, ctx(7), 1, 5)
                 .await
                 .unwrap();
             assert!(matches!(replay, ApplyResult::Sealed(SealHandle { record, .. }) if record == rec));
@@ -1658,11 +1786,11 @@ mod tests {
             assert!(p.sound);
 
             // The closed liveness gap: the pre-restart cursor's seal now binds (both bindings).
-            let sealed = s.apply_seal(ctx(7), [1; 32], [2; 32], 2, 4).await.unwrap();
+            let sealed = seal_own_fold(&mut s, ctx(7), 2, 4).await.unwrap();
             assert!(matches!(sealed, ApplyResult::Sealed(SealHandle { record, .. }) if record.count == 2));
 
             // The multi-pool cursor still fails closed post-restart, exactly as PL-255 demands.
-            let err = s.apply_seal(ctx(8), [1; 32], [2; 32], 2, 5).await.unwrap_err();
+            let err = seal_own_fold(&mut s, ctx(8), 2, 5).await.unwrap_err();
             assert!(
                 matches!(err, ApplyError::Rejected(DedupError::SealCountMismatch { counted: 2, .. })),
                 "a recovered multi-pool cursor keeps the fail-closed count binding: {err:?}"
@@ -1682,7 +1810,7 @@ mod tests {
             {
                 let mut s = fresh(context.child("us1"), "us").await;
                 s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
-                s.apply_seal(ctx(7), [1; 32], [2; 32], 1, 2).await.unwrap();
+                s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), 2).await.unwrap();
                 s.apply_claim_batch(0, entries(&[(2, 9)]), 3).await.unwrap();
                 s.sync().await.unwrap();
                 // Simulate the pre-Phase-7 store: the durable state has everything EXCEPT a
@@ -1697,7 +1825,7 @@ mod tests {
 
             // A NEW seal refuses with the honest variant — not masked as a zero-pool
             // SealCountMismatch, and never validated against garbage.
-            let err = s.apply_seal(ctx(9), [1; 32], [2; 32], 1, 4).await.unwrap_err();
+            let err = seal_own_fold(&mut s, ctx(9), 1, 4).await.unwrap_err();
             assert!(
                 matches!(err, ApplyError::Rejected(DedupError::SealPoolUnsound { fs_epoch: 0, .. })),
                 "the unsound arm must refuse with its own variant: {err:?}"
@@ -1709,7 +1837,7 @@ mod tests {
             let partial = s.pool_sum(&ctx(9), 0).expect("the post-restart claim is visible");
             assert!(!partial.sound, "a pool in an unsound bucket must carry the flag");
             assert_eq!(partial.count, 1, "…and holds only the post-restart claims");
-            let err = s.apply_seal(ctx(9), [1; 32], [2; 32], 1, 6).await.unwrap_err();
+            let err = seal_own_fold(&mut s, ctx(9), 1, 6).await.unwrap_err();
             assert!(
                 matches!(err, ApplyError::Rejected(DedupError::SealPoolUnsound { .. })),
                 "a partial pool must never pass the bindings: {err:?}"
@@ -1717,7 +1845,10 @@ mod tests {
 
             // The idempotent re-seal of the PRE-restart seal is unaffected (it answers from
             // the seal store, before the bindings run).
-            let replay = s.apply_seal(ctx(7), [1; 32], [2; 32], 1, 7).await.unwrap();
+            // Must declare the SAME fold the record holds: after an unsound recovery the pool is
+            // invisible, so there is nothing to recompute from — the idempotent arm answering from
+            // the seal store is exactly the point.
+            let replay = s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), 7).await.unwrap();
             assert!(matches!(replay, ApplyResult::Sealed(SealHandle { record, .. }) if record.count == 1));
 
             // Unsoundness is durable: sync never commits the partial map as authoritative,
@@ -1752,7 +1883,7 @@ mod tests {
             let mut s = reopen(context.child("tp2"), "tp").await;
             assert_eq!(s.pools_sound(0), Some(false), "an inconsistent table is refused whole");
             assert!(s.pool_sum(&ctx(7), 0).is_none(), "none of its rows survive as trusted");
-            let err = s.apply_seal(ctx(7), [1; 32], [2; 32], 2, 2).await.unwrap_err();
+            let err = seal_own_fold(&mut s, ctx(7), 2, 2).await.unwrap_err();
             assert!(
                 matches!(err, ApplyError::Rejected(DedupError::SealPoolUnsound { .. })),
                 "sealing against the dropped table refuses fail-closed: {err:?}"
@@ -1799,7 +1930,7 @@ mod tests {
             {
                 let mut s = fresh(context.child("ev1"), "ev").await;
                 s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
-                s.apply_seal(ctx(7), [1; 32], [2; 32], 1, 2)
+                seal_own_fold(&mut s, ctx(7), 1, 2)
                     .await
                     .unwrap();
                 s.sync().await.unwrap();
@@ -2168,14 +2299,14 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "sa").await;
             s.apply_claim_batch(0, entries(&[(1, 7), (2, 7), (3, 7)]), 1).await.unwrap();
-            let r1 = s.apply_seal(ctx(7), [1; 32], [2; 32], 3, 2).await.unwrap();
-            let r2 = s.apply_seal(ctx(7), [1; 32], [2; 32], 3, 3).await.unwrap();
+            let r1 = seal_own_fold(&mut s, ctx(7), 3, 2).await.unwrap();
+            let r2 = seal_own_fold(&mut s, ctx(7), 3, 3).await.unwrap();
             assert_eq!(r1, r2, "idempotent re-seal");
 
             // A conflicting re-seal (different aggregates) is a SealConflict even when its count
             // ALSO mismatches the pool — the equivocation signal is checked before the count
             // binding and must not be masked as a benign SealCountMismatch (`FR-5`/`SEC-3`).
-            let err = s.apply_seal(ctx(7), [9; 32], [2; 32], 2, 4).await.unwrap_err();
+            let err = seal_own_fold(&mut s, ctx(7), 2, 4).await.unwrap_err();
             assert!(matches!(err, ApplyError::Rejected(DedupError::SealConflict { .. })));
         });
     }
@@ -2188,8 +2319,7 @@ mod tests {
     fn seal_before_claims_rejected() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "sb").await;
-            let err = s
-                .apply_seal(ctx(7), [1; 32], [2; 32], 3, 1)
+            let err = seal_own_fold(&mut s, ctx(7), 3, 1)
                 .await
                 .unwrap_err();
             assert!(matches!(
@@ -2198,8 +2328,7 @@ mod tests {
             ));
 
             // A zero-count seal is rejected as well (no live pool is ever 0 to match it).
-            let err = s
-                .apply_seal(ctx(7), [1; 32], [2; 32], 0, 2)
+            let err = seal_own_fold(&mut s, ctx(7), 0, 2)
                 .await
                 .unwrap_err();
             assert!(matches!(
@@ -2209,8 +2338,7 @@ mod tests {
 
             // The rejections recorded nothing: after the claims, the same seal succeeds.
             s.apply_claim_batch(0, entries(&[(1, 7), (2, 7), (3, 7)]), 3).await.unwrap();
-            let sealed = s
-                .apply_seal(ctx(7), [1; 32], [2; 32], 3, 4)
+            let sealed = seal_own_fold(&mut s, ctx(7), 3, 4)
                 .await
                 .unwrap();
             assert!(matches!(sealed, ApplyResult::Sealed(_)));
@@ -2229,16 +2357,14 @@ mod tests {
             s.apply_claim_batch(0, entries(&[(1, 8), (2, 8), (2, 8)]), 2).await.unwrap();
 
             // ctx 8's pool is exactly one won record — a seal declaring 3 (its page size) fails.
-            let err = s
-                .apply_seal(ctx(8), [1; 32], [2; 32], 3, 3)
+            let err = seal_own_fold(&mut s, ctx(8), 3, 3)
                 .await
                 .unwrap_err();
             assert!(matches!(
                 err,
                 ApplyError::Rejected(DedupError::SealCountMismatch { declared: 3, counted: 1, .. })
             ));
-            let sealed = s
-                .apply_seal(ctx(8), [1; 32], [2; 32], 1, 4)
+            let sealed = seal_own_fold(&mut s, ctx(8), 1, 4)
                 .await
                 .unwrap();
             assert!(matches!(sealed, ApplyResult::Sealed(SealHandle { record, .. }) if record.count == 1));
@@ -2263,7 +2389,7 @@ mod tests {
             // substitutions (2 and 4). `counted` reports the cross-epoch total as a diagnostic.
             for bad in [6u64, 2, 4] {
                 let err = s
-                    .apply_seal(ctx(7), [1; 32], [2; 32], bad, 3)
+                    .apply_seal(ctx(7), bad, [0; 32], 3)
                     .await
                     .unwrap_err();
                 assert!(
@@ -2274,16 +2400,14 @@ mod tests {
 
             // A DIFFERENT cursor in exactly one pool (pool(e0)=3) binds precisely: 3 seals, 5 fails.
             s.apply_claim_batch(0, entries(&[(7, 8), (8, 8), (9, 8)]), 4).await.unwrap();
-            let err = s
-                .apply_seal(ctx(8), [1; 32], [2; 32], 5, 5)
+            let err = seal_own_fold(&mut s, ctx(8), 5, 5)
                 .await
                 .unwrap_err();
             assert!(matches!(
                 err,
                 ApplyError::Rejected(DedupError::SealCountMismatch { declared: 5, counted: 3, .. })
             ));
-            let sealed = s
-                .apply_seal(ctx(8), [1; 32], [2; 32], 3, 6)
+            let sealed = seal_own_fold(&mut s, ctx(8), 3, 6)
                 .await
                 .unwrap();
             assert!(matches!(sealed, ApplyResult::Sealed(SealHandle { record, .. }) if record.count == 3));
@@ -2305,8 +2429,7 @@ mod tests {
             assert_eq!(evicted, ApplyResult::Evicted { fs_epoch: 0 });
 
             // A NEW seal now finds no pool (not the idempotent arm) → count binding rejects.
-            let err = s
-                .apply_seal(ctx(7), [1; 32], [2; 32], 1, 28 * SECS_PER_DAY + 1)
+            let err = seal_own_fold(&mut s, ctx(7), 1, 28 * SECS_PER_DAY + 1)
                 .await
                 .unwrap_err();
             assert!(matches!(
@@ -2324,14 +2447,18 @@ mod tests {
             use crate::dedup::window::SECS_PER_DAY;
             let mut s = fresh(context.child("a"), "se").await;
             s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
-            let r1 = s.apply_seal(ctx(7), [1; 32], [2; 32], 1, 2).await.unwrap();
+            let f_fold = fold_of(&[(1, 7)]);
+            let r1 = s.apply_seal(ctx(7), 1, f_fold, 2).await.unwrap();
 
             // Day 28: epoch-0 claim bucket (and its per-ctx pool) is evictable and dropped.
             let evicted = s.apply_evict(0, 28 * SECS_PER_DAY).await.unwrap();
             assert_eq!(evicted, ApplyResult::Evicted { fs_epoch: 0 });
 
-            // The re-delivered identical Seal is answered from the seal store, pool or no pool.
-            let replay = s.apply_seal(ctx(7), [1; 32], [2; 32], 1, 28 * SECS_PER_DAY + 1).await.unwrap();
+            // The re-delivered identical Seal is answered from the seal store, pool or no pool —
+            // note it must declare the SAME fold, since the idempotent arm compares the record's
+            // established facts. (Declaring a fresh fold here is impossible anyway: the pool the
+            // FS would recompute from is gone.)
+            let replay = s.apply_seal(ctx(7), 1, f_fold, 28 * SECS_PER_DAY + 1).await.unwrap();
             assert_eq!(r1, replay, "idempotent re-seal after eviction");
         });
     }
@@ -2343,7 +2470,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "cf").await;
             s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
-            s.apply_seal(ctx(7), [1; 32], [2; 32], 1, 2).await.unwrap();
+            seal_own_fold(&mut s, ctx(7), 1, 2).await.unwrap();
             let root_before = s.committed_root();
 
             let err = s.apply_claim_batch(0, entries(&[(2, 7)]), 3).await.unwrap_err();
@@ -2359,7 +2486,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "ci").await;
             s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
-            s.apply_seal(ctx(7), [1; 32], [2; 32], 1, 2).await.unwrap();
+            seal_own_fold(&mut s, ctx(7), 1, 2).await.unwrap();
             let r = s.apply_claim_batch(0, entries(&[(1, 7)]), 3).await.unwrap();
             assert_eq!(
                 r,
@@ -2376,7 +2503,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "cr").await;
             s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1).await.unwrap();
-            s.apply_seal(ctx(7), [1; 32], [2; 32], 2, 2).await.unwrap();
+            seal_own_fold(&mut s, ctx(7), 2, 2).await.unwrap();
             let root_before = s.committed_root();
             let ApplyResult::Claims(o) = s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 3).await.unwrap() else {
                 panic!("claims")
@@ -2395,7 +2522,7 @@ mod tests {
             let mut s = fresh(context.child("a"), "cd").await;
             s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap(); // ctx7 wins F1
             s.apply_claim_batch(0, entries(&[(2, 8)]), 2).await.unwrap(); // ctx8 wins F2
-            s.apply_seal(ctx(8), [1; 32], [2; 32], 1, 3).await.unwrap();
+            seal_own_fold(&mut s, ctx(8), 1, 3).await.unwrap();
             // Claim F1 (held by ctx7) under the SEALED ctx8 → Duplicate, not ClaimAfterSeal.
             let r = s.apply_claim_batch(0, entries(&[(1, 8)]), 4).await.unwrap();
             assert_eq!(
@@ -2420,7 +2547,7 @@ mod tests {
             use crate::dedup::window::SECS_PER_DAY;
             let mut s = fresh(context.child("a"), "cw").await;
             s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
-            s.apply_seal(ctx(7), [1; 32], [2; 32], 1, 2)
+            seal_own_fold(&mut s, ctx(7), 1, 2)
                 .await
                 .unwrap();
 

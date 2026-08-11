@@ -46,13 +46,18 @@ pub trait DedupBackend: Send + Sync + 'static {
         entries: Vec<ClaimEntry>,
     ) -> impl Future<Output = Result<Vec<ClaimOutcome>, DedupBackendError>> + Send;
 
-    /// Seal a batch (BDP-attested aggregates); await finalization; return the handle.
+    /// Seal a batch; await finalization; return the handle.
+    ///
+    /// Only what the FS can check crosses this seam. `count` is bound to the cursor's finalized
+    /// first-claim pool, and `f_fold` ranges over the `(F, ctx)` pairs the FS finalized itself, so
+    /// the apply **recomputes and compares** it (all-zero ⇒ not declared; the binding is gated on
+    /// a configured height). The seal carries no amount aggregate at all: the FS could not check
+    /// one, so `Σ C_j` stays in the BDP enclave and reaches L2 through its per-batch quote.
     fn seal(
         &self,
         ctx: LoaderContext,
-        cfold: [u8; 32],
-        total_c: [u8; 32],
         count: u64,
+        f_fold: [u8; 32],
     ) -> impl Future<Output = Result<SealHandle, DedupBackendError>> + Send;
 
     /// Read the finalized seal record for a batch cursor (`GetSealedBatch`), or `None` if
@@ -78,9 +83,8 @@ impl DedupBackend for NoDedup {
     async fn seal(
         &self,
         _ctx: LoaderContext,
-        _cfold: [u8; 32],
-        _total_c: [u8; 32],
         _count: u64,
+        _f_fold: [u8; 32],
     ) -> Result<SealHandle, DedupBackendError> {
         Err(DedupBackendError::NotConfigured)
     }

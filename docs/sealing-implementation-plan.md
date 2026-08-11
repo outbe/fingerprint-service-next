@@ -101,6 +101,65 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
   restarted node and a survivor, and a post-restart seal of a pre-restart cursor binds
   (`marshal_live.rs`).
 
+**Check 4 — the fold binding** ✅ **landed** (the settled check 4, on the Phase 7 scaffolding):
+
+- **What it is.** `SealBatchRequest` gains `f_fold`, and the apply compares it against the
+  cursor's own pool accumulator. This is the *only* declared aggregate on a seal the FS can
+  refute: `cfold`/`total_c` range over `C`, which the FS does not hold, so they can only ever be
+  stored; `f_fold` ranges over the `(F, ctx)` pairs the FS finalized itself. Phase 7's per-`(ctx,
+  fs_epoch)` accumulator already **is** that fold, so the check costs no new per-claim state and
+  no new construction — only the comparison Phase 7 explicitly left for later.
+- **What it establishes:** the seal's declared contents are exactly the records the batch won. A
+  proposal that omits a record, adds one, or substitutes one it lost to another batch folds to a
+  different value (`SealFoldMismatch`). Only `Claimed` outcomes populate a pool, so duplicate
+  losers and idempotent re-claims contribute nothing by construction.
+- **What it does NOT establish:** anything about amounts. The FS is amount-blind; it can check
+  *which* records a batch holds, never what they are worth. Binding settled value to this verified
+  set is the enclave quote's job, downstream — a deliberate placement, see the decision note below.
+- **Cross-repo contract, and a deviation worth knowing.** The fold is
+  `Σ Poseidon2(domain, F_hi, F_lo, ctx_hi, ctx_lo)` over won records, `domain =
+  Field(SHA-256("PSO-FP-v1-DEDUP-LEAF")[0..31])`, as a 32-byte big-endian field element. The
+  corpus describes `f_fold` as a fold over "the batch's `F` values **alone**"; this binds
+  `(F, ctx)` pairs instead, because that is what the FS already maintains. It is strictly
+  stronger — the fold identifies claims under *this* cursor, not a bare fingerprint set — but a
+  producer implementing the corpus text literally will compute a different value and have every
+  seal refused. `sealing-protocol.md` owes an amendment.
+- **Always enforced.** No staged-activation knob: the network deploys from fresh genesis, so
+  there is no existing producer to migrate and nothing to switch on later. `f_fold` is required on
+  the wire and every seal is checked — a producer that does not declare it is refused at the front
+  door, by name, rather than failing later as a fold mismatch against zeros.
+- **The seal record now holds only established facts:** `{f_fold, count, applied_height}`. The
+  pre-plan `cfold`/`total_c` are gone from the record, from `FsCommand::Seal`, and from the
+  `GetSealedBatch` response (numbers 2/3 reserved). They remain *accepted* on `SealBatchRequest`
+  so an existing producer keeps working, but are read by nothing — validating them would pretend
+  to a check the FS cannot perform, and storing them made a record whose reader could not tell
+  which fields meant anything. `SealConflict` now keys on the fold and the count, so equivocation
+  is detected on verified values rather than on assertions. Where the batch's amount aggregate
+  travels stays open (see the decision note below); if the certificate ends up carrying it, one
+  field comes back — additive, no deployed consumers.
+- **Tests:** the decision table, the acceptance cases (a fold omitting or adding a record is
+  refused, the exact one binds), winner-set semantics (a `Duplicate` loser never enters the fold;
+  an `Idempotent` re-claim never double-counts), the cursor-binding case (the same `F` under a
+  different cursor folds differently — what a "F alone" producer would trip on) and the multiprocess e2e, where the caller computes the expected
+  fold independently of the server and a wrong one is **answered and refused** before the honest
+  one seals.
+
+> **Decision note — the FS does not verify the batch's amount aggregate.** An earlier iteration
+> had the FS hold per-record Pedersen commitments and verify `Σ C_j` against the seal's declared
+> `blinded_sum` (the blind-batch-sealing plan's check 5). It was dropped deliberately. It does not
+> verify amounts — a compromised enclave inflates a per-record `C_j` at claim time and declares
+> the matching sum — so what it actually bought was binding the *aggregate* to the *record set*,
+> which check 4 already does, one layer down and far cheaper. Its price was per-record commitments
+> in replicated state (a `SEC-2` posture change), +50% claim-block bytes, BN254 group arithmetic
+> inside consensus-critical code, and a new fail-closed rejection surface. The residual it did
+> cover — a compromised-but-still-quoting enclave settling value over a record set other than the
+> deduplicated one — is now TEE-rooted, bound by the enclave quote rather than by FS consensus.
+> **Consequence for the certificate:** the FS must therefore not threshold-sign `blinded_sum`, or
+> it signs a fact it did not verify. The thin handle should carry `{attester, ctx, seal_id, N}`
+> and `blinded_sum` should move to the quote's `report_data` beside `total`/`currency`/`wwd`.
+> That is a cross-repo change (`PL-239`'s handle, L2's sum-proof check, the BDP's `report_data`
+> layout) and is **not** done here.
+
 **Phase 2 — attester ownership + the `AttestationVerifier` seam** (FR-2/FR-3):
 
 4. An attester registry (config-provisioned first; the L2 registry read replaces the

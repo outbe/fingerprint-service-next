@@ -53,14 +53,13 @@ impl DedupBackend for FsBackendAdapter {
     async fn seal(
         &self,
         ctx: LoaderContext,
-        cfold: [u8; 32],
-        total_c: [u8; 32],
         count: u64,
+        f_fold: [u8; 32],
     ) -> Result<SealHandle, DedupBackendError> {
         if !self.enabled {
             return Err(DedupBackendError::NotConfigured);
         }
-        self.handle.seal(ctx, cfold, total_c, count).await.map_err(to_backend_error)
+        self.handle.seal(ctx, count, f_fold).await.map_err(to_backend_error)
     }
 
     async fn get_sealed_batch(&self, ctx: LoaderContext) -> Result<Option<SealRecord>, DedupBackendError> {
