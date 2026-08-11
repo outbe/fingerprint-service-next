@@ -59,9 +59,6 @@ const OPTS: ClusterOpts = ClusterOpts {
     // would roll mid-test; 0 keeps this gate exactly pre-rollover. The roll itself is
     // exercised by `multiprocess_epoch_rollover` below.
     rollover_lead_days: Some(0),
-    // Enforce the fold binding from the first block: this gate is the one that seals, so it is
-    // where check 4 is exercised against real consensus rather than a mock.
-    fold_binding_from_height: Some(0),
     log_to_files: false,
     rust_log: None,
     client_name: "fp-mp",
@@ -350,7 +347,6 @@ const RO_OPTS: ClusterOpts = ClusterOpts {
     active_generations: None,
     block_interval_secs: Some(RO_BLOCK_INTERVAL),
     rollover_lead_days: None, // the binary's default lead (2 days) — due immediately
-    fold_binding_from_height: None,
     log_to_files: false,
     rust_log: None,
     client_name: "fp-ro",

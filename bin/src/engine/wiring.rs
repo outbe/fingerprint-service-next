@@ -248,14 +248,6 @@ impl Engine {
         }
     }
 
-    /// The dedup store's config for node `me` — the time anchor, this node's partition prefix, and
-    /// the consensus-critical fold-binding activation height carried through from `dedup { }`.
-    fn dedup_store_config(&self, me: usize) -> DedupStoreConfig {
-        let mut cfg = DedupStoreConfig::new(self.anchor(), format!("fs-st-{me}"));
-        cfg.fold_binding_from_height = self.cfg.dedup.fold_binding_from_height;
-        cfg
-    }
-
     // ----- the full-node assembly (§6.1 construct-in-order) -----
 
     async fn full(self) -> anyhow::Result<()> {
@@ -463,7 +455,7 @@ impl Engine {
         // step there).
         let fs_state = FsState::<Suite, _>::open_with_keep_generations(
             self.ctx.child("fs_state"),
-            self.dedup_store_config(me),
+            DedupStoreConfig::new(self.anchor(), format!("fs-st-{me}")),
             active_generations,
         )
         .await

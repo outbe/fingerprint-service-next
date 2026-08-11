@@ -48,20 +48,6 @@ pub struct DedupConfig {
     /// (`keep_generations`), the node share-ring, and the gateway's pinned-generation window.
     #[serde(default = "DedupConfig::default_active_generations")]
     pub active_generations: u32,
-    /// Finalized height from which the **fold binding** is enforced: a seal's declared `f_fold`
-    /// must equal the FS's own fold over the cursor's finalized first-claims. Unset ⇒ never
-    /// enforced (the accumulator is maintained regardless, so switching it on needs no state
-    /// rebuild).
-    ///
-    /// **Consensus-critical: every node on the network MUST configure the same value.** A node
-    /// that enforces while a peer does not will reject a seal the peer accepts — a fork, not a
-    /// preference — so this belongs with `fingerprint.financial_institution_id_schemes` in the
-    /// "must match everywhere" class. A height rather than a flag so the switch is an objective
-    /// point in the log that every replica reaches identically.
-    ///
-    /// Leave unset until the batch producers declare `f_fold`: without it every seal is refused.
-    #[serde(default)]
-    pub fold_binding_from_height: Option<u64>,
 }
 
 impl DedupConfig {
@@ -93,7 +79,6 @@ impl Default for DedupConfig {
             reshare_interval_blocks: 0,
             rollover_lead_days: Self::default_rollover_lead_days(),
             active_generations: Self::default_active_generations(),
-            fold_binding_from_height: None,
         }
     }
 }

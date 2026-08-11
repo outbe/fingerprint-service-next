@@ -57,8 +57,7 @@ pub enum FsCommand<S: FpSuite> {
         /// The record count, bound to the cursor's finalized first-claim pool.
         count: u64,
         /// The batch's fold over its won records — the one declared aggregate the FS can
-        /// **recompute**, since it holds every finalized `F`. All-zero ⇒ absent (a producer
-        /// that has not shipped it); the binding is gated on a configured height. See the
+        /// **recompute**, since it holds every finalized `F`, and does, on every seal. See the
         /// wire contract on `SealBatchRequest.f_fold`.
         f_fold: [u8; 32],
     },

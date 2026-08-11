@@ -18,10 +18,24 @@ use commonware_runtime::{deterministic, Clock, Quota, Runner, Supervisor};
 
 use fp_consensus::{FsEngine, FsEngineConfig, FsSubmitError};
 use fp_core::{EpochStatus, PsoFpV1};
-use fp_state::dedup::{ClaimEntry, ClaimStatus, DedupConfig, DedupError, LoaderContext, TimeAnchor};
+use fp_state::dedup::{
+    BucketAccumulator, ClaimEntry, ClaimStatus, DedupConfig, DedupError, LoaderContext,
+    SumAccumulator, TimeAnchor,
+};
 use fp_state::fs::{FsCommand, FsRejection, FsState, MgmtRestore};
 use fp_state::management::dkg::LocalCommittee;
 use rand::{rngs::StdRng, SeedableRng};
+
+/// The fold an honest proposer declares for a batch that won exactly `won` — built the way a
+/// caller would, from its own records, with no reference to server state. The FS recomputes the
+/// same value from its finalized claims and refuses a seal that disagrees.
+fn fold_of(won: &[([u8; 32], LoaderContext)]) -> [u8; 32] {
+    let mut acc = SumAccumulator::<PsoFpV1>::empty();
+    for (f, ctx) in won {
+        acc.add(f, ctx);
+    }
+    acc.root_bytes()
+}
 
 const N: u32 = 4;
 
@@ -185,14 +199,14 @@ fn live_marshal_fs_converges() {
         // Seal after all claims: cursor 10 won exactly one first-claim; a matching count
         // seals — submitted on a DIFFERENT node than the one that claimed.
         let sealed = fs_handles[1]
-            .seal(LoaderContext::new([10; 32]), 1, [0; 32])
+            .seal(LoaderContext::new([10; 32]), 1, fold_of(&[([1; 32], LoaderContext::new([10; 32]))]))
             .await
             .expect("seal finalized");
         assert_eq!(sealed.record.count, 1);
 
         // Replay: an identical re-seal is an idempotent no-op returning the same record.
         let replay = fs_handles[0]
-            .seal(LoaderContext::new([10; 32]), 1, [0; 32])
+            .seal(LoaderContext::new([10; 32]), 1, fold_of(&[([1; 32], LoaderContext::new([10; 32]))]))
             .await
             .expect("re-seal finalized");
         assert_eq!(replay, sealed, "identical re-seal must return the original record");
@@ -558,7 +572,7 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         // documented loud liveness gap: the pool was not rebuilt on recovery, so this exact
         // seal was rejected `SealCountMismatch { counted: 0 }`.
         let sealed = restarted
-            .seal(LoaderContext::new([10; 32]), 1, [0; 32])
+            .seal(LoaderContext::new([10; 32]), 1, fold_of(&[([1; 32], LoaderContext::new([10; 32]))]))
             .await
             .expect("a post-restart seal of a pre-restart cursor must bind");
         assert_eq!(sealed.record.count, 1);

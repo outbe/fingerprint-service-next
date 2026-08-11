@@ -591,8 +591,10 @@ mod tests {
                 "a failed binding is a deterministic rejection value in its command slot"
             );
 
-            // The correctly-bound seal (count == the pool's 2) passes both bindings.
-            let good = FsCommand::Seal { ctx: ctx(9), count: 2, f_fold: [0; 32] };
+            // The correctly-bound seal (count == the pool's 2, fold == the pool's own) passes
+            // every binding. The fold is read back from the pool rather than restated, since this
+            // test's subject is the facade read and the reject-as-value discipline.
+            let good = FsCommand::Seal { ctx: ctx(9), count: 2, f_fold: p.sum };
             assert!(matches!(s.apply(good, 4).await, Ok(FsOutcome::Dedup(ApplyResult::Sealed(_)))));
         });
     }

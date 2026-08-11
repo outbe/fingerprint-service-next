@@ -27,8 +27,7 @@ Package `net.pso.transaction_fingerprinting.fingerprint.v1` (`proto/…/external
 - **`SealBatch`** — finalize a sealed batch in the replicated store; returns `sealed` +
   `applied_height`. The seal carries `count` and **`f_fold`**, and the FS checks both: `count`
   against the cursor's finalized first-claim pool, `f_fold` against the pool's own accumulator.
-  `f_fold` is empty ⇒ absent, with enforcement gated on `dedup.fold_binding_from_height`, so a
-  producer can adopt the field before any deployment requires it.
+  `f_fold` is required and always enforced.
 
   The pre-plan `cfold` / `total_c` are **gone** (numbers 2/3 reserved). Both ranged over `C`,
   which the FS does not hold, so it could neither recompute nor refute them — only relay them. The

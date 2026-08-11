@@ -23,7 +23,7 @@ use fp_canonical::SchemePolicy;
 use fp_core::fr_to_be32;
 use fp_types::dedup::{ClaimEntry, ClaimStatus};
 
-use crate::convert::{fingerprint_parts, optional_fixed32, preimage_from, require_loader_context};
+use crate::convert::{fingerprint_parts, fixed32, preimage_from, require_loader_context};
 use crate::dedup::DedupBackend;
 use crate::error::{fp_error_to_status, invalid_argument, FpError};
 use crate::oprf_backend::OprfBackend;
@@ -175,13 +175,10 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
     ) -> Result<Response<pb::SealBatchResponse>, Status> {
         let r = req.into_inner();
         let ctx = require_loader_context(r.loader_context.as_ref()).map_err(fp_error_to_status)?;
-        // `f_fold` is OPTIONAL on the wire (empty ⇒ absent, the all-zero value the apply reads as
-        // "not declared") so a producer can adopt it before any deployment enforces it. A
-        // present-but-wrong-length value is a producer bug, not an absent field, and is rejected
-        // here rather than silently folded into a binding it would then fail.
-        let f_fold =
-            optional_fixed32(r.f_fold.as_ref(), "f_fold").map_err(fp_error_to_status)?.unwrap_or([0u8; 32]);
-        info!(count = r.count, fold_declared = !r.f_fold.is_empty(), "gRPC v2 SealBatch");
+        // REQUIRED: the fold binding always runs, so an omitted `f_fold` could only fail as a
+        // mismatch against zeros. Rejecting it here names the actual problem instead.
+        let f_fold = fixed32(r.f_fold.as_ref(), "f_fold").map_err(fp_error_to_status)?;
+        info!(count = r.count, "gRPC v2 SealBatch");
         let handle = self.dedup.seal(ctx, r.count, f_fold).await.map_err(|e| {
             warn!(count = r.count, error = %e, "v2 SealBatch failed");
             fp_error_to_status(FpError::from(e))
@@ -418,24 +415,6 @@ mod tests {
         assert_eq!(f_fold, [3; 32], "f_fold forwarded");
     }
 
-    // An absent `f_fold` reaches the backend as all-zero — the value the apply reads as "not
-    // declared". A producer that has not adopted the field must still be able to seal, which is
-    // what lets the binding be switched on later rather than at the same moment.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_seal_batch_absent_fold_forwards_as_zero() {
-        let (mock, seals) = MockDedup::with_seal_capture();
-        let svc = FingerprintService::new(oprf(), mock);
-        let req = pb::SealBatchRequest {
-            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
-            count: 5,
-            f_fold: Bytes::new(),
-            attestation: Bytes::new(),
-            bdp_sig: Bytes::new(),
-            _unknown_fields: Default::default(),
-        };
-        svc.seal_batch(Request::new(req)).await.expect("an undeclared fold still seals");
-        assert_eq!(seals.lock().unwrap()[0].2, [0u8; 32]);
-    }
 
     // seal_batch rejects malformed input: an empty cursor, and a present-but-wrong-length f_fold.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

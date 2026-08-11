@@ -106,11 +106,9 @@ message SealBatchRequest {
   reserved 2, 3;
   reserved "cfold", "total_c";
 
-  // The batch's fold over its won records — the one aggregate on this message the FS can
-  // **recompute and verify**, because it holds every finalized `F` (unlike `cfold`/`total_c`,
-  // which range over `C` the FS does not hold). Empty ⇒ absent; the FS enforces it from a
-  // configured height (`dedup.fold_binding_from_height`), so a producer can ship it before
-  // any deployment starts requiring it.
+  // REQUIRED. The batch's fold over its won records — the one aggregate on this message the FS
+  // can **recompute and verify**, because it holds every finalized `F`. Always enforced: a seal
+  // whose fold does not match the cursor's finalized claims is refused.
   //
   // **Cross-repo contract — the producer must match this bit-exactly.** It is the
   // order-independent sum, over the BN254 scalar field, of one Poseidon2 leaf per won record:
@@ -155,8 +153,7 @@ message GetSealedBatchResponse {
   uint64 count = 4;           // the record count the FS bound to its claim pool
   uint64 applied_height = 5;  // the finalized height the seal was applied at
 
-  // The batch's fold as the FS recomputed it (see SealBatchRequest.f_fold). All-zero while the
-  // fold binding is inactive, since the declared value is then stored without being compared.
+  // The batch's fold as the FS recomputed it (see SealBatchRequest.f_fold).
   bytes f_fold = 6;
 
   // Removed with the seal record's unverifiable fields — the FS never checked these and no longer

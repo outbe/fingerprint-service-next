@@ -124,11 +124,10 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
   stronger — the fold identifies claims under *this* cursor, not a bare fingerprint set — but a
   producer implementing the corpus text literally will compute a different value and have every
   seal refused. `sealing-protocol.md` owes an amendment.
-- **Staged activation.** `dedup.fold_binding_from_height` (unset ⇒ never enforced). The
-  accumulator is maintained regardless, so switching it on is a config change, not a migration.
-  **Consensus-critical — every node must configure the same value**, since a node that enforces
-  while a peer does not rejects a seal the peer accepts. A height rather than a flag so the switch
-  is an objective point in the log. Leave unset until producers declare `f_fold`.
+- **Always enforced.** No staged-activation knob: the network deploys from fresh genesis, so
+  there is no existing producer to migrate and nothing to switch on later. `f_fold` is required on
+  the wire and every seal is checked — a producer that does not declare it is refused at the front
+  door, by name, rather than failing later as a fold mismatch against zeros.
 - **The seal record now holds only established facts:** `{f_fold, count, applied_height}`. The
   pre-plan `cfold`/`total_c` are gone from the record, from `FsCommand::Seal`, and from the
   `GetSealedBatch` response (numbers 2/3 reserved). They remain *accepted* on `SealBatchRequest`
@@ -141,8 +140,7 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
 - **Tests:** the decision table, the acceptance cases (a fold omitting or adding a record is
   refused, the exact one binds), winner-set semantics (a `Duplicate` loser never enters the fold;
   an `Idempotent` re-claim never double-counts), the cursor-binding case (the same `F` under a
-  different cursor folds differently — what a "F alone" producer would trip on), the gate's
-  inertness below its height, and the multiprocess e2e, where the caller computes the expected
+  different cursor folds differently — what a "F alone" producer would trip on) and the multiprocess e2e, where the caller computes the expected
   fold independently of the server and a wrong one is **answered and refused** before the honest
   one seals.
 

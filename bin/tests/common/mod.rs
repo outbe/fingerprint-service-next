@@ -152,10 +152,6 @@ pub struct ClusterOpts {
     /// day 20354 is exactly `opens_day(2908) − 2`, so the default lead would roll
     /// mid-test at ANY block interval.
     pub rollover_lead_days: Option<u64>,
-    /// `dedup.fold_binding_from_height` — `None` = never enforced (the default). The gate that
-    /// seals sets `Some(0)` so every seal is checked. Consensus-critical in production, so it is
-    /// written into EVERY node's config identically.
-    pub fold_binding_from_height: Option<u64>,
     /// `true` → each node's stdout/stderr goes to `dir/node{i}.log` / `dir/light{i}.log`;
     /// `false` → discarded.
     pub log_to_files: bool,
@@ -281,9 +277,6 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
         }
         if let Some(lead) = opts.rollover_lead_days {
             dedup.push_str(&format!(", rollover_lead_days = {lead}"));
-        }
-        if let Some(from) = opts.fold_binding_from_height {
-            dedup.push_str(&format!(", fold_binding_from_height = {from}"));
         }
         let cfg_path = dir.join(format!("node{i}.conf"));
         std::fs::write(
@@ -474,9 +467,6 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
         }
         if let Some(lead) = opts.rollover_lead_days {
             dedup.push_str(&format!(", rollover_lead_days = {lead}"));
-        }
-        if let Some(from) = opts.fold_binding_from_height {
-            dedup.push_str(&format!(", fold_binding_from_height = {from}"));
         }
         let cfg_path = dir.join(format!("node{i}.conf"));
         std::fs::write(

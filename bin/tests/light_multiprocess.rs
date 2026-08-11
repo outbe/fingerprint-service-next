@@ -58,7 +58,6 @@ const OPTS: ClusterOpts = ClusterOpts {
     // Kill switch, as in `multiprocess.rs`: genesis day 20354 == opens_day(2908) − 2, so
     // the default lead would roll mid-test.
     rollover_lead_days: Some(0),
-    fold_binding_from_height: None,
     log_to_files: true, // the churn assertion reads light0.log
     rust_log: Some(RUST_LOG),
     client_name: "fp-lmp",

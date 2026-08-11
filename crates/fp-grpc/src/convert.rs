@@ -56,16 +56,6 @@ pub(crate) fn fixed32(bytes: &[u8], name: &str) -> Result<[u8; 32], FpError> {
     bytes.try_into().map_err(|_| FpError::InvalidArgument(format!("{name} must be 32 bytes")))
 }
 
-/// An **optional** fixed 32-byte wire field: empty ⇒ absent, otherwise it must be exactly 32
-/// bytes. A present-but-wrong-length value is a producer bug, not an absent field, so it is
-/// rejected rather than silently treated as missing.
-pub(crate) fn optional_fixed32(bytes: &[u8], name: &str) -> Result<Option<[u8; 32]>, FpError> {
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    fixed32(bytes, name).map(Some)
-}
-
 /// The batch cursor, required (v2 dedup/seal): 32 bytes ⇒ the context, else invalid.
 pub(crate) fn require_loader_context(bytes: &[u8]) -> Result<LoaderContext, FpError> {
     if bytes.is_empty() {

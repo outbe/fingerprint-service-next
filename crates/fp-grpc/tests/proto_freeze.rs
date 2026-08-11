@@ -34,9 +34,9 @@ const FROZEN: &[(&str, &str)] = &[
     ),
     // Re-pinned for the deliberate product decision this gate asks to see: the v2 seal now carries
     // and stores only what the FS can check.
-    //   * `SealBatchRequest.f_fold` (field 5) — the one declared aggregate the FS recomputes and
-    //     refutes. Additive and optional (empty ⇒ absent), with enforcement gated on a configured
-    //     height, so an existing producer is unaffected until a deployment turns it on.
+    //   * `SealBatchRequest.f_fold` (field 5) — REQUIRED; the one declared aggregate the FS
+    //     recomputes and refutes, checked on every seal. No staged activation: the network deploys
+    //     from fresh genesis, so there is no existing producer to migrate.
     //   * `SealBatchRequest.cfold`/`total_c` — REMOVED (2/3 reserved). They ranged over `C`, which
     //     the FS does not hold, so it could only relay them; the amount aggregate is computed in
     //     the BDP enclave and reaches L2 through its per-batch quote. A producer still sending them
@@ -47,7 +47,7 @@ const FROZEN: &[(&str, &str)] = &[
     // v1 is untouched.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "5f765e12b257e0839193509296ca2862de8388935285549d8ba9ee620b12de93",
+        "af5c4c10f0ee002f1f2ff5ca3c19c3c459da253711d18e1acfe20471c13a45ed",
     ),
 ];
 

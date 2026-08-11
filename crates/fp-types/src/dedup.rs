@@ -140,11 +140,8 @@ impl FixedSize for ClaimEntry {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SealRecord {
     /// The batch's fold over its won records, as the FS recomputed it — `Σ Poseidon2(F ‖ ctx)`
-    /// over the cursor's finalized first-claims.
-    ///
-    /// All-zero while the fold binding is inactive (`dedup.fold_binding_from_height` unset): the
-    /// declared value is stored without being compared, so equivocation detection keys on `count`
-    /// alone until activation.
+    /// over the cursor's finalized first-claims. Verified before the record is cut,
+    /// so this is an established fact rather than a stored declaration.
     pub f_fold: [u8; 32],
     /// The batch's record count, bound to the cursor's finalized first-claim pool.
     pub count: u64,
