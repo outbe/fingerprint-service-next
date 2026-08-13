@@ -980,7 +980,7 @@ mod tests {
                 .join("\n    ")
         };
         let src = format!(
-            "node {{ index = 2, epoch = 2907 }}\n\
+            "node {{ index = 2 }}\n\
              mesh {{\n  \
                listen = \"{}\"\n  \
                private_key_file = \"{key_file}\"\n  \
@@ -1018,7 +1018,7 @@ mod tests {
         use crate::config::Config;
 
         // --- seed mode: no `mesh { }`, identity selected by `node.index`. ---
-        let seed_src = "node { seed = 42, size = 4, index = 1, epoch = 2907, base_port = 30000, \
+        let seed_src = "node { seed = 42, size = 4, index = 1, base_port = 30000, \
                         light_nodes = 2 }\n\
                         grpc { listen = \"127.0.0.1:53000\" }\n";
         let cfg: Config = fp_config::load_str(seed_src).expect("seed document parses");
@@ -1049,7 +1049,7 @@ mod tests {
         // `node.index = 0` while the key file is node 2's: in mesh mode the index is storage
         // identity and must NOT select the identity.
         let mesh_src = format!(
-            "node {{ index = 0, epoch = 2907 }}\n\
+            "node {{ index = 0 }}\n\
              mesh {{\n  listen = \"{}\"\n  private_key_file = \"{key_file}\"\n  \
              committee_peers = [\n    {peer_lines}\n  ]\n  \
              profile = \"local\"\n  allow_private_ips = true\n}}\n\
@@ -1072,7 +1072,7 @@ mod tests {
 
         // --- a half-configured document is rejected by the dispatch, not silently resolved. ---
         let half: Config =
-            fp_config::load_str(&mesh_src.replace("index = 0,", "index = 0, seed = 42,"))
+            fp_config::load_str(&mesh_src.replace("index = 0", "index = 0, seed = 42"))
                 .expect("it still parses — serde cannot express the exclusion");
         let Err(e) = resolve(&half, Role::Full) else {
             panic!("a seed scalar beside `mesh {{ }}` must be rejected on the resolve path too")

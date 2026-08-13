@@ -28,8 +28,9 @@
 //! ```
 //!
 //! The date is the raw **settlement instant in seconds** (not truncated to a
-//! day). The key epoch is derived separately from the same seconds
-//! (`⌊secs / EPOCH_LEN_SECS⌋`) and is **not** part of the preimage.
+//! day). The key epoch is derived separately from the same seconds, relative to
+//! the network's genesis instant (`⌊(secs − genesis_secs) / EPOCH_LEN_SECS⌋`,
+//! see [`epoch_of`]) and is **not** part of the preimage.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -289,9 +290,20 @@ pub fn canonical_with_policy(
     canonical(bank_identifier, currency_iso_num, base, atto, direction, settlement_secs)
 }
 
-/// The key epoch for a settlement instant (spec-0001 §5): `⌊secs / (L·86400)⌋`.
+/// The key epoch for a settlement instant (spec-0001 §5):
+/// `⌊(secs − genesis_secs) / (L·86400)⌋` — **genesis-relative**, calendar-independent.
+/// Epoch 0 opens at the network's consensus genesis instant (`genesis_secs`, a
+/// published deployment parameter every fingerprinting party must share) and a new
+/// epoch opens every `L` days of the network's own timeline.
+///
+/// A settlement dated **before** genesis — possible inside the `W`-day acceptance
+/// window right after launch — saturates into epoch 0: the one-time launch backlog
+/// shares `k_0`. That is safe for dedup correctness because the full-precision
+/// settlement instant is in the preimage, so distinct transactions never merge; it
+/// only widens `k_0`'s coverage to the pre-genesis window.
+///
 /// Derived directly from the settlement seconds (no day/`worldwide_day` notion);
 /// selects which per-epoch `k_e` evaluates the OPRF. Not part of the preimage.
-pub fn epoch_of(settlement_secs: u64) -> u32 {
-    (settlement_secs / EPOCH_LEN_SECS) as u32
+pub fn epoch_of(settlement_secs: u64, genesis_secs: u64) -> u32 {
+    (settlement_secs.saturating_sub(genesis_secs) / EPOCH_LEN_SECS) as u32
 }

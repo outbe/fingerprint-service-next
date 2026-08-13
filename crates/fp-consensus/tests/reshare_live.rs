@@ -213,7 +213,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         // Directory retention window = `keep` (the FS-directory third of the aligned windows).
         let state = FsState::<Suite, _>::open_with_keep_generations(
             context.child("state").with_attribute("node", idx),
-            DedupConfig::new(TimeAnchor::new(0, 1), format!("rs{idx}")),
+            DedupConfig::new(TimeAnchor::new(1), format!("rs{idx}")),
             keep as usize,
         )
         .await
@@ -335,7 +335,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
             crossover_grace: CROSSOVER_GRACE,
             reshare_interval_blocks: R,
             rollover_lead_days: 0, // kill switch — this scenario is reshare-only
-            anchor: TimeAnchor::new(0, 1),
+            anchor: TimeAnchor::new(1),
             finalize_members: finalize_members.clone(),
             next_epoch_floor: 0, // nothing recovered — a fresh scenario
         };

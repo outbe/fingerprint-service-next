@@ -32,8 +32,7 @@ use common::ClusterOpts;
 
 const N: usize = 4;
 const LIGHT: usize = 1;
-const EPOCH: u32 = 2907;
-const SECS: u64 = 1_758_628_800; // a settlement instant in epoch 2907
+const SECS: u64 = 1_758_628_800; // the genesis instant; a settlement at it lands in epoch 0
 const SEED: u64 = 7;
 const BASE_PORT: u16 = 29_100; // node i → +i, light slot i → +N+i (clear of multiprocess.rs)
 const GRPC_BASE: u16 = 53_100; // node i → +i, light slot i → +N+i
@@ -46,7 +45,6 @@ const OPTS: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: LIGHT,
     seed: SEED,
-    epoch: EPOCH,
     genesis_secs: SECS,
     base_port: BASE_PORT,
     grpc_base: GRPC_BASE,
@@ -55,8 +53,8 @@ const OPTS: ClusterOpts = ClusterOpts {
     reshare_interval_blocks: None,
     active_generations: None,
     block_interval_secs: None,
-    // Kill switch, as in `multiprocess.rs`: genesis day 20354 == opens_day(2908) − 2, so
-    // the default lead would roll mid-test.
+    // Kill switch, as in `multiprocess.rs`: keep rollover inert (at 1 s blocks the
+    // consensus day never leaves 0 mid-test anyway).
     rollover_lead_days: Some(0),
     log_to_files: true, // the churn assertion reads light0.log
     rust_log: Some(RUST_LOG),

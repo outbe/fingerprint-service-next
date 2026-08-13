@@ -61,7 +61,7 @@ pub struct Config {
 
 /// This process's identity — per-process, so it carries its own `index`.
 ///
-/// `index` and `epoch` are required in BOTH modes. The other four are **seed-mode only**: each
+/// `index` is required in BOTH modes. The other four are **seed-mode only**: each
 /// of them is a hard load error when `mesh { }` is present (see [`Config::mode`]).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,8 +77,6 @@ pub struct NodeConfig {
     /// `mesh.committee_peers`, derived and never configured. Keep it stable for the life of this
     /// host's data directory; changing it orphans the existing store.
     pub index: usize,
-    /// The settlement key epoch this deployment serves. Required in both modes.
-    pub epoch: u32,
     /// **Seed mode only.** Deterministic seed for the committee's ed25519 identities.
     #[serde(default)]
     pub seed: Option<u64>,
@@ -306,9 +304,6 @@ impl Config {
         // Committee shape: mode-aware, because `size`/`index` mean different things (and are
         // absent) under an explicit `mesh { }` block.
         cfg.validate_committee_index()?;
-        // `node.epoch` is bootstrap-only, but it must be one of the epochs the D5 cold boot
-        // actually derives from `dedup.genesis_secs` — checked in both addressing modes.
-        cfg.validate_epoch_window()?;
         // Reject a malformed scheme list here rather than at the first request.
         cfg.fingerprint.scheme_policy()?;
         Ok(cfg)
@@ -414,23 +409,6 @@ impl Config {
         Ok(())
     }
 
-    /// `node.epoch` must be IN-WINDOW at `dedup.genesis_secs`'s day: the D5 cold boot derives
-    /// its WHOLE in-window epoch set (`{e : opens_day(e) ≤ genesis_day ≤ expires_day(e)}` —
-    /// the current settlement week plus up to 3 past ones) purely from `genesis_secs`, and
-    /// `node.epoch` seeds the Evaluate actor's generation-0 view. An out-of-window value would
-    /// have `node-full` look up a share the boot DKGs never created. Applies identically in
-    /// both addressing modes — the check is on `(node.epoch, dedup.genesis_secs)` alone.
-    fn validate_epoch_window(&self) -> anyhow::Result<()> {
-        let genesis_day = self.dedup.genesis_secs / 86_400;
-        let (opens, expires) = fp_state::management::canonical_window(self.node.epoch);
-        if genesis_day < opens || genesis_day > expires {
-            anyhow::bail!(
-                "node.epoch {} window [{opens}, {expires}] does not contain dedup.genesis_secs' day {genesis_day}",
-                self.node.epoch
-            );
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -441,7 +419,7 @@ mod tests {
     /// reshare knobs defaulting (R disabled, N=3).
     #[test]
     fn parses_hocon_node_template() {
-        let src = "node { seed = 7, size = 4, index = 2, epoch = 2907, base_port = 29000 }\n\
+        let src = "node { seed = 7, size = 4, index = 2, base_port = 29000 }\n\
                    committee { combine_timeout_ms = 5000 }\n\
                    dedup { enabled = true, genesis_secs = 1758628800, block_interval_secs = 1 }\n\
                    grpc { listen = \"127.0.0.1:53000\" }\n\
@@ -450,7 +428,6 @@ mod tests {
         assert!(cfg.mesh.is_none(), "no `mesh {{ }}` section ⇒ seed mode");
         assert_eq!(cfg.node.size, Some(4));
         assert_eq!(cfg.node.index, 2);
-        assert_eq!(cfg.node.epoch, 2907);
         assert_eq!(
             cfg.mode().expect("seed mode"),
             IdentityMode::Seed(SeedParams { seed: 7, size: 4, base_port: 29000, light_nodes: 0 }),
@@ -471,7 +448,7 @@ mod tests {
     /// move a single number. An omitted section and an omitted key take the same path.
     #[test]
     fn committee_defaults_pin_every_value() {
-        let src = "node { seed = 7, size = 4, index = 2, epoch = 2907, base_port = 29000 }\n\
+        let src = "node { seed = 7, size = 4, index = 2, base_port = 29000 }\n\
                    grpc { listen = \"127.0.0.1:53000\" }\n";
         let cfg: Config = fp_config::load_str(src).unwrap();
         let c = &cfg.committee;
@@ -484,29 +461,11 @@ mod tests {
         assert_eq!(c.directory_refresh_secs, 30);
     }
 
-    /// `node.epoch` must be in-window at `dedup.genesis_secs`'s day (bootstrap validation):
-    /// the harness pair `(epoch 2907, genesis day 20354)` passes, a stale epoch is rejected
-    /// with the window in the error.
-    #[test]
-    fn epoch_window_must_contain_genesis_day() {
-        let ok = "node { seed = 7, size = 4, index = 2, epoch = 2907, base_port = 29000 }\n\
-                  dedup { genesis_secs = 1758628800 }\n\
-                  grpc { listen = \"127.0.0.1:53000\" }\n";
-        let cfg: Config = fp_config::load_str(ok).unwrap();
-        cfg.validate_epoch_window().expect("epoch 2907 is in-window at genesis day 20354");
-
-        // Epoch 2902 expired weeks before this genesis instant.
-        let stale = ok.replace("epoch = 2907", "epoch = 2902");
-        let cfg: Config = fp_config::load_str(&stale).unwrap();
-        let err = cfg.validate_epoch_window().unwrap_err().to_string();
-        assert!(err.contains("node.epoch 2902"), "error should name the epoch, got: {err}");
-    }
-
     /// The `fingerprint { … }` section is optional (defaults to `dbc` + `aba`) and overrides
     /// the accepted schemes when present.
     #[test]
     fn parses_financial_institution_id_schemes() {
-        let base = "node { seed = 7, size = 4, index = 2, epoch = 2907, base_port = 29000 }\n\
+        let base = "node { seed = 7, size = 4, index = 2, base_port = 29000 }\n\
                     grpc { listen = \"127.0.0.1:53000\" }\n";
         let cfg: Config = fp_config::load_str(base).unwrap();
         assert_eq!(cfg.fingerprint.financial_institution_id_schemes, ["dbc", "aba"]);
@@ -522,7 +481,7 @@ mod tests {
     /// fields where a silently-defaulted misspelling would look like a live-config mystery.
     #[test]
     fn typoed_key_is_rejected_not_defaulted() {
-        let src = "node { seed = 7, size = 4, index = 2, epoch = 2907, base_port = 29000 }\n\
+        let src = "node { seed = 7, size = 4, index = 2, base_port = 29000 }\n\
                    committee { combine_timeout_m = 5000 }\n\
                    grpc { listen = \"127.0.0.1:53000\" }\n";
         let err = fp_config::load_str::<Config>(src).unwrap_err().to_string();
@@ -552,7 +511,7 @@ mod tests {
     /// A mesh-mode document: `node { }` without any seed scalar, plus a `mesh { }` block.
     fn mesh_doc(mesh_extra: &str, node_extra: &str) -> String {
         format!(
-            "node {{ index = 0, epoch = 2907{node_extra} }}\n\
+            "node {{ index = 0{node_extra} }}\n\
              mesh {{\n  listen = \"0.0.0.0:18100\"\n  \
              private_key_file = \"/etc/fp/node.key\"\n{MESH_BLOCK}\n{mesh_extra}\n}}\n\
              grpc {{ listen = \"0.0.0.0:18000\" }}\n"
@@ -605,9 +564,9 @@ mod tests {
     #[test]
     fn a_missing_seed_scalar_names_the_field_and_both_modes() {
         for (key, doc) in [
-            ("node.seed", "node { size = 4, index = 0, epoch = 2907, base_port = 29000 }"),
-            ("node.size", "node { seed = 7, index = 0, epoch = 2907, base_port = 29000 }"),
-            ("node.base_port", "node { seed = 7, size = 4, index = 0, epoch = 2907 }"),
+            ("node.seed", "node { size = 4, index = 0, base_port = 29000 }"),
+            ("node.size", "node { seed = 7, index = 0, base_port = 29000 }"),
+            ("node.base_port", "node { seed = 7, size = 4, index = 0 }"),
         ] {
             let src = format!("{doc}\ngrpc {{ listen = \"127.0.0.1:53000\" }}\n");
             let cfg: Config = fp_config::load_str(&src).expect("parses");
@@ -621,7 +580,7 @@ mod tests {
     /// `light_nodes` is the one seed scalar that is genuinely optional (default `0`).
     #[test]
     fn seed_mode_light_nodes_defaults_to_zero() {
-        let src = "node { seed = 7, size = 4, index = 0, epoch = 2907, base_port = 29000 }\n\
+        let src = "node { seed = 7, size = 4, index = 0, base_port = 29000 }\n\
                    grpc { listen = \"127.0.0.1:53000\" }\n";
         let cfg: Config = fp_config::load_str(src).expect("parses");
         assert_eq!(cfg.seed_params().expect("seed mode").light_nodes, 0);
@@ -654,13 +613,13 @@ mod tests {
     /// is the length of `mesh.committee_peers`).
     #[test]
     fn committee_shape_checks_are_seed_mode_only() {
-        let too_small = "node { seed = 7, size = 3, index = 0, epoch = 2907, base_port = 29000 }\n\
+        let too_small = "node { seed = 7, size = 3, index = 0, base_port = 29000 }\n\
                          grpc { listen = \"127.0.0.1:53000\" }\n";
         let cfg: Config = fp_config::load_str(too_small).expect("parses");
         let Err(e) = cfg.validate_committee_index() else { panic!("size 3 is not 3f+1") };
         assert!(e.to_string().contains("node.size"), "got: {e}");
 
-        let out_of_range = "node { seed = 7, size = 4, index = 4, epoch = 2907, base_port = 29000 }\n\
+        let out_of_range = "node { seed = 7, size = 4, index = 4, base_port = 29000 }\n\
                             grpc { listen = \"127.0.0.1:53000\" }\n";
         let cfg: Config = fp_config::load_str(out_of_range).expect("parses");
         let Err(e) = cfg.validate_committee_index() else { panic!("index 4 is out of range") };
@@ -675,7 +634,7 @@ mod tests {
 
     /// The minimal document every reference-layer test needs: the fields the reference
     /// deliberately leaves REQUIRED (commented out), so they must come from the user file.
-    const REQUIRED: &str = "node { seed = 7, size = 4, index = 0, epoch = 2907, base_port = 29000 }\n\
+    const REQUIRED: &str = "node { seed = 7, size = 4, index = 0, base_port = 29000 }\n\
                             grpc { listen = \"127.0.0.1:53000\" }\n";
 
     /// The reference (`--print-default-config` output) is one of the two places a default
@@ -724,7 +683,7 @@ mod tests {
     fn reference_documents_every_field() {
         const FIELDS: &[&str] = &[
             // node { … }
-            "index", "epoch", "seed", "size", "base_port", "light_nodes",
+            "index", "seed", "size", "base_port", "light_nodes",
             // mesh { … } (+ peer entries) — documentation-only, commented out
             "listen", "private_key_file", "committee_peers", "light_peers",
             "directory_server", "profile", "allow_private_ips", "bypass_ip_check",

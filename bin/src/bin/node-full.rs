@@ -18,12 +18,11 @@
 //! contributing this host's own shard **in-process**, because a p2p send addressed to
 //! oneself is silently discarded.
 //!
-//! **Multi-epoch serving (D5).** A committee serves every epoch whose 28-day window is
-//! open, not just one: at cold boot the keyring driver runs one gen-0 DKG per in-window
-//! epoch (the current settlement week plus up to 3 past ones), and thereafter rolls
-//! forward automatically ahead of each new week. `node.epoch` names the epoch current AT
-//! GENESIS — bootstrap-only, validated in-window at config load — never the whole served
-//! set.
+//! **Multi-epoch serving.** A committee serves every epoch whose 28-day window is open,
+//! not just one. Epochs are genesis-relative (epoch 0 opens at `dedup.genesis_secs`;
+//! settlements dated before genesis saturate into it), so a cold boot owes exactly ONE
+//! gen-0 DKG — epoch 0 — and thereafter the keyring driver rolls forward automatically
+//! ahead of each new week of network time.
 //!
 //! Identities are derived deterministically from the shared `seed` (draws `0..n` are the
 //! node keys, `n..n+light` the light-node slots); each process selects its own by

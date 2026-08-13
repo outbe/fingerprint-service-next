@@ -1304,7 +1304,7 @@ mod tests {
     }
 
     async fn fresh(context: deterministic::Context, tag: &'static str) -> St {
-        DedupState::init(context, DedupConfig::new(TimeAnchor::new(0, 1), tag)).await.unwrap()
+        DedupState::init(context, DedupConfig::new(TimeAnchor::new(1), tag)).await.unwrap()
     }
 
     /// Seal `ctx` declaring the fold the FS itself holds for that cursor's pool.

@@ -29,11 +29,11 @@ use commonware_math::algebra::Random as _;
 use fp_client::{common, v1, v2};
 use fp_core::ed25519::PrivateKey;
 
-/// A settlement instant in epoch 2907 (matches the e2e harness), so a demo tx lands in
+/// The e2e harness genesis instant; a settlement at it lands in epoch 0 (genesis-relative), so a demo tx lands in
 /// the same key epoch the reference test cluster serves.
 const SECS: u64 = 1_758_628_800;
 
-/// The demo `dbc:GB:NWBK` GBP debit of `units` whole units in epoch 2907 (v1 shape).
+/// The demo `dbc:GB:NWBK` GBP debit of `units` whole units (v1 shape).
 fn tx_data_v1(units: u64) -> v1::TransactionFingerprintData {
     v1::TransactionFingerprintData {
         bank_identifier: "dbc:GB:NWBK".into(),

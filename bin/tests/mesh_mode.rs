@@ -47,8 +47,7 @@ use fp_bin::mesh::{resolve, Role};
 use common::ClusterOpts;
 
 const N: usize = 4;
-const EPOCH: u32 = 2907;
-const SECS: u64 = 1_758_628_800; // a settlement instant in epoch 2907
+const SECS: u64 = 1_758_628_800; // the genesis instant; a settlement at it lands in epoch 0
 const BASE_PORT: u16 = 29_200; // clear of multiprocess.rs (29_000) and light_multiprocess.rs (29_100)
 const GRPC_BASE: u16 = 53_200;
 
@@ -58,7 +57,6 @@ const OPTS: ClusterOpts = ClusterOpts {
     // is no `node.seed` in any config this test writes (it would be a hard load error).
     light_nodes: 0,
     seed: 0,
-    epoch: EPOCH,
     genesis_secs: SECS,
     base_port: BASE_PORT,
     grpc_base: GRPC_BASE,
@@ -67,8 +65,8 @@ const OPTS: ClusterOpts = ClusterOpts {
     reshare_interval_blocks: None,
     active_generations: None,
     block_interval_secs: None,
-    // Kill switch, as in `multiprocess.rs`: genesis day 20354 == opens_day(2908) − 2, so
-    // the default lead would roll mid-test.
+    // Kill switch, as in `multiprocess.rs`: keep rollover inert (at 1 s blocks the
+    // consensus day never leaves 0 mid-test anyway).
     rollover_lead_days: Some(0),
     log_to_files: false,
     rust_log: None,
@@ -253,7 +251,7 @@ async fn a_key_that_is_not_in_the_peer_list_kills_the_process_at_startup() {
     std::fs::write(
         &cfg_path,
         format!(
-            "node {{ index = 0, epoch = {EPOCH} }}\n\
+            "node {{ index = 0 }}\n\
              mesh {{\n  listen = \"127.0.0.1:29399\"\n  private_key_file = \"{}\"\n  \
              committee_peers = [\n    {}\n  ]\n  \
              profile = \"local\"\n  allow_private_ips = true\n}}\n\

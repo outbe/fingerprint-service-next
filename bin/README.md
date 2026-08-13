@@ -52,14 +52,14 @@ node-light light0.conf  # storage-less API node (node.index selects a light slot
 cli compute 127.0.0.1:53000 100
 ```
 
-Key config groups: `node { seed, size, index, epoch, base_port, light_nodes }` (one identity per host: node `i` binds `base_port + i`, light slot `i` binds `base_port + n + i`; port budget `n + light_nodes`), `committee { combine_timeout_ms, ... }`, `dedup { enabled, genesis_secs, block_interval_secs, … }`, `fingerprint { financial_institution_id_schemes }` (accepted `{scheme}:{value}` financial-institution identifier schemes, default `["dbc", "aba"]` — must match across the network), `grpc { listen }`, and `log { level }` (`RUST_LOG` overrides).
+Key config groups: `node { seed, size, index, base_port, light_nodes }` (one identity per host: node `i` binds `base_port + i`, light slot `i` binds `base_port + n + i`; port budget `n + light_nodes`), `committee { combine_timeout_ms, ... }`, `dedup { enabled, genesis_secs, block_interval_secs, … }`, `fingerprint { financial_institution_id_schemes }` (accepted `{scheme}:{value}` financial-institution identifier schemes, default `["dbc", "aba"]` — must match across the network), `grpc { listen }`, and `log { level }` (`RUST_LOG` overrides).
 
 That seed derivation puts every host on loopback, so it is a **single-box devnet default** — and only that. The `seed` is a `u64` in plaintext in every node's config from which *every* node's private key is a deterministic function, so anyone who can read one config file can impersonate any committee member; the space it is drawn from is small enough that a search recovers the committee from a single published public key. Upstream documents its analogous `Signer::from_seed` in the same terms — *"This function is insecure and should only be used for examples and testing."* **Seed mode is never a security boundary.**
 
 To run across hosts, add a `mesh { }` section — its presence switches addressing from derived to declared, and `node { seed, size, base_port, light_nodes }` must then be removed (each is a hard load error next to it). Mint one key per host with `cli keygen`, and give every host — full and light — a byte-identical copy of the cluster-wide block:
 
 ```hocon
-node { index = 0, epoch = 2907 }          # index is STORAGE identity only in mesh mode
+node { index = 0 }                        # index is STORAGE identity only in mesh mode
 mesh {
   listen           = "0.0.0.0:18100"      # BIND only; peers dial this host's entry below
   private_key_file = "/etc/fp/node.key"   # 0600; its public half must be listed exactly once

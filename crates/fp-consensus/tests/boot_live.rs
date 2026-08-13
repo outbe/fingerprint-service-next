@@ -7,11 +7,12 @@
 //! Two scenarios:
 //!
 //! 1. **Happy path** (`live_boot_rounds_complete_cold_boot`): all links up, engines from
-//!    genesis, drivers with boot params — every in-window epoch (genesis day 25 ⇒ the D5
-//!    set {0, 1, 2, 3}) completes its gen-0 ceremony on the first attempt per epoch, lands
-//!    in every node's consensus directory with a DISTINCT `PK_e`, and serves: a `need = N`
-//!    gather through node 0's front door succeeds per epoch, proving every node's share
-//!    ring AND pinned view were installed through the driver's mailbox path.
+//!    genesis, drivers with boot params — the boot set (always exactly epoch 0 under
+//!    genesis-relative time: genesis is day 0, and pre-genesis settlements saturate into
+//!    epoch 0 rather than needing backfill epochs) completes its gen-0 ceremony on the
+//!    first attempt, lands in every node's consensus directory, and serves: a `need = N`
+//!    gather through node 0's front door succeeds, proving every node's share ring AND
+//!    pinned view were installed through the driver's mailbox path.
 //!
 //! 2. **The §1.8 trace** (`live_boot_survives_cold_mesh_and_retries`): the committee links
 //!    are only partially up (nodes {0, 1, 2} meshed — a consensus quorum — while node 3's
@@ -132,11 +133,12 @@ fn live_boot_ignores_wrong_round_frames() {
     executor.start(|context| boot_scenario(context, false, /* inject wrong-round frames */ true));
 }
 
-/// The shared scenario. `delay_last_links = false`: genesis day 25, boot set {0, 1, 2, 3},
-/// all links up front. `delay_last_links = true`: genesis day 0, boot set {0}, node 3's
-/// links withheld through a failure window, then healed. `inject_wrong_round = true`:
-/// node 1 floods the (single, merged) DKG channel with valid-looking frames tagged for a
-/// foreign round throughout the boot window.
+/// The shared scenario. `delay_last_links = false`: all links up front.
+/// `delay_last_links = true`: node 3's links withheld through a failure window, then
+/// healed. `inject_wrong_round = true`: node 1 floods the (single, merged) DKG channel
+/// with valid-looking frames tagged for a foreign round throughout the boot window. In
+/// every variant the boot set is exactly `{0}` — genesis-relative time makes epoch 0 the
+/// only epoch alive at genesis.
 async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bool, inject_wrong_round: bool) {
     let namespace = if delay_last_links {
         b"pso-fp-boot-live-retry".to_vec()
@@ -145,14 +147,12 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
     } else {
         b"pso-fp-boot-live".to_vec()
     };
-    // Genesis day picks the D5 in-window boot set: day 25 ⇒ {0, 1, 2, 3} (the rollover_live
-    // anchor), day 0 ⇒ {0} (one epoch keeps the failure/retry trace crisp). 1 s of consensus
-    // time per block, so the day — and with it every window verdict — is stable for the
-    // whole run (no rollover/expiry interference; those legs live in rollover_live.rs).
-    let genesis_day: u64 = if delay_last_links { 0 } else { 25 };
-    let genesis_secs = genesis_day * 86_400;
-    let anchor = TimeAnchor::new(genesis_secs, 1);
-    let boot_epochs: Vec<u32> = if delay_last_links { vec![0] } else { vec![0, 1, 2, 3] };
+    // Genesis is day 0 (genesis-relative time) and the boot set is exactly {0}. 1 s of
+    // consensus time per block, so the day — and with it every window verdict — is stable
+    // at 0 for the whole run (no rollover/expiry interference; those legs live in
+    // rollover_live.rs).
+    let anchor = TimeAnchor::new(1);
+    let boot_epochs: Vec<u32> = vec![0];
 
     // ---- identities: N peers, ONE per host (node 0's own Evaluate actor is the front
     // door, exactly as in `node-full`) ----
@@ -357,7 +357,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
                 dkg,
                 params,
                 initial: BTreeMap::new(), // no pre-run ceremonies: the driver births every chain
-                boot: Some(BootParams { genesis_day, agreement_timeout: BOOT_AGREE_TIMEOUT }),
+                boot: Some(BootParams { agreement_timeout: BOOT_AGREE_TIMEOUT }),
                 stray: (), // no durable transcripts to serve in this harness
             }
             .run()
@@ -435,7 +435,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
         // The failed attempts left nothing behind: no directory entry (and, per the boot
         // gate, no pinned partial agreement — that is what keeps the retry viable).
         assert_eq!(
-            fs_handles[0].epoch_status(0, genesis_day).await,
+            fs_handles[0].epoch_status(0, 0).await,
             None,
             "epoch 0 must NOT be finalized while the committee is half-connected"
         );
@@ -455,7 +455,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
         for (idx, fs) in fs_handles.iter().enumerate() {
             assert!(
                 wait_for(&context, || async {
-                    fs.epoch_status(e, genesis_day).await.is_some()
+                    fs.epoch_status(e, 0).await.is_some()
                 })
                 .await,
                 "node {idx} never saw epoch {e}'s gen-0 Finalize in its directory"
@@ -466,7 +466,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
     let dir = fs_handles[0].directory().await.expect("directory");
     let mut pks = Vec::new();
     for &e in &boot_epochs {
-        let rec = dir.get_generation(e, 0, genesis_day).expect("gen-0 record");
+        let rec = dir.get_generation(e, 0, 0).expect("gen-0 record");
         pks.push(rec.pk_e);
     }
     for a in 0..pks.len() {
@@ -487,7 +487,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
     }
     // All epochs Live (window already open at genesis — D5).
     for &e in &boot_epochs {
-        assert_eq!(fs_handles[0].epoch_status(e, genesis_day).await, Some(EpochStatus::Live));
+        assert_eq!(fs_handles[0].epoch_status(e, 0).await, Some(EpochStatus::Live));
     }
 
     // (a) closing check: every driver is STILL running (boot half retired, recurring half

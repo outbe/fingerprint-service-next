@@ -33,7 +33,7 @@ The trailing date is the raw settlement **instant in seconds** — full precisio
 | `canonical_with_policy` | Same, but rejects identifiers outside the deployment's accepted schemes — the production path |
 | `normalize_bank_id` | Per-scheme `{scheme}:{value}` normalization |
 | `scheme_of` | Lowercased scheme before the first colon |
-| `epoch_of` | Key epoch `⌊secs / 604800⌋` (not in preimage) |
+| `epoch_of` | Key epoch `⌊(secs − genesis_secs) / 604800⌋` — genesis-relative, saturating (not in preimage) |
 | `Direction` | Debit/credit/unspecified → one byte |
 | `CanonError` | Why a tx is not fingerprintable (exception path) |
 | `DST` / `SPEC_VERSION` | Preimage prefix constants (`PSO-FP-v1`, `1`) |
@@ -47,7 +47,7 @@ The trailing date is the raw settlement **instant in seconds** — full precisio
 - **The set is network-wide.** It gates what enters `canonical(tx)`, so every node MUST be configured with the same set: a mismatch does not fail loudly, it silently splits one bank across dedup buckets.
 - **Bank-id normalization.** Parses on the **first** colon only (so `dbc:GB:NWBK`'s value keeps its colon); lowercases the scheme. Per scheme: `bic` uppercases, strips spaces, and drops the `XXX` branch on 11→8; `dbc`/`infsc` uppercase; numeric schemes (`aba`, `clabe`, …) are kept verbatim (spaces stripped, **leading zeros and case preserved** — they are significant).
 - **Settlement precision.** The preimage carries the settlement instant to the second, so two settlements one second apart on the same day yield different preimages (and different fingerprints).
-- **Epoch derivation.** `epoch_of(secs) = ⌊secs / (L·86400)⌋` (one week per epoch) selects which per-epoch `k_e` evaluates the OPRF. It is derived from the same seconds but is **unlinked from the preimage** — changing key epochs never changes `canonical(tx)`.
+- **Epoch derivation.** `epoch_of(secs, genesis_secs) = ⌊(secs − genesis_secs) / (L·86400)⌋` (one week per epoch, **genesis-relative** — epoch 0 opens at the network's genesis instant, calendar-independent; pre-genesis settlements saturate into epoch 0) selects which per-epoch `k_e` evaluates the OPRF. It is derived from the same seconds but is **unlinked from the preimage** — changing key epochs never changes `canonical(tx)`.
 - **Byte-frozen invariant.** The layout is do-not-mutate. Any field/order/normalization/encoding change is `PSO-FP-v2`, never an in-place edit — the whole system's determinism rests on these exact bytes.
 - **Totality.** No panics: malformed input returns a typed `CanonError`, signaling the caller to take the exception path rather than emit a partial fingerprint.
 

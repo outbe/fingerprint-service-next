@@ -75,7 +75,7 @@ The generated wire code lives under `src/net/**` and is not documented here.
 ## Design notes
 
 - **compute → claim pipeline.** `build_preimage` derives the key epoch from the settlement
-  seconds (`epoch_of` = ⌊secs/604800⌋) and builds `canonical_with_policy(...)` under the service's
+  seconds (`epoch_of` = ⌊(secs − genesis_secs)/604800⌋, genesis-relative — the service carries `dedup.genesis_secs` via `with_genesis_secs`) and builds `canonical_with_policy(...)` under the service's
   configured `SchemePolicy` (`ComputeService`/`FingerprintService::with_scheme_policy`). The batch
   handler groups items into a `BTreeMap<epoch, …>` so each epoch is exactly one committee
   fan-out round; it then claims that epoch's `F`s (if a context is set) and maps each `F`

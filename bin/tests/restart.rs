@@ -12,9 +12,9 @@
 //! (`common::spawn_cluster_in`): without it a node's storage directory is a per-process random temp
 //! dir, so every boot is the fresh-network case.
 //!
-//! The D5 boot keys the WHOLE in-window epoch set — at genesis day 20354 that is epochs
-//! 2904..=2907, so a first boot runs FOUR gen-0 ceremonies and persists four share files per node,
-//! and a restart rejoins all four.
+//! With genesis-relative time the cold boot keys exactly epoch 0 (genesis is day 0; no
+//! backfill epochs exist), so a first boot runs ONE gen-0 ceremony and persists one share
+//! file per node, and a restart rejoins it.
 //!
 //! Heavy (each test spawns 4 binaries + p2p warmup + live DKGs), so `#[ignore]`d — run with
 //! `cargo test -p fp-bin --test restart --release -- --ignored --test-threads=1` (the clusters
@@ -35,20 +35,21 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintS
 use common::ClusterOpts;
 
 const N: usize = 4;
-/// A settlement instant that lands mid-day on absolute day 20354.
+/// The genesis instant (`dedup.genesis_secs`); a settlement at it lands in epoch 0.
 const SECS: u64 = 1_758_628_800;
-/// Epoch 2907's canonical window is days [20349, 20376] — day 20354 is inside it, so the epoch is
-/// `Live` from the first finalized height. It is also `node.epoch`, which `Config::load`'s
-/// `validate_epoch_window` requires to contain the genesis day.
-const EPOCH_LIVE: u32 = 2907;
-/// The whole in-window boot set at genesis day 20354 (`in_window_epochs`): the D5 cold boot runs
-/// one gen-0 ceremony per epoch, so a fresh store ends up with one `share-e{e}-g0.bin` per entry.
-const EPOCHS: [u32; 4] = [2904, 2905, 2906, 2907];
-/// Epoch 2904's window ends on day 20355 — the FIRST epoch the S4 test's compressed consensus
-/// clock expires. (Booting directly on a pre-expired epoch is no longer possible:
-/// `validate_epoch_window` rejects such a config, so the S4 e2e expires this epoch DURING the
-/// run instead.)
-const EPOCH_EXPIRING: u32 = 2904;
+/// The epoch open at genesis — always 0 under genesis-relative time; `Live` from the first
+/// finalized height (its window is days [0, 27] and genesis is day 0).
+const EPOCH_LIVE: u32 = 0;
+/// The whole boot set (`schedule::boot_epochs`): the cold boot runs one gen-0 ceremony per
+/// entry, so a fresh store ends up with one `share-e{e}-g0.bin` per entry.
+const EPOCHS: [u32; 1] = [0];
+/// The epoch the S4 gate's compressed consensus clock expires: epoch 0 drops out on day 28
+/// (`expires_day(0) = 27`). The per-epoch control (the erase must not over-delete) comes
+/// from the rollover that gate leaves ENABLED: epoch 1 rolls in ahead of day 7 and its
+/// share file must survive epoch 0's erase.
+const EPOCH_EXPIRING: u32 = 0;
+/// The rolled-over epoch whose share file must SURVIVE the S4 erase.
+const EPOCH_SURVIVOR: u32 = 1;
 
 /// The base shape; each test overrides its ports and (for the S4 gate) the consensus clock.
 ///
@@ -62,7 +63,6 @@ const BASE: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: 0,
     seed: 41,
-    epoch: EPOCH_LIVE,
     genesis_secs: SECS,
     base_port: 0,
     grpc_base: 0,
@@ -71,9 +71,9 @@ const BASE: ClusterOpts = ClusterOpts {
     reshare_interval_blocks: None,
     active_generations: Some(3),
     block_interval_secs: None,
-    // Kill switch: genesis day 20354 == opens_day(2908) − 2, so the DEFAULT 2-day lead would
-    // roll a fifth epoch in mid-test and skew every "exactly four ceremonies / four share
-    // files" count below. Rollover has its own gate (`multiprocess_epoch_rollover`).
+    // Kill switch: keep rollover inert so a rolled-in epoch can't skew the "exactly one
+    // ceremony / one share file" counts below (the S4 gate re-enables it for its
+    // survivor control; the roll itself is `multiprocess_epoch_rollover`'s gate).
     rollover_lead_days: Some(0),
     log_to_files: true,
     rust_log: Some("warn,node_full=info,fp_bin=info,fp_consensus=info,fp_p2p=info"),
@@ -265,13 +265,13 @@ async fn settled_past(dir: &Path, i: usize, before: usize, secs: u64) {
     panic!("node {i} never applied+synced a command block within {secs}s");
 }
 
-/// One line per COMPLETED gen-0 boot ceremony (the keyring driver's) — four on a fresh store,
+/// One line per COMPLETED gen-0 boot ceremony (the keyring driver's) — one per boot-set epoch on a fresh store,
 /// and none on a rejoin boot: its absence on a second boot is the whole claim of a rejoin.
 const BOOT_ROUND_LINE: &str = "gen-0 boot round complete";
 /// The engine's ONE aggregate rejoin line per boot (it names every rejoined epoch in one line,
 /// so it counts once per boot, not once per epoch).
 const REJOIN_LINE: &str = "REJOINED on the durable DKG share";
-/// One line per persisted round — four on a fresh store's first boot. Logged by
+/// One line per persisted round — one per boot-set epoch on a fresh store's first boot. Logged by
 /// `Ceremony::run` itself now (durability is the ceremony's own invariant, still BEFORE the
 /// driver submits `Finalize` or installs anything), which is why the `RUST_LOG` filter
 /// carries `fp_p2p=info`.
@@ -293,7 +293,7 @@ const RESTART_WAIT_LINE: &str = "restart detected (recovered directory)";
 /// The committee keeps running while node 1 is down (`n = 4`, `t = 3`, so the remaining three are
 /// exactly a quorum). Node 1 comes back against the same `FP_STORAGE_DIR` and must:
 ///
-/// * NOT run a second DKG — asserted on the gen-0 ceremony count staying at four (the first
+/// * NOT run a second DKG — asserted on the gen-0 ceremony count staying at the boot set's size (the first
 ///   boot's) across both boots, on the presence of exactly one rejoin line, and on the RESTART
 ///   GAP warning never firing;
 /// * answer with the SAME `F` for the same transaction, which can only happen if it restored the
@@ -308,8 +308,8 @@ async fn a_restarted_node_rejoins_a_live_committee_and_serves() {
     let opts = ClusterOpts { base_port: 29_100, grpc_base: 53_100, ..BASE };
     let mut cluster = common::spawn_cluster_in(&s.cfg, &opts, Some(&s.storage));
 
-    // Boot: 4 processes find each other and complete the four in-window gen-0 ceremonies.
-    // Budget: 4 serialized driver rounds (~12 s each on a healthy box) + p2p warmup, sized for
+    // Boot: 4 processes find each other and complete epoch 0's single gen-0 ceremony.
+    // Budget: one driver round + p2p warmup, sized for
     // a contended CI runner (the poll exits on first success).
     let f_before = fp_until(&opts, 0, 12, 300, "first boot").await;
     assert_eq!(f_before.len(), 32, "F is a 32-byte field element");
@@ -347,7 +347,7 @@ async fn a_restarted_node_rejoins_a_live_committee_and_serves() {
 
     // ---- node 1 goes down; the remaining three are exactly a quorum and keep serving. ----
     // (Settle on node 1's own ceremony-complete lines first: the file lands before the driver
-    // logs the round complete, and the ==4 count after the restart needs all four on record.)
+    // logs the round complete, and the post-restart count needs every one of them on record.)
     log_until_count(&s.cfg, 1, BOOT_ROUND_LINE, EPOCHS.len(), 60).await;
     cluster.kill_one(1);
     let f_degraded = fp_until(&opts, 0, 12, 60, "degraded committee").await;
@@ -370,7 +370,7 @@ async fn a_restarted_node_rejoins_a_live_committee_and_serves() {
     assert_eq!(
         count(&log, PERSIST_LINE),
         EPOCHS.len(),
-        "all four persists happened on the first boot; a rejoin writes nothing"
+        "every persist happened on the first boot; a rejoin writes nothing"
     );
     assert_eq!(count(&log, RESTART_GAP_LINE), 0, "a persisted epoch must never be a RESTART GAP");
     assert!(
@@ -478,27 +478,27 @@ async fn the_whole_cluster_restarts_from_its_share_files_and_serves() {
 // 3. FORWARD SECRECY (S4), asserted against the filesystem.
 // =====================================================================================
 
-/// Compressed consensus time for the S4 gate: 18 min of "day math" per block → 80 blocks per
-/// day (the `multiprocess_epoch_rollover` compression). Genesis sits mid-day 20354, so epoch
-/// 2904's expiry boundary (day 20356 = `expires_day(2904) + 1`) arrives at height 120 — ~2 min
-/// of real block production — while the four boot ceremonies (~40–60 s) still fit WELL inside
-/// the remaining 1.5 in-window days. Block PRODUCTION stays at its real ~1 s cadence; only the
-/// height→day mapping is compressed.
-const S4_BLOCK_INTERVAL: u64 = 1_080;
+/// Compressed consensus time for the S4 gate: 6 h of "day math" per block → 4 blocks per
+/// day (the `multiprocess_epoch_rollover` compression). Genesis is day 0, so epoch 1's
+/// rollover lead window opens at height 20 (day 5), its boundary is height 28 (day 7), and
+/// epoch 0's expiry boundary (day 28 = `expires_day(0) + 1`) arrives at height 112 — ~2 min
+/// of real block production — while the single boot ceremony still fits WELL inside epoch
+/// 0's window. Block PRODUCTION stays at its real ~1 s cadence; only the height→day mapping
+/// is compressed.
+const S4_BLOCK_INTERVAL: u64 = 21_600;
 
 /// **After the epoch expires, the persisted share is GONE FROM DISK.**
 ///
-/// A config whose epoch is already expired at genesis is rejected at `Config::load`, so the
-/// expiry has to happen live: the committee boots the whole in-window set on a compressed
-/// consensus clock, and epoch 2904 — persisted by the boot DKG like the rest — expires within a
-/// couple of minutes of block production. The lifecycle verdict then erases its share file,
-/// disk before memory.
+/// The expiry happens live: the committee boots epoch 0 on a compressed consensus clock,
+/// rollover (left ENABLED here, unlike [`BASE`]) rolls epoch 1 in ahead of day 7 and
+/// persists its share too, and epoch 0 expires at day 28. The lifecycle verdict then erases
+/// epoch 0's share file, disk before memory.
 ///
 /// The assertion is `read_dir` on the node's storage directory — not a keyring query. The
 /// in-memory erase (`FpNode::forget_epoch`) already worked before shares were durable, so an
 /// in-memory assertion would pass on an implementation that never deleted the file. The
 /// `PERSIST_LINE` wait is what keeps the disk assertion from being vacuous: the file demonstrably
-/// existed first. And the still-in-window epochs' files must SURVIVE the erase — the S4 delete is
+/// existed first. And the rolled-over epoch's file must SURVIVE the erase — the S4 delete is
 /// per-epoch, not a wipe.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "heavy multi-process e2e: spawns N node-full processes; run with --ignored"]
@@ -508,20 +508,22 @@ async fn an_expired_epoch_erases_the_persisted_share_from_disk() {
         base_port: 29_120,
         grpc_base: 53_120,
         block_interval_secs: Some(S4_BLOCK_INTERVAL),
+        // The binary's default 2-day lead: epoch 1 rolls in ahead of its day-7 boundary and
+        // becomes the erase's per-epoch survivor control.
+        rollover_lead_days: None,
         ..BASE
     };
     let mut cluster = common::spawn_cluster_in(&s.cfg, &opts, Some(&s.storage));
 
     for i in 0..N {
-        // The boot DKGs complete and every epoch's share is persisted…
-        let log = log_until_count(&s.cfg, i, PERSIST_LINE, EPOCHS.len(), 300).await;
-        assert!(
-            log.contains(BOOT_ROUND_LINE),
-            "node {i} must have run the boot ceremonies on a fresh store"
-        );
+        // The boot DKG completes and epoch 0's share is persisted. The persist lands
+        // BEFORE the driver's round-complete line (persist-before-serve), so wait for
+        // both rather than asserting the later line off the earlier one's log snapshot.
+        log_until_count(&s.cfg, i, PERSIST_LINE, EPOCHS.len(), 300).await;
+        log_until(&s.cfg, i, BOOT_ROUND_LINE, 60).await;
     }
     for i in 0..N {
-        // …and then epoch 2904's expiry verdict (day 20356, height ~120) erases its share
+        // …and then epoch 0's expiry verdict (day 28, height ~112) erases its share
         // FROM DISK.
         log_until(&s.cfg, i, ERASE_LINE, 300).await;
     }
@@ -543,15 +545,13 @@ async fn an_expired_epoch_erases_the_persisted_share_from_disk() {
             .filter(|n| n.starts_with(&format!("share-e{EPOCH_EXPIRING}-")))
             .collect();
         assert!(stray.is_empty(), "node {i} left expired share material on disk: {stray:?}");
-        // The control that makes the deletes meaningful: the erase is PER-EPOCH. Every epoch
-        // still in-window at the boundary keeps its share file.
-        for e in EPOCHS.iter().copied().filter(|&e| e != EPOCH_EXPIRING) {
-            assert_eq!(
-                s.share_files(i, e).len(),
-                1,
-                "node {i} lost the share of the still-live epoch {e} — the S4 erase over-deleted"
-            );
-        }
+        // The control that makes the deletes meaningful: the erase is PER-EPOCH. The
+        // rolled-over epoch 1 — in-window until day 34, well past the boundary — keeps its
+        // share file(s).
+        assert!(
+            !s.share_files(i, EPOCH_SURVIVOR).is_empty(),
+            "node {i} lost the share of the still-live epoch {EPOCH_SURVIVOR} — the S4 erase over-deleted"
+        );
     }
 
     drop(cluster);
@@ -628,7 +628,7 @@ async fn a_restart_without_the_share_files_halts_naming_both() {
 /// Only node 0 is respawned here: with its FS store wiped, its recovered directory is EMPTY, so
 /// the boot decision runs on the genesis day without waiting for a finalized height (the
 /// fresh-network dating path) — no quorum needed to reach the refusal. The decision walks the
-/// boot set ascending, so the halt names the FIRST in-window epoch (2904).
+/// boot set ascending, so the halt names the boot epoch (0).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "heavy multi-process e2e: spawns N node-full processes; run with --ignored"]
 async fn a_restart_without_the_fs_store_halts_naming_both() {

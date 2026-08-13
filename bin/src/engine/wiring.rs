@@ -46,7 +46,7 @@ use commonware_utils::ordered::{Map, Set};
 use futures::channel::mpsc;
 use futures::StreamExt as _;
 
-use fp_consensus::keyring::schedule::in_window_epochs;
+use fp_consensus::keyring::schedule;
 use fp_consensus::keyring::{BootParams, KeyringDriver, KeyringParams, RoundOutput};
 use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
 use fp_core::ed25519::{PrivateKey, PublicKey};
@@ -163,10 +163,12 @@ impl Engine {
         self.boot_start.elapsed().as_millis() as u64
     }
 
-    /// The consensus height → UTC-day mapping (genesis + block interval) — the only clock
-    /// any lifecycle decision ever reads.
+    /// The consensus height → genesis-relative-day mapping (day 0 = height 0 = genesis;
+    /// only the block interval enters) — the only clock any lifecycle decision ever reads.
+    /// The absolute `dedup.genesis_secs` survives solely at the gRPC boundary, where a
+    /// client's settlement timestamp is mapped to a key epoch.
     fn anchor(&self) -> TimeAnchor {
-        TimeAnchor::new(self.cfg.dedup.genesis_secs, self.cfg.dedup.block_interval_secs)
+        TimeAnchor::new(self.cfg.dedup.block_interval_secs)
     }
 
     /// Where this node's DKG share files live: the node's durable storage directory
@@ -186,12 +188,12 @@ impl Engine {
     /// Phase 3b: the P2 boot decision — [`BootDecision::decide`] over the recovered
     /// directory and this host's persisted share files, per in-window epoch.
     ///
-    /// Consensus "today" for the decision: the genesis day on a FRESH network (empty
-    /// recovered directory — the whole boot set is in-window there by construction, and
+    /// Consensus "today" for the decision: day 0 — genesis — on a FRESH network (empty
+    /// recovered directory — the boot set is in-window there by construction, and
     /// waiting for a height would gate the very boot rounds that produce them), and on a
     /// RESTART (non-empty directory) the day of the first applied-height ping — a prior run
     /// existed, so consensus resumes and its idle heartbeat blocks ping within moments of
-    /// quorum connecting; the genesis day would misdate every epoch that expired since
+    /// quorum connecting; day 0 would misdate every epoch that expired since
     /// genesis (their S4-erased shares would misread as the directory-without-share halt).
     /// A first ping still mid-catchup only UNDERdates: an epoch wrongly treated as
     /// in-window rejoins and is then expired by the verdicts — never the reverse.
@@ -206,11 +208,10 @@ impl Engine {
         boot_epochs: &[u32],
         my_pk: &PublicKey,
         committee_size: usize,
-        genesis_day: u64,
     ) -> anyhow::Result<BootDecision> {
         let recovered = fs_handle.directory().await.context("FS actor closed before the boot decision")?;
         let day = if recovered.latest_generations().is_empty() {
-            genesis_day
+            0 // genesis: with genesis-relative time, a fresh network is at day 0
         } else {
             tracing::info!(
                 boot_ms = self.boot_ms(),
@@ -252,7 +253,10 @@ impl Engine {
 
     async fn full(self) -> anyhow::Result<()> {
         let me = self.cfg.node.index;
-        let epoch = self.cfg.node.epoch;
+        // The bootstrap epoch is always 0: with genesis-relative time, epoch 0 opens at
+        // genesis and is the one epoch the cold boot serves (pre-genesis settlements
+        // saturate into it).
+        let epoch = 0u32;
         let quotas = ChannelQuotas::new();
 
         // 1. Resolve this host's identity, listen address and the tracked mesh — the ONE
@@ -297,10 +301,9 @@ impl Engine {
         // their ceremony AND their gen-0 Finalize (installed from disk below); a mismatch
         // HALTS the whole boot (log + `Err` out of the engine → process exit) — an
         // operator-facing refusal to guess, never a liveness path.
-        let genesis_day = self.cfg.dedup.genesis_secs / 86_400;
-        let boot_epochs = in_window_epochs(genesis_day);
+        let boot_epochs = schedule::boot_epochs();
         let decision = self
-            .boot_decision(&fs_handle, &share_dir, &boot_epochs, &my_pk, n, genesis_day)
+            .boot_decision(&fs_handle, &share_dir, &boot_epochs, &my_pk, n)
             .await?;
 
         // 4. The ONE Evaluate plane — empty share ring + placeholder seed view; the
@@ -351,7 +354,6 @@ impl Engine {
             &fs_handle,
             mailbox.clone(),
             dkg,
-            genesis_day,
             decision.initial_chains(),
             share_store,
         )
@@ -389,13 +391,15 @@ impl Engine {
         // 8. The gRPC front door: v1 compute-only + v2 dedup/seal, one shared backend.
         let schemes = self.cfg.fingerprint.scheme_policy()?;
         tracing::info!(listen = %self.cfg.grpc.listen, dedup = self.cfg.dedup.enabled, financial_institution_id_schemes = %schemes, boot_ms = self.boot_ms(), "node-full ready — serving FingerprintService v1+v2");
-        let compute =
-            ComputeService::new(OprfBackendAdapter::new(backend)).with_scheme_policy(schemes.clone());
+        let compute = ComputeService::new(OprfBackendAdapter::new(backend))
+            .with_scheme_policy(schemes.clone())
+            .with_genesis_secs(self.cfg.dedup.genesis_secs);
         let fingerprint = FingerprintService::from_arc(
             compute.oprf(),
             FsBackendAdapter::new(fs_handle.clone(), self.cfg.dedup.enabled),
         )
-        .with_scheme_policy(schemes);
+        .with_scheme_policy(schemes)
+        .with_genesis_secs(self.cfg.dedup.genesis_secs);
         let result = fp_grpc::serve(self.cfg.grpc.listen, compute, fingerprint).await;
         drop(net_handles); // keep the p2p peer alive until the server returns
         drop(fs_engine_handles); // and the always-on FS engine
@@ -601,7 +605,6 @@ impl Engine {
         fs_handle: &FsMailbox<Suite>,
         mailbox: EvalMailbox,
         dkg: P2pChannel,
-        genesis_day: u64,
         initial: BTreeMap<u32, RoundOutput>,
         share_store: ShareFileStore,
     ) -> anyhow::Result<()> {
@@ -642,7 +645,6 @@ impl Engine {
         let handle = fs_handle.clone();
         let (dkg_tx, dkg_rx) = dkg;
         let boot = Some(BootParams {
-            genesis_day,
             agreement_timeout: Duration::from_secs(self.cfg.committee.boot_agreement_timeout_secs),
         });
         // The ceremony executor's own spawn context (each round is spawned `.shared(true)`
@@ -732,7 +734,10 @@ impl Engine {
 
     async fn light(self) -> anyhow::Result<()> {
         let me = self.cfg.node.index; // seed mode: this process's light-slot index; mesh mode: a log label
-        let epoch = self.cfg.node.epoch;
+        // The bootstrap epoch is always 0 (genesis-relative time): the directory never
+        // prunes epochs, so epoch 0's record is fetchable for the network's whole life,
+        // and the directory-sync actor walks forward from it to the current epochs.
+        let epoch = 0u32;
         let quotas = ChannelQuotas::new();
 
         // 1. The SAME identities + mesh as node-full — the ONE shared resolver
@@ -816,11 +821,12 @@ impl Engine {
         // returns (`combine` re-derives it from the installed sharing).
         let backend = DirectGateway::new(combine);
 
-        // 4b. Best-effort boot probe of the rest of the D5 in-window set (epoch-3..epoch):
-        // install whatever the committee already serves for them (`light_sync::boot_probe`
-        // — the config epoch was required and fetched above; the rest are opportunistic,
-        // since a light node has no consensus height and cannot derive the true boot set
-        // itself the way `node-full` does).
+        // 4b. Best-effort boot probe of the window shape's earlier epochs (epoch-3..epoch —
+        // empty for the genesis-relative bootstrap epoch 0): install whatever the committee
+        // already serves for them (`light_sync::boot_probe` — the bootstrap epoch was
+        // required and fetched above; the rest are opportunistic, since a light node has no
+        // consensus height and cannot derive the served set itself the way `node-full`
+        // does; the directory-sync actor walks forward from here).
         let held = light_sync::boot_probe(&client, &mailbox, epoch, fetched.generation).await;
         tracing::info!(epochs = ?held.keys().collect::<Vec<_>>(), "light node serving the fetched in-window epochs");
 
@@ -842,8 +848,9 @@ impl Engine {
         // 5. Serve the gRPC front door (v1 compute-only).
         let schemes = self.cfg.fingerprint.scheme_policy()?;
         tracing::info!(listen = %self.cfg.grpc.listen, financial_institution_id_schemes = %schemes, "node-light ready — serving FingerprintService v1 (compute-only)");
-        let service =
-            ComputeService::new(OprfBackendAdapter::new(backend)).with_scheme_policy(schemes);
+        let service = ComputeService::new(OprfBackendAdapter::new(backend))
+            .with_scheme_policy(schemes)
+            .with_genesis_secs(self.cfg.dedup.genesis_secs);
         let result = fp_grpc::serve_compute(self.cfg.grpc.listen, service).await;
         drop(net_handles); // keep the p2p peer alive until the server returns
         result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))
@@ -947,7 +954,7 @@ pub struct DirectoryServerBridge {
     /// The FS plane: directory reads + height pings.
     fs_handle: FsMailbox<Suite>,
     /// The expected in-window boot set — computed by the engine from
-    /// [`in_window_epochs`] (the same schedule the keyring driver's boot half runs on).
+    /// [`schedule::boot_epochs`] (the same schedule the keyring driver's boot half runs on).
     boot_epochs: Vec<u32>,
     /// The engine's boot stopwatch (for the time-to-directory log line).
     boot_start: Instant,

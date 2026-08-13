@@ -60,8 +60,8 @@ const DIR_CH: u64 = 2;
 #[test]
 fn light_node_fetches_directory_and_serves_fingerprint() {
     let n = 4usize; // 3f+1, f=1
-    const SECS: u64 = 700_000; // settlement instant whose key epoch is 1
-    let epoch = epoch_of(SECS);
+    const SECS: u64 = 700_000; // settlement instant whose key epoch is 1 (genesis 0)
+    let epoch = epoch_of(SECS, 0);
     assert_eq!(epoch, 1);
 
     let executor = deterministic::Runner::timed(Duration::from_secs(300));

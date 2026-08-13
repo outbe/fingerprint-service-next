@@ -2,7 +2,7 @@
 
 This directory publishes the **Fingerprint Service node image**. It does **not** contain
 any config or genesis — those are operator-supplied at run time and intentionally kept out
-of the repo for now (they carry the committee's identities/epoch/genesis instant and the
+of the repo for now (they carry the committee's identities/genesis instant and the
 deployment topology, which are environment-specific).
 
 | File | Purpose |
@@ -56,11 +56,11 @@ A multi-host (`mesh { }`) deployment also mounts that host's private key read-on
 HOCON, parsed with `deny_unknown_fields`. Fields (see `bin/src/config.rs` / `fp-config`):
 
 ```hocon
-node      { index, epoch }                                      # both modes
+node      { index }                                             # both modes
 mesh      { listen, private_key_file, committee_peers, ... }    # MESH mode (multi-host)
 node      { seed, size, base_port, light_nodes }                # SEED mode (devnet, one box)
 committee { combine_timeout_ms, ... }
-dedup     { enabled, genesis_secs, block_interval_secs, ... }   # node-full only
+dedup     { enabled, genesis_secs, block_interval_secs, ... }   # genesis_secs: EVERY node (epochs count from it); the rest node-full only
 fingerprint { financial_institution_id_schemes = ["dbc", "aba"] }
 grpc      { listen = "0.0.0.0:PORT" }
 log       { level = "info" }
@@ -83,7 +83,7 @@ splits one institution across dedup buckets instead of failing loudly.
 `mesh { }` absent. Every identity and address is derived from `(seed, size, light_nodes,
 base_port)` onto loopback: `derive_mesh` draws `size` node keys (`0..n`) then `light_nodes` light
 keys (`n..n+light_nodes`), and binds node `i` at `127.0.0.1:base_port + i` and light slot `i` at
-`127.0.0.1:base_port + n + i`. All nodes MUST share `seed`/`size`/`base_port`/`epoch`/
+`127.0.0.1:base_port + n + i`. All nodes MUST share `seed`/`size`/`base_port`/
 `genesis_secs`; only `index` and the gRPC port differ. `node-light` needs `light_nodes >= 1` and
 its `index` selects a light slot. The p2p port budget is `size + light_nodes` contiguous ports
 from `base_port` — reserve that range and nothing beyond it.
@@ -145,7 +145,7 @@ in every host's config — including the light nodes'.
 **3. Give each host its own `listen` and `private_key_file`.** `/etc/fp/node.conf` on `fp0`:
 
 ```hocon
-node { index = 0, epoch = 2907 }        # STORAGE identity only; not the share index
+node { index = 0 }                      # STORAGE identity only; not the share index
 
 mesh {
   # ---- per-host: the only two lines that differ between hosts ----
@@ -219,8 +219,8 @@ survivable; a mistake in the shared block is not.
 
 ### Operational preconditions
 
-- **Clock.** Run NTP on every host. `dedup.genesis_secs` + `block_interval_secs` define the
-  height→day mapping that gates an epoch Pending→Live→Expired.
+- **Clock.** Run NTP on every host. `block_interval_secs` defines the genesis-relative
+  height→day mapping (day 0 = genesis) that gates an epoch Pending→Live→Expired; `genesis_secs` anchors the settlement-timestamp→epoch mapping and MUST match network-wide.
 - **Firewall.** The p2p port must be open **both directions** between every pair of committee
   and light hosts — the mesh is all-to-all, not a hub.
 - **Mesh formation time.** Under `profile = "recommended"` a cold full-mesh sweep costs roughly
@@ -236,7 +236,7 @@ survivable; a mistake in the shared block is not.
   completed in 78–118 s (13 runs) — the boot rounds retry through that window and serve once it
   closes. With one source IP per host the quota never binds and `n × 1 s` holds. See
   `bin/tests/mesh_recommended.rs`.
-- **Same `epoch` and `genesis_secs`** on every host, exactly as in seed mode.
+- **Same `genesis_secs`** on every host, exactly as in seed mode.
 
 ### How it fails (by design, at startup)
 
@@ -261,7 +261,7 @@ same `committee_fp`; a host that differs is the one with the divergent list.
 
 ## Not in this repo (operator-supplied / follow-ups)
 
-- **Config + genesis** (the committee identities/epoch/genesis instant) and the **topology**
+- **Config + genesis** (the committee identities/genesis instant) and the **topology**
   (compose / orchestration) — supplied per environment, kept out for now.
 - **Failover** — the `N3f1` survive-one-fault behavior is already proven at the process level
   by `bin/tests/throughput.rs` (kill-one-of-five keeps serving) and `bin/tests/multiprocess.rs`

@@ -6,7 +6,7 @@
 //!
 //! - **Gen-0 boot rounds** (§6.1 boot-round unification): with [`BootParams`] supplied, the
 //!   driver runs one serialized generation-0 DKG per in-window epoch
-//!   ([`schedule::in_window_epochs`] of the genesis day) not already in the consensus
+//!   ([`schedule::boot_epochs`] — `[0]` under genesis-relative time) not already in the consensus
 //!   directory ([`schedule::partition_boot_epochs`] — a recovered epoch is never re-DKG'd),
 //!   then submits its gen-0 `Finalize`. Triggers are the driver's own start plus the
 //!   applied-height pings — **height-anchored, never a wall-clock warmup** — and a failed

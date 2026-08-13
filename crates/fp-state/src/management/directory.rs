@@ -61,11 +61,11 @@ impl From<bool> for Changed {
 pub const DEFAULT_KEEP_GENERATIONS: usize = 3;
 
 /// The canonical `[opens_day, expires_day]` validity window for an epoch:
-/// `[e·L, e·L + L − 1 + W]` in absolute days (`absday = days since 1970-01-01`).
+/// `[e·L, e·L + L − 1 + W]` in **genesis-relative** days (day 0 = the network's
+/// genesis instant, so epoch 0 opens at genesis and the calendar never enters).
 ///
 /// `L`/`W` come from [`fp_canonical`] — the single cross-repo home of the window
-/// constants (spec-0001 §5 / spec-0004 §4). Day arithmetic is `u64` (absolute days
-/// exceed `u32` well within the design horizon of `epoch: u32`), so the `u32`
+/// constants (spec-0001 §5 / spec-0004 §4). Day arithmetic is `u64`, so the `u32`
 /// constants are widened exactly (`as u64` on values ≤ 21 is lossless); the whole
 /// expression stays overflow-free for every `u32` epoch (`max ≈ 3·10^10 ≪ 2^64`).
 /// Agreement with the dedup retention arithmetic is pinned by

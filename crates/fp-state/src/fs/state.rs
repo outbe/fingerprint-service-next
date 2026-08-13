@@ -502,7 +502,7 @@ mod tests {
     type St = FsState<PsoFpV1, deterministic::Context>;
 
     fn cfg(tag: &'static str) -> DedupConfig {
-        DedupConfig::new(TimeAnchor::new(0, 1), tag)
+        DedupConfig::new(TimeAnchor::new(1), tag)
     }
     fn ctx(n: u8) -> LoaderContext {
         LoaderContext::new([n; 32])

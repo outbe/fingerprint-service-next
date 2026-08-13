@@ -28,12 +28,11 @@
 //! seed is already an authenticated peer in the committee's mesh (the committee reserves those
 //! slots via `node.light_nodes`). This process selects its own light slot by `index`.
 //!
-//! **Multi-epoch serving.** After the required config-epoch fetch, it probes the rest of the
-//! D5 in-window set (`epoch-3..epoch`) and installs whatever the committee already serves for
-//! them (best-effort — a light node has no consensus height, so it cannot derive the boot set
-//! itself the way `node-full` does; it only knows what the directory tells it). A
-//! directory-sync actor (`fp_bin::light_sync::run_directory_sync`) then keeps that set current
-//! as the committee reshares and rolls over — see that module for the rules.
+//! **Multi-epoch serving.** The bootstrap fetch targets epoch 0 (genesis-relative time:
+//! the epoch open at genesis, whose directory record the committee keeps for its whole
+//! life). A directory-sync actor (`fp_bin::light_sync::run_directory_sync`) then walks the
+//! held set forward as the committee reshares and rolls over — see that module for the
+//! rules.
 
 use anyhow::Context as _;
 
