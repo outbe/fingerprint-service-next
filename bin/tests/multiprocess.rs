@@ -322,13 +322,16 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
 const RO_BASE_PORT: u16 = 31_000;
 const RO_GRPC_BASE: u16 = 55_000;
 
-/// Compressed consensus time: 6 h of "day math" per block → 4 blocks per day. Genesis is
+/// Compressed consensus time: 2 h of "day math" per block → 12 blocks per day. Genesis is
 /// day 0 (genesis-relative), so epoch 1's rollover lead window (opens day 7, default
-/// 2-day lead → due from day 5) opens at height 20 — right after the single gen-0 boot
-/// round — the boundary itself is height 28, and epoch 0's expiry (day 28) arrives at
-/// height 112, ~2 min of real block production. Block PRODUCTION stays at its real ~1 s
-/// cadence; only the height→day mapping is compressed.
-const RO_BLOCK_INTERVAL: u64 = 21_600;
+/// 2-day lead → due from day 5) opens at height 60 — right after the single gen-0 boot
+/// round — the boundary itself is height 84, and epoch 0's expiry (day 28) arrives at
+/// height 336. The 252-block gap between the boundary and the expiry is the margin the
+/// post-roll "epoch 0 keeps serving" assertion lives in: block production is not
+/// wall-clock-paced (a fast runner finalizes faster than 1 block/s), so the compression
+/// must keep that gap wide enough to survive a CI box racing the day clock. Only the
+/// height→day mapping is compressed.
+const RO_BLOCK_INTERVAL: u64 = 7_200;
 
 const RO_OPTS: ClusterOpts = ClusterOpts {
     n: N,
@@ -399,21 +402,24 @@ async fn multiprocess_epoch_rollover() {
     let f_old = fp_until(&c0, settle_old, 100).await.expect("a pre-genesis settlement must serve at boot");
     assert_ne!(f_old, f_cur, "distinct settlement instants yield distinct fingerprints");
 
-    // Rollover: epoch 1 goes Live at its boundary (day 7 = height 28 compressed; the lead
+    // Rollover: epoch 1 goes Live at its boundary (day 7 = height 84 compressed; the lead
     // window opens at day 5) with NO restart and NO config bump — the whole point.
-    let f_next = fp_until(&c0, settle_next, 400).await.expect("epoch 1 never rolled in");
+    // Budget: a rejected probe fails fast (~200 ms/try), so 900 tries comfortably covers
+    // the ~84 blocks to the boundary even at a 1 block/s cadence.
+    let f_next = fp_until(&c0, settle_next, 900).await.expect("epoch 1 never rolled in");
     assert_ne!(f_next, f_cur, "the rolled-in epoch has a fresh key");
 
-    // Across the roll, epoch 0 keeps serving byte-stably…
-    let f_cur2 = fp_until(&c0, settle_cur, 100).await.expect("epoch 0 must keep serving");
+    // Across the roll, epoch 0 keeps serving byte-stably… (asserted well inside the
+    // 252-block gap before its own expiry — see RO_BLOCK_INTERVAL).
+    let f_cur2 = fp_until(&c0, settle_cur, 200).await.expect("epoch 0 must keep serving");
     assert_eq!(f_cur2, f_cur, "epoch 0's fingerprint drifted across the roll");
 
-    // …and once its window closes (expires_day 27 → dropped from day 28 = height 112),
+    // …and once its window closes (expires_day 27 → dropped from day 28 = height 336),
     // epoch 0 expires: shares erased (S4), gateway retired → the compute is rejected. Poll
     // until the lifecycle bridge has swept it; require THREE consecutive rejections so a
     // transient combine hiccup can't fake an expiry.
     let mut consecutive_rejects = 0;
-    for _ in 0..400 {
+    for _ in 0..800 {
         if fp_until(&c0, settle_cur, 1).await.is_none() {
             consecutive_rejects += 1;
             if consecutive_rejects == 3 {

@@ -478,14 +478,14 @@ async fn the_whole_cluster_restarts_from_its_share_files_and_serves() {
 // 3. FORWARD SECRECY (S4), asserted against the filesystem.
 // =====================================================================================
 
-/// Compressed consensus time for the S4 gate: 6 h of "day math" per block → 4 blocks per
+/// Compressed consensus time for the S4 gate: 2 h of "day math" per block → 12 blocks per
 /// day (the `multiprocess_epoch_rollover` compression). Genesis is day 0, so epoch 1's
-/// rollover lead window opens at height 20 (day 5), its boundary is height 28 (day 7), and
-/// epoch 0's expiry boundary (day 28 = `expires_day(0) + 1`) arrives at height 112 — ~2 min
-/// of real block production — while the single boot ceremony still fits WELL inside epoch
-/// 0's window. Block PRODUCTION stays at its real ~1 s cadence; only the height→day mapping
-/// is compressed.
-const S4_BLOCK_INTERVAL: u64 = 21_600;
+/// rollover lead window opens at height 60 (day 5), its boundary is height 84 (day 7), and
+/// epoch 0's expiry boundary (day 28 = `expires_day(0) + 1`) arrives at height 336 —
+/// leaving the boot ceremony and epoch 1's rollover round a wide margin inside epoch 0's
+/// window even on a runner whose block production outpaces 1 block/s (block cadence is not
+/// wall-clock-paced; only the height→day mapping is compressed).
+const S4_BLOCK_INTERVAL: u64 = 7_200;
 
 /// **After the epoch expires, the persisted share is GONE FROM DISK.**
 ///
@@ -523,9 +523,9 @@ async fn an_expired_epoch_erases_the_persisted_share_from_disk() {
         log_until(&s.cfg, i, BOOT_ROUND_LINE, 60).await;
     }
     for i in 0..N {
-        // …and then epoch 0's expiry verdict (day 28, height ~112) erases its share
-        // FROM DISK.
-        log_until(&s.cfg, i, ERASE_LINE, 300).await;
+        // …and then epoch 0's expiry verdict (day 28, height ~336) erases its share
+        // FROM DISK. Budget sized for a ~1 block/s cadence reaching height 336.
+        log_until(&s.cfg, i, ERASE_LINE, 600).await;
     }
     cluster.assert_all_running("after the expiry");
 
