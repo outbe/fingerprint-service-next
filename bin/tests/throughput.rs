@@ -44,8 +44,7 @@ use common::ClusterOpts;
 
 const N: usize = 5; // committee size (N3f1: t = quorum = 4, tolerates f=1)
 const KILL: usize = N - 1; // the node we kill mid-run (4 remain = the fault limit)
-const EPOCH: u32 = 2907;
-const SECS: u64 = 1_758_628_800; // a settlement instant in epoch 2907
+const SECS: u64 = 1_758_628_800; // the genesis instant; a settlement at it lands in epoch 0
 const SEED: u64 = 7;
 const BASE_PORT: u16 = 18_100; // ONE identity per host: node i → +i (below the ephemeral range)
 const GRPC_BASE: u16 = 18_000; // node i's gRPC → +i (below the ephemeral range)
@@ -55,7 +54,6 @@ const OPTS: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: 0,
     seed: SEED,
-    epoch: EPOCH,
     genesis_secs: SECS,
     base_port: BASE_PORT,
     grpc_base: GRPC_BASE,
@@ -64,8 +62,8 @@ const OPTS: ClusterOpts = ClusterOpts {
     reshare_interval_blocks: None,
     active_generations: None,
     block_interval_secs: None,
-    // Kill switch, as in `multiprocess.rs`: genesis day 20354 == opens_day(2908) − 2, so
-    // the default lead would roll (and run an extra DKG) mid-load-test.
+    // Kill switch, as in `multiprocess.rs`: keep rollover inert (at 1 s blocks the
+    // consensus day never leaves 0 mid-test anyway).
     rollover_lead_days: Some(0),
     log_to_files: true, // node logs land in the temp dir for post-mortems
     rust_log: None,

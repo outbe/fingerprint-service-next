@@ -16,7 +16,7 @@ Holds the config types both FS binaries (`node-full`, `node-light`) share — th
 ## Design notes
 
 - Serde `Deserialize` structs resolved from HOCON via `hocon::HoconLoader`; `load` reads a path, `load_str` parses an in-memory string for tests / embedded configs.
-- `DedupConfig` drives the FS lifecycle: `enabled` gates the client-facing dedup gRPC (off by default — a node is compute-only until opted in), `genesis_secs` is the height-0 UTC time anchor, `block_interval_secs` sets the Simplex cadence, `blocks_per_epoch` the `FixedEpocher` window, and `reshare_interval_blocks` + `active_generations` the proactive-reshare cadence and how many generations stay live.
+- `DedupConfig` drives the FS lifecycle: `enabled` gates the client-facing dedup gRPC (off by default — a node is compute-only until opted in), `genesis_secs` is the height-0 genesis instant — the origin key epochs count from (epoch 0 opens at it; consensus-side day math is genesis-relative and never reads it), `block_interval_secs` sets the Simplex cadence, `blocks_per_epoch` the `FixedEpocher` window, and `reshare_interval_blocks` + `active_generations` the proactive-reshare cadence and how many generations stay live.
 - Field- and struct-level serde defaults (`default_*` fns) mean omitted keys and whole omitted sections fall back cleanly — e.g. a missing `[dedup]` yields `DedupConfig::default()` (dedup off, reshare off, 3 generations).
 - `GrpcConfig.listen` deserializes straight into a `std::net::SocketAddr`.
 

@@ -53,10 +53,11 @@ pub async fn fetch_until<E: Clock>(
     None
 }
 
-/// The best-effort boot-probe targets besides the (required, already-fetched) config
-/// epoch: the rest of the D5 in-window set, `epoch-3..epoch` — clamped at epoch 0. A light
-/// node has no consensus height, so it cannot derive the true boot set the way `node-full`
-/// does; it only probes what the window shape says COULD be served.
+/// The best-effort boot-probe targets besides the (required, already-fetched) bootstrap
+/// epoch: the window shape's `epoch-3..epoch` — clamped at epoch 0, so the genesis-relative
+/// bootstrap epoch 0 probes nothing extra (no epoch precedes it). A light node has no
+/// consensus height, so it cannot derive the served set itself; the directory-sync actor
+/// walks forward from what this probe (and the bootstrap fetch) installed.
 pub fn boot_probe_targets(epoch: u32) -> Vec<u32> {
     (epoch.saturating_sub(3)..epoch).collect()
 }

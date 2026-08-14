@@ -89,7 +89,7 @@ fn live_marshal_fs_converges() {
         for (idx, v) in participants.iter().enumerate() {
             let state = FsState::<PsoFpV1, _>::open(
                 context.child("state").with_attribute("node", idx),
-                DedupConfig::new(TimeAnchor::new(0, 1), format!("st{idx}")),
+                DedupConfig::new(TimeAnchor::new(1), format!("st{idx}")),
             )
             .await
             .unwrap();
@@ -359,7 +359,7 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         for (idx, v) in participants.iter().enumerate() {
             let state = FsState::<PsoFpV1, _>::open(
                 context.child("state").with_attribute("node", idx),
-                DedupConfig::new(TimeAnchor::new(0, 1), format!("rst{idx}")),
+                DedupConfig::new(TimeAnchor::new(1), format!("rst{idx}")),
             )
             .await
             .unwrap();
@@ -459,7 +459,7 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         let (vote, cert, res, backfill, broadcast) = register(v0.clone()).await;
         let state = FsState::<PsoFpV1, _>::open(
             context.child("state_restarted"),
-            DedupConfig::new(TimeAnchor::new(0, 1), "rst0".to_string()),
+            DedupConfig::new(TimeAnchor::new(1), "rst0".to_string()),
         )
         .await
         .unwrap();

@@ -352,7 +352,7 @@ mod tests {
             let d = dealt(0xC0);
             let state = FsState::<PsoFpV1, deterministic::Context>::open(
                 context.child("state"),
-                DedupConfig::new(TimeAnchor::new(0, 1), "fsm"),
+                DedupConfig::new(TimeAnchor::new(1), "fsm"),
             )
             .await
             .unwrap()
@@ -422,7 +422,7 @@ mod tests {
             let d = dealt(0xDA);
             let state = FsState::<PsoFpV1, deterministic::Context>::open(
                 context.child("state"),
-                DedupConfig::new(TimeAnchor::new(0, 1), "fsm-ack"),
+                DedupConfig::new(TimeAnchor::new(1), "fsm-ack"),
             )
             .await
             .unwrap()
@@ -482,7 +482,7 @@ mod tests {
     #[test]
     fn marshal_ack_implies_the_block_is_durably_recoverable() {
         deterministic::Runner::default().start(|context| async move {
-            let cfg = || DedupConfig::new(TimeAnchor::new(0, 1), "fsm-ack-durable");
+            let cfg = || DedupConfig::new(TimeAnchor::new(1), "fsm-ack-durable");
             let state = FsState::<PsoFpV1, deterministic::Context>::open(context.child("boot"), cfg())
                 .await
                 .unwrap()

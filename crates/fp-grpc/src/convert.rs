@@ -13,12 +13,16 @@ use crate::error::FpError;
 use crate::net::pso::transaction_fingerprinting::common::v1 as common;
 
 /// Map the shared fingerprint fields to `(key_epoch, canonical(tx))`. The committee
-/// key is selected by the tx's settlement epoch (⌊secs/604800⌋); the settlement
-/// instant (Unix seconds) enters the preimage at full precision. Enforces the
+/// key is selected by the tx's **genesis-relative** settlement epoch
+/// (`⌊(secs − genesis_secs)/604800⌋`, saturating to epoch 0 for pre-genesis
+/// settlements — the launch-window backlog); the settlement instant (Unix seconds)
+/// enters the preimage at full precision. `genesis_secs` is the network's consensus
+/// genesis instant (`dedup.genesis_secs`), the same on every node. Enforces the
 /// deployment's accepted financial-institution identifier schemes (spec-0001 §7 #2) — see
 /// `fingerprint.financial_institution_id_schemes`.
 pub(crate) fn preimage_from(
     schemes: &SchemePolicy,
+    genesis_secs: u64,
     bank_identifier: &str,
     amount: Option<&common::Money>,
     settlement_date: u64,
@@ -41,7 +45,7 @@ pub(crate) fn preimage_from(
     let preimage =
         canonical_with_policy(schemes, bank_identifier, ccy, amount.units, amount.atto, direction, settlement_date)
             .map_err(|e| FpError::InvalidArgument(format!("not fingerprintable: {e}")))?;
-    Ok((epoch_of(settlement_date), preimage))
+    Ok((epoch_of(settlement_date, genesis_secs), preimage))
 }
 
 /// `F` (32-byte BE field element) → the wire `Fingerprint` parts: raw bytes + the

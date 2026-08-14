@@ -61,12 +61,12 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintS
 use common::ClusterOpts;
 
 const N: usize = 4;
-/// A settlement instant that lands mid-day on absolute day 20354 (epoch 2907's window).
+/// The genesis instant (`dedup.genesis_secs`); a settlement at it lands in epoch 0.
 const SECS: u64 = 1_758_628_800;
 /// The epoch whose reshare chain this gate follows — `node.epoch`, the last of the four
 /// in-window boot epochs, so by the time ITS generation-1 install line appears the whole
 /// wave (chains are driven ascending: 2904 first) has completed.
-const EPOCH: u32 = 2907;
+const EPOCH: u32 = 0;
 /// The reshare cadence, in blocks (~1 s each): the EXACT shape the retired restart.rs note
 /// reproduced the defect with. Origin height 0, so generation `g` of every in-window epoch
 /// is due at height `40 g`, advanced one generation at a time per epoch.
@@ -76,7 +76,6 @@ const OPTS: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: 0,
     seed: 43,
-    epoch: EPOCH,
     genesis_secs: SECS,
     base_port: 29_300,
     grpc_base: 53_300,
@@ -85,8 +84,8 @@ const OPTS: ClusterOpts = ClusterOpts {
     reshare_interval_blocks: Some(RESHARE_BLOCKS),
     active_generations: Some(3),
     block_interval_secs: None,
-    // Kill switch: genesis day 20354 == opens_day(2908) − 2, so the DEFAULT 2-day lead would
-    // interleave a rollover DKG into the reshare waves under test. Rollover has its own gate.
+    // Kill switch: keep rollover inert so no rollover DKG interleaves into the reshare
+    // waves under test. Rollover has its own gate.
     rollover_lead_days: Some(0),
     log_to_files: true,
     // The narrow filter restart.rs documents (a blanket `info` drowns the box in

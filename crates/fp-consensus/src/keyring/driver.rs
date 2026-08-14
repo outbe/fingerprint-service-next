@@ -81,19 +81,19 @@ pub struct KeyringParams {
 /// (the old `run_boot_dkg`/`submit_gen0_finalize` free fns, dissolved). `None` on a driver
 /// whose gen-0 ceremonies are run externally (test harnesses that pre-run the boot DKG).
 pub struct BootParams {
-    /// Genesis UTC day (`genesis_secs / 86_400`): fixes the D5 in-window boot set
-    /// ([`schedule::in_window_epochs`]) for the process lifetime.
-    pub genesis_day: u64,
     /// Outer bound on a boot round's agreement seam — generous (the old
     /// `boot_agreement_timeout`), vs the tighter recurring
     /// [`KeyringParams::agreement_timeout`].
+    ///
+    /// The boot set itself needs no parameter: with genesis-relative time it is
+    /// always exactly `[0]` ([`schedule::boot_epochs`]).
     pub agreement_timeout: Duration,
 }
 
 /// The boot half's runtime bookkeeping (private): the fixed D5 set and which epochs this
 /// run already carried through a ceremony + `Finalize` submission.
 struct BootRounds {
-    /// `in_window_epochs(genesis_day)`, ascending — fixed at genesis for the process life.
+    /// `schedule::boot_epochs()` — always `[0]` under genesis-relative time; fixed for the process life.
     epochs: Vec<u32>,
     /// Outer bound on a boot round's agreement seam.
     agreement_timeout: Duration,
@@ -298,10 +298,10 @@ where
         // stray-fetch responder keeps completed pinned rounds servable between/after
         // ceremonies (the lone-straggler retry path).
         let mut channel = KeyringDkgChannel::new(&ctx, keyring_sender, keyring_receiver, stray);
-        // The boot half (§6.1): the FIXED D5 in-window set — genesis-day math, so it never
-        // grows at runtime.
+        // The boot half (§6.1): the FIXED boot set — always `[0]` under genesis-relative
+        // time, so it never grows at runtime.
         let mut boot = boot.map(|bp| BootRounds {
-            epochs: schedule::in_window_epochs(bp.genesis_day),
+            epochs: schedule::boot_epochs(),
             agreement_timeout: bp.agreement_timeout,
             completed: BTreeSet::new(),
             shareless_logged: BTreeSet::new(),
@@ -598,7 +598,7 @@ where
             tracing::info!(epochs = ?boot.epochs, "D5 boot set complete — every in-window epoch is in the consensus directory");
             return BootStep::Finished;
         }
-        // Ascending order (`in_window_epochs` is ascending and the partition preserves it):
+        // Ascending order (`boot_epochs` is ascending and the partition preserves it):
         // every node attempts the same first missing epoch.
         let Some(epoch) = to_dkg.iter().copied().find(|e| !boot.completed.contains(e)) else {
             return BootStep::Idle; // ceremonies done; their Finalizes are not applied yet

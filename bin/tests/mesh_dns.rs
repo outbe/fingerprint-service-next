@@ -64,8 +64,7 @@ use fp_bin::mesh::{parse_ingress, resolve, Role};
 use common::{ClusterOpts, MeshOpts};
 
 const N: usize = 4;
-const EPOCH: u32 = 2907;
-const SECS: u64 = 1_758_628_800; // a settlement instant in epoch 2907
+const SECS: u64 = 1_758_628_800; // the genesis instant; a settlement at it lands in epoch 0
 // Clear of mesh_mode.rs (29_200), multiprocess.rs (29_000), light_multiprocess.rs (29_100) and
 // mesh_recommended.rs (29_500): three cases here, 4 ports each.
 const BASE_PORT: u16 = 29_400;
@@ -95,7 +94,6 @@ const OPTS: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: 0,
     seed: 0,
-    epoch: EPOCH,
     genesis_secs: SECS,
     base_port: BASE_PORT,
     grpc_base: GRPC_BASE,
@@ -104,8 +102,8 @@ const OPTS: ClusterOpts = ClusterOpts {
     reshare_interval_blocks: None,
     active_generations: None,
     block_interval_secs: None,
-    // Kill switch, as in `multiprocess.rs`: genesis day 20354 == opens_day(2908) − 2, so
-    // the default lead would roll mid-test.
+    // Kill switch, as in `multiprocess.rs`: keep rollover inert (at 1 s blocks the
+    // consensus day never leaves 0 mid-test anyway).
     rollover_lead_days: Some(0),
     log_to_files: true,
     rust_log: Some(NODE_LOG_FILTER),

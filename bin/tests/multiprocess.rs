@@ -36,8 +36,7 @@ use fp_state::dedup::{BucketAccumulator, LoaderContext, SumAccumulator};
 use fp_types::Suite;
 
 const N: usize = 4;
-const EPOCH: u32 = 2907;
-const SECS: u64 = 1_758_628_800; // a settlement instant in epoch 2907
+const SECS: u64 = 1_758_628_800; // the genesis instant; a settlement at it lands in epoch 0
 const SEED: u64 = 7;
 const BASE_PORT: u16 = 29_000; // ONE identity per host: node i → +i (light slot i would be +N+i)
 const GRPC_BASE: u16 = 53_000; // node i's gRPC → +i
@@ -46,7 +45,6 @@ const OPTS: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: 0,
     seed: SEED,
-    epoch: EPOCH,
     genesis_secs: SECS,
     base_port: BASE_PORT,
     grpc_base: GRPC_BASE,
@@ -55,9 +53,9 @@ const OPTS: ClusterOpts = ClusterOpts {
     reshare_interval_blocks: Some(32),
     active_generations: Some(3),
     block_interval_secs: None,
-    // Kill switch: genesis day 20354 == opens_day(2908) − 2, so the DEFAULT 2-day lead
-    // would roll mid-test; 0 keeps this gate exactly pre-rollover. The roll itself is
-    // exercised by `multiprocess_epoch_rollover` below.
+    // Kill switch: keep rollover inert so this gate isolates the dedup path (at 1 s
+    // blocks the day never leaves 0 mid-test anyway; the roll itself is exercised by
+    // `multiprocess_epoch_rollover` below).
     rollover_lead_days: Some(0),
     log_to_files: false,
     rust_log: None,
@@ -324,21 +322,22 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
 const RO_BASE_PORT: u16 = 31_000;
 const RO_GRPC_BASE: u16 = 55_000;
 
-/// Compressed consensus time: 18 min of "day math" per block → 80 blocks per day. Genesis
-/// sits mid-day 20354, so the epoch boundary (day 20356 = `opens_day(2908)` =
-/// `expires_day(2904) + 1`) arrives at height 120 — ~2 min of real block production, while
-/// the boot (4 serialized gen-0 driver rounds, starting at the first finalized heights —
-/// measured ~40 s under the old warmup shape, faster now) still fits WELL inside epoch
-/// 2904's remaining 1.5 in-window days (blocks 0..120). Block PRODUCTION stays at its real
-/// ~1 s cadence; only the height→day mapping is compressed.
-const RO_BLOCK_INTERVAL: u64 = 1_080;
+/// Compressed consensus time: 2 h of "day math" per block → 12 blocks per day. Genesis is
+/// day 0 (genesis-relative), so epoch 1's rollover lead window (opens day 7, default
+/// 2-day lead → due from day 5) opens at height 60 — right after the single gen-0 boot
+/// round — the boundary itself is height 84, and epoch 0's expiry (day 28) arrives at
+/// height 336. The 252-block gap between the boundary and the expiry is the margin the
+/// post-roll "epoch 0 keeps serving" assertion lives in: block production is not
+/// wall-clock-paced (a fast runner finalizes faster than 1 block/s), so the compression
+/// must keep that gap wide enough to survive a CI box racing the day clock. Only the
+/// height→day mapping is compressed.
+const RO_BLOCK_INTERVAL: u64 = 7_200;
 
 const RO_OPTS: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: 0,
     seed: 8, // a different committee than the dedup gate (its own storage partitions)
-    epoch: EPOCH,
-    genesis_secs: SECS, // day 20354 == opens_day(2908) − 2 → the roll is due from boot
+    genesis_secs: SECS,
     base_port: RO_BASE_PORT,
     grpc_base: RO_GRPC_BASE,
     combine_timeout_ms: 5000,
@@ -373,10 +372,11 @@ async fn fp_until(client: &FingerprintServiceClient, settlement: u64, tries: usi
 }
 
 /// Epoch rollover + expiry over REAL `node-full` processes (compressed consensus time):
-/// the D5 boot serves the whole in-window set {2904..=2907} — including a settlement 20
-/// days before genesis — then epoch 2908 rolls in automatically at its boundary while 2907
-/// keeps serving byte-stably, and 2904 (whose window ends at the same boundary) stops
-/// being served. ~60–120 s wall (boot DKGs + a few real blocks), so `#[ignore]`d.
+/// the boot serves epoch 0 — including a settlement dated 20 days BEFORE genesis, which
+/// saturates into epoch 0 (the launch-window backlog needs no backfill epochs) — then
+/// epoch 1 rolls in automatically ahead of its day-7 boundary while epoch 0 keeps serving
+/// byte-stably, and epoch 0 stops being served once its window closes (day 28).
+/// ~60–120 s wall (boot DKG + a few real blocks), so `#[ignore]`d.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "heavy multi-process e2e: spawns N node-full processes; run with --ignored"]
 async fn multiprocess_epoch_rollover() {
@@ -386,40 +386,41 @@ async fn multiprocess_epoch_rollover() {
 
     let c0 = RO_OPTS.client(0);
     const DAY: u64 = 86_400;
-    let settle_cur = SECS; // epoch 2907
-    let settle_old = SECS - 20 * DAY; // 20-day-old settlement → epoch 2904 (expires at the boundary)
-    let settle_mid = SECS - 14 * DAY; // 14-day-old settlement → epoch 2905 (survives the boundary)
-    let settle_next = SECS + 7 * DAY; // next week → epoch 2908 (the rollover target)
-    assert_eq!(settle_old / 604_800, 2904);
-    assert_eq!(settle_mid / 604_800, 2905);
-    assert_eq!(settle_next / 604_800, 2908);
+    let settle_cur = SECS; // at genesis → epoch 0
+    let settle_old = SECS - 20 * DAY; // 20 days pre-genesis → saturates into epoch 0
+    let settle_next = SECS + 7 * DAY; // next week of network time → epoch 1 (the rollover target)
+    assert_eq!(fp_canonical::epoch_of(settle_cur, SECS), 0);
+    assert_eq!(fp_canonical::epoch_of(settle_old, SECS), 0, "pre-genesis settlements saturate into epoch 0");
+    assert_eq!(fp_canonical::epoch_of(settle_next, SECS), 1);
 
-    // Boot (D5): the current epoch serves. That the boot also keys the older in-window epochs
-    // is asserted by `multiprocess_dkg_and_cross_node_dedup`, on a cluster with no imminent
-    // boundary — here 2904 retires only ~16s after the ~60s boot completes, so an assertion
-    // that it is still alive races the compressed clock on slower hardware.
-    // Budget: 4 gen-0 rounds + the immediately-due 2908 rollover round, height-anchored
-    // (one boot attempt per ping-pass since the driver unification) — ~65 s alone on a
-    // healthy box; a contended CI runner has been measured past the old 3-minute budget,
-    // so give it the margin CI can actually hold (the wait exits on first success).
-    let f_cur = fp_until(&c0, settle_cur, 2400).await.expect("cluster never booted (multi-epoch DKGs)");
+    // Boot: the single gen-0 round keys epoch 0 and it serves. Budget: one driver round,
+    // height-anchored — generous margin for a contended CI runner (the wait exits on
+    // first success).
+    let f_cur = fp_until(&c0, settle_cur, 2400).await.expect("cluster never booted (gen-0 DKG)");
+    // The pre-genesis backlog fingerprints from the very first deployment, under the SAME
+    // epoch-0 key (distinct F — the settlement instant is in the preimage).
+    let f_old = fp_until(&c0, settle_old, 100).await.expect("a pre-genesis settlement must serve at boot");
+    assert_ne!(f_old, f_cur, "distinct settlement instants yield distinct fingerprints");
 
-    // Rollover: epoch 2908 goes Live at its boundary (day 20356 = height 8 compressed) with
-    // NO restart and NO config bump — the whole point.
-    let f_next = fp_until(&c0, settle_next, 400).await.expect("epoch 2908 never rolled in");
+    // Rollover: epoch 1 goes Live at its boundary (day 7 = height 84 compressed; the lead
+    // window opens at day 5) with NO restart and NO config bump — the whole point.
+    // Budget: a rejected probe fails fast (~200 ms/try), so 900 tries comfortably covers
+    // the ~84 blocks to the boundary even at a 1 block/s cadence.
+    let f_next = fp_until(&c0, settle_next, 900).await.expect("epoch 1 never rolled in");
     assert_ne!(f_next, f_cur, "the rolled-in epoch has a fresh key");
 
-    // Across the roll, the current epoch keeps serving byte-stably…
-    let f_cur2 = fp_until(&c0, settle_cur, 100).await.expect("epoch 2907 must keep serving");
-    assert_eq!(f_cur2, f_cur, "epoch 2907's fingerprint drifted across the roll");
+    // Across the roll, epoch 0 keeps serving byte-stably… (asserted well inside the
+    // 252-block gap before its own expiry — see RO_BLOCK_INTERVAL).
+    let f_cur2 = fp_until(&c0, settle_cur, 200).await.expect("epoch 0 must keep serving");
+    assert_eq!(f_cur2, f_cur, "epoch 0's fingerprint drifted across the roll");
 
-    // …and 2904 — whose window ended at the SAME boundary (expires_day 20355) — expires:
-    // shares erased (S4), gateway retired → the compute is rejected. Poll until the
-    // lifecycle bridge has swept it; require THREE consecutive rejections so a transient
-    // combine hiccup can't fake an expiry.
+    // …and once its window closes (expires_day 27 → dropped from day 28 = height 336),
+    // epoch 0 expires: shares erased (S4), gateway retired → the compute is rejected. Poll
+    // until the lifecycle bridge has swept it; require THREE consecutive rejections so a
+    // transient combine hiccup can't fake an expiry.
     let mut consecutive_rejects = 0;
-    for _ in 0..200 {
-        if fp_until(&c0, settle_old, 1).await.is_none() {
+    for _ in 0..800 {
+        if fp_until(&c0, settle_cur, 1).await.is_none() {
             consecutive_rejects += 1;
             if consecutive_rejects == 3 {
                 break;
@@ -429,14 +430,14 @@ async fn multiprocess_epoch_rollover() {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
-    assert_eq!(consecutive_rejects, 3, "epoch 2904 must stop serving after its window closes");
+    assert_eq!(consecutive_rejects, 3, "epoch 0 must stop serving after its window closes");
 
-    // The rejection above must be 2904's EXPIRY, not the committee having stopped serving old
-    // epochs altogether: 2905 is also older than genesis' week but its window runs to day
-    // 20362, well past this boundary, so it must still serve at this very moment. Without this
-    // control the expiry assertion passes just as happily against a wholly broken gateway.
-    let f_mid = fp_until(&c0, settle_mid, 100).await.expect("epoch 2905 is still in-window and must serve");
-    assert_ne!(f_mid, f_cur, "distinct epochs carry distinct keys");
+    // The rejection above must be epoch 0's EXPIRY, not the committee having stopped
+    // serving altogether: epoch 1's window runs to day 34, well past this boundary, so it
+    // must still serve at this very moment. Without this control the expiry assertion
+    // passes just as happily against a wholly broken gateway.
+    let f_next2 = fp_until(&c0, settle_next, 100).await.expect("epoch 1 is still in-window and must serve");
+    assert_eq!(f_next2, f_next, "epoch 1's fingerprint drifted across epoch 0's expiry");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

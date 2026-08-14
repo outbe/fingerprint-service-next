@@ -37,7 +37,7 @@ is `index` and the gRPC port. Write one config per node and start them:
 ```bash
 for i in 0 1 2 3; do
   cat > node$i.conf <<EOF
-node        { seed = 7, size = 4, index = $i, epoch = 2907, base_port = 18100 }
+node        { seed = 7, size = 4, index = $i, base_port = 18100 }
 committee   { combine_timeout_ms = 8000 }
 dedup       { enabled = true, genesis_secs = 1758628800, block_interval_secs = 1 }
 fingerprint { financial_institution_id_schemes = ["dbc", "aba"] }
@@ -50,15 +50,17 @@ for i in 0 1 2 3; do ./target/debug/node-full node$i.conf & done
 ```
 
 A committee serves **every key epoch whose 28-day validity window is open** —
-epochs are settlement weeks (`epoch = floor(settlement_secs / 604800)`), each
-valid from its first day through 21 days past its last. At first boot the
-committee runs one DKG per in-window epoch (the current week plus up to three
-past ones, so settlements dated up to 21 days back are servable from day one),
-and thereafter **rolls forward automatically**: `rollover_lead_days` before each
+epochs are **genesis-relative** settlement weeks, independent of the calendar
+(`epoch = floor((settlement_secs − genesis_secs) / 604800)`; epoch 0 opens at
+`dedup.genesis_secs` and a new epoch opens every 7 days of network time), each
+valid from its first day through 21 days past its last. Settlements dated
+before genesis — possible inside the 21-day acceptance window at launch —
+saturate into epoch 0, so the launch backlog is servable from day one with no
+backfill epochs. At first boot the committee runs the single epoch-0 DKG, and
+thereafter **rolls forward automatically**: `rollover_lead_days` before each
 new week opens, the keyring driver runs a fresh DKG for it — no restart, no
-config bump. `node.epoch` is therefore *bootstrap-only* (the epoch current at
-`genesis_secs`, validated to be in-window); the values above boot at epoch 2907,
-which is what the bundled client's demo transaction settles in.
+config bump. The values above boot at epoch 0, which is what the bundled
+client's demo transaction (settled at the genesis instant) lands in.
 
 Each node logs a boot timeline — peer up, mesh warmup, DKG complete, epoch
 finalized, `ready — serving FingerprintService`. Once ready, drive any node's

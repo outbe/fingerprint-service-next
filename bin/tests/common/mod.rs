@@ -126,9 +126,8 @@ pub struct ClusterOpts {
     pub light_nodes: usize,
     /// Deterministic identity seed shared by every node.
     pub seed: u64,
-    /// Key epoch the committee serves.
-    pub epoch: u32,
-    /// Dedup-plane genesis instant (`dedup.genesis_secs`).
+    /// Dedup-plane genesis instant (`dedup.genesis_secs`) — the origin the key epochs
+    /// count from (epoch 0 opens here; genesis-relative, calendar-independent).
     pub genesis_secs: u64,
     /// P2p base port. ONE identity per host: node `i` listens on `+i`, and light slot `i` (if
     /// any) on `+n+i`. Port budget `n + light`, contiguous.
@@ -282,14 +281,13 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
         std::fs::write(
             &cfg_path,
             format!(
-                "node {{ seed = {}, size = {}, index = {i}, epoch = {}, base_port = {}{light_key} }}\n\
+                "node {{ seed = {}, size = {}, index = {i}, base_port = {}{light_key} }}\n\
                  committee {{ combine_timeout_ms = {} }}\n\
                  dedup {{ {dedup} }}\n\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
                  log {{ level = \"{}\" }}\n",
                 opts.seed,
                 opts.n,
-                opts.epoch,
                 opts.base_port,
                 opts.combine_timeout_ms,
                 opts.grpc_base + i as u16,
@@ -315,15 +313,18 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
         std::fs::write(
             &cfg_path,
             format!(
-                "node {{ seed = {}, size = {}, index = {i}, epoch = {}, base_port = {}{light_key} }}\n\
+                "node {{ seed = {}, size = {}, index = {i}, base_port = {}{light_key} }}\n\
                  committee {{ combine_timeout_ms = {} }}\n\
+                 dedup {{ genesis_secs = {} }}\n\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
                  log {{ level = \"{}\" }}\n",
                 opts.seed,
                 opts.n,
-                opts.epoch,
                 opts.base_port,
                 opts.combine_timeout_ms,
+                // Epochs are genesis-relative, so even a compute-only light node needs the
+                // network's genesis instant to map settlement timestamps to key epochs.
+                opts.genesis_secs,
                 opts.grpc_base + (opts.n + i) as u16,
                 opts.log_level,
             ),
@@ -472,7 +473,7 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
         std::fs::write(
             &cfg_path,
             format!(
-                "node {{ index = {i}, epoch = {} }}\n\
+                "node {{ index = {i} }}\n\
                  mesh {{\n  \
                    listen           = \"127.0.0.1:{}\"\n  \
                    private_key_file = \"{}\"\n\
@@ -482,7 +483,6 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
                  fingerprint {{ financial_institution_id_schemes = [\"dbc\", \"aba\"] }}\n\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
                  log {{ level = \"{}\" }}\n",
-                opts.epoch,
                 opts.base_port + i as u16,
                 dir.join(format!("node{i}.key")).display(),
                 opts.combine_timeout_ms,

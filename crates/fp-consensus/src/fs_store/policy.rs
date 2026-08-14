@@ -287,7 +287,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let state = FsState::<PsoFpV1, deterministic::Context>::open(
                 context.child("state"),
-                DedupConfig::new(TimeAnchor::new(0, 1), "fsm-cap"),
+                DedupConfig::new(TimeAnchor::new(1), "fsm-cap"),
             )
             .await
             .unwrap()

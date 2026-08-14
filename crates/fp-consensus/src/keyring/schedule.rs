@@ -3,7 +3,7 @@
 //! in an identical order. Kept free of I/O so the trigger rules are table-testable.
 //!
 //! This includes the D5 **boot-round** math (§6.1 boot-round unification): the in-window
-//! boot set ([`in_window_epochs`]) and the fresh-vs-recovered partition
+//! boot set ([`boot_epochs`]) and the fresh-vs-recovered partition
 //! ([`partition_boot_epochs`]) that decide which gen-0 ceremonies the driver still owes.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,13 +11,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use fp_state::dedup::TimeAnchor;
 use fp_state::management::canonical_window;
 
-/// The first finalized height whose consensus day reaches `day` (0 if genesis is already
-/// past it) — the deterministic inverse of [`TimeAnchor::current_day`], used to give a
-/// rolled-over epoch the SAME reshare-cadence origin on every node.
+/// The first finalized height whose consensus day reaches the genesis-relative `day` —
+/// the deterministic inverse of [`TimeAnchor::current_day`], used to give a rolled-over
+/// epoch the SAME reshare-cadence origin on every node.
 pub(crate) fn first_height_of_day(anchor: &TimeAnchor, day: u64) -> u64 {
-    let target_secs = day.saturating_mul(86_400);
-    let from_genesis = target_secs.saturating_sub(anchor.genesis_secs);
-    from_genesis.div_ceil(anchor.block_interval_secs.max(1))
+    day.saturating_mul(86_400).div_ceil(anchor.block_interval_secs.max(1))
 }
 
 /// The rollover-window predicate: whether consensus `day` has entered the lead window for
@@ -43,17 +41,14 @@ pub(crate) fn next_epoch_cursor<V>(next_epoch_floor: u32, initial: &BTreeMap<u32
     next_epoch_floor.max(initial.keys().next_back().map_or(0, |&e| e + 1))
 }
 
-/// The D5 boot-set boundary math: `{e : opens_day(e) ≤ genesis_day ≤ expires_day(e)}` with
-/// `L = 7`, `W = 21` — window edges are INCLUSIVE on both sides, and the set clamps (never
-/// underflows) near epoch 0.
-pub fn in_window_epochs(genesis_day: u64) -> Vec<u32> {
-    let newest = (genesis_day / fp_canonical::EPOCH_LEN_DAYS as u64) as u32;
-    (newest.saturating_sub(3)..=newest)
-        .filter(|&e| {
-            let (opens, expires) = canonical_window(e);
-            opens <= genesis_day && genesis_day <= expires
-        })
-        .collect()
+/// The gen-0 boot set. With genesis-relative time, genesis IS day 0 and epoch 0 is the
+/// only epoch whose window contains it (`opens_day(e) = 7e > 0` for every later epoch),
+/// so a cold boot owes exactly one ceremony: epoch 0. Settlements dated before genesis
+/// (the launch-window backlog) saturate into epoch 0 too (`fp_canonical::epoch_of`), so
+/// no backfill epochs exist. Kept as a function (not a bare literal) so the boot-set
+/// shape stays a schedule fact with its own doc + test anchor.
+pub fn boot_epochs() -> Vec<u32> {
+    vec![0]
 }
 
 /// The D5-vs-restart decision (pure, unit-testable): split `boot_epochs` into (a) epochs to
@@ -81,33 +76,18 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
-    /// The D5 boot-set boundary table: `{e : opens_day(e) ≤ genesis_day ≤ expires_day(e)}`
-    /// with `L = 7`, `W = 21` (`opens = 7e`, `expires = 7e + 27`) — window edges are
-    /// INCLUSIVE on both sides, exact 7-day boundaries flip membership on the boundary day
-    /// itself, and the set clamps (never underflows) near epoch 0.
+    /// The boot set is exactly `[0]`: with genesis-relative time, genesis is day 0 and
+    /// only epoch 0's canonical window (`[0, 27]`) contains it — every later epoch opens
+    /// at `7e > 0`. The old Unix-anchored 4-epoch D5 backfill is gone by construction
+    /// (pre-genesis settlements saturate into epoch 0 instead).
     #[test]
-    fn in_window_epochs_covers_the_d5_boundaries() {
-        let cases: &[(u64, &[u32], &str)] = &[
-            // ── genesis / clamp region ─────────────────────────────────────────────────
-            (0, &[0], "genesis day 0 → only epoch 0 exists"),
-            (6, &[0], "all of week 0 → still only epoch 0"),
-            (7, &[0, 1], "opens_day(1): exact 7-day boundary admits epoch 1"),
-            (13, &[0, 1], "last day before opens_day(2)"),
-            (14, &[0, 1, 2], "opens_day(2): exact 7-day boundary admits epoch 2"),
-            (20, &[0, 1, 2], "week 2, clamp still short of 4"),
-            (21, &[0, 1, 2, 3], "opens_day(3): the first full 4-epoch set"),
-            // ── window tail around epoch 0's expiry ────────────────────────────────────
-            (25, &[0, 1, 2, 3], "mid-window inside epoch 3's week"),
-            (27, &[0, 1, 2, 3], "expires_day(0) = 27: epoch 0 in-window through its last day"),
-            (28, &[1, 2, 3, 4], "opens_day(4) = 28: epoch 4 enters, epoch 0 fell out the day before"),
-            // ── steady state (the production shape): always exactly the last 4 weeks ──
-            (20349, &[2904, 2905, 2906, 2907], "opens_day(2907): newest epoch enters"),
-            (20354, &[2904, 2905, 2906, 2907], "steady state mid-week"),
-            (20355, &[2904, 2905, 2906, 2907], "window tail: expires_day(2904), still in"),
-            (20356, &[2905, 2906, 2907, 2908], "opens_day(2908): 2908 enters, 2904 fell out"),
-        ];
-        for &(day, want, note) in cases {
-            assert_eq!(in_window_epochs(day), want, "day {day}: {note}");
+    fn boot_set_is_epoch_zero_alone() {
+        assert_eq!(boot_epochs(), vec![0]);
+        let (opens, expires) = canonical_window(0);
+        assert_eq!(opens, 0, "epoch 0 opens at genesis (day 0)");
+        assert_eq!(expires, 27, "epoch 0 is retained through day 27 (L − 1 + W)");
+        for e in 1..=4u32 {
+            assert!(canonical_window(e).0 > 0, "epoch {e} opens after genesis — never a boot round");
         }
     }
 
@@ -120,32 +100,25 @@ mod tests {
     fn partition_boot_epochs_never_redkgs_a_recovered_epoch() {
         /// (boot_epochs, recovered, want_to_dkg, want_already_finalized, note)
         type Case<'a> = (&'a [u32], &'a [u32], &'a [u32], &'a [u32], &'a str);
-        let boot = [2904u32, 2905, 2906, 2907];
+        let boot = [0u32];
         let cases: &[Case] = &[
             // (boot_epochs, recovered, want_to_dkg, want_already_finalized, note)
-            (&boot, &[], &boot, &[], "fresh deployment: nothing recovered → everything DKGs"),
-            (
-                &boot,
-                &[2904, 2905],
-                &[2906, 2907],
-                &[2904, 2905],
-                "restart shortly after boot: only the never-finalized tail DKGs",
-            ),
+            (&boot, &[], &boot, &[], "fresh deployment: nothing recovered → epoch 0 DKGs"),
             (
                 &boot,
                 &boot,
                 &[],
                 &boot,
-                "restart after full service: NOTHING DKGs (the empty-to_dkg case next_epoch_floor makes safe)",
+                "restart after service: NOTHING DKGs (the empty-to_dkg case next_epoch_floor makes safe)",
             ),
             (
                 &boot,
-                &[1, 2903, 2904],
-                &[2905, 2906, 2907],
-                &[2904],
-                "recovered epochs OUTSIDE the boot window are ignored, not resurrected",
+                &[1, 2, 3],
+                &boot,
+                &[],
+                "recovered rolled-over epochs OUTSIDE the boot set are ignored, not resurrected",
             ),
-            (&[], &[2904], &[], &[], "empty boot set → both halves empty"),
+            (&[], &[0], &[], &[], "empty boot set → both halves empty"),
         ];
         for &(boot_epochs, recovered, want_dkg, want_done, note) in cases {
             let recovered: BTreeSet<u32> = recovered.iter().copied().collect();
@@ -212,16 +185,16 @@ mod tests {
     /// recovered-but-shareless epoch above every chain (the floor) still wins.
     #[test]
     fn next_epoch_cursor_floor_table() {
-        let chains: BTreeMap<u32, ()> = [2904u32, 2905, 2906, 2907].into_iter().map(|e| (e, ())).collect();
+        let chains: BTreeMap<u32, ()> = [4u32, 5, 6, 7].into_iter().map(|e| (e, ())).collect();
         let empty: BTreeMap<u32, ()> = BTreeMap::new();
         let cases: &[(u32, &BTreeMap<u32, ()>, u32, &str)] = &[
             // (next_epoch_floor, initial, want, note)
             (0, &empty, 0, "fresh boot: no chains, no floor → cursor 0"),
             (5, &empty, 5, "recovered floor with no chains → the floor alone drives the cursor"),
-            (0, &chains, 2908, "chains only → max(initial) + 1"),
-            (2905, &chains, 2908, "floor below the chains → chains win"),
-            (2908, &chains, 2908, "floor exactly max + 1 → same cursor"),
-            (2910, &chains, 2910, "post-boot floor past max in-window → the floor wins"),
+            (0, &chains, 8, "chains only → max(initial) + 1"),
+            (5, &chains, 8, "floor below the chains → chains win"),
+            (8, &chains, 8, "floor exactly max + 1 → same cursor"),
+            (10, &chains, 10, "post-boot floor past max in-window → the floor wins"),
         ];
         for &(floor, initial, want, note) in cases {
             assert_eq!(next_epoch_cursor(floor, initial), want, "floor {floor}: {note}");
@@ -229,26 +202,23 @@ mod tests {
     }
 
     /// The deterministic day→height inverse table: `first_height_of_day` is the FIRST height
-    /// whose consensus day reaches the target (`div_ceil`), clamps to 0 when genesis already
-    /// passed the day, and guards a zero block interval. Where genesis has not passed the
-    /// day, the inverse property `current_day(h) ≥ day > current_day(h − 1)` is asserted.
+    /// whose consensus day reaches the genesis-relative target (`div_ceil`; day 0 = genesis =
+    /// height 0), and guards a zero block interval. The inverse property
+    /// `current_day(h) ≥ day > current_day(h − 1)` is asserted for every case.
     #[test]
     fn first_height_of_day_inverse_table() {
-        let cases: &[(u64, u64, u64, u64, &str)] = &[
-            // (genesis_secs, block_interval_secs, day, want, note)
-            (0, 1, 0, 0, "day 0 at genesis → height 0"),
-            (0, 1, 1, 86_400, "1 s cadence → one height per second"),
-            (0, 2, 1, 43_200, "2 s cadence → half the heights"),
-            (0, 7, 1, 12_343, "div_ceil: 86400/7 rounds UP to the first height AT the day"),
-            (200_000, 1, 1, 0, "genesis already past day 1 → height 0"),
-            (200_000, 1, 2, 0, "genesis already past day 2 → height 0"),
-            (200_000, 1, 3, 59_200, "offset genesis: (3·86400 − 200000) heights"),
-            (0, 0, 1, 86_400, "zero interval guarded by max(1)"),
+        let cases: &[(u64, u64, u64, &str)] = &[
+            // (block_interval_secs, day, want, note)
+            (1, 0, 0, "day 0 is genesis → height 0"),
+            (1, 1, 86_400, "1 s cadence → one height per second"),
+            (2, 1, 43_200, "2 s cadence → half the heights"),
+            (7, 1, 12_343, "div_ceil: 86400/7 rounds UP to the first height AT the day"),
+            (0, 1, 86_400, "zero interval guarded by max(1)"),
         ];
-        for &(genesis_secs, interval, day, want, note) in cases {
-            let anchor = TimeAnchor::new(genesis_secs, interval);
+        for &(interval, day, want, note) in cases {
+            let anchor = TimeAnchor::new(interval);
             let h = first_height_of_day(&anchor, day);
-            assert_eq!(h, want, "genesis {genesis_secs}, interval {interval}, day {day}: {note}");
+            assert_eq!(h, want, "interval {interval}, day {day}: {note}");
             if interval > 0 {
                 assert!(anchor.current_day(h) >= day, "{note}: height {h} must have reached day {day}");
                 if h > 0 {

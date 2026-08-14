@@ -61,9 +61,10 @@ impl OprfBackend for P2pOprf {
 #[test]
 fn grpc_front_door_over_p2p_committee() {
     let n = 4usize; // 3f+1, f=1
-    // A settlement instant whose key epoch is 1 (⌊700000/604800⌋ = 1).
+    // A settlement instant whose genesis-relative key epoch is 1 (genesis 0:
+    // ⌊(700000 − 0)/604800⌋ = 1).
     const SECS: u64 = 700_000;
-    let epoch = epoch_of(SECS);
+    let epoch = epoch_of(SECS, 0);
     assert_eq!(epoch, 1);
 
     let executor = deterministic::Runner::timed(Duration::from_secs(300));

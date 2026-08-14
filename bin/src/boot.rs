@@ -23,8 +23,9 @@
 //! `P ∩ D = ∅`, **never** `P ⊆ D`. Get that backwards and every crash during a reshare produces an
 //! unbootable node.
 //!
-//! [`BootDecision::decide`] lifts the per-epoch rule over the WHOLE D5 in-window boot set — the
-//! same [`schedule::in_window_epochs`] set the keyring driver's boot half runs on. The epochs with
+//! [`BootDecision::decide`] lifts the per-epoch rule over the WHOLE boot set — the same
+//! [`schedule::boot_epochs`] set (`[0]` under genesis-relative time) the keyring driver's
+//! boot half runs on. The epochs with
 //! NEITHER artifact are exactly [`schedule::partition_boot_epochs`]' `to_dkg` half (the gen-0
 //! ceremonies the driver still owes); the epochs with BOTH become rejoins, and
 //! [`BootDecision::initial_chains`] hands them onward in the driver's `initial` chain-map shape
@@ -373,9 +374,9 @@ impl RejoinEpoch {
     }
 }
 
-/// The WHOLE-boot decision: [`BootPlan::decide`] lifted over the D5 in-window boot set (the
-/// engine computes it once via [`schedule::in_window_epochs`] and reuses it here, for the
-/// keyring driver, and for the directory-server bridge).
+/// The WHOLE-boot decision: [`BootPlan::decide`] lifted over the boot set (the engine
+/// computes it once via [`schedule::boot_epochs`] and reuses it here, for the keyring
+/// driver, and for the directory-server bridge).
 pub struct BootDecision {
     /// In-window epochs with NEITHER artifact — exactly [`schedule::partition_boot_epochs`]'
     /// `to_dkg` half: the gen-0 ceremonies the keyring driver's boot half still owes. This node
@@ -387,13 +388,13 @@ pub struct BootDecision {
 
 impl BootDecision {
     /// Decide the whole boot: run [`BootPlan::decide`] for every epoch of `boot_epochs`
-    /// (ascending, from [`schedule::in_window_epochs`]) against the recovered directory and the
+    /// (ascending, from [`schedule::boot_epochs`]) against the recovered directory and the
     /// per-epoch loads in `persisted` (a missing key = nothing on disk for that epoch; entries
     /// for epochs outside `boot_epochs` are ignored — out-of-window share files are the expiry
     /// verdicts' job, [`Expiry::expiry_action`], never a boot concern).
     ///
     /// `day` is consensus "today" (the engine dates a restart off the first applied-height
-    /// ping; a fresh network uses the genesis day — the whole boot set is in-window there by
+    /// ping; a fresh network uses day 0 — genesis — where the whole boot set is in-window by
     /// construction). A boot epoch whose window has already CLOSED by `day` is **skipped, not
     /// decided**: the directory keeps an expired epoch as a tombstone (that is what drives
     /// the S4 verdicts) while its share file was — or is about to be — erased, so the

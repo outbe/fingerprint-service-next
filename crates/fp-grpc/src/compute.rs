@@ -24,11 +24,14 @@ use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 pub struct ComputeService<B> {
     oprf: Arc<B>,
     schemes: Arc<SchemePolicy>,
+    /// The network's consensus genesis instant (Unix seconds) — the origin the
+    /// settlement-timestamp → key-epoch mapping counts from (`dedup.genesis_secs`).
+    genesis_secs: u64,
 }
 
 impl<B> Clone for ComputeService<B> {
     fn clone(&self) -> Self {
-        Self { oprf: self.oprf.clone(), schemes: self.schemes.clone() }
+        Self { oprf: self.oprf.clone(), schemes: self.schemes.clone(), genesis_secs: self.genesis_secs }
     }
 }
 
@@ -40,8 +43,10 @@ impl<B: OprfBackend> ComputeService<B> {
     }
 
     /// Build over an already-shared backend (so v1 and v2 can share one committee).
+    /// The epoch origin defaults to `genesis_secs = 0`; production wiring sets the
+    /// network's real genesis instant via [`Self::with_genesis_secs`].
     pub fn from_arc(oprf: Arc<B>) -> Self {
-        Self { oprf, schemes: Arc::new(SchemePolicy::default()) }
+        Self { oprf, schemes: Arc::new(SchemePolicy::default()), genesis_secs: 0 }
     }
 
     /// Accept the given financial-institution identifier schemes instead of the default set — the
@@ -49,6 +54,14 @@ impl<B: OprfBackend> ComputeService<B> {
     /// on the network.
     pub fn with_scheme_policy(mut self, schemes: SchemePolicy) -> Self {
         self.schemes = Arc::new(schemes);
+        self
+    }
+
+    /// Count key epochs from the network's genesis instant (`dedup.genesis_secs`) —
+    /// epochs are genesis-relative, so every node (and every client picking a `PK_e`)
+    /// must use the same origin.
+    pub fn with_genesis_secs(mut self, genesis_secs: u64) -> Self {
+        self.genesis_secs = genesis_secs;
         self
     }
 
@@ -79,6 +92,7 @@ impl<B: OprfBackend> pb::FingerprintService for ComputeService<B> {
             .ok_or_else(|| invalid_argument("transaction_data missing"))?;
         let (epoch, preimage) = preimage_from(
             &self.schemes,
+            self.genesis_secs,
             data.bank_identifier.as_ref(),
             data.amount.as_ref(),
             data.settlement_date,
@@ -120,6 +134,7 @@ impl<B: OprfBackend> pb::FingerprintService for ComputeService<B> {
                 .ok_or_else(|| invalid_argument("transaction_data missing"))?;
             let (epoch, preimage) = preimage_from(
                 &self.schemes,
+                self.genesis_secs,
                 data.bank_identifier.as_ref(),
                 data.amount.as_ref(),
                 data.settlement_date,

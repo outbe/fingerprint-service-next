@@ -1,27 +1,29 @@
 //! Live N-node **epoch-rollover** test, on the deterministic runtime + simulated p2p —
-//! modeled 1:1 on `reshare_live.rs`, with a **compressed** [`TimeAnchor`] (1 h of consensus
-//! time per block, so a settlement week crosses in a couple dozen blocks) driving every
+//! modeled 1:1 on `reshare_live.rs`, with a **compressed** [`TimeAnchor`] (2 h of consensus
+//! time per block, so a settlement week crosses in a few dozen blocks) driving every
 //! trigger from finalized height only — no wall clock anywhere.
 //!
 //! It stands up a faithful slice of `node-full` for every node — the always-on unified FS
-//! engine, the D5 cold boot (one serialized gen-0 DKG per in-window epoch), the merged
-//! Evaluate actor ([`EvalActor`]) with its control mailbox, the multi-epoch lifecycle bridge
-//! (whole-map verdicts + view retire + `DestructionAck` submission), and the
-//! [`KeyringDriver`]. Exactly as in production there is **one p2p identity per host**:
-//! node 0 is both a share-holding committee member AND the host whose front door computes the
-//! fingerprints. Then it asserts, in order:
+//! engine, the cold boot (the single gen-0 DKG for epoch 0 — with genesis-relative time,
+//! genesis IS day 0 and epoch 0 is the only epoch alive at it), the merged Evaluate actor
+//! ([`EvalActor`]) with its control mailbox, the multi-epoch lifecycle bridge (whole-map
+//! verdicts + view retire + `DestructionAck` submission), and the [`KeyringDriver`].
+//! Exactly as in production there is **one p2p identity per host**: node 0 is both a
+//! share-holding committee member AND the host whose front door computes the fingerprints.
+//! Then it asserts, in order:
 //!
-//!   1. **Genesis (D5)**: all 4 in-window epochs (e−3..e) serve concurrently, each with a
-//!      DISTINCT `PK_e` — a settlement dated 20 days before genesis (epoch e−3) fingerprints
-//!      successfully from the very first deployment;
-//!   2. **Rollover**: e+1 finalizes with a fresh, distinct `PK_e` BEFORE its `opens_day`
-//!      (the 2-day lead) and is `Pending` — not servable — until then;
-//!   3. **Boundary**: past `opens_day(e+1)`, e and e+1 serve concurrently and e's
+//!   1. **Genesis**: epoch 0 serves from the very first deployment, with one PK_0 every
+//!      node agrees on — and a settlement dated 20 days before genesis (the launch-window
+//!      backlog) saturates into epoch 0 (`fp_canonical::epoch_of`), so it fingerprints
+//!      under the same key rather than needing backfill epochs;
+//!   2. **Rollover**: epoch 1 finalizes with a fresh, distinct `PK_e` BEFORE its
+//!      `opens_day` = 7 (the 2-day lead) and is `Pending` — not servable — until then;
+//!   3. **Boundary**: past `opens_day(1)`, epochs 0 and 1 serve concurrently and epoch 0's
 //!      fingerprint is byte-stable across the roll;
-//!   4. **Expiry (S4)**: past `expires_day(e−3)`, evaluating e−3 is rejected
+//!   4. **Expiry (S4)**: past `expires_day(0)` = 27, evaluating epoch 0 is rejected
 //!      (`UnknownEpoch` once retired), the four nodes' DestructionAcks reach quorum →
 //!      `is_destroyed`, and node 0's own actor answers `UnknownEpoch`;
-//!   5. **Reshare of e+1**: generation 1 of the rolled-over epoch preserves its `PK_e`
+//!   5. **Reshare of epoch 1**: generation 1 of the rolled-over epoch preserves its `PK_e`
 //!      (rollover keys join the normal proactive-reshare cadence).
 
 use std::collections::BTreeMap;
@@ -54,24 +56,26 @@ type Suite = PsoFpV1;
 
 const N: usize = 4; // committee size; N3f1 quorum(4) = 3
 
-/// Genesis sits on day 25 — inside epoch 3's week (days 21..=27), with epochs 0..=3 all
-/// in-window (`expires_day(0) = 27 ≥ 25`): the D5 cold-boot set is {0, 1, 2, 3}.
-const GENESIS_DAY: u64 = 25;
-const GENESIS_SECS: u64 = GENESIS_DAY * 86_400;
-/// The compressed anchor: 1 h of consensus time per block → 24 blocks per day, so day 28
-/// (epoch 4 opens, epoch 0 expires) arrives at height 72 — under a minute of simulated
-/// time, while leaving boot + the genesis assertions comfortably inside epoch 0's window.
-const BLOCK_INTERVAL_SECS: u64 = 3_600;
-const ANCHOR: TimeAnchor = TimeAnchor::new(GENESIS_SECS, BLOCK_INTERVAL_SECS);
+/// The absolute genesis instant — used ONLY at the external boundary, to demonstrate the
+/// settlement-timestamp → epoch mapping (`fp_canonical::epoch_of`). Consensus time itself
+/// is genesis-relative: day 0 opens at height 0.
+const GENESIS_UNIX_SECS: u64 = 1_758_628_800;
+/// The compressed anchor: 2 h of consensus time per block → 12 blocks per day, so day 28
+/// (epoch 0 expires) arrives at height 336 — comfortably inside the simulated-time budget,
+/// while a 2-day rollover lead window still spans 24 blocks.
+const BLOCK_INTERVAL_SECS: u64 = 7_200;
+const ANCHOR: TimeAnchor = TimeAnchor::new(BLOCK_INTERVAL_SECS);
 
-/// The current epoch at genesis and its rollover successor.
-const EPOCH_CUR: u32 = 3;
-const EPOCH_NEXT: u32 = 4;
-/// Rollover lead (production default): epoch 4 (opens day 28) is due from day 26 = height 24.
+/// The epoch open at genesis (always 0 under genesis-relative time) and its rollover
+/// successor.
+const EPOCH_CUR: u32 = 0;
+const EPOCH_NEXT: u32 = 1;
+/// Rollover lead (production default): epoch 1 (opens day 7) is due from day 5 = height 60.
 const LEAD_DAYS: u64 = 2;
-/// Per-epoch reshare cadence in blocks — far enough out that the rollover + expiry legs run
-/// first, near enough that epoch 4's generation 1 arrives within the budget.
-const R: u64 = 40;
+/// Per-epoch reshare cadence in blocks — far enough out that the rollover + boundary legs
+/// run first, near enough that epoch 1's generation 1 (origin ≈ height 60) arrives well
+/// before the day-28 expiry leg ends the run.
+const R: u64 = 200;
 
 const PHASE_TIMEOUT: Duration = Duration::from_secs(1);
 const AGREE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -167,12 +171,12 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     // Mesh warmup (peer discovery for the DKG sends).
     context.sleep(Duration::from_secs(3)).await;
 
-    // ---- D5 cold boot: one serialized gen-0 DKG per in-window epoch {0, 1, 2, 3}, over the
-    // ONE registered DKG channel per node (the KeyringDkgChannel hands each round a fresh
-    // receiver — a Ceremony consumes one per round). Every node runs the same epochs in the
-    // same ascending order, so the rounds line up. LocalAgreement: reliable honest net, no
-    // engines yet — exactly reshare_live's gen-0 idiom. ----
-    let boot_epochs: Vec<u32> = vec![0, 1, 2, 3];
+    // ---- cold boot: the single gen-0 DKG for epoch 0 (genesis-relative time — no
+    // backfill epochs exist), over the ONE registered DKG channel per node (the
+    // KeyringDkgChannel hands each round a fresh receiver — a Ceremony consumes one per
+    // round). LocalAgreement: reliable honest net, no engines yet — exactly
+    // reshare_live's gen-0 idiom. ----
+    let boot_epochs: Vec<u32> = vec![0];
     let dkg_ns = namespace.clone();
     let mut boot_handles = Vec::with_capacity(N);
     for (idx, key) in node_keys.iter().enumerate() {
@@ -217,20 +221,12 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         node_shares.push(h.await.expect("boot DKG task joined"));
     }
 
-    // Genesis assertion (D5, part 1): every in-window epoch has its own key — the four
-    // PK_e are pairwise DISTINCT (a fresh random k_e per week), and all nodes agree per epoch.
+    // Genesis assertion (part 1): every node agrees on epoch 0's PK_e.
     let boot_pks: BTreeMap<u32, _> =
         boot_epochs.iter().map(|&e| (e, *node_shares[0][&e].sharing.public())).collect();
     for &e in &boot_epochs {
         for s in &node_shares {
             assert_eq!(*s[&e].sharing.public(), boot_pks[&e], "epoch {e}: nodes disagree on PK_e");
-        }
-    }
-    for &a in &boot_epochs {
-        for &b in &boot_epochs {
-            if a != b {
-                assert_ne!(boot_pks[&a].encode(), boot_pks[&b].encode(), "epochs {a}/{b} must have distinct PK_e");
-            }
         }
     }
 
@@ -372,18 +368,21 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         });
     }
 
-    // ---- Genesis (D5, part 2): all four in-window epochs SERVE — including a settlement
-    // dated 20 days before genesis, which lands in epoch 0 (day 5 → ⌊5/7⌋ = 0). ----
-    let settlement_day = GENESIS_DAY - 20;
-    assert_eq!((settlement_day * 86_400) / 604_800, 0, "a 20-day-old settlement is an epoch-0 claim");
+    // ---- Genesis (part 2): epoch 0 SERVES from the very first deployment — and a
+    // settlement dated 20 days before genesis (inside the 21-day acceptance window at
+    // launch) saturates into epoch 0, so the launch backlog needs no backfill epochs. ----
+    assert_eq!(
+        fp_canonical::epoch_of(GENESIS_UNIX_SECS - 20 * 86_400, GENESIS_UNIX_SECS),
+        0,
+        "a 20-day-old settlement at launch is an epoch-0 claim (saturating)"
+    );
     let mut f_at: BTreeMap<u32, Vec<ark_bn254::Fr>> = BTreeMap::new();
     for &e in &boot_epochs {
         let f = compute_fingerprint(&context, &backend, e)
             .await
-            .unwrap_or_else(|| panic!("epoch {e} must serve at genesis (D5)"));
+            .unwrap_or_else(|| panic!("epoch {e} must serve at genesis"));
         f_at.insert(e, f);
     }
-    assert_ne!(f_at[&0], f_at[&EPOCH_CUR], "distinct keys ⇒ distinct fingerprints for one probe");
 
     // ---- start the keyring drivers (each drives its OWN host's mailbox) ----
     for idx in 0..N {
@@ -428,21 +427,21 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         });
     }
 
-    // ---- Rollover: epoch 4 finalizes (lead = 2 days → due from day 26) with a fresh,
-    // DISTINCT PK_e, and is Pending until its opens_day (28). ----
+    // ---- Rollover: epoch 1 finalizes (lead = 2 days → due from day 5) with a fresh,
+    // DISTINCT PK_e, and is Pending until its opens_day (7). ----
     let (opens_next, _) = canonical_window(EPOCH_NEXT);
     let day_at_finalize = wait_for_epoch_finalized(&context, &fs_handles[0], EPOCH_NEXT)
         .await
-        .expect("epoch 4 never finalized (rollover did not run)");
+        .expect("epoch 1 never finalized (rollover did not run)");
     assert!(
         day_at_finalize < opens_next,
         "rollover must land BEFORE opens_day({EPOCH_NEXT}) = {opens_next}; landed on day {day_at_finalize}"
     );
     let dir = fs_handles[0].directory().await.expect("directory");
-    let g0 = dir.get_generation(EPOCH_NEXT, 0, opens_next).expect("epoch 4 gen-0 record");
+    let g0 = dir.get_generation(EPOCH_NEXT, 0, opens_next).expect("epoch 1 gen-0 record");
     let pk_next = g0.pk_e;
     for &e in &boot_epochs {
-        assert_ne!(pk_next.encode(), boot_pks[&e].encode(), "epoch 4 must have a FRESH key (not epoch {e}'s)");
+        assert_ne!(pk_next.encode(), boot_pks[&e].encode(), "epoch 1 must have a FRESH key (not epoch {e}'s)");
     }
     // Pending before opens_day: the directory verdict says so for every pre-open day, and
     // the data plane refuses to serve it (nodes hold it Pending → no shard answers).
@@ -451,21 +450,21 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     if current_day(&fs_handles[0]).await < opens_next {
         assert!(
             backend.fingerprint_batch(EPOCH_NEXT, vec![PROBE.to_vec()]).await.is_err(),
-            "epoch 4 must NOT serve before its opens_day"
+            "epoch 1 must NOT serve before its opens_day"
         );
     }
 
-    // ---- Boundary: past opens_day(4) — e and e+1 serve concurrently; e's fingerprint is
-    // byte-stable across the roll. (Day 28 is also expires_day(0)+1 — the expiry leg below.) ----
+    // ---- Boundary: past opens_day(1) = 7 — epochs 0 and 1 serve concurrently; epoch 0's
+    // fingerprint is byte-stable across the roll. ----
     wait_for_day(&context, &fs_handles[0], opens_next).await;
     let f_next = compute_fingerprint(&context, &backend, EPOCH_NEXT)
         .await
-        .expect("epoch 4 must serve from its opens_day");
+        .expect("epoch 1 must serve from its opens_day");
     assert_ne!(f_next, f_at[&EPOCH_CUR], "fresh key ⇒ different fingerprint for the probe");
     let f_cur = compute_fingerprint(&context, &backend, EPOCH_CUR)
         .await
-        .expect("epoch 3 must keep serving across the roll");
-    assert_eq!(f_cur, f_at[&EPOCH_CUR], "epoch 3's fingerprint drifted across the rollover");
+        .expect("epoch 0 must keep serving across the roll");
+    assert_eq!(f_cur, f_at[&EPOCH_CUR], "epoch 0's fingerprint drifted across the rollover");
 
     // ---- Expiry (S4): past expires_day(0) = 27, the verdicts erase every node's epoch-0
     // share, the four DestructionAcks reach quorum(4) = 3 → is_destroyed, and node 0's own
@@ -485,7 +484,8 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         "expired epoch 0 must be retired from node 0's actor (UnknownEpoch)"
     );
     // The directory keeps a public tombstone (clean EXPIRED replies, not amnesia).
-    assert_eq!(fs_handles[0].epoch_status(0, opens_next).await, Some(EpochStatus::Expired));
+    let past_expiry = canonical_window(0).1 + 1; // day 28
+    assert_eq!(fs_handles[0].epoch_status(0, past_expiry).await, Some(EpochStatus::Expired));
 
     // ---- Reshare of e+1: generation 1 of the rolled-over epoch preserves its PK_e. ----
     assert!(
@@ -496,11 +496,11 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                 .is_some_and(|d| d.latest_generation(EPOCH_NEXT) >= Some(1))
         })
         .await,
-        "epoch 4 never resharded to generation 1"
+        "epoch 1 never resharded to generation 1"
     );
     let dir = fs_handles[0].directory().await.expect("directory");
-    let g1 = dir.get_generation(EPOCH_NEXT, 1, opens_next).expect("epoch 4 gen-1 record");
-    assert_eq!(g1.pk_e.encode(), pk_next.encode(), "reshare of epoch 4 CHANGED PK_e — k_e not preserved");
+    let g1 = dir.get_generation(EPOCH_NEXT, 1, opens_next).expect("epoch 1 gen-1 record");
+    assert_eq!(g1.pk_e.encode(), pk_next.encode(), "reshare of epoch 1 CHANGED PK_e — k_e not preserved");
 }
 
 /// Compute the fingerprint for [`PROBE`] under `epoch` via node 0's front door, retrying
@@ -534,7 +534,7 @@ async fn current_day(handle: &FsMailbox<Suite>) -> u64 {
 /// was first OBSERVED on (an upper bound on its landing day — tight enough here, where a
 /// poll happens every 500 ms of simulated time and a day is ~17 s of block production).
 async fn wait_for_epoch_finalized<E: Clock>(ctx: &E, handle: &FsMailbox<Suite>, epoch: u32) -> Option<u64> {
-    for _ in 0..400 {
+    for _ in 0..2400 {
         let day = current_day(handle).await;
         if handle.epoch_status(epoch, day).await.is_some() {
             return Some(day);
@@ -546,7 +546,7 @@ async fn wait_for_epoch_finalized<E: Clock>(ctx: &E, handle: &FsMailbox<Suite>, 
 
 /// Sleep-poll until the consensus day reaches `day`.
 async fn wait_for_day<E: Clock>(ctx: &E, handle: &FsMailbox<Suite>, day: u64) {
-    for _ in 0..400 {
+    for _ in 0..2400 {
         if current_day(handle).await >= day {
             return;
         }
@@ -562,7 +562,7 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    for _ in 0..400 {
+    for _ in 0..2400 {
         if probe().await {
             return true;
         }

@@ -13,6 +13,10 @@ use fp_canonical::{
 };
 
 /// (input bank_id, normalized, ccy, base, atto, direction, settlement_secs, epoch, canonical hex)
+///
+/// `epoch` is the key epoch at `genesis_secs = 0` — epochs are genesis-relative
+/// (`⌊(secs − genesis) / 604800⌋`), so the column pins the arithmetic, not a
+/// deployment's numbering (each network counts from its own genesis instant).
 struct Vector {
     raw_bank: &'static str,
     norm_bank: &'static str,
@@ -94,12 +98,30 @@ fn canonical_matches_spec0002_bytes() {
 #[test]
 fn epoch_derives_from_settlement_seconds() {
     for v in VECTORS {
-        assert_eq!(epoch_of(v.secs), v.epoch, "epoch for {}", v.raw_bank);
+        assert_eq!(epoch_of(v.secs, 0), v.epoch, "epoch for {}", v.raw_bank);
     }
-    // Epoch is ⌊secs / (7·86400)⌋ — one week per epoch, seconds-derived.
-    assert_eq!(epoch_of(0), 0);
-    assert_eq!(epoch_of(604_799), 0);
-    assert_eq!(epoch_of(604_800), 1);
+    // Epoch is ⌊(secs − genesis) / (7·86400)⌋ — one week per epoch, seconds-derived,
+    // counted from the network's genesis instant.
+    assert_eq!(epoch_of(0, 0), 0);
+    assert_eq!(epoch_of(604_799, 0), 0);
+    assert_eq!(epoch_of(604_800, 0), 1);
+}
+
+/// Epochs are genesis-relative: the same settlement instant lands in a different
+/// epoch on networks with different genesis instants, epoch 0 opens exactly at
+/// genesis, and a pre-genesis settlement (the launch-window backlog) saturates
+/// into epoch 0 instead of underflowing.
+#[test]
+fn epoch_is_genesis_relative_and_saturates_before_genesis() {
+    const GENESIS: u64 = 1_758_628_800;
+    // Genesis itself opens epoch 0; the boundary is 7 days of network time later.
+    assert_eq!(epoch_of(GENESIS, GENESIS), 0);
+    assert_eq!(epoch_of(GENESIS + 604_799, GENESIS), 0);
+    assert_eq!(epoch_of(GENESIS + 604_800, GENESIS), 1);
+    // A settlement 20 days before genesis (inside the 21-day acceptance window at
+    // launch) shares epoch 0 — never a panic, never a huge wrapped epoch.
+    assert_eq!(epoch_of(GENESIS - 20 * 86_400, GENESIS), 0);
+    assert_eq!(epoch_of(0, GENESIS), 0);
 }
 
 /// Seconds precision is real: two settlements one second apart on the same day
