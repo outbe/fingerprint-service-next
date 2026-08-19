@@ -12,6 +12,10 @@
 //!   with an in-context dedup `loader_context`, and `SealBatch`. Carries the optional
 //!   BDP/TEE signature fields for the later identity milestone (not yet verified).
 //!
+//! Beside them, the same socket serves the gRPC-standard **`grpc.health.v1.Health`**
+//! (Check + Watch) fed by the engine lifecycle through a [`HealthReporter`] — see
+//! [`health`].
+//!
 //! Both drive the OPRF (`canonical(tx) → H1 → blind → committee Evaluate → Combine →
 //! unblind → finalize → F`). Error handling follows the BDP pattern (see [`error`]):
 //! a domain [`FpError`] mapped centrally to a `Status` with a typed detail. Internode
@@ -35,6 +39,7 @@ mod compute;
 mod convert;
 pub mod dedup;
 pub mod error;
+pub mod health;
 #[cfg(test)]
 mod oprf;
 pub mod oprf_backend;
@@ -44,6 +49,7 @@ mod service;
 pub use compute::ComputeService;
 pub use dedup::{DedupBackend, DedupBackendError, NoDedup};
 pub use error::{fp_error_to_status, FpError};
+pub use health::HealthReporter;
 pub use oprf_backend::{OprfBackend, OprfBackendError};
 pub use server::{serve, serve_compute};
 #[cfg(feature = "tls")]

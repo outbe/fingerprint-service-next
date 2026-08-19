@@ -25,6 +25,11 @@ fp-types = { path = "../fp-types" }
 ark-bn254.workspace = true # `Fr` — the `OprfBackend` result element (fp-core already pulls it)
 thiserror.workspace = true
 tracing = "0.1"
+# The grpc.health.v1 registry (`health`): one watch channel per registered service —
+# single writer (the engine lifecycle), many readers (Check/Watch streams). volo already
+# depends on tokio, so this adds no new transitive weight.
+tokio = { version = "1", features = ["sync"] }
+futures = "0.3" # the Watch stream (unfold over a watch::Receiver)
 
 [dev-dependencies]
 # One-process wiring test: gRPC front door → p2p committee on the det. runtime.
