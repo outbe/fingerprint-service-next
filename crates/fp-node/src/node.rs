@@ -101,6 +101,12 @@ impl<S: FpSuite> FpNode<S> {
     /// `Live` back to the passed value. Keeps the last
     /// [`generations_retained`](FpNode::with_generations_retained) generations.
     pub fn install_epoch(&mut self, epoch: u32, generation: u32, share: Share, status: EpochStatus) {
+        // STATED GUARD (docs/engine-state-machine.md §2.3 reversibility table): `or_insert`
+        // takes the passed `status` only when the epoch is NOT yet held — an install into an
+        // already-held epoch must never regress its driven status (the eval actor always
+        // passes `Pending` here, so a reshare generation landing in a Live epoch would
+        // otherwise silently stop it serving until the next verdict tick). Pinned by
+        // `install_into_live_never_regresses_to_pending` in `tests/node.rs`.
         let key = self.keys.entry(epoch).or_insert(EpochKey { shares: BTreeMap::new(), status });
         key.shares.insert(generation, share);
         // Keep only the last N generations — a superseded share's secret scalar zeroizes on
