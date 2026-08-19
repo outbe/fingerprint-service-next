@@ -176,6 +176,28 @@ fn keyring_rings_generations_and_forgets_all() {
     ));
 }
 
+/// The `install_epoch` no-regress guard, stated (docs/engine-state-machine.md §2.3): the
+/// eval actor's install path always passes `Pending`, so installing a reshare generation
+/// into a LIVE epoch must keep it Live — regressing to the passed status would silently
+/// stop the epoch serving until the next verdict tick. (The `or_insert` in `install_epoch`
+/// is what carries this; a first install still takes the passed status.)
+#[test]
+fn install_into_live_never_regresses_to_pending() {
+    let mut rng = StdRng::seed_from_u64(0x600D);
+    let dealt = Ceremony::<PsoFpV1>::run_local(&mut rng, b"PSO-FP-v1-dkg", 7).expect("DKG");
+
+    let mut node = FpNode::<PsoFpV1>::new();
+    // The first install DOES take the passed status (a fresh epoch is genuinely Pending)…
+    node.install_epoch(EPOCH, 0, dealt.shares[0].clone(), EpochStatus::Pending);
+    assert!(!node.is_live(EPOCH), "a first install takes the passed status");
+    node.set_status(EPOCH, EpochStatus::Live).unwrap();
+
+    // …but a later install into the now-Live epoch must NOT regress it.
+    node.install_epoch(EPOCH, 1, dealt.shares[1].clone(), EpochStatus::Pending);
+    assert!(node.is_live(EPOCH), "a reshare install must not regress Live to Pending");
+    assert_eq!(node.retained_generations(EPOCH), vec![0, 1], "both generations held");
+}
+
 /// The share ring keeps EXACTLY `N = active_generations` generations when built with a
 /// non-default `N` — the retention window is config-driven, not hardcoded to 3. Proves the
 /// node-ring half of the "three aligned retention windows" invariant for `N ≠ 3`.

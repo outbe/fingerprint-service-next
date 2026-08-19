@@ -663,6 +663,86 @@ impl Expiry {
     }
 }
 
+// ----- the per-epoch serving state (docs/engine-state-machine.md §2.3) -----
+
+/// One epoch's runtime serving state — the per-epoch sub-machine of
+/// `docs/engine-state-machine.md` §2.3. The lifecycle bridge owns the authoritative
+/// `BTreeMap<u32, EpochServing>` (single-owner actor state, per the house rule) and derives
+/// it on every verdict tick through the pure [`serving_transition`]; before this type the
+/// states lived scattered across `FpNode`'s [`EpochStatus`], [`Expiry`]'s private sets, and
+/// the keyring driver's shareless-log dedup, and the two interesting ones —
+/// [`EraseWithheld`](Self::EraseWithheld) and [`RelayOnly`](Self::RelayOnly) — had no
+/// representation at all. A logs/tests surface only: the gRPC health protocol stays boolean
+/// per service (the settled §4 decision), so this map is never wired onto it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochServing {
+    /// No Live verdict yet: the window has not opened, or no verdict has been finalized for
+    /// the epoch at all. The load-bearing D4 default — an epoch missing from a verdict map
+    /// is treated as Pending, never demoted, so nothing regresses on a partial map.
+    Pending,
+    /// In-window and served: this host answers `"Q"` for it and gathers.
+    Live,
+    /// Past its window: the disk share is erased and the view retired (S4); the directory
+    /// record that remains is the public tombstone. Terminal — the calendar is monotone.
+    Expired,
+    /// The expiry verdict fired but the DISK erase FAILED: [`Expiry::expiry_action`]
+    /// withheld the verdict (the in-memory share is the only trace of a share still on
+    /// disk) and retries on the next ping / wall-clock backstop. Its `held` return is what
+    /// drives this state — it is no longer discarded at the call sites.
+    EraseWithheld,
+    /// A recovered directory record this host holds NO local share for (the restart gap):
+    /// the epoch's view is installed so the host still gathers/relays compute for the
+    /// committee, but it cannot answer `"Q"`. The one true back-edge of the machine:
+    /// a reshare round re-admitting this host (`install_generation`) flips it
+    /// [`Live`](Self::Live).
+    RelayOnly,
+}
+
+/// The pure per-epoch serving transition (§2.3): compute the next serving map from the
+/// previous one, this tick's day-derived `verdicts`, [`Expiry::expiry_action`]'s `held`
+/// return, and the bridge's current relay-only set (boot-seeded, cleared per epoch when a
+/// share install is observed). Table-testable; the lifecycle bridge calls it and logs the
+/// result on change.
+///
+/// Precedence per epoch (over `prev ∪ verdicts ∪ relay_only`):
+///
+/// 1. `held` → [`EraseWithheld`](EpochServing::EraseWithheld) — the erase failed this tick,
+///    whatever the map said before;
+/// 2. an `Expired` verdict → [`Expired`](EpochServing::Expired) — including a relay-only
+///    epoch (nothing was held for it, its record is the S4 tombstone);
+/// 3. membership in `relay_only` → [`RelayOnly`](EpochServing::RelayOnly) — a Live verdict
+///    does not override it: the committee serves the epoch, this host still cannot answer
+///    `"Q"` for it until a share install clears the set (the one back-edge);
+/// 4. a `Pending`/`Live` verdict → the matching state;
+/// 5. no verdict → the previous state, defaulting to
+///    [`Pending`](EpochServing::Pending) (the D4 rule: absence never demotes).
+pub fn serving_transition(
+    prev: &BTreeMap<u32, EpochServing>,
+    verdicts: &BTreeMap<u32, EpochStatus>,
+    held: &[u32],
+    relay_only: &BTreeSet<u32>,
+) -> BTreeMap<u32, EpochServing> {
+    let epochs: BTreeSet<u32> =
+        prev.keys().chain(verdicts.keys()).chain(relay_only.iter()).copied().collect();
+    epochs
+        .into_iter()
+        .map(|e| {
+            let state = if held.contains(&e) {
+                EpochServing::EraseWithheld
+            } else {
+                match (verdicts.get(&e), relay_only.contains(&e)) {
+                    (Some(EpochStatus::Expired), _) => EpochServing::Expired,
+                    (_, true) => EpochServing::RelayOnly,
+                    (Some(EpochStatus::Live), false) => EpochServing::Live,
+                    (Some(EpochStatus::Pending), false) => EpochServing::Pending,
+                    (None, false) => prev.get(&e).copied().unwrap_or(EpochServing::Pending),
+                }
+            };
+            (e, state)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1186,6 +1266,79 @@ mod tests {
         );
         assert!(!on_disk(&dir, 9).is_empty(), "the failing epoch's file survives to retry");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----- the per-epoch serving transition (docs/engine-state-machine.md §2.3) -----
+
+    fn served(entries: &[(u32, EpochServing)]) -> BTreeMap<u32, EpochServing> {
+        entries.iter().copied().collect()
+    }
+
+    /// `Live → EraseWithheld` on a held epoch: the expiry verdict fired but the disk erase
+    /// failed, and the `held` return (no longer discarded) drives the state.
+    #[test]
+    fn a_held_erase_moves_live_to_erase_withheld() {
+        let next = serving_transition(
+            &served(&[(4, EpochServing::Live)]),
+            &BTreeMap::from([(4, EpochStatus::Expired)]),
+            &[4],
+            &BTreeSet::new(),
+        );
+        assert_eq!(next, served(&[(4, EpochServing::EraseWithheld)]));
+    }
+
+    /// `EraseWithheld → Expired` once the retry succeeds: the epoch is still
+    /// Expired-verdicted but no longer held.
+    #[test]
+    fn a_successful_erase_retry_moves_erase_withheld_to_expired() {
+        let next = serving_transition(
+            &served(&[(4, EpochServing::EraseWithheld)]),
+            &BTreeMap::from([(4, EpochStatus::Expired)]),
+            &[],
+            &BTreeSet::new(),
+        );
+        assert_eq!(next, served(&[(4, EpochServing::Expired)]));
+    }
+
+    /// The load-bearing D4 default: an epoch missing from the verdict map is never demoted —
+    /// a Pending epoch stays Pending, and a Live epoch keeps its state too.
+    #[test]
+    fn missing_from_verdicts_never_demotes() {
+        let prev = served(&[(7, EpochServing::Pending), (8, EpochServing::Live)]);
+        let next = serving_transition(&prev, &BTreeMap::new(), &[], &BTreeSet::new());
+        assert_eq!(next, prev, "absence from a verdict map carries no information");
+    }
+
+    /// The one true back-edge: a relay-only epoch holds RelayOnly even under a Live verdict
+    /// (the committee serves it; this host cannot answer "Q"), and flips Live only once the
+    /// observed share install clears it from the relay-only set.
+    #[test]
+    fn relay_only_goes_live_only_on_a_share_install() {
+        let live_verdict = BTreeMap::from([(9, EpochStatus::Live)]);
+        let seeded: BTreeSet<u32> = [9].into_iter().collect();
+        let next = serving_transition(&BTreeMap::new(), &live_verdict, &[], &seeded);
+        assert_eq!(
+            next,
+            served(&[(9, EpochServing::RelayOnly)]),
+            "a Live verdict must not override a missing share"
+        );
+        // The driver's reshare round installs a share → the bridge clears the set → Live.
+        let next = serving_transition(&next, &live_verdict, &[], &BTreeSet::new());
+        assert_eq!(next, served(&[(9, EpochServing::Live)]));
+    }
+
+    /// An expired relay-only epoch is Expired, not RelayOnly: nothing was ever held for it
+    /// and its directory record is the S4 tombstone.
+    #[test]
+    fn an_expired_relay_only_epoch_is_expired() {
+        let seeded: BTreeSet<u32> = [3].into_iter().collect();
+        let next = serving_transition(
+            &served(&[(3, EpochServing::RelayOnly)]),
+            &BTreeMap::from([(3, EpochStatus::Expired)]),
+            &[],
+            &seeded,
+        );
+        assert_eq!(next, served(&[(3, EpochServing::Expired)]));
     }
 
     /// The S4 wall-clock backstop deadline table (`docs/consensus-time.md` §6):
