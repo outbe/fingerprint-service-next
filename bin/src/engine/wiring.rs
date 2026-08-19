@@ -32,6 +32,7 @@
 //! absorbs mesh formation now that the warmup sleep is gone) → Evaluate plane → boot probe
 //! → directory sync → compute-only gRPC.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use commonware_p2p::authenticated::lookup;
@@ -48,7 +49,7 @@ use fp_state::fs::FsCommand;
 use fp_state::management::canonical_window;
 use fp_types::Suite;
 
-use crate::boot::Expiry;
+use crate::boot::{serving_transition, EpochServing, Expiry};
 use crate::config::Config;
 use crate::sharefile::ShareFileStore;
 
@@ -114,6 +115,13 @@ impl DestructionAckForwarder {
 /// of a share still on disk) and retries on the next ping; `Expiry` owns the one-shot
 /// erase/retire bookkeeping. The ordering, the withhold rule, and their tests live in
 /// [`crate::boot`] — this bridge stays the thin actor around them.
+///
+/// The bridge is also the ONE owner of the per-epoch [`EpochServing`] map
+/// (`docs/engine-state-machine.md` §2.3): derived on every verdict tick by the pure
+/// [`serving_transition`] from the verdicts, `expiry_action`'s `held` return, and the
+/// relay-only set, and logged ON CHANGE only — the `lifecycle_snapshot` surface, a
+/// logs/tests read (the gRPC health protocol stays boolean per service by the settled
+/// decision).
 pub struct LifecycleBridge {
     /// The FS plane: applied-block pings + per-day status verdicts.
     pub(super) fs_handle: FsMailbox<Suite>,
@@ -129,6 +137,18 @@ pub struct LifecycleBridge {
     pub(super) watch_epoch: u32,
     /// The engine's boot stopwatch (for that log line).
     pub(super) boot_start: Instant,
+    /// The boot-seeded [`EpochServing::RelayOnly`] set: boot epochs with a recovered
+    /// directory record this host neither rejoined nor owes a gen-0 ceremony for (computed
+    /// by the lifecycle chain at construction — it knows the boot decision's split). The
+    /// bridge owns it from here and clears an epoch when a share install is observed.
+    pub(super) relay_only: BTreeSet<u32>,
+    /// The ShareInstalled feed — the §2.3 back-edge's observation seam: every bin-side
+    /// `install_generation` call site (the rejoin loop and the keyring driver's `EvalSink`)
+    /// reports its epoch here after a successful share-ring install, so a reshare
+    /// re-admission clears that epoch's RelayOnly. Chosen over threading share presence out
+    /// of the eval actor: the actor's ring is its own single-owner state, and every install
+    /// already flows through these two call sites.
+    pub(super) share_installed: mpsc::UnboundedReceiver<u32>,
 }
 
 /// S4 wall-clock backstop margin (`docs/consensus-time.md` §6): how far past an epoch's
@@ -143,7 +163,16 @@ const S4_BACKSTOP_POLL: Duration = Duration::from_secs(60);
 impl LifecycleBridge {
     /// Run until the FS plane closes.
     pub(super) async fn run(self, ctx: Ctx) {
-        let Self { fs_handle, calendar, mailbox, store, watch_epoch, boot_start } = self;
+        let Self {
+            fs_handle,
+            calendar,
+            mailbox,
+            store,
+            watch_epoch,
+            boot_start,
+            mut relay_only,
+            mut share_installed,
+        } = self;
         let Some(mut pings) = fs_handle.subscribe().await else {
             tracing::warn!("lifecycle bridge: FS plane closed before subscribe");
             return;
@@ -154,6 +183,10 @@ impl LifecycleBridge {
         // wall-clock backstop below shares it, so a backstop-erased epoch is never
         // re-erased (or re-retired) when pings resume — and vice versa.
         let mut expiry = Expiry::new();
+        // The authoritative per-epoch serving map (§2.3), single-owned here. Seeded now so
+        // a boot-time RelayOnly set is visible in the log before the first verdict lands.
+        let mut serving = BTreeMap::new();
+        advance_serving(&mut serving, &BTreeMap::new(), &[], &relay_only);
         loop {
             commonware_macros::select! {
                 ping = pings.recv() => {
@@ -174,8 +207,11 @@ impl LifecycleBridge {
                         logged_live = true;
                     }
                     // DISK before memory (S4): failures are logged + withheld inside, and re-fire
-                    // with the next ping's verdicts — nothing to do with the returned held set here.
-                    let _held = expiry.expiry_action(verdicts, &store, &mailbox);
+                    // with the next ping's verdicts. The returned held set is no longer
+                    // discarded — it drives the EraseWithheld entries of the serving map.
+                    let held = expiry.expiry_action(verdicts.clone(), &store, &mailbox);
+                    drain_installs(&mut share_installed, &mut relay_only);
+                    advance_serving(&mut serving, &verdicts, &held, &relay_only);
                 },
                 _ = ctx.sleep(S4_BACKSTOP_POLL) => {
                     // The S4 wall-clock backstop: consensus time freezes when the chain
@@ -204,7 +240,9 @@ impl LifecycleBridge {
                                     "S4 wall-clock backstop: calendar-expired share material on \
                                      disk with no consensus ping to erase it — erasing now"
                                 );
-                                let _held = expiry.expiry_action(verdicts, &store, &mailbox);
+                                let held = expiry.expiry_action(verdicts.clone(), &store, &mailbox);
+                                drain_installs(&mut share_installed, &mut relay_only);
+                                advance_serving(&mut serving, &verdicts, &held, &relay_only);
                             }
                         }
                         Err(err) => tracing::warn!(
@@ -215,6 +253,42 @@ impl LifecycleBridge {
                 },
             }
         }
+    }
+}
+
+/// Fold every ShareInstalled event received since the last tick into the relay-only set —
+/// the observation half of the §2.3 back-edge (the `RelayOnly → Live` flip itself lands in
+/// the next [`advance_serving`] with that tick's verdicts). Non-blocking by design: the
+/// events need no wakeup of their own, because a share install is itself ping-driven (the
+/// driver's rounds), so the very cadence that produced it also delivers the next tick. A
+/// closed feed (every sender gone — the plane is closing) just stops producing.
+fn drain_installs(feed: &mut mpsc::UnboundedReceiver<u32>, relay_only: &mut BTreeSet<u32>) {
+    // `Err` is Empty (nothing since the last tick) or Closed (every sender gone) — both
+    // simply end the drain; a closed feed is re-consulted next tick at zero cost.
+    while let Ok(epoch) = feed.try_recv() {
+        if relay_only.remove(&epoch) {
+            tracing::info!(
+                epoch,
+                "share installed for a relay-only epoch — re-admitted (RelayOnly → Live at \
+                 the next verdict tick)"
+            );
+        }
+    }
+}
+
+/// Advance the per-epoch serving map through the pure [`serving_transition`] and log it ON
+/// CHANGE only — the `lifecycle_snapshot` surface (§2.3): one compact `info!` line per
+/// actual lifecycle change, never per ping.
+fn advance_serving(
+    serving: &mut BTreeMap<u32, EpochServing>,
+    verdicts: &BTreeMap<u32, EpochStatus>,
+    held: &[u32],
+    relay_only: &BTreeSet<u32>,
+) {
+    let next = serving_transition(serving, verdicts, held, relay_only);
+    if next != *serving {
+        tracing::info!(serving = ?next, "lifecycle_snapshot: per-epoch serving state changed");
+        *serving = next;
     }
 }
 

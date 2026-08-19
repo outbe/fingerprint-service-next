@@ -17,7 +17,7 @@
 //! in-flight consensus messages drain instead of dying with their transport. The states'
 //! `phase_name()` gives the boot timeline a uniform vocabulary (§4.2).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
 use commonware_p2p::authenticated::lookup::{self, Network};
+use futures::channel::mpsc;
 use commonware_p2p::{Address, AddressableManager};
 use commonware_runtime::{Clock, Handle, Spawner, Supervisor};
 use commonware_utils::ordered::{Map, Set};
@@ -768,8 +769,25 @@ impl BootDecided {
         let forwarder = DestructionAckForwarder { fs_handle: fs_handle.clone(), erased: erased_rx };
         core.ctx.child("destruction_ack").spawn(move |_| forwarder.run());
 
+        // The RelayOnly seed (docs/engine-state-machine.md §2.3): boot epochs with a
+        // recovered directory record this host neither rejoins nor owes a gen-0 ceremony
+        // for — exactly the epochs whose post-gate view install (`start_serving`) makes
+        // this host gather/relay without ever answering "Q". The chain computes it here
+        // because only the boot decision knows the split; the bridge owns it from here.
+        let relay_only: BTreeSet<u32> = boot_epochs
+            .iter()
+            .copied()
+            .filter(|e| !decision.to_dkg.contains(e) && !decision.rejoins.contains_key(e))
+            .collect();
+        // The ShareInstalled feed: both bin-side `install_generation` call sites (the
+        // rejoin loop and the driver's `EvalSink`) report each installed epoch, so a
+        // reshare re-admission clears its RelayOnly — the §2.3 back-edge. Unbounded by
+        // contract: at most one event per completed round / persisted record.
+        let (installed_tx, installed_rx) = mpsc::unbounded();
+
         // The keyring lifecycle bridge: consensus status verdicts → the actor's keyring,
-        // with the S4 expiry routed disk-first through `boot::Expiry` over this same store.
+        // with the S4 expiry routed disk-first through `boot::Expiry` over this same store,
+        // and the per-epoch `EpochServing` map single-owned inside.
         let bridge = LifecycleBridge {
             fs_handle: fs_handle.clone(),
             calendar: core.calendar(),
@@ -777,6 +795,8 @@ impl BootDecided {
             store: share_store.clone(),
             watch_epoch,
             boot_start: core.boot_start,
+            relay_only,
+            share_installed: installed_rx,
         };
         core.ctx.child("lifecycle").spawn(move |c| bridge.run(c));
 
@@ -796,6 +816,7 @@ impl BootDecided {
             dir_at_decision,
             backend,
             mailbox,
+            installed_tx,
         }
     }
 }
@@ -822,6 +843,11 @@ pub struct EvalPlaneUp {
     /// [`LifecycleBridge`]) and the keyring driver's `install_generation` / `install_view`.
     /// One identity, one mailbox.
     mailbox: EvalMailbox,
+    /// The [`LifecycleBridge`]'s ShareInstalled feed (§2.3): every bin-side
+    /// `install_generation` reports its epoch through this sender — the rejoin loop below
+    /// directly, the keyring driver via [`EvalSink`] — so a RelayOnly epoch a reshare round
+    /// re-admits flips Live in the bridge's serving map.
+    installed_tx: mpsc::UnboundedSender<u32>,
 }
 
 impl EvalPlaneUp {
@@ -885,6 +911,7 @@ impl EvalPlaneUp {
             dir_at_decision,
             backend,
             mailbox,
+            installed_tx,
         } = self;
         let n = node_set.len();
         for (&e, rejoin) in &decision.rejoins {
@@ -896,6 +923,10 @@ impl EvalPlaneUp {
                     )));
                 }
             }
+            // Report the install to the lifecycle bridge (a rejoined epoch is never
+            // relay-only, so this is a stated no-op — the invariant is "EVERY share
+            // install clears RelayOnly", not "the driver's do").
+            let _ = installed_tx.unbounded_send(e);
         }
         if !decision.rejoins.is_empty() {
             let epochs: Vec<u32> = decision.rejoins.keys().copied().collect();
@@ -967,7 +998,7 @@ impl EvalPlaneUp {
                 fs_handle: handle,
                 keyring_sender: dkg_tx,
                 keyring_receiver: dkg_rx,
-                sink: EvalSink(sink_mailbox),
+                sink: EvalSink { mailbox: sink_mailbox, installed: installed_tx },
                 dkg: dkg_exec,
                 params,
                 initial,

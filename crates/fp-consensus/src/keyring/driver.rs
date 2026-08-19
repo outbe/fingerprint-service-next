@@ -91,8 +91,9 @@ pub struct BootParams {
     pub agreement_timeout: Duration,
 }
 
-/// The boot half's runtime bookkeeping (private): the fixed D5 set and which epochs this
-/// run already carried through a ceremony + `Finalize` submission.
+/// The boot half's runtime bookkeeping (private, carried inside
+/// [`DriverPhase::Booting`]): the fixed D5 set and which epochs this run already carried
+/// through a ceremony + `Finalize` submission.
 struct BootRounds {
     /// `schedule::boot_epochs()` — always `[0]` under genesis-relative time; fixed for the process life.
     epochs: Vec<u32>,
@@ -123,6 +124,50 @@ struct BootRounds {
 /// blocks than one failed round is (so every member is idle again at the wave), short
 /// enough that a cold-mesh boot converges within a couple of waves.
 const BOOT_RETRY_GRID: u64 = 64;
+
+/// Whose turn the next live-edge ping is while boot rounds are still owed — the
+/// boot-vs-recurring interleave. Handed to [`Recurring`](Turn::Recurring) after every boot
+/// attempt and back to [`Boot`](Turn::Boot) whenever the recurring half runs (or idles), so
+/// when both halves have work they strictly alternate pings — a flapping boot round can
+/// never starve rollover/reshare processing, and vice versa.
+enum Turn {
+    /// A due gen-0 boot round may run on this ping.
+    Boot,
+    /// The recurring half (rollover / reshare) gets this ping; the boot half may still take
+    /// an off-turn attempt when the recurring half had nothing to do (no starvation is
+    /// possible when there is nothing to starve).
+    Recurring,
+}
+
+/// The driver's boot-vs-steady sub-machine (`docs/engine-state-machine.md` §2.3) — the
+/// named form of what used to be `Option<BootRounds>` + a free `boot_turn: bool`. One-way
+/// by design (boot rounds never return): [`Booting`](DriverPhase::Booting) →
+/// [`Steady`](DriverPhase::Steady) once every in-window epoch is in the consensus
+/// directory. The live-edge drain gate, the interleave turn, the off-turn boot attempt,
+/// and the [`BOOT_RETRY_GRID`] wave (via [`BootRounds::retry_floor`], which stays inside
+/// the bookkeeping it aligns) all hang off the variant instead of an `is_some()` check.
+enum DriverPhase {
+    /// Boot rounds are still owed: every ping is drain-gated to the live edge and split
+    /// between the boot and recurring halves by `turn`.
+    Booting {
+        /// The boot half's bookkeeping: the fixed set, completed epochs, the retry floor.
+        rounds: BootRounds,
+        /// Whose turn the next ping is.
+        turn: Turn,
+    },
+    /// The boot set is complete: no drain gate, no turns — recurring work only. Never left.
+    Steady,
+}
+
+impl DriverPhase {
+    /// Hand the next ping to `next`'s half. A no-op once [`Steady`](DriverPhase::Steady):
+    /// there are no turns left to keep.
+    fn set_turn(&mut self, next: Turn) {
+        if let DriverPhase::Booting { turn, .. } = self {
+            *turn = next;
+        }
+    }
+}
 
 /// What one boot pass did — drives the boot-vs-recurring interleave in [`KeyringDriver::run`].
 enum BootStep {
@@ -299,15 +344,22 @@ where
         // stray-fetch responder keeps completed pinned rounds servable between/after
         // ceremonies (the lone-straggler retry path).
         let mut channel = KeyringDkgChannel::new(&ctx, keyring_sender, keyring_receiver, stray);
-        // The boot half (§6.1): the FIXED boot set — always `[0]` under genesis-relative
-        // time, so it never grows at runtime.
-        let mut boot = boot.map(|bp| BootRounds {
-            epochs: schedule::boot_epochs(),
-            agreement_timeout: bp.agreement_timeout,
-            completed: BTreeSet::new(),
-            shareless_logged: BTreeSet::new(),
-            retry_floor: 0,
-        });
+        // The boot half (§6.1), as the named sub-machine: [`DriverPhase::Booting`] owns the
+        // FIXED boot set — always `[0]` under genesis-relative time, so it never grows at
+        // runtime — plus the interleave turn; a driver without boot params starts Steady.
+        let mut phase = match boot {
+            Some(bp) => DriverPhase::Booting {
+                rounds: BootRounds {
+                    epochs: schedule::boot_epochs(),
+                    agreement_timeout: bp.agreement_timeout,
+                    completed: BTreeSet::new(),
+                    shareless_logged: BTreeSet::new(),
+                    retry_floor: 0,
+                },
+                turn: Turn::Boot,
+            },
+            None => DriverPhase::Steady,
+        };
         // The rollover cursor: strictly monotone, so no epoch that ever had a key can be
         // re-DKG'd even after its chain is pruned (D5 fork guard). Floored by
         // `next_epoch_floor` so a restart where a recovered-but-shareless epoch (no local chain
@@ -316,8 +368,8 @@ where
         // rounds owned here, the cursor ALSO starts past the whole boot set — an in-window
         // epoch still awaiting its gen-0 ceremony must never double as a rollover target.
         let mut next_epoch = schedule::next_epoch_cursor(params.next_epoch_floor, &initial);
-        if let Some(b) = &boot {
-            next_epoch = next_epoch.max(b.epochs.last().map_or(0, |&e| e + 1));
+        if let DriverPhase::Booting { rounds, .. } = &phase {
+            next_epoch = next_epoch.max(rounds.epochs.last().map_or(0, |&e| e + 1));
         }
         // A restored chain resumes at the generation the recovered directory records for it
         // (see the `initial` field doc): gen-0-shaped seeding would make the first reshare
@@ -346,20 +398,17 @@ where
         // The START boot pass (§6.1): one attempt before the first ping, so a fully-linked
         // cold boot doesn't wait for consensus to emit a height first. On a still-cold mesh
         // it fails fail-safe (gate/timeout) and the ping loop below carries the retries.
-        if let Some(b) = &mut boot {
-            if matches!(
-                Self::boot_step(&ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, b, 0, 0)
+        let started = if let DriverPhase::Booting { rounds, .. } = &mut phase {
+            Some(
+                Self::boot_step(&ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, rounds, 0, 0)
                     .await,
-                BootStep::Finished
-            ) {
-                boot = None;
-            }
+            )
+        } else {
+            None
+        };
+        if matches!(started, Some(BootStep::Finished)) {
+            phase = DriverPhase::Steady;
         }
-
-        // Boot-vs-recurring interleave: `true` = a due boot round may run this ping. Cleared
-        // after every boot attempt and re-set whenever the recurring half runs (or idles), so
-        // when both halves have work they strictly alternate pings.
-        let mut boot_turn = true;
         // The first ping height that opened the pending rollover's lead window — captured
         // once and held across retry attempts, so the new chain's reshare-cadence origin is
         // the window-opening block, not this node's local completion time.
@@ -390,7 +439,7 @@ where
             //   pacing: its triggers are pure functions of the latest height.
             // Once the boot set completes, no ping is ever drained again (steady-state
             // behavior is untouched).
-            if boot.is_some() {
+            if matches!(phase, DriverPhase::Booting { .. }) {
                 let mut drained = false;
                 while let Ok((h, t)) = pings.try_recv() {
                     height = h;
@@ -418,21 +467,23 @@ where
             // 2. Boot (on its interleave turn — every pass from here is a fresh live-edge
             //    ping, per the anchor above): at most ONE gen-0 attempt per ping, so a
             //    still-failing boot round can never starve the recurring half below.
-            if boot_turn {
-                if let Some(b) = &mut boot {
-                    match Self::boot_step(
-                        &ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, b, height, day,
+            let step = if let DriverPhase::Booting { rounds, turn: Turn::Boot } = &mut phase {
+                Some(
+                    Self::boot_step(
+                        &ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, rounds, height, day,
                     )
-                    .await
-                    {
-                        BootStep::Attempted => {
-                            boot_turn = false;
-                            continue; // strictly one round per ping
-                        }
-                        BootStep::Finished => boot = None,
-                        BootStep::Idle => {}
-                    }
+                    .await,
+                )
+            } else {
+                None
+            };
+            match step {
+                Some(BootStep::Attempted) => {
+                    phase.set_turn(Turn::Recurring);
+                    continue; // strictly one round per ping
                 }
+                Some(BootStep::Finished) => phase = DriverPhase::Steady,
+                Some(BootStep::Idle) | None => {}
             }
 
             // 3. Rollover: the next week's fresh-key DKG, `lead` days before it opens. Height-
@@ -467,7 +518,7 @@ where
                         tracing::warn!(epoch, "rollover round failed; retrying at the next ping");
                     }
                 }
-                boot_turn = true;
+                phase.set_turn(Turn::Boot);
                 continue; // strictly one round per ping
             }
 
@@ -513,27 +564,28 @@ where
                         tracing::warn!(epoch, generation, "reshare round failed; retrying");
                     }
                 }
-                boot_turn = true;
+                phase.set_turn(Turn::Boot);
                 continue; // strictly one round per ping
             }
 
             // 5. The recurring half had nothing to do: a due boot round may take an
             //    off-turn attempt (no starvation possible when there is nothing to starve).
-            if let Some(b) = &mut boot {
-                match Self::boot_step(
-                    &ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, b, height, day,
+            let step = if let DriverPhase::Booting { rounds, .. } = &mut phase {
+                Some(
+                    Self::boot_step(
+                        &ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, rounds, height, day,
+                    )
+                    .await,
                 )
-                .await
-                {
-                    BootStep::Attempted => boot_turn = false,
-                    BootStep::Finished => {
-                        boot = None;
-                        boot_turn = true;
-                    }
-                    BootStep::Idle => boot_turn = true,
-                }
             } else {
-                boot_turn = true;
+                None
+            };
+            match step {
+                Some(BootStep::Attempted) => phase.set_turn(Turn::Recurring),
+                Some(BootStep::Finished) => phase = DriverPhase::Steady,
+                // An idle boot half waives nothing — the next ping is its turn again (a
+                // no-op once Steady: there are no turns left).
+                Some(BootStep::Idle) | None => phase.set_turn(Turn::Boot),
             }
         }
         tracing::warn!("keyring driver: applied-height ping stream ended");

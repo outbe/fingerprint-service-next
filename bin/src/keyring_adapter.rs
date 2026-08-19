@@ -44,7 +44,16 @@ type Var = <PsoFpV1 as FpSuite>::Variant;
 /// `install_view` the fire-and-forget pinned-view publish. By the time either is called for
 /// a freshly-dealt generation, its durable record is already on disk (see the module doc —
 /// the [`Ceremony`] persisted it before the driver got the round back).
-pub struct EvalSink(pub EvalMailbox);
+pub struct EvalSink {
+    /// The host's ONE Evaluate mailbox (the actor that owns the share ring).
+    pub mailbox: EvalMailbox,
+    /// The lifecycle bridge's ShareInstalled feed (`docs/engine-state-machine.md` §2.3):
+    /// each successful share-ring install reports its epoch, so a RelayOnly epoch this
+    /// host re-admits to via a reshare round flips Live in the bridge's serving map — the
+    /// machine's one back-edge. Fire-and-forget on an unbounded channel (at most one event
+    /// per completed round); a closed receiver (a harness without the bridge) is ignored.
+    pub installed: futures::channel::mpsc::UnboundedSender<u32>,
+}
 
 impl GenerationSink for EvalSink {
     async fn install_generation(
@@ -53,11 +62,13 @@ impl GenerationSink for EvalSink {
         generation: u32,
         share: Share,
     ) -> Result<(), SinkClosed> {
-        self.0.install_generation(epoch, generation, share).await.map_err(|_| SinkClosed)
+        self.mailbox.install_generation(epoch, generation, share).await.map_err(|_| SinkClosed)?;
+        let _ = self.installed.unbounded_send(epoch);
+        Ok(())
     }
 
     fn install_view(&mut self, epoch: u32, generation: u32, sharing: Sharing<Var>) {
-        self.0.install_view(epoch, generation, sharing);
+        self.mailbox.install_view(epoch, generation, sharing);
     }
 }
 
