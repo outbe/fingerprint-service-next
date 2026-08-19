@@ -128,7 +128,8 @@ struct FsState<S: FpSuite, E: StoreContext> {
 The `directory` has a generation axis: for a given `epoch`, `PK_e` is stable but each reshare
 generation has its own `Y_i` set — it keeps the last **N** generations (§3.7). `apply(&mut self,
 FsCommand, height)` is one match dispatching each tag to its half's reducer — both deterministic,
-`BTreeMap`-based, and height-driven:
+`BTreeMap`-based, and driven by `(height, day)` — the day derived once per block from its
+consensus timestamp (`docs/consensus-time.md`):
 
 ```mermaid
 flowchart LR
@@ -258,11 +259,12 @@ backstop), and thereafter the `fp-consensus::keyring` driver rolls forward autom
 - **Round namespace.** Every DKG/agreement round is `fp_types::key_round(epoch, gen) =
   (epoch << 32) | gen` — boot rounds, reshares, and rollover DKGs can never collide on the one
   agreement log. No wire change, but a coordinated upgrade (old/new nodes disagree on rounds).
-- **Rollover.** At the first finalized height whose `TimeAnchor` day reaches
+- **Rollover.** At the first finalized block whose consensus-timestamp day reaches
   `opens_day(e+1) − rollover_lead_days`, the driver runs a fresh-key DKG for `e+1`
   (round `key_round(e+1, 0)`), submits its `Finalize`, installs the share Pending into the node
   ring, and publishes the gateway view after a crossover grace. The lifecycle bridge promotes
-  it Live exactly at `opens_day`. Purely height-driven — no wall clock, no weekly restart.
+  it Live exactly at `opens_day`. Purely chain-driven — the only clock is the blocks'
+  quorum-verified timestamps, no weekly restart.
 - **Whole-map verdicts.** The lifecycle bridge feeds the node ring the directory's verdict for
   EVERY finalized epoch per height ping; a held epoch missing from the map defaults to Pending
   (never Expired), so a just-installed rollover share can't be erased pre-Finalize. Expired
@@ -291,7 +293,8 @@ backstop), and thereafter the `fp-consensus::keyring` driver rolls forward autom
 - **Secret shares never touch the log.** Only public DKG output + dedup facts. `s_e,i,gen` is derived
   locally in P5 and installed off-log.
 - **Determinism ⇒ convergence.** `committed_root` is a pure function of the ordered log; all state is
-  `BTreeMap`/`BTreeSet`; time is height-driven (`TimeAnchor`), no wall-clock/RNG into state. `Storage`
+  `BTreeMap`/`BTreeSet`; time is block-timestamp-driven (the leader-stamped, quorum-verified
+  consensus clock of `docs/consensus-time.md`), no local-wall-clock/RNG into state. `Storage`
   faults halt-not-fork; `Rejected` faults are identical on every node.
 - **Generation consistency.** A combine uses `t` shards of one generation; `PK_e` (and every `F`) is
   invariant across generations of an epoch — so proactive resharing changes *who holds what*, never the

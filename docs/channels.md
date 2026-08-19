@@ -216,8 +216,10 @@ flowchart LR
   DIR["directory server"] -->|"ch2: GetEpoch"| LIGHT["light nodes: DirectoryClient -> light_sync -> own eval actor"]
 ```
 
-Every trigger is a pure function of finalized height through the `TimeAnchor`
-(never wall clock), so all nodes pick identical rounds in identical order;
+Every trigger is a pure function of the finalized blocks' leader-stamped,
+quorum-verified timestamps through the deployment `Calendar` (never a node's
+own wall clock — `docs/consensus-time.md`), so all nodes pick identical
+rounds in identical order;
 round numbers are the packed `key_round(epoch, generation)` namespace. A share
 generation exists in exactly one authority — the eval actor's ring, installed
 only via the driver (reliably), verdict-gated by the directory's

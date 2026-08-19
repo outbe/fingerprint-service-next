@@ -44,7 +44,7 @@ cargo clippy --workspace --all-targets                   # clean
 | `fp-types` | shared constants | `P2P_NAMESPACE`/`DEDUP_NAMESPACE` · channel ids (0 DKG · 1 EVAL · 2 DIRECTORY · 5–9 FS · 10 DKG_RESHARE) · quotas/`BACKLOG` · `key_round(epoch, gen)` · suite/scheme aliases |
 | `fp-config` | shared HOCON config sections (`deny_unknown_fields`) | `dedup { }` FS-plane knobs (`reshare_interval_blocks`, `rollover_lead_days`, `active_generations`, …) · `fingerprint { }` scheme policy · `grpc { }` · `log { }` · `load` — the binary-only sections (`node`/`committee`/`mesh`) live in `bin/src/config.rs` |
 | `fp-node` | `Evaluate` data-plane role | `FpNode<S>` per-`(epoch, generation)` share ring (install/set_status/forget/`apply_status` S4-erase) · `evaluate_wire` (decodes=validates S2) |
-| `fp-state` | replicated state machines (passive — no I/O loops) | `management/` (`ManagementState` + `Command`, `EpochDirectory` with the `(epoch, gen)` axis + SplitBrain guard, `MgmtSnapshot`, the `DkgAgreement` seam) · `dedup/` (`DedupState` on freezer buckets + `SumAccumulator`, `TimeAnchor`, `DedupConfig`) · `fs/` (`FsCommand` tags 0–5 + `FsState` composing both halves — the unified plane) |
+| `fp-state` | replicated state machines (passive — no I/O loops) | `management/` (`ManagementState` + `Command`, `EpochDirectory` with the `(epoch, gen)` axis + SplitBrain guard, `MgmtSnapshot`, the `DkgAgreement` seam) · `dedup/` (`DedupState` on freezer buckets + `SumAccumulator`, `DedupConfig`) · `fs/` (`FsCommand` tags 0–5 + `FsState` composing both halves — the unified plane) |
 | `fp-consensus` | the always-on unified FS log | `marshal.rs` (the `FsStore` actor + `FsHandle`: Simplex + commonware marshal, claim/seal waiters keyed by command-id) · `block.rs` (`FsBlock`, inline commands) · `agreement.rs` (`FsConsensusAgreement`) · `keyring.rs` (rollover/reshare driver) |
 | `fp-p2p` | authenticated transport, ONE p2p identity per host | `eval.rs` merged Evaluate actor (`eval_spawn`; handles `EvalMailbox` + `CombineHandle`; per-shard verify vs `Y_i`, σ re-checked vs `PK_e` by the caller) · `dkg.rs` `dkg_run` (dealerless Feldman–Desmedt + reshare, equivocation exclusion, fetch-by-digest) · `directory.rs` (`directory_serve_refreshing`/`DirectoryClient`, `GetEpoch`) · `DirectGateway`/`GatewayClient` (`OprfBackend` impls) |
 | `fp-grpc` | SRA-facing transport (volo + pilota + buf, no `protoc`) | one socket, two services: v1 `ComputeService` (compute-only) + v2 `FingerprintService` (dedup claim/seal, TEE-sig fields) · `OprfBackend`/`DedupBackend` seams · `serve`/`serve_mtls` |
@@ -375,8 +375,8 @@ Thursday-boundary consent and every amendment referencing a prior settlement wee
    before) — quorum acks now flip `is_destroyed`.
 3. **Keyring driver** (`fp-consensus/src/keyring.rs`, ex-`reshare.rs`): rollover (fresh-key
    DKG `rollover_lead_days` before each week opens; `0` = kill switch; serde default 2) +
-   per-epoch origin-relative reshares, strictly serialized, all triggers height-pure via
-   `TimeAnchor`. D5 cold boot: one gen-0 DKG per in-window epoch (current week + ≤3 past),
+   per-epoch origin-relative reshares, strictly serialized, all calendar triggers pure
+   functions of the blocks' consensus timestamps (`docs/consensus-time.md`). D5 cold boot: one gen-0 DKG per in-window epoch (current week + ≤3 past),
    so 21-day-old settlements serve from first deployment. `node.epoch` is bootstrap-only.
 4. **node-light directory sync** (`fp_bin::light_sync` + actor): probes held ∪ {max+1}
    per `committee.directory_refresh_secs`, installs reshares/rollovers, retires `e` once
@@ -418,7 +418,8 @@ initially dropped — `light_sync`'s bridge already had it; the two are now symm
   `partition_boot_epochs_never_redkgs_a_recovered_epoch`. Until sealed shares (P2) land,
   a restarted node relays/gathers those epochs (other members may still hold live shares)
   but cannot itself answer their `"Q"`; keep the weekly redeploy model until then.
-- **Compressed-time tests**: `dedup.block_interval_secs` only compresses the height→day
-  mapping (block PRODUCTION stays ~1 s), and the crossover grace in node-full is clamped
-  to ≤ 10 s so a compressed anchor can't turn it into an hours-long wall sleep. Budget a
-  compressed gate so the whole BOOT fits inside the oldest epoch's remaining window.
+- **Compressed-calendar tests**: `dedup.epoch_len_secs` compresses the CALENDAR (e.g. 84 →
+  12-second days); block production is not load-bearing for it. Deterministic library tests
+  drive the runtime clock instead. Real-process gates must set `genesis_secs` ≈ spawn time —
+  consensus time is real time now. Budget a compressed gate so the whole BOOT fits inside
+  the oldest epoch's remaining window.
