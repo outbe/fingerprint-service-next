@@ -11,7 +11,7 @@ use pilota::FastStr;
 use tracing::{info, warn};
 use volo_grpc::{Request, Response, Status};
 
-use fp_canonical::SchemePolicy;
+use fp_canonical::{Calendar, SchemePolicy};
 use fp_core::fr_to_be32;
 use crate::convert::{fingerprint_parts, preimage_from};
 use crate::error::{fp_error_to_status, invalid_argument, FpError};
@@ -24,14 +24,14 @@ use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 pub struct ComputeService<B> {
     oprf: Arc<B>,
     schemes: Arc<SchemePolicy>,
-    /// The network's consensus genesis instant (Unix seconds) — the origin the
-    /// settlement-timestamp → key-epoch mapping counts from (`dedup.genesis_secs`).
-    genesis_secs: u64,
+    /// The deployment calendar (`dedup.genesis_secs` + `dedup.epoch_len_secs`) — the
+    /// settlement-timestamp → key-epoch mapping.
+    calendar: Calendar,
 }
 
 impl<B> Clone for ComputeService<B> {
     fn clone(&self) -> Self {
-        Self { oprf: self.oprf.clone(), schemes: self.schemes.clone(), genesis_secs: self.genesis_secs }
+        Self { oprf: self.oprf.clone(), schemes: self.schemes.clone(), calendar: self.calendar }
     }
 }
 
@@ -43,10 +43,10 @@ impl<B: OprfBackend> ComputeService<B> {
     }
 
     /// Build over an already-shared backend (so v1 and v2 can share one committee).
-    /// The epoch origin defaults to `genesis_secs = 0`; production wiring sets the
-    /// network's real genesis instant via [`Self::with_genesis_secs`].
+    /// The calendar defaults to production days at genesis 0; production wiring sets the
+    /// deployment calendar via [`Self::with_calendar`].
     pub fn from_arc(oprf: Arc<B>) -> Self {
-        Self { oprf, schemes: Arc::new(SchemePolicy::default()), genesis_secs: 0 }
+        Self { oprf, schemes: Arc::new(SchemePolicy::default()), calendar: Calendar::production(0) }
     }
 
     /// Accept the given financial-institution identifier schemes instead of the default set — the
@@ -57,11 +57,11 @@ impl<B: OprfBackend> ComputeService<B> {
         self
     }
 
-    /// Count key epochs from the network's genesis instant (`dedup.genesis_secs`) —
+    /// Use the deployment calendar (`dedup.genesis_secs` + `dedup.epoch_len_secs`) —
     /// epochs are genesis-relative, so every node (and every client picking a `PK_e`)
-    /// must use the same origin.
-    pub fn with_genesis_secs(mut self, genesis_secs: u64) -> Self {
-        self.genesis_secs = genesis_secs;
+    /// must use the same calendar.
+    pub fn with_calendar(mut self, calendar: Calendar) -> Self {
+        self.calendar = calendar;
         self
     }
 
@@ -92,7 +92,7 @@ impl<B: OprfBackend> pb::FingerprintService for ComputeService<B> {
             .ok_or_else(|| invalid_argument("transaction_data missing"))?;
         let (epoch, preimage) = preimage_from(
             &self.schemes,
-            self.genesis_secs,
+            &self.calendar,
             data.bank_identifier.as_ref(),
             data.amount.as_ref(),
             data.settlement_date,
@@ -134,7 +134,7 @@ impl<B: OprfBackend> pb::FingerprintService for ComputeService<B> {
                 .ok_or_else(|| invalid_argument("transaction_data missing"))?;
             let (epoch, preimage) = preimage_from(
                 &self.schemes,
-                self.genesis_secs,
+                &self.calendar,
                 data.bank_identifier.as_ref(),
                 data.amount.as_ref(),
                 data.settlement_date,

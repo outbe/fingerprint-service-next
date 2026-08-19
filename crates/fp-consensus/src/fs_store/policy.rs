@@ -87,6 +87,12 @@ pub(crate) fn select_block_commands<'a, S: FpSuite + 'a>(
     commands
 }
 
+/// A [`std::time::SystemTime`] as Unix seconds (saturating at 0 for a pre-epoch clock) —
+/// the one conversion the leader's stamp and the verifier's drift bound share.
+pub(crate) fn unix_secs(t: std::time::SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
 /// The idle residual pace for a freshly-built block: `ZERO` for a command-carrying block,
 /// else [`IDLE_PACE_INTERVAL`] minus the time already elapsed since the last commit — so a
 /// leader that is slow/loaded (already ≥ the interval past its last commit) paces zero and
@@ -135,7 +141,11 @@ mod tests {
     use commonware_runtime::{deterministic, Runner, Supervisor};
     use commonware_utils::channel::mpsc;
     use fp_core::PsoFpV1;
-    use fp_state::dedup::{ClaimEntry, DedupConfig, LoaderContext, TimeAnchor};
+    use fp_canonical::Calendar;
+    use fp_state::dedup::{ClaimEntry, DedupConfig, LoaderContext};
+
+    /// The production calendar at genesis 0 — the unit-test deployment calendar.
+    const CAL: Calendar = Calendar::production(0);
     use fp_state::fs::FsState;
 
     /// A `ClaimBatch` command with `n` claims, tagged so distinct commands are distinguishable.
@@ -287,22 +297,22 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let state = FsState::<PsoFpV1, deterministic::Context>::open(
                 context.child("state"),
-                DedupConfig::new(TimeAnchor::new(1), "fsm-cap"),
+                DedupConfig::new("fsm-cap"),
             )
             .await
             .unwrap()
             .recover(0)
             .await
             .unwrap();
-            let genesis = fs_genesis_block::<PsoFpV1>().digest();
+            let genesis = fs_genesis_block::<PsoFpV1>(&CAL).digest();
             // The applier is constructed (unstarted) only to mirror the engine's wiring; this
             // test never applies a block.
             let (applier_mailbox, applier_rx) = ApplierMailbox::channel();
             let (to_front, from_applier) = mpsc::unbounded_channel();
             let _applier =
-                FsApplier::new(context.child("fs_applier"), state, applier_rx, to_front);
+                FsApplier::new(context.child("fs_applier"), state, CAL, applier_rx, to_front);
             let (mut store, _handle) =
-                FsStore::new(context.child("store"), applier_mailbox, from_applier, genesis);
+                FsStore::new(context.child("store"), applier_mailbox, from_applier, genesis, CAL.genesis_secs);
 
             // 40 claim batches of 1000 entries (~64 KB each, ~2.5 MB total) — far over the 1 MiB
             // frame. Mirrors the throughput test's 48 concurrent 1000-tx claims piling up.
@@ -315,7 +325,7 @@ mod tests {
                 store.push(FsCommand::ClaimBatch { fs_epoch: 0, claims });
             }
 
-            let block = store.build(None, fs_genesis_context());
+            let block = store.build(None, fs_genesis_context(&CAL));
             let size = block.encode_size();
             // The built block fits the p2p frame (with the reserved framing margin) ...
             assert!(

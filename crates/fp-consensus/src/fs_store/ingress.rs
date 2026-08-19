@@ -65,12 +65,14 @@ pub(crate) const SUBSCRIBER_BUFFER: usize = 256;
 
 /// The FS actor's protocol — every request that needs an answer carries a `oneshot` reply.
 pub enum FsStoreMessage<S: FpSuite> {
-    /// Build a block from pending commands extending `parent`, embedding the leader's
-    /// consensus `context` (Deferred requires the block to carry it). The reply carries the
-    /// idle residual pace (post-commit min-inter-block delay; `ZERO` for a command-carrying or
-    /// already-overdue block) the leader applies OUTSIDE the mempool actor, off the hot path.
+    /// Build a block from pending commands extending `parent` — `(digest, height,
+    /// timestamp_secs)`, the parent timestamp being what the leader's stamp is `max`-ed
+    /// against — embedding the leader's consensus `context` (Deferred requires the block to
+    /// carry it). The reply carries the idle residual pace (post-commit min-inter-block
+    /// delay; `ZERO` for a command-carrying or already-overdue block) the leader applies
+    /// OUTSIDE the mempool actor, off the hot path.
     Build {
-        parent: Option<(Digest, u64)>,
+        parent: Option<(Digest, u64, u64)>,
         context: FsContext,
         response: oneshot::Sender<Option<(FsBlk<S>, Duration)>>,
     },
@@ -100,8 +102,11 @@ pub enum FsStoreMessage<S: FpSuite> {
     /// `DirectoryServer` answers `GetEpoch` from (so a storage-less light node can bootstrap
     /// its gateway).
     Directory { response: oneshot::Sender<EpochDirectory<S>> },
-    /// Subscribe to applied-height pings.
-    Subscribe { response: oneshot::Sender<mpsc::Receiver<u64>> },
+    /// Subscribe to applied-block pings: `(height, timestamp_secs)` per applied finalized
+    /// block — the ONE clock the keyring driver and lifecycle bridge read
+    /// (`docs/consensus-time.md` §11.2: the ping carries the timestamp so subscribers never
+    /// re-read the block).
+    Subscribe { response: oneshot::Sender<mpsc::Receiver<(u64, u64)>> },
     /// Query the committed state root.
     CommittedRoot { response: oneshot::Sender<[u8; 32]> },
     /// Query the `(ctx, fs_epoch)` pool sum — Phase 7's per-pool read model, beside
@@ -224,8 +229,9 @@ impl<S: FpSuite> FsMailbox<S> {
         rx.await.ok()
     }
 
-    /// Subscribe to applied-height pings (one per applied finalized height).
-    pub async fn subscribe(&self) -> Option<mpsc::Receiver<u64>> {
+    /// Subscribe to applied-block pings — one `(height, timestamp_secs)` per applied
+    /// finalized block.
+    pub async fn subscribe(&self) -> Option<mpsc::Receiver<(u64, u64)>> {
         let (response, rx) = oneshot::channel();
         self.sender.send_lossy(FsStoreMessage::Subscribe { response });
         rx.await.ok()
@@ -296,7 +302,7 @@ where
         // `Deferred` supplies the parent via the ancestry stream (park-on-miss backfill), so
         // pull it asynchronously instead of `peek`-ing an inline ancestry.
         let parent = ancestry.next().await?;
-        let parent_ref = (parent.digest(), parent.height().get());
+        let parent_ref = (parent.digest(), parent.height().get(), parent.timestamp_secs);
         let (response, rx) = oneshot::channel();
         // Embed the leader's consensus context in the block — Deferred matches `block.context()`
         // against the consensus context on recovery / certify.
@@ -313,11 +319,30 @@ where
         Some(block)
     }
 
-    async fn verify(&mut self, _context: (E, Self::Context), _ancestry: impl Ancestry<FsBlk<S>>) -> bool {
-        // Deferred handles ancestry (parent digest + height contiguity) and defers this to
-        // marshal; validity of the payload is decided deterministically at apply time, so a
-        // structurally-decoded block is valid to vote for.
-        true
+    async fn verify(&mut self, context: (E, Self::Context), mut ancestry: impl Ancestry<FsBlk<S>>) -> bool {
+        // Deferred handles parent digest + height contiguity and yields the ancestry as
+        // `[block, parent, …]`; command validity stays decided deterministically at apply
+        // time. What IS verified here — the first semantic check on this seam — is the
+        // consensus clock (`docs/consensus-time.md` §3.3):
+        //
+        //   1. `ts >= parent.ts` — monotone non-decreasing (deliberately not strict, so
+        //      second granularity puts no ceiling on block rate), which also transitively
+        //      enforces `ts >= genesis_secs` (the genesis block is stamped with it);
+        //   2. `ts <= local wall + MAX_AHEAD_DRIFT_SECS` — bounds a leader stamping ahead.
+        //      The wall clock is consulted only to bound the leader, never to compute
+        //      state; rejecting resolves `false`, which Simplex treats as immediate
+        //      timeout expiry (instant nullify), so a bad stamp costs ~one round-trip.
+        //
+        // A lagging timestamp (`ts == parent.ts`) is always valid — the next honest
+        // leader's `max(parent, now)` re-anchors the clock — so there is no lower bound
+        // against wall time to veto honest proposals with.
+        let Some(block) = ancestry.next().await else { return false };
+        let Some(parent) = ancestry.next().await else { return false };
+        if block.timestamp_secs < parent.timestamp_secs {
+            return false;
+        }
+        let now_secs = super::policy::unix_secs(context.0.current());
+        block.timestamp_secs <= now_secs.saturating_add(crate::block::MAX_AHEAD_DRIFT_SECS)
     }
 }
 

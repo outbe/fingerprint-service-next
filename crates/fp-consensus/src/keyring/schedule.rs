@@ -8,15 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fp_state::dedup::TimeAnchor;
 use fp_state::management::canonical_window;
-
-/// The first finalized height whose consensus day reaches the genesis-relative `day` —
-/// the deterministic inverse of [`TimeAnchor::current_day`], used to give a rolled-over
-/// epoch the SAME reshare-cadence origin on every node.
-pub(crate) fn first_height_of_day(anchor: &TimeAnchor, day: u64) -> u64 {
-    day.saturating_mul(86_400).div_ceil(anchor.block_interval_secs.max(1))
-}
 
 /// The rollover-window predicate: whether consensus `day` has entered the lead window for
 /// `next_epoch`'s fresh-key DKG (`lead` days before its `opens_day`). `lead == 0` is the
@@ -201,30 +193,4 @@ mod tests {
         }
     }
 
-    /// The deterministic day→height inverse table: `first_height_of_day` is the FIRST height
-    /// whose consensus day reaches the genesis-relative target (`div_ceil`; day 0 = genesis =
-    /// height 0), and guards a zero block interval. The inverse property
-    /// `current_day(h) ≥ day > current_day(h − 1)` is asserted for every case.
-    #[test]
-    fn first_height_of_day_inverse_table() {
-        let cases: &[(u64, u64, u64, &str)] = &[
-            // (block_interval_secs, day, want, note)
-            (1, 0, 0, "day 0 is genesis → height 0"),
-            (1, 1, 86_400, "1 s cadence → one height per second"),
-            (2, 1, 43_200, "2 s cadence → half the heights"),
-            (7, 1, 12_343, "div_ceil: 86400/7 rounds UP to the first height AT the day"),
-            (0, 1, 86_400, "zero interval guarded by max(1)"),
-        ];
-        for &(interval, day, want, note) in cases {
-            let anchor = TimeAnchor::new(interval);
-            let h = first_height_of_day(&anchor, day);
-            assert_eq!(h, want, "interval {interval}, day {day}: {note}");
-            if interval > 0 {
-                assert!(anchor.current_day(h) >= day, "{note}: height {h} must have reached day {day}");
-                if h > 0 {
-                    assert!(anchor.current_day(h - 1) < day, "{note}: height {} must NOT yet reach day {day}", h - 1);
-                }
-            }
-        }
-    }
 }

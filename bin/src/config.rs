@@ -306,6 +306,9 @@ impl Config {
         cfg.validate_committee_index()?;
         // Reject a malformed scheme list here rather than at the first request.
         cfg.fingerprint.scheme_policy()?;
+        // Reject an invalid calendar (epoch_len_secs not a positive multiple of 7) at load,
+        // so the engine's `calendar()` reads can never fail on a booted node.
+        cfg.dedup.calendar().map_err(|e| anyhow::anyhow!(e))?;
         Ok(cfg)
     }
 
@@ -421,7 +424,7 @@ mod tests {
     fn parses_hocon_node_template() {
         let src = "node { seed = 7, size = 4, index = 2, base_port = 29000 }\n\
                    committee { combine_timeout_ms = 5000 }\n\
-                   dedup { enabled = true, genesis_secs = 1758628800, block_interval_secs = 1 }\n\
+                   dedup { enabled = true, genesis_secs = 1758628800 }\n\
                    grpc { listen = \"127.0.0.1:53000\" }\n\
                    log { level = \"warn\" }\n";
         let cfg: Config = fp_config::load_str(src).unwrap();
@@ -693,7 +696,7 @@ mod tests {
             "reshare_agreement_timeout_secs", "directory_fetch_attempts",
             "directory_fetch_timeout_secs", "directory_refresh_secs",
             // dedup { … }
-            "enabled", "genesis_secs", "block_interval_secs", "blocks_per_epoch",
+            "enabled", "genesis_secs", "epoch_len_secs", "blocks_per_epoch",
             "reshare_interval_blocks", "rollover_lead_days", "active_generations",
             // fingerprint / grpc / log
             "financial_institution_id_schemes", "level",

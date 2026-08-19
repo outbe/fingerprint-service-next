@@ -22,6 +22,16 @@ use fp_state::fs::FsCommand;
 /// commands, each independently bounded by `MAX_CLAIMS_PER_BATCH`.
 pub const MAX_COMMANDS_PER_BLOCK: usize = MAX_CLAIMS_PER_BATCH;
 
+/// How far ahead of a verifier's wall clock a proposed block's [`FsBlock::timestamp_secs`]
+/// may run (verify rule 2, `docs/consensus-time.md` §3.3): ≈ 2× the Simplex certification
+/// timeout. A 2f+1 quorum contains ≥ f+1 honest verifiers each enforcing this against
+/// their own clock, so a finalized timestamp can never run more than `δ + honest clock
+/// skew` ahead of real time — and the bias never compounds, because every block is
+/// re-bounded against live clocks. Assumes NTP-disciplined validator hosts: a clock more
+/// than ~δ fast starts rejecting honest proposals. Consensus-binding (folded into the
+/// genesis digest): all nodes of a deployment must share it.
+pub const MAX_AHEAD_DRIFT_SECS: u64 = 5;
+
 /// A unified FS consensus block carrying its [`FsCommand`]s **inline**. `C` is the
 /// consensus context retained for [`CertifiableBlock`] (`()` in practice).
 pub struct FsBlock<S: FpSuite, D: Digest, C> {

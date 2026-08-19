@@ -355,6 +355,36 @@ pub fn list_shares(dir: &Path, epoch: u32) -> anyhow::Result<Vec<u32>> {
     Ok(found)
 }
 
+/// Every epoch with at least one persisted share generation under `dir` — the S4
+/// wall-clock backstop's "what is still on disk" enumeration
+/// (`docs/consensus-time.md` §6). The same directory walk as [`list_shares`] (a missing
+/// directory is the fresh-store case), minus the staging-file sweep — the backstop needs
+/// only the epoch set, and the sweep stays with the read paths.
+pub fn epochs_on_disk(dir: &Path) -> anyhow::Result<std::collections::BTreeSet<u32>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => {
+            return Err(anyhow::Error::new(e)
+                .context(format!("listing the node storage directory {}", dir.display())))
+        }
+    };
+    let mut found = std::collections::BTreeSet::new();
+    for entry in entries {
+        let entry = entry
+            .with_context(|| format!("listing the node storage directory {}", dir.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(NAME_PREFIX) || name.ends_with(TMP_SUFFIX) {
+            continue;
+        }
+        if let Some((e, _)) = parse_share_name(name) {
+            found.insert(e);
+        }
+    }
+    Ok(found)
+}
+
 /// Reject a share file that any account other than its owner can read — the gate that runs
 /// **before** the read. Same check and wording as [`crate::keyfile::check_permissions`]
 /// (group/other bits only; deliberately no particular owner uid, for the same bind-mount
@@ -687,6 +717,11 @@ impl ShareFileStore {
     /// The directory this store writes into.
     pub fn path(&self) -> &Path {
         &self.dir
+    }
+
+    /// Every epoch with persisted share material in this store — see [`epochs_on_disk`].
+    pub fn epochs_on_disk(&self) -> anyhow::Result<std::collections::BTreeSet<u32>> {
+        epochs_on_disk(&self.dir)
     }
 }
 
