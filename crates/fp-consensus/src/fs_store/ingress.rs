@@ -346,6 +346,23 @@ where
     }
 }
 
+impl<S: FpSuite> Reporter for FsMailbox<S> {
+    type Activity = Update<FsBlk<S>, Exact>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        if let Update::Block(block, ack) = activity {
+            // 2026.7 changed `Update::Block` to carry an `Arc<B>` so marshal can fan one block
+            // out to several reporters without cloning it. We are the sole reporter and the
+            // applier needs an owned block, so take it out of the `Arc` when the refcount is 1
+            // (the normal case — no copy, same as the pre-2026.7 owned block) and fall back to
+            // a clone only if marshal really did hand a copy to someone else.
+            let block = Arc::try_unwrap(block).unwrap_or_else(|shared| (*shared).clone());
+            self.sender.send_lossy(FsStoreMessage::Apply { block, ack });
+        }
+        Feedback::Ok
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,22 +422,5 @@ mod tests {
                 assert_eq!(verdict(context.child(label), parent_ts, ts).await, want, "{note}");
             }
         });
-    }
-}
-
-impl<S: FpSuite> Reporter for FsMailbox<S> {
-    type Activity = Update<FsBlk<S>, Exact>;
-
-    fn report(&mut self, activity: Self::Activity) -> Feedback {
-        if let Update::Block(block, ack) = activity {
-            // 2026.7 changed `Update::Block` to carry an `Arc<B>` so marshal can fan one block
-            // out to several reporters without cloning it. We are the sole reporter and the
-            // applier needs an owned block, so take it out of the `Arc` when the refcount is 1
-            // (the normal case — no copy, same as the pre-2026.7 owned block) and fall back to
-            // a clone only if marshal really did hand a copy to someone else.
-            let block = Arc::try_unwrap(block).unwrap_or_else(|shared| (*shared).clone());
-            self.sender.send_lossy(FsStoreMessage::Apply { block, ack });
-        }
-        Feedback::Ok
     }
 }

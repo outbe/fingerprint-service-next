@@ -66,7 +66,7 @@ impl DedupConfig {
     /// `epoch_len_secs` is not a positive multiple of 7 (the day length would not be whole).
     pub fn calendar(&self) -> Result<fp_canonical::Calendar, String> {
         let l = fp_canonical::EPOCH_LEN_DAYS as u64;
-        if self.epoch_len_secs == 0 || self.epoch_len_secs % l != 0 {
+        if self.epoch_len_secs == 0 || !self.epoch_len_secs.is_multiple_of(l) {
             return Err(format!(
                 "dedup.epoch_len_secs must be a positive multiple of {l} (got {})",
                 self.epoch_len_secs
