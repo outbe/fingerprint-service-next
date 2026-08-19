@@ -195,5 +195,17 @@ doctrine finally reaching the process boundary.
    it that does not exist).
 2. **Typestate structs per phase** (compile-time ordering); each carries a
    `phase_name()` for uniform boot-timeline logging.
-3. **`lifecycle_snapshot()` stays logs/tests-only** for now; the type makes a
-   gRPC health surface cheap to add later.
+3. **The lifecycle feeds a standard gRPC health service from day 1** (revised
+   from "logs/tests-only" at the user's direction). Commonware ships no health
+   service of its own (its p2p keeps link health internal; the runtime exposes
+   telemetry metrics only), so the surface is the gRPC-standard
+   `grpc.health.v1.Health` (Check + Watch) served beside the fingerprint
+   services on the same socket, fed by the engine's lifecycle:
+   - `""` (overall) and the per-service names (v1 compute, v2 dedup):
+     `NOT_SERVING` through every boot phase, `SERVING` on entering `Serving`
+     (v2 additionally requires `dedup.enabled`), `NOT_SERVING` again on
+     `Halted(PlaneClosed)` — published before the process exits, so a
+     supervisor's watch sees the flip;
+   - the per-epoch `EpochServing` map stays out of the standard protocol
+     (which is boolean per service); it remains `lifecycle_snapshot()`
+     material for logs/tests and any future custom surface.
