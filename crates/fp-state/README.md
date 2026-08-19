@@ -28,8 +28,8 @@ Every transition is a pure function of the totally-ordered log: the single FS Si
 | `BucketAccumulator` / `SumAccumulator` / `committed_root` | Order-independent per-bucket set commitment (commutative Poseidon2 field-sum, O(1) update); `committed_root` folds live bucket roots in fs-epoch order — a pure function of logical state. |
 | `DedupValue` / `SealRecord` / `FLAG_CLAIMED` | Fixed-layout freezer records; hold only opaque BDP-attested commitments (no `C`, `ρ`, or amounts). |
 | `LoaderContext` / `CONTEXT_LEN` | The opaque 32-byte per-batch dedup discriminator (equality token only; ownership derivation is L2's). |
-| `TimeAnchor`, `is_expired`, `bucket_expires_day` | Height-deterministic time & retention arithmetic (no wall-clock — that would fork the root). |
-| `DedupConfig` | Freezer tuning (page cache, table sizing, write buffers) + the per-bucket negative-cache bloom size + the `TimeAnchor`. |
+| `is_expired`, `bucket_expires_day` | Day-deterministic retention arithmetic — the day is the applying block's consensus timestamp through the deployment `Calendar` (no local wall-clock — that would fork the root). |
+| `DedupConfig` | Freezer tuning (page cache, table sizing, write buffers) + the per-bucket negative-cache bloom size. |
 | `DedupError` / `ApplyError` | Deterministic `Rejected` divergence signals (claim/seal conflict, evict-not-expired, epoch expired) vs local `Storage` faults. |
 | `ClaimStatus` / `ClaimOutcome` / `ApplyResult` / `SealHandle` | Per-entry `apply` outputs: `Claimed` / `Idempotent` / `Duplicate{winning_ctx}`, sealed handle, evicted bucket. |
 | `StoreContext` | The runtime bundle a bucket needs (`Storage + Clock + Metrics + BufferPooler`). |
