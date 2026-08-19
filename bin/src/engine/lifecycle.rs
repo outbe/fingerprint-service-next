@@ -84,6 +84,14 @@ const BOOT_GATE_WARN_EVERY: Duration = Duration::from_secs(15);
 /// recovered from a prior run never pings; boot-only, so 200 ms costs nothing steady-state.
 const BOOT_GATE_POLL: Duration = Duration::from_millis(200);
 
+/// The one bounded pause on the `Serving → Halted(PlaneClosed)` exit (§2.3), between the
+/// all-names `NOT_SERVING` health flip and the ordered teardown: in-flight `grpc.health.v1`
+/// Watch streams live on the server's connection tasks, and the flip only reaches a
+/// supervisor if those tasks get a beat to serialize it before the process exits. Bounded
+/// and short on purpose — the halt must stay prompt, and a supervisor that misses the flip
+/// still sees the nonzero exit.
+const HEALTH_FLUSH_GRACE: Duration = Duration::from_millis(200);
+
 // ----- the typed exits (§2.2) -----
 
 /// The typed boot failure — every variant an operator story (§2.2).
@@ -195,7 +203,7 @@ pub async fn run_full(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
         .drive_keyring()
         .await?
         .wait_for_boot()
-        .await
+        .await?
         .start_serving()
         .await?
         .serve()
@@ -1011,7 +1019,13 @@ impl KeyringDriving {
     /// never exits for a slow mesh. Everything after (directory publication, gRPC serving)
     /// begins only past this gate — the same external contract the old blocking boot loop
     /// provided, minus its exit path.
-    pub async fn wait_for_boot(self) -> BootComplete {
+    ///
+    /// The one exit is a CLOSED plane (§2.3): `epoch_status`'s `None` conflates "not
+    /// finalized yet" (keep waiting) with "FS actor closed" (a Finalize that can never
+    /// arrive), so each miss also probes `epoch_statuses`, whose `None` means ONLY a closed
+    /// actor — turning the formerly invisible spin-forever hang into a typed
+    /// [`BootError::PlaneClosed`].
+    pub async fn wait_for_boot(self) -> Result<BootComplete, BootError> {
         let Self {
             core,
             n,
@@ -1027,6 +1041,16 @@ impl KeyringDriving {
         'wait: loop {
             for &e in &boot_epochs {
                 if fs_handle.epoch_status(e, canonical_window(e).0).await.is_none() {
+                    // Closed or merely quiet? `epoch_statuses` answers `Some` (possibly empty)
+                    // on any live actor and `None` only once it closed — the disambiguation
+                    // probe. The probe day is irrelevant; only liveness is asked.
+                    if fs_handle.epoch_statuses(0).await.is_none() {
+                        ordered_teardown(fs_engine_handles, net_handles);
+                        return Err(BootError::PlaneClosed(anyhow::anyhow!(
+                            "FS plane closed while waiting for epoch {e}'s gen-0 Finalize — \
+                             the first cause is already in the log"
+                        )));
+                    }
                     if last_warn.elapsed() >= BOOT_GATE_WARN_EVERY {
                         last_warn = Instant::now();
                         tracing::warn!(
@@ -1046,7 +1070,7 @@ impl KeyringDriving {
             n, epochs = ?boot_epochs, boot_ms = core.boot_ms(),
             "cold boot complete — every in-window epoch's PK_e finalized in the FS log (fresh gen-0 round or recovered directory)"
         );
-        BootComplete {
+        Ok(BootComplete {
             core,
             directory,
             net_handles,
@@ -1056,7 +1080,7 @@ impl KeyringDriving {
             backend,
             mailbox,
             gate: GatePassed(()),
-        }
+        })
     }
 }
 
@@ -1187,10 +1211,32 @@ impl Serving {
         "serving"
     }
 
-    /// Phase 8: the gRPC front door — v1 compute-only + v2 dedup/seal, one shared backend —
-    /// served until it returns, then the `ordered_teardown`.
+    /// Phase 8: the gRPC front door — v1 compute-only + v2 dedup/seal, one shared backend,
+    /// plus the standard `grpc.health.v1` health service the lifecycle feeds (§4, resolved
+    /// decision 3) — served until it returns OR the FS plane closes, then the
+    /// `ordered_teardown`.
+    ///
+    /// The plane-closed watch is what kills the zombie (§2.3): before this refactor a
+    /// storage-fault halt closed the FS plane and every bridge, but the eval actor and gRPC
+    /// kept serving compute off a frozen keyring with no exit code. Now the engine holds an
+    /// applied-ping subscription beside the server: a QUIET plane merely blocks it (the idle
+    /// heartbeat still finalizes), so `recv() == None` means ONLY a closed plane — the
+    /// `Serving → Halted(PlaneClosed)` transition. On it: every health name flips
+    /// `NOT_SERVING` (published before exit, so a supervisor's Watch sees it), the server
+    /// future is dropped (fail fast, not frozen), the ordered teardown runs, and the typed
+    /// [`BootError::PlaneClosed`] exits the process nonzero — halt-never-fork reaching the
+    /// process boundary.
     pub async fn serve(self) -> anyhow::Result<()> {
         let Self { core, net_handles, fs_handle, fs_engine_handles, backend, schemes } = self;
+        // Subscribe BEFORE the front door opens, so no close can slip between the last boot
+        // phase and the watch.
+        let Some(mut pings) = fs_handle.subscribe().await else {
+            ordered_teardown(fs_engine_handles, net_handles);
+            return Err(BootError::PlaneClosed(anyhow::anyhow!(
+                "FS plane closed before the front door opened — the first cause is already in the log"
+            ))
+            .into());
+        };
         tracing::info!(listen = %core.cfg.grpc.listen, dedup = core.cfg.dedup.enabled, financial_institution_id_schemes = %schemes, boot_ms = core.boot_ms(), "node-full ready — serving FingerprintService v1+v2");
         let compute = ComputeService::new(OprfBackendAdapter::new(backend))
             .with_scheme_policy(schemes.clone())
@@ -1201,9 +1247,41 @@ impl Serving {
         )
         .with_scheme_policy(schemes)
         .with_calendar(core.calendar());
-        let result = fp_grpc::serve(core.cfg.grpc.listen, compute, fingerprint).await;
-        ordered_teardown(fs_engine_handles, net_handles);
-        result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))
+        // Day-1 health (§4, resolved decision 3): SERVING on entering `Serving` — flipped
+        // before the listener binds, so the first Check a probe can land already answers
+        // truthfully. v2 is MOUNTED either way (one socket, both services), but only answers
+        // dedup when it is enabled, so its health name stays NOT_SERVING otherwise.
+        let health = fp_grpc::HealthReporter::full();
+        health.set(fp_grpc::health::OVERALL, true);
+        health.set(fp_grpc::health::V1_COMPUTE, true);
+        if core.cfg.dedup.enabled {
+            health.set(fp_grpc::health::V2_FINGERPRINT, true);
+        }
+        let server = fp_grpc::serve(core.cfg.grpc.listen, compute, fingerprint, health.clone());
+        // The plane-closed watch: swallow every applied-block ping; only the stream ENDING —
+        // the FS actor dropping its subscribers on close — completes this future.
+        let plane_closed = async move { while pings.recv().await.is_some() {} };
+        commonware_macros::select! {
+            result = server => {
+                // The server returned on its own (bind failure / fatal transport error).
+                health.set_all(false);
+                ordered_teardown(fs_engine_handles, net_handles);
+                result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))
+            },
+            _ = plane_closed => {
+                // Serving → Halted(PlaneClosed). Flip every health name first, then give the
+                // in-flight Watch streams one bounded beat to flush the NOT_SERVING update
+                // before their transport dies with the process (see `HEALTH_FLUSH_GRACE`).
+                health.set_all(false);
+                core.ctx.sleep(HEALTH_FLUSH_GRACE).await;
+                ordered_teardown(fs_engine_handles, net_handles);
+                Err(BootError::PlaneClosed(anyhow::anyhow!(
+                    "FS plane closed while serving — halting instead of zombie-serving compute \
+                     off a frozen keyring; the first cause is already in the log"
+                ))
+                .into())
+            },
+        }
     }
 }
 
@@ -1445,16 +1523,26 @@ impl LightServing {
         "serving"
     }
 
-    /// Phase 5 (light): the gRPC front door (v1 compute-only) — served until it returns,
-    /// then the `ordered_teardown` (trivially just the network here: a light node runs
-    /// no FS engine).
+    /// Phase 5 (light): the gRPC front door (v1 compute-only, plus the standard
+    /// `grpc.health.v1` health service) — served until it returns, then the
+    /// `ordered_teardown` (trivially just the network here: a light node runs no FS
+    /// engine, so there is no plane-closed watch either — a plain await).
     pub async fn serve(self) -> anyhow::Result<()> {
         let Self { core, backend, net_handles, schemes } = self;
         tracing::info!(listen = %core.cfg.grpc.listen, financial_institution_id_schemes = %schemes, "node-light ready — serving FingerprintService v1 (compute-only)");
         let service = ComputeService::new(OprfBackendAdapter::new(backend))
             .with_scheme_policy(schemes)
             .with_calendar(core.calendar());
-        let result = fp_grpc::serve_compute(core.cfg.grpc.listen, service).await;
+        // Day-1 health (§4, resolved decision 3), the compute-only registry: overall + v1
+        // SERVING; v2 is not mounted here, so its name stays unregistered and probes answer
+        // SERVICE_UNKNOWN rather than a false NOT_SERVING.
+        let health = fp_grpc::HealthReporter::compute_only();
+        health.set(fp_grpc::health::OVERALL, true);
+        health.set(fp_grpc::health::V1_COMPUTE, true);
+        let result = fp_grpc::serve_compute(core.cfg.grpc.listen, service, health.clone()).await;
+        // The server only returns on failure; flip health all the same in case a straggling
+        // Watch stream outlives it by a beat.
+        health.set_all(false);
         ordered_teardown(Vec::new(), net_handles);
         result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))
     }
