@@ -49,7 +49,7 @@ cargo clippy --workspace --all-targets                   # clean
 | `fp-p2p` | authenticated transport, ONE p2p identity per host | `eval.rs` merged Evaluate actor (`eval_spawn`; handles `EvalMailbox` + `CombineHandle`; per-shard verify vs `Y_i`, σ re-checked vs `PK_e` by the caller) · `dkg.rs` `dkg_run` (dealerless Feldman–Desmedt + reshare, equivocation exclusion, fetch-by-digest) · `directory.rs` (`directory_serve_refreshing`/`DirectoryClient`, `GetEpoch`) · `DirectGateway`/`GatewayClient` (`OprfBackend` impls) |
 | `fp-grpc` | SRA-facing transport (volo + pilota + buf, no `protoc`) | one socket, two services: v1 `ComputeService` (compute-only) + v2 `FingerprintService` (dedup claim/seal, TEE-sig fields) · `OprfBackend`/`DedupBackend` seams · `serve`/`serve_mtls` |
 | `fp-client` | typed client for the gRPC API | used by `cli` and the e2e tests |
-| `bin` (`fp-bin`) | the three binaries + wiring | `node-full` (committee member: FS engine, DKG, eval, directory server, gRPC) · `node-light` (storage-less front-end: directory sync + compute-only gRPC) · `cli` (compute/batch client, `keygen`) · `mesh.rs`, `light_sync.rs`, `fs_adapter.rs`, `config.rs` |
+| `bin` (`fp-bin`) | the three binaries + wiring | `node-full` (committee member: FS engine, DKG, eval, directory server, gRPC + health) · `node-light` (storage-less front-end: directory sync + compute-only gRPC) · `cli` (compute/batch client, `keygen`) · `engine/lifecycle.rs` (the typestate boot chain — Configured → … → Serving, typed `BootError`, ordered teardown) · `mesh.rs`, `light_sync.rs`, `fs_adapter.rs`, `config.rs` |
 
 Pipeline proven end-to-end (in simulation): DKG birth → reshare (same k_e/PK_e)
 → directory publish → node serve-while-Live → erase-on-Expiry (S4) → mgmt
