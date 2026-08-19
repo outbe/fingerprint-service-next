@@ -32,7 +32,6 @@ use common::ClusterOpts;
 
 const N: usize = 4;
 const LIGHT: usize = 1;
-const SECS: u64 = 1_758_628_800; // the genesis instant; a settlement at it lands in epoch 0
 const SEED: u64 = 7;
 const BASE_PORT: u16 = 29_100; // node i → +i, light slot i → +N+i (clear of multiprocess.rs)
 const GRPC_BASE: u16 = 53_100; // node i → +i, light slot i → +N+i
@@ -45,26 +44,26 @@ const OPTS: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: LIGHT,
     seed: SEED,
-    genesis_secs: SECS,
+    genesis_secs: 0, // the gate sets the spawn instant (`common::now_secs`) per cluster
     base_port: BASE_PORT,
     grpc_base: GRPC_BASE,
     combine_timeout_ms: 5000,
     log_level: "warn",
     reshare_interval_blocks: None,
     active_generations: None,
-    block_interval_secs: None,
-    // Kill switch, as in `multiprocess.rs`: keep rollover inert (at 1 s blocks the
-    // consensus day never leaves 0 mid-test anyway).
+    epoch_len_secs: None,
+    // Kill switch, as in `multiprocess.rs`: keep rollover inert (with real 86 400-s days
+    // the consensus day never leaves 0 mid-test anyway).
     rollover_lead_days: Some(0),
     log_to_files: true, // the churn assertion reads light0.log
     rust_log: Some(RUST_LOG),
     client_name: "fp-lmp",
 };
 
-/// Compute-only fingerprint; `None` if the node isn't answering yet.
-async fn try_fp(client: &FingerprintServiceClient, units: u64) -> Option<Vec<u8>> {
+/// Compute-only fingerprint of a tx settled at `settle`; `None` if the node isn't answering yet.
+async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> Option<Vec<u8>> {
     let req = pb::ComputeSingleFingerprintRequest {
-        transaction_data: Some(common::tx_data(units, 340_000_000_000_000_000, SECS)),
+        transaction_data: Some(common::tx_data(units, 340_000_000_000_000_000, settle)),
         _unknown_fields: Default::default(),
     };
     let resp = tokio::time::timeout(Duration::from_secs(15), client.compute_single_fingerprint(req))
@@ -75,9 +74,15 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64) -> Option<Vec<u8>
 }
 
 /// Poll `client` until it serves a fingerprint, up to `attempts` × 200 ms.
-async fn fp_until(client: &FingerprintServiceClient, units: u64, attempts: usize, label: &str) -> Vec<u8> {
+async fn fp_until(
+    client: &FingerprintServiceClient,
+    units: u64,
+    settle: u64,
+    attempts: usize,
+    label: &str,
+) -> Vec<u8> {
     for _ in 0..attempts {
-        if let Some(v) = try_fp(client, units).await {
+        if let Some(v) = try_fp(client, units, settle).await {
             return v;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -90,20 +95,24 @@ async fn fp_until(client: &FingerprintServiceClient, units: u64, attempts: usize
 async fn light_node_joins_a_real_committee_and_keeps_its_links() {
     let dir = std::env::temp_dir().join(format!("fp-lmp-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let _cluster = common::spawn_cluster(&dir, &OPTS);
+    // Consensus days are leader-stamped real-clock timestamps, so genesis is the spawn
+    // instant — the cluster boots at day 0 and every settlement below derives from it.
+    let genesis = common::now_secs();
+    let opts = ClusterOpts { genesis_secs: genesis, ..OPTS };
+    let _cluster = common::spawn_cluster(&dir, &opts);
 
     // The committee boots (mesh formation + the gen-0 driver rounds + the Finalize a light
     // node fetches). Budget: 4 serialized gen-0 rounds (~12 s each) plus one boot-retry
     // grid wave (~30-60 s) if the first round catches the 5-process mesh still forming.
-    let full = OPTS.client(0);
-    let fp_full = fp_until(&full, 12, 900, "node0").await;
+    let full = opts.client(0);
+    let fp_full = fp_until(&full, 12, genesis, 900, "node0").await;
     assert_eq!(fp_full.len(), 32, "F is a 32-byte field element");
 
     // The light node fetches the epoch directory from a full node and gathers `t` shards over
     // the REAL mesh. Its F must equal the committee's — it holds no share, so every shard came
     // over the wire.
-    let light = OPTS.light_client(0);
-    let fp_light = fp_until(&light, 12, 400, "light0").await;
+    let light = opts.light_client(0);
+    let fp_light = fp_until(&light, 12, genesis, 400, "light0").await;
     assert_eq!(fp_light, fp_full, "light-node F must equal the committee's F");
 
     // Sustained: an Evaluate link that is torn down by a stray consensus frame re-forms on a
@@ -111,8 +120,8 @@ async fn light_node_joins_a_real_committee_and_keeps_its_links() {
     // this window must succeed.
     for round in 0..10 {
         let units = 100 + round as u64;
-        let want = try_fp(&full, units).await.expect("committee still serving");
-        let got = try_fp(&light, units).await.unwrap_or_else(|| {
+        let want = try_fp(&full, units, genesis).await.expect("committee still serving");
+        let got = try_fp(&light, units, genesis).await.unwrap_or_else(|| {
             panic!("light node stopped serving at round {round} — its Evaluate links are churning")
         });
         assert_eq!(got, want, "light-node F diverged from the committee's at round {round}");

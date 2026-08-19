@@ -126,8 +126,12 @@ pub struct ClusterOpts {
     pub light_nodes: usize,
     /// Deterministic identity seed shared by every node.
     pub seed: u64,
-    /// Dedup-plane genesis instant (`dedup.genesis_secs`) — the origin the key epochs
-    /// count from (epoch 0 opens here; genesis-relative, calendar-independent).
+    /// Dedup-plane genesis instant (`dedup.genesis_secs`) — the origin the key epochs AND
+    /// consensus days count from (epoch 0 opens here). Consensus time is the blocks'
+    /// leader-stamped real-clock timestamps now, so a gate must set this to ≈ the cluster's
+    /// spawn instant ([`now_secs`]); a fixed past instant would boot the cluster hundreds
+    /// of days past genesis with every boot epoch already expired. `0` in a `const` base
+    /// template means "the gate overrides it at spawn".
     pub genesis_secs: u64,
     /// P2p base port. ONE identity per host: node `i` listens on `+i`, and light slot `i` (if
     /// any) on `+n+i`. Port budget `n + light`, contiguous.
@@ -142,14 +146,14 @@ pub struct ClusterOpts {
     pub reshare_interval_blocks: Option<u64>,
     /// `dedup.active_generations`, when the test exercises resharing.
     pub active_generations: Option<u64>,
-    /// `dedup.block_interval_secs` — `None` = the 1 s default. A rollover gate compresses
-    /// consensus time through this (hours of "day math" per block) so an epoch boundary
-    /// crosses in seconds of real block production.
-    pub block_interval_secs: Option<u64>,
-    /// `dedup.rollover_lead_days` — `None` = the binary's default (2). The pre-rollover
-    /// gates pass `Some(0)` (the kill switch) to stay behavior-identical: their genesis
-    /// day 20354 is exactly `opens_day(2908) − 2`, so the default lead would roll
-    /// mid-test at ANY block interval.
+    /// `dedup.epoch_len_secs` — `None` = the production 604 800 (7 real days). A rollover
+    /// gate compresses the CALENDAR through this (a small multiple of 7, e.g. 84 → 12 s
+    /// days) so an epoch boundary crosses in seconds of real time; block production is
+    /// not load-bearing for the calendar (`docs/consensus-time.md` §8).
+    pub epoch_len_secs: Option<u64>,
+    /// `dedup.rollover_lead_days` — `None` = the binary's default (2). The non-rollover
+    /// gates pass `Some(0)` (the kill switch) so no rollover DKG can interleave with the
+    /// behavior under test, whatever the calendar.
     pub rollover_lead_days: Option<u64>,
     /// `true` → each node's stdout/stderr goes to `dir/node{i}.log` / `dir/light{i}.log`;
     /// `false` → discarded.
@@ -252,6 +256,15 @@ pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
 /// Spawn `opts.n` `node-full` processes (indices `0..n`) plus `opts.light_nodes` `node-light`
 /// processes (light slots `0..light_nodes`), one config each — with `storage` (if given)
 /// exported to every child as `FP_STORAGE_DIR`, the durable root the share-persistence tests
+/// The wall clock as Unix seconds — what a gate sets `genesis_secs` to at spawn, so the
+/// cluster's consensus calendar opens at ≈ day 0 (see [`ClusterOpts::genesis_secs`]).
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// restart against.
 pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) -> KillAll {
     // Only emitted when there really are light nodes, so a committee-only cluster's config is
@@ -264,9 +277,9 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
     let mut kids = Vec::with_capacity(opts.n + opts.light_nodes);
     for i in 0..opts.n {
         let mut dedup = format!(
-            "enabled = true, genesis_secs = {}, block_interval_secs = {}",
+            "enabled = true, genesis_secs = {}, epoch_len_secs = {}",
             opts.genesis_secs,
-            opts.block_interval_secs.unwrap_or(1),
+            opts.epoch_len_secs.unwrap_or(604_800),
         );
         if let Some(blocks) = opts.reshare_interval_blocks {
             dedup.push_str(&format!(", reshare_interval_blocks = {blocks}"));
@@ -315,7 +328,7 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
             format!(
                 "node {{ seed = {}, size = {}, index = {i}, base_port = {}{light_key} }}\n\
                  committee {{ combine_timeout_ms = {} }}\n\
-                 dedup {{ genesis_secs = {} }}\n\
+                 dedup {{ genesis_secs = {}, epoch_len_secs = {} }}\n\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
                  log {{ level = \"{}\" }}\n",
                 opts.seed,
@@ -323,8 +336,9 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
                 opts.base_port,
                 opts.combine_timeout_ms,
                 // Epochs are genesis-relative, so even a compute-only light node needs the
-                // network's genesis instant to map settlement timestamps to key epochs.
+                // network's calendar to map settlement timestamps to key epochs.
                 opts.genesis_secs,
+                opts.epoch_len_secs.unwrap_or(604_800),
                 opts.grpc_base + (opts.n + i) as u16,
                 opts.log_level,
             ),
@@ -456,9 +470,9 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
     let mut kids = Vec::with_capacity(opts.n);
     for i in 0..opts.n {
         let mut dedup = format!(
-            "enabled = true, genesis_secs = {}, block_interval_secs = {}",
+            "enabled = true, genesis_secs = {}, epoch_len_secs = {}",
             opts.genesis_secs,
-            opts.block_interval_secs.unwrap_or(1),
+            opts.epoch_len_secs.unwrap_or(604_800),
         );
         if let Some(blocks) = opts.reshare_interval_blocks {
             dedup.push_str(&format!(", reshare_interval_blocks = {blocks}"));

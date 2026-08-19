@@ -64,7 +64,6 @@ use fp_bin::mesh::{parse_ingress, resolve, Role};
 use common::{ClusterOpts, MeshOpts};
 
 const N: usize = 4;
-const SECS: u64 = 1_758_628_800; // the genesis instant; a settlement at it lands in epoch 0
 // Clear of mesh_mode.rs (29_200), multiprocess.rs (29_000), light_multiprocess.rs (29_100) and
 // mesh_recommended.rs (29_500): three cases here, 4 ports each.
 const BASE_PORT: u16 = 29_400;
@@ -94,26 +93,26 @@ const OPTS: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: 0,
     seed: 0,
-    genesis_secs: SECS,
+    genesis_secs: 0, // each gate sets the spawn instant (`common::now_secs`) per cluster
     base_port: BASE_PORT,
     grpc_base: GRPC_BASE,
     combine_timeout_ms: 5000,
     log_level: "warn",
     reshare_interval_blocks: None,
     active_generations: None,
-    block_interval_secs: None,
-    // Kill switch, as in `multiprocess.rs`: keep rollover inert (at 1 s blocks the
-    // consensus day never leaves 0 mid-test anyway).
+    epoch_len_secs: None,
+    // Kill switch, as in `multiprocess.rs`: keep rollover inert (with real 86 400-s days
+    // the consensus day never leaves 0 mid-test anyway).
     rollover_lead_days: Some(0),
     log_to_files: true,
     rust_log: Some(NODE_LOG_FILTER),
     client_name: "fp-mesh-dns",
 };
 
-/// Compute-only fingerprint; `None` if the node isn't answering yet.
-async fn try_fp(client: &FingerprintServiceClient, units: u64) -> Option<Vec<u8>> {
+/// Compute-only fingerprint of a tx settled at `settle`; `None` if the node isn't answering yet.
+async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> Option<Vec<u8>> {
     let req = pb::ComputeSingleFingerprintRequest {
-        transaction_data: Some(common::tx_data(units, 340_000_000_000_000_000, SECS)),
+        transaction_data: Some(common::tx_data(units, 340_000_000_000_000_000, settle)),
         _unknown_fields: Default::default(),
     };
     let resp = tokio::time::timeout(Duration::from_secs(15), client.compute_single_fingerprint(req))
@@ -129,11 +128,12 @@ async fn fp_until(
     cluster: &mut common::KillAll,
     client: &FingerprintServiceClient,
     units: u64,
+    settle: u64,
     attempts: usize,
     label: &str,
 ) -> Vec<u8> {
     for _ in 0..attempts {
-        if let Some(v) = try_fp(client, units).await {
+        if let Some(v) = try_fp(client, units, settle).await {
             return v;
         }
         cluster.assert_all_running(label);
@@ -146,12 +146,13 @@ async fn fp_until(
 async fn try_claim(
     client: &FingerprintServiceClientV2,
     units: u64,
+    settle: u64,
     ctx: [u8; 32],
 ) -> Option<(Vec<u8>, pbv2::DedupStatus, Vec<u8>)> {
     let req = pbv2::ComputeBatchFingerprintRequest {
         transaction_batch: vec![pbv2::compute_batch_fingerprint_request::Item {
             item_id: FastStr::new("x"),
-            transaction_data: Some(common::tx_data_v2(units, 340_000_000_000_000_000, SECS)),
+            transaction_data: Some(common::tx_data_v2(units, 340_000_000_000_000_000, settle)),
         }],
         loader_context: Bytes::copy_from_slice(&ctx),
         bdp_sig: Bytes::new(),
@@ -169,11 +170,12 @@ async fn try_claim(
 async fn claim_until(
     client: &FingerprintServiceClientV2,
     units: u64,
+    settle: u64,
     ctx: [u8; 32],
     label: &str,
 ) -> (Vec<u8>, pbv2::DedupStatus, Vec<u8>) {
     for _ in 0..30 {
-        if let Some(r) = try_claim(client, units, ctx).await {
+        if let Some(r) = try_claim(client, units, settle, ctx).await {
             return r;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -239,24 +241,28 @@ async fn a_committee_declared_by_hostname_boots_and_dedups_across_processes() {
     let dir = std::env::temp_dir().join(format!("fp-mesh-dns-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut cluster = common::spawn_mesh_cluster_with(&dir, &OPTS, &DNS_MESH);
+    // Consensus days are leader-stamped real-clock timestamps, so genesis is the spawn
+    // instant — the cluster boots at day 0 and every settlement below derives from it.
+    let genesis = common::now_secs();
+    let opts = ClusterOpts { genesis_secs: genesis, ..OPTS };
+    let mut cluster = common::spawn_mesh_cluster_with(&dir, &opts, &DNS_MESH);
 
     // 0. Before anything is asserted about behaviour: the peers really are DNS peers.
     assert_dns_peer_table(&dir);
 
     // 1. The committee boots over NAMES: four processes that know each other only as
     // `localhost:PORT` complete the distributed DKG and serve one agreed `PK_e`.
-    let c0 = OPTS.client(0);
+    let c0 = opts.client(0);
     // Budget: 4 serialized gen-0 driver rounds (~12 s each), plus slack for a fail-safe
     // retry — the DNS mesh links slower than the IP one, so an early round can catch a
     // 3-of-4 mesh, fail at the full-committee boot gate, and be retried a height later.
-    let fp_a = fp_until(&mut cluster, &c0, 12, 900, "node0 (dns mesh)").await;
+    let fp_a = fp_until(&mut cluster, &c0, 12, genesis, 900, "node0 (dns mesh)").await;
     assert_eq!(fp_a.len(), 32, "F is a 32-byte field element");
-    assert_eq!(fp_a, try_fp(&c0, 12).await.expect("second"), "same tx ⇒ same F");
-    assert_ne!(fp_a, try_fp(&c0, 99).await.expect("third"), "different tx ⇒ different F");
+    assert_eq!(fp_a, try_fp(&c0, 12, genesis).await.expect("second"), "same tx ⇒ same F");
+    assert_ne!(fp_a, try_fp(&c0, 99, genesis).await.expect("third"), "different tx ⇒ different F");
     for i in 1..N {
-        let ci = OPTS.client(i);
-        let fp_i = fp_until(&mut cluster, &ci, 12, 400, &format!("node{i} (dns mesh)")).await;
+        let ci = opts.client(i);
+        let fp_i = fp_until(&mut cluster, &ci, 12, genesis, 400, &format!("node{i} (dns mesh)")).await;
         assert_eq!(fp_i, fp_a, "node {i} computed a different F — the committee did not agree");
     }
 
@@ -264,12 +270,13 @@ async fn a_committee_declared_by_hostname_boots_and_dedups_across_processes() {
     // DNS-addressed peer list produced ONE committee, not two unauthenticated halves.
     let ctx_a = [0xAA_u8; 32];
     let ctx_b = [0xBB_u8; 32];
-    let (f_a, status_a, _) = claim_until(&OPTS.client_v2(0), 12, ctx_a, "first@node0").await;
+    let (f_a, status_a, _) = claim_until(&opts.client_v2(0), 12, genesis, ctx_a, "first@node0").await;
     assert!(
         matches!(status_a, pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT),
         "ctx_a must hold F, got {status_a:?}"
     );
-    let (f_b, status_b, winner) = claim_until(&OPTS.client_v2(1), 12, ctx_b, "duplicate@node1").await;
+    let (f_b, status_b, winner) =
+        claim_until(&opts.client_v2(1), 12, genesis, ctx_b, "duplicate@node1").await;
     assert_eq!(f_a, f_b, "same tx yields the same F on every node");
     assert_eq!(
         status_b,
@@ -378,7 +385,12 @@ async fn an_unresolvable_peer_name_is_only_a_debug_log_in_the_dialer() {
         egress: Some("127.0.0.1"),
         profile: "local",
     };
-    let opts = ClusterOpts { base_port: PROBE_BASE, grpc_base: GRPC_BASE + 4, ..OPTS };
+    let opts = ClusterOpts {
+        base_port: PROBE_BASE,
+        grpc_base: GRPC_BASE + 4,
+        genesis_secs: common::now_secs(),
+        ..OPTS
+    };
     let mut cluster = common::spawn_mesh_cluster_with(&dir, &opts, &mesh);
 
     // The dialer ticks every 500 ms under `local`, so a few seconds is many attempts per peer.
@@ -442,7 +454,12 @@ async fn a_wrong_egress_is_refused_before_the_handshake() {
         egress: Some("127.0.0.2"), // loopback, so `allow_private_ips` accepts it — just not ours
         profile: "local",
     };
-    let opts = ClusterOpts { base_port: PROBE_BASE, grpc_base: GRPC_BASE + 8, ..OPTS };
+    let opts = ClusterOpts {
+        base_port: PROBE_BASE,
+        grpc_base: GRPC_BASE + 8,
+        genesis_secs: common::now_secs(),
+        ..OPTS
+    };
     let mut cluster = common::spawn_mesh_cluster_with(&dir, &opts, &mesh);
 
     tokio::time::sleep(Duration::from_secs(8)).await;
