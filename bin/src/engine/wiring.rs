@@ -3,34 +3,46 @@
 //! closures inside `node-full` ([`LifecycleBridge`], [`DestructionAckForwarder`],
 //! [`DirectoryServerBridge`]).
 //!
-//! # Full-node boot order (§6.1 — engine first, ceremonies as driver rounds)
+//! # Full-node boot (§6.1 — engine first, ceremonies as driver rounds)
 //!
-//! 1. mesh resolve → p2p network (one peer, every channel registered);
-//! 2. **the always-on FS engine** — BEFORE any ceremony. Simplex needs only the ed25519
-//!    mesh and is natively cold-boot-safe: it finalizes nothing until quorum connects,
-//!    without any timer to race. Consensus liveness is the readiness signal the old
-//!    `mesh_warmup_secs` sleep tried to synthesize (that knob is deleted, not demoted);
-//!    then the **P2 boot decision** ([`super::lifecycle::FsRecovered::decide_boot`] →
-//!    [`crate::boot`]): this host's persisted DKG shares × the recovered directory, per
-//!    in-window epoch — rejoin from disk / run the gen-0 ceremony / HALT (an
-//!    operator-facing refusal, process exit);
-//! 3. the Evaluate plane — with an EMPTY share ring: every real epoch reaches the actor
-//!    through the keyring driver's `install_generation`/`install_view`, the engine's
-//!    rejoin-from-disk installs (durable records read back off disk), or the post-boot
-//!    view install;
-//! 4. the keyring driver, now owning the gen-0 **boot rounds** too
-//!    ([`fp_consensus::keyring::BootParams`]): height-anchored, retryable, **fail-safe** —
-//!    a ceremony that catches a half-connected committee WARNs and retries at a later
-//!    finalized height instead of killing the node (the §1.8 cold-boot race, dissolved);
-//! 5. the **wait-for-boot gate**: gRPC OPRF serving and directory publication still begin
-//!    only after every in-window gen-0 `Finalize` is applied — exactly the external
-//!    contract the old blocking `run_boot_dkg` provided — but the engine now WAITS
-//!    (no timeout, periodic WARN) instead of exiting on a slow mesh;
-//! 6. the directory server (via [`DirectoryServerBridge`]) → gRPC serve.
+//! The boot is the typestate chain in [`super::lifecycle`] — ONE vocabulary, shared by the
+//! state structs, their `phase_name()` log fields, and `docs/engine-state-machine.md`:
 //!
-//! The light-node order is unchanged in substance: p2p → directory fetch (the retry loop
-//! absorbs mesh formation now that the warmup sleep is gone) → Evaluate plane → boot probe
-//! → directory sync → compute-only gRPC.
+//! `Configured → Resolved → PeerUp → FsRecovered → BootDecided → EvalPlaneUp →
+//! KeyringDriving → BootComplete → Serving`
+//!
+//! - **`Resolved` → `PeerUp`**: mesh resolve → p2p network (one peer, every channel
+//!   registered);
+//! - **`PeerUp` → `FsRecovered`**: the always-on FS engine — BEFORE any ceremony. Simplex
+//!   needs only the ed25519 mesh and is natively cold-boot-safe: it finalizes nothing until
+//!   quorum connects; consensus liveness is the readiness signal the old
+//!   `mesh_warmup_secs` sleep tried to synthesize (that knob is deleted, not demoted);
+//! - **`FsRecovered` → `BootDecided`**: the P2 boot decision
+//!   ([`super::lifecycle::FsRecovered::decide_boot`] → [`crate::boot`]): this host's
+//!   persisted DKG shares × the recovered directory, per in-window epoch — rejoin from
+//!   disk / run the gen-0 ceremony / HALT (a typed
+//!   [`BootError`](super::lifecycle::BootError), an operator-facing refusal → nonzero
+//!   exit);
+//! - **`BootDecided` → `EvalPlaneUp`**: the Evaluate plane — with an EMPTY share ring:
+//!   every real epoch reaches the actor through the keyring driver's
+//!   `install_generation`/`install_view`, the rejoin-from-disk installs, or the post-boot
+//!   view install;
+//! - **`EvalPlaneUp` → `KeyringDriving`**: the keyring driver, owning the gen-0 boot
+//!   rounds too ([`fp_consensus::keyring::BootParams`]): height-anchored, retryable,
+//!   fail-safe — a ceremony that catches a half-connected committee WARNs and retries at a
+//!   later finalized height instead of killing the node;
+//! - **`KeyringDriving` → `BootComplete`**: the wait-for-boot gate — gRPC OPRF serving and
+//!   directory publication begin only after every in-window gen-0 `Finalize` is applied;
+//!   the gate waits on a quiet plane (no timeout, periodic WARN) and errors on a CLOSED
+//!   one;
+//! - **`BootComplete` → `Serving`**: view installs, the directory server (via
+//!   [`DirectoryServerBridge`]) → gRPC serve, with `grpc.health.v1` flipping SERVING; a
+//!   closed FS plane flips it back and halts the process (no zombie serving).
+//!
+//! The light node runs its shorter chain (`Configured → Resolved → PeerUp →
+//! DirectoryFetched → EvalPlaneUp → Serving`): p2p → directory fetch (the retry loop
+//! absorbs mesh formation) → Evaluate plane → boot probe → directory sync → compute-only
+//! gRPC.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
