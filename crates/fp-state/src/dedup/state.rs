@@ -37,7 +37,7 @@ use super::decision::{
 };
 use super::error::DedupError;
 use super::value::{DedupValue, SealRecord};
-use super::window::{epoch_of_day, is_expired, TimeAnchor};
+use super::window::{epoch_of_day, is_expired};
 
 /// The runtime context the store needs: storage + clock + metrics + a buffer pool
 /// (for the freezer page cache). Buckets open on `child` contexts, so `Clone` is
@@ -386,8 +386,6 @@ impl FixedSize for BucketMeta {
 /// Freezer tuning + the partition-name prefix. Defaults are production-reasonable.
 #[derive(Clone, Debug)]
 pub struct DedupConfig {
-    /// Height → day anchor for height-deterministic eviction (`ST-6`).
-    pub anchor: TimeAnchor,
     /// Partition-name prefix (`[A-Za-z0-9_-]`); distinct prefixes ⇒ isolated stores.
     pub base_partition: String,
     /// Freezer page-cache page size.
@@ -414,9 +412,8 @@ pub struct DedupConfig {
 
 impl DedupConfig {
     /// Production-reasonable defaults under `base_partition`.
-    pub fn new(anchor: TimeAnchor, base_partition: impl Into<String>) -> Self {
+    pub fn new(base_partition: impl Into<String>) -> Self {
         Self {
-            anchor,
             base_partition: base_partition.into(),
             page_size: NonZeroU16::new(1024).expect("nonzero"),
             // Per-bucket freezer tuning sized for a hot claim bucket (profiling showed the
@@ -857,8 +854,8 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         fs_epoch: u32,
         claims: Vec<ClaimEntry>,
         height: u64,
+        current_day: u64,
     ) -> Result<ApplyResult, ApplyError> {
-        let current_day = self.cfg.anchor.current_day(height);
         if is_expired(fs_epoch, current_day) {
             return Err(DedupError::ClaimEpochExpired { fs_epoch, current_day }.into());
         }
@@ -968,8 +965,8 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         count: u64,
         f_fold: [u8; 32],
         height: u64,
+        current_day: u64,
     ) -> Result<ApplyResult, ApplyError> {
-        let current_day = self.cfg.anchor.current_day(height);
         let record = SealRecord { f_fold, count, applied_height: height };
         let result = match self.seal_lookup(&ctx).await? {
             // Equivocation detection keys on what the FS ESTABLISHED — the fold and the count.
@@ -1024,8 +1021,12 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
     /// Apply a consensus-ordered `Evict` (`FsCommand::Evict`) at finalized `height`: drop a
     /// whole fs-epoch bucket past its retention window. Refused ([`DedupError::EvictNotExpired`])
     /// while the bucket is live, so eviction stays height-deterministic (`ST-6`).
-    pub async fn apply_evict(&mut self, fs_epoch: u32, height: u64) -> Result<ApplyResult, ApplyError> {
-        let current_day = self.cfg.anchor.current_day(height);
+    pub async fn apply_evict(
+        &mut self,
+        fs_epoch: u32,
+        height: u64,
+        current_day: u64,
+    ) -> Result<ApplyResult, ApplyError> {
         if !is_expired(fs_epoch, current_day) {
             return Err(DedupError::EvictNotExpired { fs_epoch }.into());
         }
@@ -1034,11 +1035,11 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         Ok(ApplyResult::Evicted { fs_epoch })
     }
 
-    /// Height-driven auto-eviction (`ST-6`): drop every live claim/seal bucket past
-    /// its retention window at `height` — same buckets, same height, every node
-    /// (`NFR-5`). Returns the evicted claim buckets.
-    pub async fn evict_expired(&mut self, height: u64) -> Result<Vec<u32>, ApplyError> {
-        let current_day = self.cfg.anchor.current_day(height);
+    /// Auto-eviction (`ST-6`): drop every live claim/seal bucket past its retention window
+    /// on `current_day` (the applying block's consensus day) — same buckets, same block,
+    /// every node (`NFR-5`). The day is quorum-verified monotone (the block timestamp), so
+    /// a dropped bucket can never re-open. Returns the evicted claim buckets.
+    pub async fn evict_expired(&mut self, height: u64, current_day: u64) -> Result<Vec<u32>, ApplyError> {
         let expired: Vec<u32> =
             self.claim_buckets.keys().copied().filter(|e| is_expired(*e, current_day)).collect();
         for e in &expired {
@@ -1292,8 +1293,15 @@ mod tests {
     use super::*;
     use crate::dedup::command::ClaimEntry;
     use commonware_runtime::{deterministic, Runner, Supervisor};
+    use fp_canonical::SECS_PER_DAY;
 
     type St = DedupState<fp_core::PsoFpV1, deterministic::Context>;
+
+    /// The consensus day of a test timestamp — these fixtures keep the legacy 1 s/height
+    /// convention, so heights double as seconds-since-genesis under the production calendar.
+    const fn day_at(now_secs: u64) -> u64 {
+        now_secs / SECS_PER_DAY
+    }
 
     fn ctx(n: u8) -> LoaderContext {
         LoaderContext::new([n; 32])
@@ -1304,7 +1312,7 @@ mod tests {
     }
 
     async fn fresh(context: deterministic::Context, tag: &'static str) -> St {
-        DedupState::init(context, DedupConfig::new(TimeAnchor::new(1), tag)).await.unwrap()
+        DedupState::init(context, DedupConfig::new(tag)).await.unwrap()
     }
 
     /// Seal `ctx` declaring the fold the FS itself holds for that cursor's pool.
@@ -1323,7 +1331,7 @@ mod tests {
     ) -> Result<ApplyResult, ApplyError> {
         // Scans the epochs the fixtures use rather than naming one: some cursors live in epoch 1.
         let f_fold = (0..4).find_map(|e| s.pool_sum(&ctx, e).map(|p| p.sum)).unwrap_or([0; 32]);
-        s.apply_seal(ctx, count, f_fold, height).await
+        s.apply_seal(ctx, count, f_fold, height, day_at(height)).await
     }
 
     /// The fold an honest proposer declares for a batch that won exactly `won` — computed the way
@@ -1368,7 +1376,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             {
                 let mut s = fresh(context.child("r1"), "rst").await;
-                let r = s.apply_claim_batch(0, entries(&[(1, 10)]), 1).await.unwrap();
+                let r = s.apply_claim_batch(0, entries(&[(1, 10)]), 1, day_at(1)).await.unwrap();
                 assert_eq!(
                     r,
                     ApplyResult::Claims(vec![ClaimOutcome { f: [1; 32], status: ClaimStatus::Claimed }])
@@ -1382,7 +1390,7 @@ mod tests {
                 s.is_claimed(0, &[1; 32]).await.unwrap().is_some(),
                 "the pre-restart claim must still be readable"
             );
-            let r = s.apply_claim_batch(0, entries(&[(1, 20)]), 2).await.unwrap();
+            let r = s.apply_claim_batch(0, entries(&[(1, 20)]), 2, day_at(2)).await.unwrap();
             assert_eq!(
                 r,
                 ApplyResult::Claims(vec![ClaimOutcome {
@@ -1408,7 +1416,7 @@ mod tests {
     fn a_seal_binds_only_on_the_exact_fold() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("fb"), "fb").await;
-            s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1, day_at(1)).await.unwrap();
 
             for (declared, why) in [
                 (fold_of(&[(1, 7)]), "a fold missing one won record"),
@@ -1417,7 +1425,7 @@ mod tests {
             ] {
                 assert!(
                     matches!(
-                        s.apply_seal(ctx(7), 2, declared, 2).await,
+                        s.apply_seal(ctx(7), 2, declared, 2, day_at(2)).await,
                         Err(ApplyError::Rejected(DedupError::SealFoldMismatch { .. }))
                     ),
                     "{why} must be refused"
@@ -1426,7 +1434,7 @@ mod tests {
 
             assert!(
                 matches!(
-                    s.apply_seal(ctx(7), 2, fold_of(&[(1, 7), (2, 7)]), 2).await,
+                    s.apply_seal(ctx(7), 2, fold_of(&[(1, 7), (2, 7)]), 2, day_at(2)).await,
                     Ok(ApplyResult::Sealed(_))
                 ),
                 "the exact fold over the cursor's finalized first-claims binds"
@@ -1444,9 +1452,9 @@ mod tests {
             let mut s = fresh(context.child("wf"), "wf").await;
 
             // ctx 8 takes F=2 first, so ctx 7's later claim of it loses.
-            s.apply_claim_batch(0, entries(&[(2, 8)]), 1).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(2, 8)]), 1, day_at(1)).await.unwrap();
             // ctx 7: F=1 wins; F=2 is a Duplicate loser; F=1 again is Idempotent.
-            let out = s.apply_claim_batch(0, entries(&[(1, 7), (2, 7), (1, 7)]), 2).await.unwrap();
+            let out = s.apply_claim_batch(0, entries(&[(1, 7), (2, 7), (1, 7)]), 2, day_at(2)).await.unwrap();
             let ApplyResult::Claims(out) = out else { panic!("claims") };
             assert_eq!(out[0].status, ClaimStatus::Claimed);
             assert!(matches!(out[1].status, ClaimStatus::Duplicate { .. }));
@@ -1455,7 +1463,7 @@ mod tests {
             // So ctx 7's fold is over F=1 alone — not the loser, and not F=1 twice.
             assert!(
                 matches!(
-                    s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), 3).await,
+                    s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), 3, day_at(3)).await,
                     Ok(ApplyResult::Sealed(_))
                 ),
                 "the fold over the won record alone binds"
@@ -1471,11 +1479,11 @@ mod tests {
     fn the_fold_binds_the_cursor_not_just_the_fingerprints() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("fc"), "fc").await;
-            s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
             assert_ne!(fold_of(&[(1, 7)]), fold_of(&[(1, 8)]), "same F, different cursor ⇒ different fold");
             assert!(
                 matches!(
-                    s.apply_seal(ctx(7), 1, fold_of(&[(1, 8)]), 2).await,
+                    s.apply_seal(ctx(7), 1, fold_of(&[(1, 8)]), 2, day_at(2)).await,
                     Err(ApplyError::Rejected(DedupError::SealFoldMismatch { .. }))
                 ),
                 "a fold computed under the wrong cursor must be refused"
@@ -1495,7 +1503,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             assert_eq!(BucketMeta::SIZE, 28 + 32 + 8);
             let mut s = fresh(context.child("bm"), "bm").await;
-            s.apply_claim_batch(0, entries(&[(1, 10)]), 1).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 10)]), 1, day_at(1)).await.unwrap();
             s.sync().await.unwrap();
             let live = s.ckpt.get(&ckpt_key(CKPT_CLAIM, 0)).and_then(CkptValue::bucket).expect("committed");
             for m in [live, BucketMeta { checkpoint: live.checkpoint, acc_root: [0; 32], count: 0 }] {
@@ -1522,7 +1530,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             {
                 let mut s = fresh(context.child("sc1"), "sc").await;
-                s.apply_claim_batch(0, entries(&[(1, 10)]), 1).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(1, 10)]), 1, day_at(1)).await.unwrap();
                 s.stage_sidecar(7, SidecarRecord { version: 1, body: bytes::Bytes::from_static(b"hello") });
                 s.sync().await.unwrap();
             }
@@ -1552,8 +1560,8 @@ mod tests {
     fn sync_commits_the_checkpoint_set_before_it_returns() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("ck"), "ck").await;
-            s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
-            s.apply_claim_batch(1, entries(&[(2, 8)]), 2).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
+            s.apply_claim_batch(1, entries(&[(2, 8)]), 2, day_at(2)).await.unwrap();
             seal_own_fold(&mut s, ctx(7), 1, 3)
                 .await
                 .unwrap();
@@ -1580,18 +1588,18 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             // Uncrashed reference run.
             let mut a = fresh(context.child("w2a"), "w2a").await;
-            a.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+            a.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
             a.sync().await.unwrap();
-            a.apply_claim_batch(0, entries(&[(2, 8)]), 2).await.unwrap();
+            a.apply_claim_batch(0, entries(&[(2, 8)]), 2, day_at(2)).await.unwrap();
             a.sync().await.unwrap();
             let reference_root = a.committed_root();
 
             // Crashed run: block 2's freezer writes are fsynced, its checkpoint is not.
             {
                 let mut b = fresh(context.child("w2b"), "w2b").await;
-                b.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+                b.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
                 b.sync().await.unwrap();
-                b.apply_claim_batch(0, entries(&[(2, 8)]), 2).await.unwrap();
+                b.apply_claim_batch(0, entries(&[(2, 8)]), 2, day_at(2)).await.unwrap();
                 b.sync_freezers_only().await.unwrap();
             }
 
@@ -1608,7 +1616,7 @@ mod tests {
             );
             assert_eq!(b.pool_sum(&ctx(7), 0).map(|p| p.count), Some(1), "the committed pool survives");
             // Consensus never acked block 2, so it is re-delivered.
-            let r = b.apply_claim_batch(0, entries(&[(2, 8)]), 2).await.unwrap();
+            let r = b.apply_claim_batch(0, entries(&[(2, 8)]), 2, day_at(2)).await.unwrap();
             assert_eq!(
                 r,
                 ApplyResult::Claims(vec![ClaimOutcome { f: [2; 32], status: ClaimStatus::Claimed }])
@@ -1633,8 +1641,8 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let (root_before, entries_before, pools_before) = {
                 let mut s = fresh(context.child("w1a"), "w1").await;
-                s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1).await.unwrap();
-                s.apply_claim_batch(0, entries(&[(3, 8)]), 2).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1, day_at(1)).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(3, 8)]), 2, day_at(2)).await.unwrap();
                 s.sync().await.unwrap();
                 (s.committed_root(), s.live_entries(), (s.pool_sum(&ctx(7), 0), s.pool_sum(&ctx(8), 0)))
             };
@@ -1643,7 +1651,7 @@ mod tests {
             assert_eq!(s.committed_root(), root_before, "the restored root matches the checkpoint");
             assert_eq!(s.live_entries(), entries_before);
 
-            let ApplyResult::Claims(o) = s.apply_claim_batch(0, entries(&[(3, 8)]), 2).await.unwrap() else {
+            let ApplyResult::Claims(o) = s.apply_claim_batch(0, entries(&[(3, 8)]), 2, day_at(2)).await.unwrap() else {
                 panic!("claims")
             };
             assert!(o.iter().all(|o| o.status == ClaimStatus::Idempotent), "replay is idempotent");
@@ -1665,19 +1673,19 @@ mod tests {
     fn committed_root_is_stable_across_a_restart() {
         deterministic::Runner::default().start(|context| async move {
             let mut a = fresh(context.child("rsa"), "rsa").await;
-            a.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1).await.unwrap();
-            a.apply_claim_batch(1, entries(&[(3, 8)]), 2).await.unwrap();
-            a.apply_claim_batch(0, entries(&[(4, 9)]), 3).await.unwrap();
+            a.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1, day_at(1)).await.unwrap();
+            a.apply_claim_batch(1, entries(&[(3, 8)]), 2, day_at(2)).await.unwrap();
+            a.apply_claim_batch(0, entries(&[(4, 9)]), 3, day_at(3)).await.unwrap();
             a.sync().await.unwrap();
 
             {
                 let mut b = fresh(context.child("rsb"), "rsb").await;
-                b.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1).await.unwrap();
-                b.apply_claim_batch(1, entries(&[(3, 8)]), 2).await.unwrap();
+                b.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1, day_at(1)).await.unwrap();
+                b.apply_claim_batch(1, entries(&[(3, 8)]), 2, day_at(2)).await.unwrap();
                 b.sync().await.unwrap();
             }
             let mut b = reopen(context.child("rsc"), "rsb").await;
-            b.apply_claim_batch(0, entries(&[(4, 9)]), 3).await.unwrap();
+            b.apply_claim_batch(0, entries(&[(4, 9)]), 3, day_at(3)).await.unwrap();
             b.sync().await.unwrap();
 
             assert_eq!(a.committed_root(), b.committed_root());
@@ -1692,7 +1700,7 @@ mod tests {
             let (roots, root) = {
                 let mut s = fresh(context.child("mba"), "mb").await;
                 for e in 0..3u32 {
-                    s.apply_claim_batch(e, entries(&[(e as u8 + 1, 7)]), 1).await.unwrap();
+                    s.apply_claim_batch(e, entries(&[(e as u8 + 1, 7)]), 1, day_at(1)).await.unwrap();
                 }
                 s.sync().await.unwrap();
                 ((0..3u32).map(|e| s.bucket_root(e)).collect::<Vec<_>>(), s.committed_root())
@@ -1715,7 +1723,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             {
                 let mut s = fresh(context.child("sr1"), "sr").await;
-                s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
                 seal_own_fold(&mut s, ctx(7), 1, 2)
                     .await
                     .unwrap();
@@ -1726,7 +1734,7 @@ mod tests {
             let rec = s.seal_of(&ctx(7)).await.unwrap().expect("the seal record survives");
             assert_eq!(rec.count, 1);
 
-            let err = s.apply_claim_batch(0, entries(&[(2, 7)]), 3).await.unwrap_err();
+            let err = s.apply_claim_batch(0, entries(&[(2, 7)]), 3, day_at(3)).await.unwrap_err();
             assert!(
                 matches!(err, ApplyError::Rejected(DedupError::ClaimAfterSeal { .. })),
                 "the freeze must survive the restart, got {err:?}"
@@ -1735,7 +1743,7 @@ mod tests {
             // A conflicting re-seal — a DIFFERENT declared fold for the same sealed cursor. The
             // record now holds only established facts, so equivocation is detected on those: the
             // fold and the count.
-            let err = s.apply_seal(ctx(7), 1, [9; 32], 4).await.unwrap_err();
+            let err = s.apply_seal(ctx(7), 1, [9; 32], 4, day_at(4)).await.unwrap_err();
             assert!(
                 matches!(err, ApplyError::Rejected(DedupError::SealConflict { .. })),
                 "equivocation detection must survive the restart, got {err:?}"
@@ -1762,9 +1770,9 @@ mod tests {
                 // ctx 7: two won first-claims in epoch 0. ctx 8: one in epoch 0, one in
                 // epoch 1 (a multi-pool cursor). ctx 8's later duplicate loss (F1 is held by
                 // ctx 7) must never enter its pool.
-                s.apply_claim_batch(0, entries(&[(1, 7), (2, 7), (3, 8)]), 1).await.unwrap();
-                s.apply_claim_batch(1, entries(&[(4, 8)]), 2).await.unwrap();
-                s.apply_claim_batch(0, entries(&[(1, 8)]), 3).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(1, 7), (2, 7), (3, 8)]), 1, day_at(1)).await.unwrap();
+                s.apply_claim_batch(1, entries(&[(4, 8)]), 2, day_at(2)).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(1, 8)]), 3, day_at(3)).await.unwrap();
                 s.sync().await.unwrap();
                 (s.pool_sum(&ctx(7), 0), s.pool_sum(&ctx(8), 0), s.pool_sum(&ctx(8), 1))
             };
@@ -1809,9 +1817,9 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             {
                 let mut s = fresh(context.child("us1"), "us").await;
-                s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
-                s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), 2).await.unwrap();
-                s.apply_claim_batch(0, entries(&[(2, 9)]), 3).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
+                s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), 2, day_at(2)).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(2, 9)]), 3, day_at(3)).await.unwrap();
                 s.sync().await.unwrap();
                 // Simulate the pre-Phase-7 store: the durable state has everything EXCEPT a
                 // pool table (fresh genesis makes this arm test-only, per the plan).
@@ -1833,7 +1841,7 @@ mod tests {
 
             // Post-restart claims make a pool visible — but flagged unsound, and the seal
             // still refuses: the visible pool is PARTIAL (ctx 9 also claimed pre-restart).
-            s.apply_claim_batch(0, entries(&[(3, 9)]), 5).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(3, 9)]), 5, day_at(5)).await.unwrap();
             let partial = s.pool_sum(&ctx(9), 0).expect("the post-restart claim is visible");
             assert!(!partial.sound, "a pool in an unsound bucket must carry the flag");
             assert_eq!(partial.count, 1, "…and holds only the post-restart claims");
@@ -1848,7 +1856,7 @@ mod tests {
             // Must declare the SAME fold the record holds: after an unsound recovery the pool is
             // invisible, so there is nothing to recompute from — the idempotent arm answering from
             // the seal store is exactly the point.
-            let replay = s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), 7).await.unwrap();
+            let replay = s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), 7, day_at(7)).await.unwrap();
             assert!(matches!(replay, ApplyResult::Sealed(SealHandle { record, .. }) if record.count == 1));
 
             // Unsoundness is durable: sync never commits the partial map as authoritative,
@@ -1868,7 +1876,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             {
                 let mut s = fresh(context.child("tp1"), "tp").await;
-                s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1, day_at(1)).await.unwrap();
                 s.sync().await.unwrap();
                 // Corrupt the decomposition: right sum, wrong count (2 → 1). The recovery
                 // cross-check (`Σ counts == meta.count`) must reject the whole table.
@@ -1926,10 +1934,9 @@ mod tests {
     #[test]
     fn eviction_retires_the_checkpoint_before_the_destroy() {
         deterministic::Runner::default().start(|context| async move {
-            use crate::dedup::window::SECS_PER_DAY;
             {
                 let mut s = fresh(context.child("ev1"), "ev").await;
-                s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
                 seal_own_fold(&mut s, ctx(7), 1, 2)
                     .await
                     .unwrap();
@@ -1938,7 +1945,7 @@ mod tests {
 
                 assert!(s.has_checkpoint(CKPT_POOLS, 0), "the pool table was committed with the bucket");
 
-                assert_eq!(s.evict_expired(28 * SECS_PER_DAY).await.unwrap(), vec![0]);
+                assert_eq!(s.evict_expired(28 * SECS_PER_DAY, day_at(28 * SECS_PER_DAY)).await.unwrap(), vec![0]);
                 assert!(!s.has_checkpoint(CKPT_CLAIM, 0), "the evicted claim key is retired");
                 assert!(!s.has_checkpoint(CKPT_SEAL, 0), "the evicted seal key is retired");
                 assert!(!s.has_checkpoint(CKPT_POOLS, 0), "the pool table dies with its bucket");
@@ -1949,7 +1956,7 @@ mod tests {
             assert!(s.bucket_root(0).is_none(), "an evicted bucket must not come back");
             assert_eq!(s.live_entries(), 0);
             // A fresh epoch still works over the same store.
-            let r = s.apply_claim_batch(4, entries(&[(5, 7)]), 28 * SECS_PER_DAY + 1).await.unwrap();
+            let r = s.apply_claim_batch(4, entries(&[(5, 7)]), 28 * SECS_PER_DAY + 1, day_at(28 * SECS_PER_DAY + 1)).await.unwrap();
             assert_eq!(
                 r,
                 ApplyResult::Claims(vec![ClaimOutcome { f: [5; 32], status: ClaimStatus::Claimed }])
@@ -1968,7 +1975,7 @@ mod tests {
             // Write claims and fsync the freezer, but never commit a checkpoint.
             {
                 let mut s = fresh(context.child("nc1"), "nc").await;
-                s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1, day_at(1)).await.unwrap();
                 s.sync_freezers_only().await.unwrap();
             }
 
@@ -1983,7 +1990,7 @@ mod tests {
                 s.is_claimed(0, &[1; 32]).await.unwrap().is_none(),
                 "un-checkpointed bytes must be discarded, not scan-recovered"
             );
-            let r = s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1).await.unwrap();
+            let r = s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1, day_at(1)).await.unwrap();
             assert_eq!(
                 r,
                 ApplyResult::Claims(vec![
@@ -2009,7 +2016,7 @@ mod tests {
             // Block 1 is applied AND made durable — checkpoint committed, so marshal acked it.
             {
                 let mut s = fresh(context.child("ml1"), "ml").await;
-                s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1, day_at(1)).await.unwrap();
                 s.sync().await.unwrap();
             }
             // …then the checkpoint metadata partition is lost (a bad disk, a stray `rm`, a
@@ -2055,7 +2062,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             {
                 let mut s = fresh(context.child("nn1"), "nn").await;
-                s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
                 s.sync().await.unwrap();
             }
 
@@ -2069,7 +2076,7 @@ mod tests {
 
             // A fingerprint for an fs-epoch this store has never seen: no partitions, no
             // BucketMeta, non-zero resume height — the case the guard must let through.
-            let r = s.apply_claim_batch(1, entries(&[(5, 7)]), 2).await.unwrap();
+            let r = s.apply_claim_batch(1, entries(&[(5, 7)]), 2, day_at(2)).await.unwrap();
             assert_eq!(
                 r,
                 ApplyResult::Claims(vec![ClaimOutcome { f: [5; 32], status: ClaimStatus::Claimed }])
@@ -2089,14 +2096,14 @@ mod tests {
             {
                 let mut s = fresh(context.child("op1"), "op").await;
                 // Epoch 0 gets a checkpoint; epoch 1 is OPENED and then abandoned — the crash.
-                s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
                 s.sync().await.unwrap();
                 s.open_claim_bucket(1).await.unwrap();
             }
 
             // Epoch 1's `tbl` now holds the skeleton with no `BucketMeta` behind it.
             let mut s = reopen_at(context.child("op2"), "op", 2).await;
-            let r = s.apply_claim_batch(1, entries(&[(9, 7)]), 2).await;
+            let r = s.apply_claim_batch(1, entries(&[(9, 7)]), 2, day_at(2)).await;
             assert!(
                 r.is_ok(),
                 "an opened-but-never-synced bucket is crash debris, not lost metadata: {:?}",
@@ -2131,7 +2138,7 @@ mod tests {
             // Introducing the epoch-0 key reorders the keyspace, so the first commit is a full
             // rewrite — and so is the second, which is the first to reach the alternate blob.
             // Steady state begins once both blobs hold the key.
-            s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
             s.sync().await.unwrap();
             s.sync().await.unwrap();
             let dump = metrics.encode();
@@ -2140,7 +2147,7 @@ mod tests {
 
             // Further blocks touch the same key set only.
             for h in 2..=5u64 {
-                s.apply_claim_batch(0, entries(&[(h as u8 + 10, 7)]), h).await.unwrap();
+                s.apply_claim_batch(0, entries(&[(h as u8 + 10, 7)]), h, day_at(h)).await.unwrap();
                 s.sync().await.unwrap();
             }
             let dump = metrics.encode();
@@ -2163,7 +2170,7 @@ mod tests {
     fn a_fresh_bucket_keeps_its_bloom_fast_path() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("nb"), "nb").await;
-            s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
             assert_eq!(s.bloom_sound(0), Some(true));
             assert!(!s.has_checkpoint(CKPT_CLAIM, 0), "nothing is durable before sync");
             s.sync().await.unwrap();
@@ -2176,10 +2183,10 @@ mod tests {
     fn dedup_rule_duplicate_and_idempotent() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "a").await;
-            let r = s.apply_claim_batch(0, entries(&[(1, 10)]), 1).await.unwrap();
+            let r = s.apply_claim_batch(0, entries(&[(1, 10)]), 1, day_at(1)).await.unwrap();
             assert_eq!(r, ApplyResult::Claims(vec![ClaimOutcome { f: [1; 32], status: ClaimStatus::Claimed }]));
 
-            let r = s.apply_claim_batch(0, entries(&[(1, 20)]), 2).await.unwrap();
+            let r = s.apply_claim_batch(0, entries(&[(1, 20)]), 2, day_at(2)).await.unwrap();
             assert_eq!(
                 r,
                 ApplyResult::Claims(vec![ClaimOutcome {
@@ -2189,7 +2196,7 @@ mod tests {
             );
 
             let root_before = s.committed_root();
-            let r = s.apply_claim_batch(0, entries(&[(1, 10)]), 3).await.unwrap();
+            let r = s.apply_claim_batch(0, entries(&[(1, 10)]), 3, day_at(3)).await.unwrap();
             assert_eq!(r, ApplyResult::Claims(vec![ClaimOutcome { f: [1; 32], status: ClaimStatus::Idempotent }]));
             assert_eq!(s.committed_root(), root_before, "idempotent replay must not change the root");
         });
@@ -2203,7 +2210,7 @@ mod tests {
             let mut s = fresh(context.child("bl"), "bl").await;
             // 200 distinct F's, all FIRST (each hits the bloom-absent skip path).
             let first: Vec<ClaimEntry> = (0..200u32).map(|i| ClaimEntry::new(fbytes(i), ctx(1))).collect();
-            let ApplyResult::Claims(o) = s.apply_claim_batch(0, first, 1).await.unwrap()
+            let ApplyResult::Claims(o) = s.apply_claim_batch(0, first, 1, day_at(1)).await.unwrap()
             else {
                 panic!("claims")
             };
@@ -2220,7 +2227,7 @@ mod tests {
                 ClaimEntry::new(f_new, ctx(2)),     // same F, same ctx, same batch → idempotent
                 ClaimEntry::new(f_new, ctx(7)),     // same F, diff ctx, same batch → duplicate
             ];
-            let ApplyResult::Claims(o) = s.apply_claim_batch(0, batch, 2).await.unwrap()
+            let ApplyResult::Claims(o) = s.apply_claim_batch(0, batch, 2, day_at(2)).await.unwrap()
             else {
                 panic!("claims")
             };
@@ -2250,11 +2257,11 @@ mod tests {
     fn same_log_different_batching_yields_identical_root() {
         deterministic::Runner::default().start(|context| async move {
             let mut a = fresh(context.child("a"), "aa").await;
-            a.apply_claim_batch(0, entries(&[(1, 10)]), 1).await.unwrap();
-            a.apply_claim_batch(0, entries(&[(2, 10)]), 2).await.unwrap();
+            a.apply_claim_batch(0, entries(&[(1, 10)]), 1, day_at(1)).await.unwrap();
+            a.apply_claim_batch(0, entries(&[(2, 10)]), 2, day_at(2)).await.unwrap();
 
             let mut b = fresh(context.child("b"), "bb").await;
-            b.apply_claim_batch(0, entries(&[(2, 10), (1, 10)]), 1).await.unwrap();
+            b.apply_claim_batch(0, entries(&[(2, 10), (1, 10)]), 1, day_at(1)).await.unwrap();
 
             assert_eq!(a.committed_root(), b.committed_root());
         });
@@ -2265,9 +2272,9 @@ mod tests {
     fn divergent_state_produces_mismatching_root() {
         deterministic::Runner::default().start(|context| async move {
             let mut honest = fresh(context.child("a"), "ha").await;
-            honest.apply_claim_batch(0, entries(&[(1, 10)]), 1).await.unwrap();
+            honest.apply_claim_batch(0, entries(&[(1, 10)]), 1, day_at(1)).await.unwrap();
             let mut tampered = fresh(context.child("b"), "tb").await;
-            tampered.apply_claim_batch(0, entries(&[(9, 10)]), 1).await.unwrap();
+            tampered.apply_claim_batch(0, entries(&[(9, 10)]), 1, day_at(1)).await.unwrap();
             assert_ne!(honest.committed_root(), tampered.committed_root());
         });
     }
@@ -2276,17 +2283,16 @@ mod tests {
     #[test]
     fn height_driven_eviction() {
         deterministic::Runner::default().start(|context| async move {
-            use crate::dedup::window::SECS_PER_DAY;
             let mut s = fresh(context.child("a"), "ea").await;
-            s.apply_claim_batch(0, entries(&[(1, 10)]), 1).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 10)]), 1, day_at(1)).await.unwrap();
             assert!(s.bucket_root(0).is_some());
 
             // Premature explicit evict (epoch 0 not expired at day 0) → rejected.
-            let err = s.apply_evict(0, 2).await.unwrap_err();
+            let err = s.apply_evict(0, 2, day_at(2)).await.unwrap_err();
             assert!(matches!(err, ApplyError::Rejected(DedupError::EvictNotExpired { fs_epoch: 0 })));
 
             // Advance past day 27 → epoch 0 expired → auto-evicted.
-            let evicted = s.evict_expired(28 * SECS_PER_DAY).await.unwrap();
+            let evicted = s.evict_expired(28 * SECS_PER_DAY, day_at(28 * SECS_PER_DAY)).await.unwrap();
             assert_eq!(evicted, vec![0]);
             assert!(s.bucket_root(0).is_none());
             assert_eq!(s.live_entries(), 0);
@@ -2298,7 +2304,7 @@ mod tests {
     fn seal_idempotent_and_conflict() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "sa").await;
-            s.apply_claim_batch(0, entries(&[(1, 7), (2, 7), (3, 7)]), 1).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7), (2, 7), (3, 7)]), 1, day_at(1)).await.unwrap();
             let r1 = seal_own_fold(&mut s, ctx(7), 3, 2).await.unwrap();
             let r2 = seal_own_fold(&mut s, ctx(7), 3, 3).await.unwrap();
             assert_eq!(r1, r2, "idempotent re-seal");
@@ -2337,7 +2343,7 @@ mod tests {
             ));
 
             // The rejections recorded nothing: after the claims, the same seal succeeds.
-            s.apply_claim_batch(0, entries(&[(1, 7), (2, 7), (3, 7)]), 3).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7), (2, 7), (3, 7)]), 3, day_at(3)).await.unwrap();
             let sealed = seal_own_fold(&mut s, ctx(7), 3, 4)
                 .await
                 .unwrap();
@@ -2353,8 +2359,8 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "sc").await;
             // ctx 7 wins F1. ctx 8 then loses F1 (duplicate), wins F2, re-claims F2 (idempotent).
-            s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
-            s.apply_claim_batch(0, entries(&[(1, 8), (2, 8), (2, 8)]), 2).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 8), (2, 8), (2, 8)]), 2, day_at(2)).await.unwrap();
 
             // ctx 8's pool is exactly one won record — a seal declaring 3 (its page size) fails.
             let err = seal_own_fold(&mut s, ctx(8), 3, 3)
@@ -2382,14 +2388,14 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "sd").await;
             // ctx 7 spans two live epochs: pool(e0)=2, pool(e1)=4 (total 6).
-            s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1).await.unwrap();
-            s.apply_claim_batch(1, entries(&[(3, 7), (4, 7), (5, 7), (6, 7)]), 2).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1, day_at(1)).await.unwrap();
+            s.apply_claim_batch(1, entries(&[(3, 7), (4, 7), (5, 7), (6, 7)]), 2, day_at(2)).await.unwrap();
 
             // Every count is rejected while two pools are live: the sum (6) and BOTH single-pool
             // substitutions (2 and 4). `counted` reports the cross-epoch total as a diagnostic.
             for bad in [6u64, 2, 4] {
                 let err = s
-                    .apply_seal(ctx(7), bad, [0; 32], 3)
+                    .apply_seal(ctx(7), bad, [0; 32], 3, day_at(3))
                     .await
                     .unwrap_err();
                 assert!(
@@ -2399,7 +2405,7 @@ mod tests {
             }
 
             // A DIFFERENT cursor in exactly one pool (pool(e0)=3) binds precisely: 3 seals, 5 fails.
-            s.apply_claim_batch(0, entries(&[(7, 8), (8, 8), (9, 8)]), 4).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(7, 8), (8, 8), (9, 8)]), 4, day_at(4)).await.unwrap();
             let err = seal_own_fold(&mut s, ctx(8), 5, 5)
                 .await
                 .unwrap_err();
@@ -2420,12 +2426,11 @@ mod tests {
     #[test]
     fn seal_pool_drops_with_its_evicted_bucket() {
         deterministic::Runner::default().start(|context| async move {
-            use crate::dedup::window::SECS_PER_DAY;
             let mut s = fresh(context.child("a"), "sf").await;
-            s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
 
             // Day 28: epoch-0 claim bucket (and its per-ctx pool) is past the window → evicted.
-            let evicted = s.apply_evict(0, 28 * SECS_PER_DAY).await.unwrap();
+            let evicted = s.apply_evict(0, 28 * SECS_PER_DAY, day_at(28 * SECS_PER_DAY)).await.unwrap();
             assert_eq!(evicted, ApplyResult::Evicted { fs_epoch: 0 });
 
             // A NEW seal now finds no pool (not the idempotent arm) → count binding rejects.
@@ -2444,21 +2449,20 @@ mod tests {
     #[test]
     fn seal_replay_is_noop_after_claim_bucket_eviction() {
         deterministic::Runner::default().start(|context| async move {
-            use crate::dedup::window::SECS_PER_DAY;
             let mut s = fresh(context.child("a"), "se").await;
-            s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
             let f_fold = fold_of(&[(1, 7)]);
-            let r1 = s.apply_seal(ctx(7), 1, f_fold, 2).await.unwrap();
+            let r1 = s.apply_seal(ctx(7), 1, f_fold, 2, day_at(2)).await.unwrap();
 
             // Day 28: epoch-0 claim bucket (and its per-ctx pool) is evictable and dropped.
-            let evicted = s.apply_evict(0, 28 * SECS_PER_DAY).await.unwrap();
+            let evicted = s.apply_evict(0, 28 * SECS_PER_DAY, day_at(28 * SECS_PER_DAY)).await.unwrap();
             assert_eq!(evicted, ApplyResult::Evicted { fs_epoch: 0 });
 
             // The re-delivered identical Seal is answered from the seal store, pool or no pool —
             // note it must declare the SAME fold, since the idempotent arm compares the record's
             // established facts. (Declaring a fresh fold here is impossible anyway: the pool the
             // FS would recompute from is gone.)
-            let replay = s.apply_seal(ctx(7), 1, f_fold, 28 * SECS_PER_DAY + 1).await.unwrap();
+            let replay = s.apply_seal(ctx(7), 1, f_fold, 28 * SECS_PER_DAY + 1, day_at(28 * SECS_PER_DAY + 1)).await.unwrap();
             assert_eq!(r1, replay, "idempotent re-seal after eviction");
         });
     }
@@ -2469,11 +2473,11 @@ mod tests {
     fn claim_after_seal_rejects_new_claim() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "cf").await;
-            s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
             seal_own_fold(&mut s, ctx(7), 1, 2).await.unwrap();
             let root_before = s.committed_root();
 
-            let err = s.apply_claim_batch(0, entries(&[(2, 7)]), 3).await.unwrap_err();
+            let err = s.apply_claim_batch(0, entries(&[(2, 7)]), 3, day_at(3)).await.unwrap_err();
             assert!(matches!(err, ApplyError::Rejected(DedupError::ClaimAfterSeal { .. })));
             assert_eq!(s.committed_root(), root_before, "a frozen claim must not mutate state");
             assert!(s.is_claimed(0, &[2; 32]).await.unwrap().is_none(), "the frozen F was not recorded");
@@ -2485,9 +2489,9 @@ mod tests {
     fn claim_after_seal_allows_idempotent_reclaim() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "ci").await;
-            s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
             seal_own_fold(&mut s, ctx(7), 1, 2).await.unwrap();
-            let r = s.apply_claim_batch(0, entries(&[(1, 7)]), 3).await.unwrap();
+            let r = s.apply_claim_batch(0, entries(&[(1, 7)]), 3, day_at(3)).await.unwrap();
             assert_eq!(
                 r,
                 ApplyResult::Claims(vec![ClaimOutcome { f: [1; 32], status: ClaimStatus::Idempotent }]),
@@ -2502,10 +2506,10 @@ mod tests {
     fn full_batch_replay_after_seal_is_harmless() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "cr").await;
-            s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 1, day_at(1)).await.unwrap();
             seal_own_fold(&mut s, ctx(7), 2, 2).await.unwrap();
             let root_before = s.committed_root();
-            let ApplyResult::Claims(o) = s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 3).await.unwrap() else {
+            let ApplyResult::Claims(o) = s.apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 3, day_at(3)).await.unwrap() else {
                 panic!("claims")
             };
             assert!(o.iter().all(|o| o.status == ClaimStatus::Idempotent), "replay is all-idempotent");
@@ -2520,11 +2524,11 @@ mod tests {
     fn duplicate_under_sealed_ctx_is_not_frozen() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "cd").await;
-            s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap(); // ctx7 wins F1
-            s.apply_claim_batch(0, entries(&[(2, 8)]), 2).await.unwrap(); // ctx8 wins F2
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap(); // ctx7 wins F1
+            s.apply_claim_batch(0, entries(&[(2, 8)]), 2, day_at(2)).await.unwrap(); // ctx8 wins F2
             seal_own_fold(&mut s, ctx(8), 1, 3).await.unwrap();
             // Claim F1 (held by ctx7) under the SEALED ctx8 → Duplicate, not ClaimAfterSeal.
-            let r = s.apply_claim_batch(0, entries(&[(1, 8)]), 4).await.unwrap();
+            let r = s.apply_claim_batch(0, entries(&[(1, 8)]), 4, day_at(4)).await.unwrap();
             assert_eq!(
                 r,
                 ApplyResult::Claims(vec![ClaimOutcome {
@@ -2544,22 +2548,21 @@ mod tests {
     #[test]
     fn freeze_holds_across_the_claim_bucket_lifetime() {
         deterministic::Runner::default().start(|context| async move {
-            use crate::dedup::window::SECS_PER_DAY;
             let mut s = fresh(context.child("a"), "cw").await;
-            s.apply_claim_batch(0, entries(&[(1, 7)]), 1).await.unwrap();
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
             seal_own_fold(&mut s, ctx(7), 1, 2)
                 .await
                 .unwrap();
 
             // Day 20: epoch-0 claim bucket still live (expires day 27) → freeze still active.
-            let err = s.apply_claim_batch(0, entries(&[(2, 7)]), 20 * SECS_PER_DAY).await.unwrap_err();
+            let err = s.apply_claim_batch(0, entries(&[(2, 7)]), 20 * SECS_PER_DAY, day_at(20 * SECS_PER_DAY)).await.unwrap_err();
             assert!(
                 matches!(err, ApplyError::Rejected(DedupError::ClaimAfterSeal { .. })),
                 "mid-window the freeze must still reject a new claim, got {err:?}"
             );
 
             // Day 28: the bucket has expired → the epoch guard rejects first (freeze moot).
-            let err = s.apply_claim_batch(0, entries(&[(2, 7)]), 28 * SECS_PER_DAY).await.unwrap_err();
+            let err = s.apply_claim_batch(0, entries(&[(2, 7)]), 28 * SECS_PER_DAY, day_at(28 * SECS_PER_DAY)).await.unwrap_err();
             assert!(
                 matches!(err, ApplyError::Rejected(DedupError::ClaimEpochExpired { .. })),
                 "past the window the epoch guard covers the ctx, got {err:?}"

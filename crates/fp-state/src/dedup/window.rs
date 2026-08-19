@@ -1,46 +1,15 @@
-//! Height-deterministic time & retention arithmetic (`ST-6`/`NFR-3`/`NFR-5`).
+//! Day-deterministic retention arithmetic (`ST-6`/`NFR-3`/`NFR-5`).
 //!
-//! Eviction and epoch-liveness must be a pure function of **consensus height**,
-//! never wall-clock — a wall-clock read would fork the state root across nodes.
-//! All consensus time is **genesis-relative**: day 0 (and epoch 0) open at the
-//! genesis instant (height 0), so the calendar never enters the arithmetic. A
-//! [`TimeAnchor`] (the fixed block interval, a consensus parameter fixed at
-//! genesis) maps a finalized block height to that day index deterministically, so
-//! every node computes the same "current day" at height `H` and therefore evicts
-//! the same bucket at the same height. The absolute genesis instant
-//! (`dedup.genesis_secs`) survives only at the external boundary, where a
-//! client's settlement timestamp is mapped to an epoch (`fp_canonical::epoch_of`).
+//! Eviction and epoch-liveness must be a pure function of the **finalized chain**,
+//! never a node's wall clock — a wall-clock read would fork the state root across
+//! nodes. The "current day" is the genesis-relative day of the applying block's
+//! consensus timestamp (`docs/consensus-time.md`): the applier computes it once per
+//! block via [`fp_canonical::Calendar::day_of`] and threads it into every apply/evict
+//! call here, so this module never owns a clock. The timestamp is quorum-verified
+//! monotone non-decreasing, so the day these predicates see never regresses and a
+//! dropped bucket can never re-open.
 
 use fp_canonical::{EPOCH_LEN_DAYS, WINDOW_DAYS};
-
-/// Seconds per day.
-pub(crate) const SECS_PER_DAY: u64 = 86_400;
-
-/// Maps FS finalized block height → genesis-relative day, deterministically.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TimeAnchor {
-    /// Fixed seconds per block (the FS Simplex cadence).
-    pub block_interval_secs: u64,
-}
-
-impl TimeAnchor {
-    /// Construct an anchor.
-    pub const fn new(block_interval_secs: u64) -> Self {
-        Self { block_interval_secs }
-    }
-
-    /// Consensus "now" in seconds **since genesis** at `height` (saturating;
-    /// monotonic in height; height 0 = genesis = 0).
-    pub const fn current_secs(&self, height: u64) -> u64 {
-        height.saturating_mul(self.block_interval_secs)
-    }
-
-    /// Consensus "now" as a genesis-relative day index at `height` (day 0 opens
-    /// at genesis).
-    pub const fn current_day(&self, height: u64) -> u64 {
-        self.current_secs(height) / SECS_PER_DAY
-    }
-}
 
 /// The last day bucket `fs_epoch` is retained: `e_end + W = 7e + 6 + 21 = 7e + 27`.
 ///
@@ -79,17 +48,6 @@ mod tests {
         assert!(is_expired(0, 28));
         // Epoch 1 spans 7..=13; retained through 13+21 = 34.
         assert_eq!(bucket_expires_day(1), 34);
-    }
-
-    #[test]
-    fn anchor_maps_height_to_day_deterministically() {
-        // 1s blocks: genesis (height 0) is day 0; a day of blocks later is day 1.
-        let a = TimeAnchor::new(1);
-        assert_eq!(a.current_day(0), 0);
-        assert_eq!(a.current_day(SECS_PER_DAY - 1), 0);
-        assert_eq!(a.current_day(SECS_PER_DAY), 1);
-        // 2s blocks: half the heights per day.
-        assert_eq!(TimeAnchor::new(2).current_day(SECS_PER_DAY / 2), 1);
     }
 
     #[test]

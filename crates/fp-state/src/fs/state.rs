@@ -320,30 +320,32 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
         self.mgmt_writes
     }
 
-    /// Apply one command at `height`, zooming into the half it belongs to. The dedup half
-    /// is async (freezer I/O); the mgmt half is a pure in-memory transition (it ignores
-    /// `height`). `Finalize.generation` is threaded to the directory, which keys records by
-    /// `(epoch, generation)` — a new generation (same `PK_e`) coexists with prior ones (S5).
-    pub async fn apply(&mut self, cmd: FsCommand<S>, height: u64) -> Result<FsOutcome, FsApplyError> {
+    /// Apply one command at `height` on consensus day `day` (the applying block's
+    /// timestamp through the deployment [`fp_canonical::Calendar`]), zooming into the half
+    /// it belongs to. The dedup half is async (freezer I/O); the mgmt half is a pure
+    /// in-memory transition (it ignores `height`/`day`). `Finalize.generation` is threaded
+    /// to the directory, which keys records by `(epoch, generation)` — a new generation
+    /// (same `PK_e`) coexists with prior ones (S5).
+    pub async fn apply(&mut self, cmd: FsCommand<S>, height: u64, day: u64) -> Result<FsOutcome, FsApplyError> {
         // The dedup variants dispatch to the half's per-variant methods (the `FsCommand`
         // payloads ARE the dedup inputs — the parallel `DedupCommand` enum is gone, and the
         // `FsCommand` golden vectors are the one codec anchor).
         match cmd {
             FsCommand::ClaimBatch { fs_epoch, claims } => self
                 .dedup
-                .apply_claim_batch(fs_epoch, claims, height)
+                .apply_claim_batch(fs_epoch, claims, height, day)
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
             FsCommand::Seal { ctx, count, f_fold } => self
                 .dedup
-                .apply_seal(ctx, count, f_fold, height)
+                .apply_seal(ctx, count, f_fold, height, day)
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
             FsCommand::Evict { fs_epoch } => self
                 .dedup
-                .apply_evict(fs_epoch, height)
+                .apply_evict(fs_epoch, height, day)
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
@@ -397,11 +399,12 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
         &mut self,
         commands: impl IntoIterator<Item = FsCommand<S>>,
         height: u64,
+        day: u64,
     ) -> Result<Vec<Result<FsOutcome, FsRejection>>, FsApplyError> {
         let commands = commands.into_iter();
         let mut outcomes = Vec::with_capacity(commands.size_hint().0);
         for cmd in commands {
-            match self.apply(cmd, height).await {
+            match self.apply(cmd, height, day).await {
                 Ok(o) => outcomes.push(Ok(o)),
                 Err(FsApplyError::Rejected(r)) => outcomes.push(Err(r)),
                 Err(e @ FsApplyError::Storage(_)) => return Err(e),
@@ -478,12 +481,13 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
         self.dedup.applied_height()
     }
 
-    /// Height-driven auto-eviction (`ST-6`): drop every live claim/seal bucket past its
-    /// retention window at `height`. The applier calls this after a block's command fold
-    /// (see [`Self::apply_block`]) and before [`Self::sync`]. Returns the evicted claim
+    /// Auto-eviction (`ST-6`): drop every live claim/seal bucket past its retention window
+    /// on consensus day `day` (the applying block's timestamp through the deployment
+    /// calendar). The applier calls this after a block's command fold (see
+    /// [`Self::apply_block`]) and before [`Self::sync`]. Returns the evicted claim
     /// buckets; an `Err` is always a `Storage` fault (halt, never fork).
-    pub async fn evict_expired(&mut self, height: u64) -> Result<Vec<u32>, FsApplyError> {
-        self.dedup.evict_expired(height).await.map_err(FsApplyError::from)
+    pub async fn evict_expired(&mut self, height: u64, day: u64) -> Result<Vec<u32>, FsApplyError> {
+        self.dedup.evict_expired(height, day).await.map_err(FsApplyError::from)
     }
 }
 
@@ -495,14 +499,20 @@ mod tests {
     use commonware_math::algebra::Random as _;
     use commonware_runtime::{deterministic, Metrics as _, Runner, Storage as _, Supervisor};
     use fp_core::{ed25519, IdentityPublic, PsoFpV1};
-    use crate::dedup::{ClaimEntry, LoaderContext, TimeAnchor};
+    use crate::dedup::{ClaimEntry, LoaderContext};
     use crate::management::dkg::{DealtKey, LocalCommittee};
     use rand::{rngs::StdRng, SeedableRng};
 
     type St = FsState<PsoFpV1, deterministic::Context>;
 
+    /// The consensus day of a test timestamp (legacy 1 s/height fixtures: heights double as
+    /// seconds-since-genesis under the production calendar).
+    const fn day_at(now_secs: u64) -> u64 {
+        now_secs / fp_canonical::SECS_PER_DAY
+    }
+
     fn cfg(tag: &'static str) -> DedupConfig {
-        DedupConfig::new(TimeAnchor::new(1), tag)
+        DedupConfig::new(tag)
     }
     fn ctx(n: u8) -> LoaderContext {
         LoaderContext::new([n; 32])
@@ -546,13 +556,13 @@ mod tests {
             let d = dealt(0xA1);
             let mut s = open(context.child("a"), "a").await;
 
-            assert!(matches!(s.apply(finalize(&d), 1).await, Ok(FsOutcome::Committee)));
+            assert!(matches!(s.apply(finalize(&d), 1, day_at(1)).await, Ok(FsOutcome::Committee)));
             let agr = FsCommand::AgreeQualifiedLogs {
                 round: 0,
                 qualified: d.members.iter().map(|id| (id.clone(), [7u8; 32])).collect(),
             };
-            assert!(matches!(s.apply(agr, 1).await, Ok(FsOutcome::Committee)));
-            assert!(matches!(s.apply(claim(1), 1).await, Ok(FsOutcome::Dedup(ApplyResult::Claims(_)))));
+            assert!(matches!(s.apply(agr, 1, day_at(1)).await, Ok(FsOutcome::Committee)));
+            assert!(matches!(s.apply(claim(1), 1, day_at(1)).await, Ok(FsOutcome::Dedup(ApplyResult::Claims(_)))));
 
             // mgmt half mutated (directory has epoch 0, DKG round 0 agreed).
             assert_eq!(s.mgmt.directory().get(0, 0).unwrap().pk_e, *d.sharing.public());
@@ -571,8 +581,8 @@ mod tests {
     fn pool_sum_reads_through_the_facade_and_seal_bindings_reject_as_values() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = open(context.child("ps"), "ps").await;
-            s.apply(claim(1), 1).await.unwrap();
-            s.apply(claim(2), 2).await.unwrap();
+            s.apply(claim(1), 1, day_at(1)).await.unwrap();
+            s.apply(claim(2), 2, day_at(2)).await.unwrap();
 
             let p = s.pool_sum(&ctx(9), 0).expect("the claimed pool is readable");
             assert_eq!((p.fs_epoch, p.count, p.sound), (0, 2, true));
@@ -582,7 +592,7 @@ mod tests {
 
             // A binding failure is a value in the block fold (slot-positional), not a halt.
             let bad = FsCommand::Seal { ctx: ctx(9), count: 5, f_fold: [0; 32] };
-            let outcomes = s.apply_block(vec![bad], 3).await.expect("no storage fault");
+            let outcomes = s.apply_block(vec![bad], 3, day_at(3)).await.expect("no storage fault");
             assert!(
                 matches!(
                     outcomes.as_slice(),
@@ -595,7 +605,7 @@ mod tests {
             // every binding. The fold is read back from the pool rather than restated, since this
             // test's subject is the facade read and the reject-as-value discipline.
             let good = FsCommand::Seal { ctx: ctx(9), count: 2, f_fold: p.sum };
-            assert!(matches!(s.apply(good, 4).await, Ok(FsOutcome::Dedup(ApplyResult::Sealed(_)))));
+            assert!(matches!(s.apply(good, 4, day_at(4)).await, Ok(FsOutcome::Dedup(ApplyResult::Sealed(_)))));
         });
     }
 
@@ -608,9 +618,9 @@ mod tests {
             let mut s1 = open(context.child("s1"), "s1").await;
             let mut s2 = open(context.child("s2"), "s2").await;
             for s in [&mut s1, &mut s2] {
-                s.apply(finalize(&d), 1).await.unwrap();
-                s.apply(claim(1), 1).await.unwrap();
-                s.apply(claim(2), 1).await.unwrap();
+                s.apply(finalize(&d), 1, day_at(1)).await.unwrap();
+                s.apply(claim(1), 1, day_at(1)).await.unwrap();
+                s.apply(claim(2), 1, day_at(1)).await.unwrap();
             }
             assert_eq!(s1.dedup.committed_root(), s2.dedup.committed_root());
             assert_eq!(s1.mgmt.directory().get(0, 0).unwrap().pk_e, s2.mgmt.directory().get(0, 0).unwrap().pk_e);
@@ -641,8 +651,7 @@ mod tests {
                         sharing: d.sharing.clone(), // same PK_e each generation → no split-brain
                         members: members_of(&d),
                     },
-                    1,
-                )
+                    1, day_at(1))
                 .await
                 .unwrap();
             }
@@ -672,22 +681,21 @@ mod tests {
             let quorum = 4; // N3f1 quorum of n=5
             let (pk_e, members, status, qualified, gens) = {
                 let mut s = open(context.child("d1"), "dur").await;
-                s.apply(finalize(&d), 1).await.unwrap();
+                s.apply(finalize(&d), 1, day_at(1)).await.unwrap();
                 s.apply(
                     FsCommand::AgreeQualifiedLogs {
                         round: 3,
                         qualified: d.members.iter().map(|id| (id.clone(), [7u8; 32])).collect(),
                     },
-                    1,
-                )
+                    1, day_at(1))
                 .await
                 .unwrap();
                 for share in d.shares.iter().take(quorum) {
-                    s.apply(FsCommand::DestructionAck { epoch: 0, node_id: share.index.get() }, 1)
+                    s.apply(FsCommand::DestructionAck { epoch: 0, node_id: share.index.get() }, 1, day_at(1))
                         .await
                         .unwrap();
                 }
-                s.apply(claim(1), 1).await.unwrap();
+                s.apply(claim(1), 1, day_at(1)).await.unwrap();
                 s.sync().await.unwrap();
 
                 let info = s.mgmt.directory().get(0, 0).expect("served before the restart");
@@ -757,29 +765,29 @@ mod tests {
             assert_eq!(s.mgmt_writes(), 1, "the first commit writes a snapshot unconditionally");
 
             // A mgmt command that MOVES the half → exactly one more snapshot.
-            s.apply(finalize(&d), 1).await.unwrap();
+            s.apply(finalize(&d), 1, day_at(1)).await.unwrap();
             s.sync().await.unwrap();
             assert_eq!(s.mgmt_writes(), 2);
 
             // The three idempotent arms + a rejection: accepted (or refused) with no mutation, so
             // no snapshot is owed by any of them.
-            s.apply(finalize(&d), 2).await.unwrap(); // identical re-Finalize
+            s.apply(finalize(&d), 2, day_at(2)).await.unwrap(); // identical re-Finalize
             let agr = FsCommand::AgreeQualifiedLogs {
                 round: 0,
                 qualified: d.members.iter().map(|id| (id.clone(), [7u8; 32])).collect(),
             };
-            s.apply(agr.clone(), 2).await.unwrap();
+            s.apply(agr.clone(), 2, day_at(2)).await.unwrap();
             s.sync().await.unwrap(); // the agreement DID move the half
             let after_agreement = s.mgmt_writes();
             assert_eq!(after_agreement, 3);
-            s.apply(agr, 3).await.unwrap(); // re-agreement of the same set
-            s.apply(FsCommand::DestructionAck { epoch: 0, node_id: 1 }, 3).await.unwrap();
+            s.apply(agr, 3, day_at(3)).await.unwrap(); // re-agreement of the same set
+            s.apply(FsCommand::DestructionAck { epoch: 0, node_id: 1 }, 3, day_at(3)).await.unwrap();
             s.sync().await.unwrap(); // the first ack DID move the half
             let after_ack = s.mgmt_writes();
             assert_eq!(after_ack, 4);
-            s.apply(FsCommand::DestructionAck { epoch: 0, node_id: 1 }, 4).await.unwrap(); // duplicate
+            s.apply(FsCommand::DestructionAck { epoch: 0, node_id: 1 }, 4, day_at(4)).await.unwrap(); // duplicate
             let split_brain = finalize(&dealt(0xB2)); // rejected: never mutates
-            assert!(s.apply(split_brain, 4).await.is_err());
+            assert!(s.apply(split_brain, 4, day_at(4)).await.is_err());
             s.sync().await.unwrap();
             assert_eq!(
                 s.mgmt_writes(),
@@ -793,14 +801,14 @@ mod tests {
             // taken once the epoch-0 bucket key exists in BOTH metadata blobs — introducing a key
             // reorders the keyspace and legitimately rewrites, twice (as the dedup half's own
             // in-place test documents).
-            s.apply(claim(5), 5).await.unwrap();
+            s.apply(claim(5), 5, day_at(5)).await.unwrap();
             s.sync().await.unwrap();
             s.sync().await.unwrap();
             let rewrites = metric(&metrics.encode(), "pb_dedup_ckpt_sync_rewrites_total");
             let before = s.mgmt_writes();
             for h in 6..=12u64 {
                 if h % 2 == 0 {
-                    s.apply(claim(h as u8), h).await.unwrap();
+                    s.apply(claim(h as u8), h, day_at(h)).await.unwrap();
                 }
                 s.sync().await.unwrap();
             }
@@ -834,11 +842,11 @@ mod tests {
             // Uncrashed reference: two committed heights.
             let reference_root = {
                 let mut a = open(context.child("at1"), "at_ref").await;
-                a.apply(gen1(0), 1).await.unwrap();
-                a.apply(claim(1), 1).await.unwrap();
+                a.apply(gen1(0), 1, day_at(1)).await.unwrap();
+                a.apply(claim(1), 1, day_at(1)).await.unwrap();
                 a.sync().await.unwrap();
-                a.apply(gen1(1), 2).await.unwrap();
-                a.apply(claim(2), 2).await.unwrap();
+                a.apply(gen1(1), 2, day_at(2)).await.unwrap();
+                a.apply(claim(2), 2, day_at(2)).await.unwrap();
                 a.sync().await.unwrap();
                 assert_eq!(a.mgmt.directory().list_generations(0), vec![0, 1]);
                 a.dedup.committed_root()
@@ -847,11 +855,11 @@ mod tests {
             // Crashed run: height 2's freezer writes are fsynced, nothing is committed.
             {
                 let mut b = open(context.child("at2"), "at").await;
-                b.apply(gen1(0), 1).await.unwrap();
-                b.apply(claim(1), 1).await.unwrap();
+                b.apply(gen1(0), 1, day_at(1)).await.unwrap();
+                b.apply(claim(1), 1, day_at(1)).await.unwrap();
                 b.sync().await.unwrap(); // marshal acks height 1
-                b.apply(gen1(1), 2).await.unwrap();
-                b.apply(claim(2), 2).await.unwrap();
+                b.apply(gen1(1), 2, day_at(2)).await.unwrap();
+                b.apply(claim(2), 2, day_at(2)).await.unwrap();
                 b.dedup.sync_freezers_only().await.unwrap(); // crash before the metadata commit
             }
 
@@ -868,8 +876,8 @@ mod tests {
 
             // Consensus never acked height 2, so it is re-delivered — and both halves land where
             // the uncrashed run did.
-            b.apply(gen1(1), 2).await.unwrap();
-            b.apply(claim(2), 2).await.unwrap();
+            b.apply(gen1(1), 2, day_at(2)).await.unwrap();
+            b.apply(claim(2), 2, day_at(2)).await.unwrap();
             b.sync().await.unwrap();
             assert_eq!(b.mgmt.directory().list_generations(0), vec![0, 1]);
             assert_eq!(b.dedup.committed_root(), reference_root, "the replay converges");
@@ -886,7 +894,7 @@ mod tests {
             let d = dealt(0xA1);
             {
                 let mut s = open(context.child("v1"), "ver").await;
-                s.apply(finalize(&d), 1).await.unwrap();
+                s.apply(finalize(&d), 1, day_at(1)).await.unwrap();
                 s.sync().await.unwrap();
                 // A body a NEWER build wrote: same container, a format this build cannot read.
                 s.dedup.stage_sidecar(
@@ -913,7 +921,7 @@ mod tests {
             let d = dealt(0xA1);
             {
                 let mut s = open(context.child("c1"), "cor").await;
-                s.apply(finalize(&d), 1).await.unwrap();
+                s.apply(finalize(&d), 1, day_at(1)).await.unwrap();
                 s.sync().await.unwrap();
                 // Keep a valid container and a valid version; truncate the body.
                 let good = s.mgmt.snapshot().to_body();
@@ -954,7 +962,7 @@ mod tests {
             let d = dealt(0xA1);
             {
                 let mut s = open(context.child("l1"), "lost").await;
-                s.apply(finalize(&d), 1).await.unwrap();
+                s.apply(finalize(&d), 1, day_at(1)).await.unwrap();
                 s.sync().await.unwrap();
             }
             // The metadata partition is lost (a bad disk, a stray `rm`, a half-restored backup).
@@ -985,11 +993,11 @@ mod tests {
             let a = dealt(0xA1);
             let b = dealt(0xB2); // different committee ⇒ different PK_e
             let mut s = open(context.child("c"), "c").await;
-            s.apply(finalize(&a), 1).await.unwrap();
+            s.apply(finalize(&a), 1, day_at(1)).await.unwrap();
 
             // A block: a good claim, then a split-brain re-finalize of epoch 0, then another claim.
             let split_brain = finalize(&b); // same epoch 0, different PK_e
-            let outcomes = s.apply_block(vec![claim(3), split_brain, claim(4)], 2).await.expect("no storage fault");
+            let outcomes = s.apply_block(vec![claim(3), split_brain, claim(4)], 2, day_at(2)).await.expect("no storage fault");
 
             assert_eq!(outcomes.len(), 3, "one outcome per command, positionally");
             assert!(matches!(&outcomes[0], Ok(FsOutcome::Dedup(ApplyResult::Claims(_)))));

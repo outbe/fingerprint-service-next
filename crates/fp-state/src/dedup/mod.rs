@@ -67,4 +67,3 @@ pub use state::{
     SidecarRecord, StoreContext, MGMT_SNAPSHOT_SIDECAR,
 };
 pub use value::{DedupValue, SealRecord};
-pub use window::TimeAnchor;

@@ -31,6 +31,9 @@ pub struct FsBlock<S: FpSuite, D: Digest, C> {
     pub parent: D,
     /// Height in the FS chain.
     pub height: Height,
+    /// Leader-stamped Unix seconds; the consensus clock (`docs/consensus-time.md`).
+    /// Monotone non-decreasing along the chain, bounded ahead of wall time by verify.
+    pub timestamp_secs: u64,
     /// The commands this block orders.
     pub commands: Vec<FsCommand<S>>,
     /// Pre-computed digest (binds all fields).
@@ -44,6 +47,7 @@ impl<S: FpSuite, D: Digest, C: Clone> Clone for FsBlock<S, D, C> {
             context: self.context.clone(),
             parent: self.parent,
             height: self.height,
+            timestamp_secs: self.timestamp_secs,
             commands: self.commands.clone(),
             digest: self.digest,
         }
@@ -55,12 +59,14 @@ impl<S: FpSuite, D: Digest, C: commonware_codec::Codec> FsBlock<S, D, C> {
         context: &C,
         parent: &D,
         height: Height,
+        timestamp_secs: u64,
         commands: &[FsCommand<S>],
     ) -> D {
         use commonware_codec::Encode;
         let mut hasher = H::new();
         hasher.update(parent);
         hasher.update(&height.get().to_be_bytes());
+        hasher.update(&timestamp_secs.to_be_bytes());
         hasher.update(&context.encode());
         hasher.update(&(commands.len() as u64).to_be_bytes());
         for c in commands {
@@ -70,9 +76,15 @@ impl<S: FpSuite, D: Digest, C: commonware_codec::Codec> FsBlock<S, D, C> {
     }
 
     /// Build a block, computing its digest with hasher `H`.
-    pub fn new<H: Hasher<Digest = D>>(context: C, parent: D, height: Height, commands: Vec<FsCommand<S>>) -> Self {
-        let digest = Self::compute_digest::<H>(&context, &parent, height, &commands);
-        Self { context, parent, height, commands, digest }
+    pub fn new<H: Hasher<Digest = D>>(
+        context: C,
+        parent: D,
+        height: Height,
+        timestamp_secs: u64,
+        commands: Vec<FsCommand<S>>,
+    ) -> Self {
+        let digest = Self::compute_digest::<H>(&context, &parent, height, timestamp_secs, &commands);
+        Self { context, parent, height, timestamp_secs, commands, digest }
     }
 }
 
@@ -81,6 +93,7 @@ impl<S: FpSuite, D: Digest, C: Write> Write for FsBlock<S, D, C> {
         self.context.write(w);
         self.parent.write(w);
         self.height.write(w);
+        self.timestamp_secs.write(w);
         self.commands.write(w);
         self.digest.write(w);
     }
@@ -92,10 +105,11 @@ impl<S: FpSuite, D: Digest, C: Read<Cfg = ()>> Read for FsBlock<S, D, C> {
         let context = C::read(r)?;
         let parent = D::read(r)?;
         let height = Height::read(r)?;
+        let timestamp_secs = u64::read(r)?;
         let range: RangeCfg<usize> = (0..=MAX_COMMANDS_PER_BLOCK).into();
         let commands = Vec::<FsCommand<S>>::read_cfg(r, &(range, ()))?;
         let digest = D::read(r)?;
-        Ok(Self { context, parent, height, commands, digest })
+        Ok(Self { context, parent, height, timestamp_secs, commands, digest })
     }
 }
 
@@ -104,6 +118,7 @@ impl<S: FpSuite, D: Digest, C: EncodeSize> EncodeSize for FsBlock<S, D, C> {
         self.context.encode_size()
             + self.parent.encode_size()
             + self.height.encode_size()
+            + self.timestamp_secs.encode_size()
             + self.commands.encode_size()
             + self.digest.encode_size()
     }
@@ -159,7 +174,7 @@ mod tests {
             h.update(b"parent");
             h.finalize()
         };
-        let block = FsBlock::<PsoFpV1, _, ()>::new::<Sha256>((), parent, Height::new(1), cmds);
+        let block = FsBlock::<PsoFpV1, _, ()>::new::<Sha256>((), parent, Height::new(1), 1_700_000_000, cmds);
 
         // FsBlock/FsCommand have no `Eq`; round-trip is checked by re-encoding equality.
         let bytes = block.encode();
@@ -167,9 +182,20 @@ mod tests {
         assert_eq!(decoded.encode(), bytes, "round-trip not byte-stable");
         assert_eq!(decoded.commands.len(), 1);
         assert_eq!(decoded.height, Height::new(1));
+        assert_eq!(decoded.timestamp_secs, 1_700_000_000);
 
         // A different command set yields a different digest (binds the payload).
-        let empty = FsBlock::<PsoFpV1, _, ()>::new::<Sha256>((), parent, Height::new(1), Vec::new());
+        let empty = FsBlock::<PsoFpV1, _, ()>::new::<Sha256>((), parent, Height::new(1), 1_700_000_000, Vec::new());
         assert_ne!(empty.digest(), block.digest());
+
+        // A different timestamp yields a different digest (binds the clock).
+        let later = FsBlock::<PsoFpV1, _, ()>::new::<Sha256>(
+            (),
+            parent,
+            Height::new(1),
+            1_700_000_001,
+            block.commands.clone(),
+        );
+        assert_ne!(later.digest(), block.digest());
     }
 }

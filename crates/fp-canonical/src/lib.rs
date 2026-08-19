@@ -51,6 +51,53 @@ pub const EPOCH_LEN_SECS: u64 = EPOCH_LEN_DAYS as u64 * 86_400;
 /// Settlement-lag acceptance window in days (`W`, spec-0001 §5) — single home, as with
 /// [`EPOCH_LEN_DAYS`].
 pub const WINDOW_DAYS: u32 = 21;
+/// Seconds per canonical day — the unit [`EPOCH_LEN_DAYS`]/[`WINDOW_DAYS`] count in.
+pub const SECS_PER_DAY: u64 = 86_400;
+
+/// The deployment calendar: the genesis instant plus the day length — the ONE mapping from
+/// Unix seconds to the genesis-relative day/epoch arithmetic, shared by the consensus clock
+/// (`docs/consensus-time.md`: `day = (block_ts − genesis_secs) / day_secs`) and the client
+/// settlement boundary ([`Calendar::epoch_of`]). `day_secs` is [`SECS_PER_DAY`] in
+/// production and compressible in tests (`epoch_len_secs = EPOCH_LEN_DAYS × day_secs`);
+/// every party of one deployment must share both fields — they are consensus-binding
+/// (folded into the FS genesis digest, so a mismatched node cannot join).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Calendar {
+    /// The consensus genesis instant (Unix seconds); epoch 0 / day 0 open here.
+    pub genesis_secs: u64,
+    /// Seconds per calendar day (never 0; [`SECS_PER_DAY`] in production).
+    pub day_secs: u64,
+}
+
+impl Calendar {
+    /// A calendar with an explicit day length (test compression). `day_secs` is clamped to
+    /// ≥ 1 so the arithmetic can stay total.
+    pub const fn new(genesis_secs: u64, day_secs: u64) -> Self {
+        Self { genesis_secs, day_secs: if day_secs == 0 { 1 } else { day_secs } }
+    }
+
+    /// The production calendar: real 86 400-second days.
+    pub const fn production(genesis_secs: u64) -> Self {
+        Self::new(genesis_secs, SECS_PER_DAY)
+    }
+
+    /// Epoch length in seconds under this calendar (`L · day_secs`).
+    pub const fn epoch_len_secs(&self) -> u64 {
+        EPOCH_LEN_DAYS as u64 * self.day_secs
+    }
+
+    /// The genesis-relative day of a Unix instant (saturating: pre-genesis → day 0).
+    pub const fn day_of(&self, secs: u64) -> u64 {
+        secs.saturating_sub(self.genesis_secs) / self.day_secs
+    }
+
+    /// The key epoch of a settlement instant — `⌊day / L⌋`, identical to the classic
+    /// `⌊(secs − genesis) / (L · day_secs)⌋` (floor division composes), so under the
+    /// production calendar this equals [`epoch_of`].
+    pub const fn epoch_of(&self, settlement_secs: u64) -> u32 {
+        (self.day_of(settlement_secs) / EPOCH_LEN_DAYS as u64) as u32
+    }
+}
 /// The financial-institution identifier schemes accepted when a deployment configures none:
 /// `dbc` + `aba` (see [`SchemePolicy`]).
 pub const DEFAULT_SCHEMES: &[&str] = &["dbc", "aba"];
@@ -305,5 +352,5 @@ pub fn canonical_with_policy(
 /// Derived directly from the settlement seconds (no day/`worldwide_day` notion);
 /// selects which per-epoch `k_e` evaluates the OPRF. Not part of the preimage.
 pub fn epoch_of(settlement_secs: u64, genesis_secs: u64) -> u32 {
-    (settlement_secs.saturating_sub(genesis_secs) / EPOCH_LEN_SECS) as u32
+    Calendar::production(genesis_secs).epoch_of(settlement_secs)
 }
