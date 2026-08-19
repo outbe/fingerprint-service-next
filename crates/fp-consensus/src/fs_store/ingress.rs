@@ -346,6 +346,68 @@ where
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::{FsBlock, MAX_AHEAD_DRIFT_SECS};
+    use crate::genesis::{fs_genesis_block, fs_genesis_context};
+    use commonware_consensus::marshal::ancestry;
+    use commonware_consensus::types::Height;
+    use commonware_cryptography::Sha256;
+    use commonware_runtime::{deterministic, Runner, Supervisor};
+    use fp_canonical::Calendar;
+    use fp_core::PsoFpV1;
+
+    const CAL: Calendar = Calendar::production(0);
+
+    /// One `verify` call over an `[block, parent]` ancestry (the order `Deferred` supplies),
+    /// with the block stamped `ts` on a parent stamped `parent_ts`.
+    async fn verdict(context: deterministic::Context, parent_ts: u64, ts: u64) -> bool {
+        let parent = fs_genesis_block::<PsoFpV1>(&CAL);
+        let parent = FsBlock::new::<Sha256>(
+            fs_genesis_context(&CAL),
+            commonware_cryptography::Digestible::digest(&parent),
+            Height::new(1),
+            parent_ts,
+            Vec::new(),
+        );
+        let block = FsBlock::new::<Sha256>(
+            fs_genesis_context(&CAL),
+            commonware_cryptography::Digestible::digest(&parent),
+            Height::new(2),
+            ts,
+            Vec::new(),
+        );
+        let (mut mailbox, _rx) = FsMailbox::<PsoFpV1>::channel();
+        let stream = ancestry::from_iter([Arc::new(block), Arc::new(parent)]);
+        mailbox.verify((context, fs_genesis_context(&CAL)), stream).await
+    }
+
+    /// The consensus-clock verification table (`docs/consensus-time.md` §3.3): monotone
+    /// NON-decreasing (equal stamps valid — second granularity must not cap block rate),
+    /// regression rejected, and the ahead-drift bound inclusive at `now + δ` — a leader
+    /// stamping one second beyond it is rejected (Simplex turns that into an immediate
+    /// nullify), while a frozen stamp is healed by the next `max(parent, now)`.
+    #[test]
+    fn verify_timestamp_rules_table() {
+        // The deterministic clock starts at Unix epoch 0; anchor the fixtures at a nonzero
+        // "now" by picking parent stamps around it.
+        deterministic::Runner::default().start(|context| async move {
+            let now = 0u64; // deterministic runtime: UNIX_EPOCH at start
+            let cases: &[(u64, u64, bool, &str)] = &[
+                (now, now, true, "equal stamps (frozen clock) are valid — no block-rate ceiling"),
+                (now + 3, now + 2, false, "a regressing timestamp is permanently invalid"),
+                (now, now + MAX_AHEAD_DRIFT_SECS, true, "the drift bound is inclusive"),
+                (now, now + MAX_AHEAD_DRIFT_SECS + 1, false, "one second beyond the bound is rejected"),
+            ];
+            for (i, &(parent_ts, ts, want, note)) in cases.iter().enumerate() {
+                let label: &'static str = ["v0", "v1", "v2", "v3"][i];
+                assert_eq!(verdict(context.child(label), parent_ts, ts).await, want, "{note}");
+            }
+        });
+    }
+}
+
 impl<S: FpSuite> Reporter for FsMailbox<S> {
     type Activity = Update<FsBlk<S>, Exact>;
 
