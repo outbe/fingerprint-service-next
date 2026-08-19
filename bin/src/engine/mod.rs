@@ -11,13 +11,19 @@
 //!   [`LightChannels::register`](channels::LightChannels::register)), and the light node's
 //!   FS-plane drain sinks ([`channels::drain_fs_plane`]) — so the two binaries can never
 //!   diverge on ids or quotas.
-//! - [`wiring`] — the [`Engine`] composition type (construct-in-order per §6/§6.1) and the
-//!   named bridge actors ([`wiring::LifecycleBridge`], [`wiring::DestructionAckForwarder`],
+//! - [`lifecycle`] — the boot typestate chain (docs/engine-state-machine.md §2.1): each
+//!   boot phase a state that owns exactly what later phases need and is consumed by ONE
+//!   transition method, every exit a typed [`BootError`](lifecycle::BootError), and the
+//!   ordered teardown (network LAST, so in-flight consensus messages drain) in one place.
+//! - [`wiring`] — the [`Engine`] entry point over that chain and the named bridge actors
+//!   ([`wiring::LifecycleBridge`], [`wiring::DestructionAckForwarder`],
 //!   [`wiring::DirectoryServerBridge`]) that used to live as anonymous closures inside
 //!   `node-full`.
 
 pub mod channels;
+pub mod lifecycle;
 pub mod wiring;
 
 pub use channels::{ChannelQuotas, LightChannels, NodeChannels};
+pub use lifecycle::BootError;
 pub use wiring::Engine;

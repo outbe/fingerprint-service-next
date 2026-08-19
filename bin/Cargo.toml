@@ -48,6 +48,7 @@ tokio = { version = "1", features = ["full"] }
 futures = "0.3" # the Evaluate actor's erased-share feed + lifecycle-bridge channels
 serde = { version = "1", features = ["derive"] }
 anyhow = "1"
+thiserror.workspace = true # the engine lifecycle's typed BootError (docs/engine-state-machine.md §2.2)
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand.workspace = true
