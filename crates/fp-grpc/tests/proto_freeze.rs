@@ -12,6 +12,14 @@ use std::path::{Path, PathBuf};
 /// Every file under `proto/`, pinned as `(path relative to proto/, sha256 hex)`.
 /// Sorted by path — the same order `collect_proto_files` walks in.
 const FROZEN: &[(&str, &str)] = &[
+    // The gRPC-standard health protocol (grpc.health.v1), vendored because volo-grpc ships no
+    // built-in implementation (docs/engine-state-machine.md §4, resolved decision 3 — day-1
+    // health). Frozen doubly so: beyond this repo's product surface, its shape is the
+    // ecosystem standard every stock health client (grpcurl, Kubernetes probes) speaks.
+    (
+        "grpc/health/v1/health.proto",
+        "72238d8f13eea16f03916cd9a4042f9dc6d48e63c75889b53191a2b172d09e00",
+    ),
     (
         "net/pso/transaction_fingerprinting/common/v1/currency.proto",
         "93c06983130a673b0f0921a246226d928cb32bba0e92c6b42bdc0afd60ec348d",

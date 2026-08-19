@@ -8,6 +8,10 @@
 //! - [`serve_compute`] mounts **only** the v1 compute-only service — a light node
 //!   with no dedup/consensus.
 //!
+//! Both shapes additionally mount the standard `grpc.health.v1.Health` (see
+//! [`crate::health`]) on the same socket, fed by the [`HealthReporter`] the caller
+//! passes in (and keeps a clone of to flip from its lifecycle).
+//!
 //! ## mTLS
 //!
 //! The public edge should be mutually authenticated. volo-grpc gates TLS behind its
@@ -22,67 +26,81 @@ use volo_grpc::server::{Server, ServiceBuilder};
 use volo_grpc::BoxError;
 
 use crate::dedup::DedupBackend;
+use crate::grpc::health::v1::HealthServer;
+use crate::health::HealthReporter;
 use crate::oprf_backend::OprfBackend;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceServer as ComputeServer;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceServer as FingerprintServer;
 use crate::{ComputeService, FingerprintService};
 
 /// Serve both v1 (compute-only) and v2 (dedup + seal) on `addr` (plaintext h2c) until
-/// the process exits. Both wrap the same [`OprfBackend`]; v2 also wraps a
-/// [`DedupBackend`]. For the mutually-authenticated public edge use [`serve_mtls`]
-/// (requires the `tls` feature).
+/// the process exits, plus the standard `grpc.health.v1.Health` fed by `health` —
+/// three services, one socket. Both fingerprint services wrap the same
+/// [`OprfBackend`]; v2 also wraps a [`DedupBackend`]. The caller keeps a clone of the
+/// [`HealthReporter`] and flips it from its lifecycle (typically
+/// [`HealthReporter::full`]'s registry). For the mutually-authenticated public edge use
+/// [`serve_mtls`] (requires the `tls` feature).
 pub async fn serve<B: OprfBackend, D: DedupBackend>(
     addr: SocketAddr,
     compute: ComputeService<B>,
     fingerprint: FingerprintService<B, D>,
+    health: HealthReporter,
 ) -> Result<(), BoxError> {
     Server::new()
         .add_service(ServiceBuilder::new(ComputeServer::new(compute)).build())
         .add_service(ServiceBuilder::new(FingerprintServer::new(fingerprint)).build())
+        .add_service(ServiceBuilder::new(HealthServer::new(health)).build())
         .run(Address::from(addr))
         .await
 }
 
 /// Serve only the v1 compute-only [`ComputeService`] on `addr` (plaintext h2c) — the
-/// light-node shape (no dedup/consensus).
+/// light-node shape (no dedup/consensus) — plus the standard `grpc.health.v1.Health`
+/// fed by `health` (typically [`HealthReporter::compute_only`]'s registry).
 pub async fn serve_compute<B: OprfBackend>(
     addr: SocketAddr,
     compute: ComputeService<B>,
+    health: HealthReporter,
 ) -> Result<(), BoxError> {
     Server::new()
         .add_service(ServiceBuilder::new(ComputeServer::new(compute)).build())
+        .add_service(ServiceBuilder::new(HealthServer::new(health)).build())
         .run(Address::from(addr))
         .await
 }
 
-/// Serve both services over (m)TLS on `addr`. Pass a `ServerTlsConfig` holding the
-/// server cert/key and — for mutual auth — the client-CA roots. Only with the `tls`
-/// feature (which enables `volo-grpc/rustls`).
+/// Serve both services (plus health) over (m)TLS on `addr`. Pass a `ServerTlsConfig`
+/// holding the server cert/key and — for mutual auth — the client-CA roots. Only with
+/// the `tls` feature (which enables `volo-grpc/rustls`).
 #[cfg(feature = "tls")]
 pub async fn serve_mtls<B: OprfBackend, D: DedupBackend>(
     addr: SocketAddr,
     compute: ComputeService<B>,
     fingerprint: FingerprintService<B, D>,
+    health: HealthReporter,
     tls: volo::net::tls::ServerTlsConfig,
 ) -> Result<(), BoxError> {
     Server::new()
         .tls_config(tls)
         .add_service(ServiceBuilder::new(ComputeServer::new(compute)).build())
         .add_service(ServiceBuilder::new(FingerprintServer::new(fingerprint)).build())
+        .add_service(ServiceBuilder::new(HealthServer::new(health)).build())
         .run(Address::from(addr))
         .await
 }
 
-/// Serve only the v1 compute-only service over (m)TLS on `addr`.
+/// Serve only the v1 compute-only service (plus health) over (m)TLS on `addr`.
 #[cfg(feature = "tls")]
 pub async fn serve_compute_mtls<B: OprfBackend>(
     addr: SocketAddr,
     compute: ComputeService<B>,
+    health: HealthReporter,
     tls: volo::net::tls::ServerTlsConfig,
 ) -> Result<(), BoxError> {
     Server::new()
         .tls_config(tls)
         .add_service(ServiceBuilder::new(ComputeServer::new(compute)).build())
+        .add_service(ServiceBuilder::new(HealthServer::new(health)).build())
         .run(Address::from(addr))
         .await
 }
@@ -131,7 +149,8 @@ mod tests {
 
         let compute = ComputeService::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
         let addr: SocketAddr = ([127, 0, 0, 1], free_port()).into();
-        tokio::spawn(async move { serve_compute(addr, compute).await.expect("server run") });
+        let health = HealthReporter::compute_only();
+        tokio::spawn(async move { serve_compute(addr, compute, health).await.expect("server run") });
 
         let client = FingerprintServiceClientBuilder::new("fp-front-door").address(addr).build();
         let data = pb::TransactionFingerprintData {
@@ -189,7 +208,8 @@ mod tests {
 
         let compute = ComputeService::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
         let addr: SocketAddr = ([127, 0, 0, 1], free_port()).into();
-        tokio::spawn(async move { serve_compute(addr, compute).await.expect("server run") });
+        let health = HealthReporter::compute_only();
+        tokio::spawn(async move { serve_compute(addr, compute, health).await.expect("server run") });
 
         let client = FingerprintServiceClientBuilder::new("fp-front-door").address(addr).build();
         let mk_item = |id: &str, units: u64| pb::compute_batch_fingerprint_request::Item {
@@ -279,5 +299,48 @@ mod tests {
         let err = bic_only.compute_single_fingerprint(req("dbc:GB:NWBK")).await.unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("unsupported scheme 'dbc'"), "got: {}", err.message());
+    }
+
+    /// The standard health service rides the SAME socket as the fingerprint services: a stock
+    /// `grpc.health.v1` client Checks the overall name over TCP, sees the caller-held reporter's
+    /// flip, and an unregistered name answers SERVICE_UNKNOWN.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_served_on_the_same_socket() {
+        use crate::grpc::health::v1::health_check_response::ServingStatus;
+        use crate::grpc::health::v1::{HealthCheckRequest, HealthClientBuilder};
+        use crate::health::OVERALL;
+
+        let mut rng = StdRng::seed_from_u64(0x5e);
+        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7).unwrap().dealt_key();
+        let compute = ComputeService::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
+        let addr: SocketAddr = ([127, 0, 0, 1], free_port()).into();
+        let health = HealthReporter::compute_only();
+        let serve_health = health.clone();
+        tokio::spawn(
+            async move { serve_compute(addr, compute, serve_health).await.expect("server run") },
+        );
+
+        let client = HealthClientBuilder::new("fp-health").address(addr).build();
+        let check = |service: &str| HealthCheckRequest { service: FastStr::new(service) };
+
+        // Retry until the listener is up; the first answer must be the initial NOT_SERVING.
+        let mut status = None;
+        for _ in 0..50 {
+            match client.check(check(OVERALL)).await {
+                Ok(resp) => {
+                    status = Some(resp.into_inner().status);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        assert_eq!(status, Some(ServingStatus::NOT_SERVING), "initial value before any flip");
+
+        health.set(OVERALL, true);
+        let flipped = client.check(check(OVERALL)).await.expect("server up").into_inner();
+        assert_eq!(flipped.status, ServingStatus::SERVING, "the caller-held reporter's flip");
+
+        let unknown = client.check(check("no.such.Service")).await.expect("server up").into_inner();
+        assert_eq!(unknown.status, ServingStatus::SERVICE_UNKNOWN);
     }
 }

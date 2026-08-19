@@ -1,0 +1,39 @@
+// The gRPC-standard health checking protocol (grpc.health.v1), vendored verbatim
+// in shape from the upstream definition: volo-grpc ships no built-in health
+// service, so the node serves this beside the fingerprint services on the same
+// socket (docs/engine-state-machine.md §4, resolved decision 3). The definition
+// is the ecosystem standard — grpcurl, Kubernetes gRPC probes and every stock
+// health client speak exactly these names — so it must not drift.
+//
+// Comments are ours; the packages, messages, fields and RPCs are the standard's.
+// (No proto3 `optional` anywhere — pilota drops it.)
+
+syntax = "proto3";
+
+package grpc.health.v1;
+
+message HealthCheckRequest {
+  // The registered full service name to ask about, or "" for the overall
+  // server health.
+  string service = 1;
+}
+
+message HealthCheckResponse {
+  enum ServingStatus {
+    UNKNOWN = 0;
+    SERVING = 1;
+    NOT_SERVING = 2;
+    // Used only by the Watch method: the queried service is not registered.
+    SERVICE_UNKNOWN = 3;
+  }
+  ServingStatus status = 1;
+}
+
+service Health {
+  // One-shot health probe. Unregistered service names answer NOT_FOUND.
+  rpc Check(HealthCheckRequest) returns (HealthCheckResponse);
+
+  // Streaming health: the current status immediately, then a message on every
+  // change. Unregistered names get SERVICE_UNKNOWN and the stream stays open.
+  rpc Watch(HealthCheckRequest) returns (stream HealthCheckResponse);
+}
