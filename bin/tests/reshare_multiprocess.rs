@@ -61,8 +61,6 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintS
 use common::ClusterOpts;
 
 const N: usize = 4;
-/// The genesis instant (`dedup.genesis_secs`); a settlement at it lands in epoch 0.
-const SECS: u64 = 1_758_628_800;
 /// The epoch whose reshare chain this gate follows — `node.epoch`, the last of the four
 /// in-window boot epochs, so by the time ITS generation-1 install line appears the whole
 /// wave (chains are driven ascending: 2904 first) has completed.
@@ -76,14 +74,14 @@ const OPTS: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: 0,
     seed: 43,
-    genesis_secs: SECS,
+    genesis_secs: 0, // the gate sets the spawn instant (`common::now_secs`) per cluster
     base_port: 29_300,
     grpc_base: 53_300,
     combine_timeout_ms: 5000,
     log_level: "warn",
     reshare_interval_blocks: Some(RESHARE_BLOCKS),
     active_generations: Some(3),
-    block_interval_secs: None,
+    epoch_len_secs: None,
     // Kill switch: keep rollover inert so no rollover DKG interleaves into the reshare
     // waves under test. Rollover has its own gate.
     rollover_lead_days: Some(0),
@@ -129,17 +127,17 @@ impl Scratch {
 
 // ----- gRPC helpers (the same shapes restart.rs / multiprocess.rs use) -----
 
-fn fp_data(units: u64) -> pb::TransactionFingerprintData {
-    common::tx_data(units, 340_000_000_000_000_000, SECS)
+fn fp_data(units: u64, settle: u64) -> pb::TransactionFingerprintData {
+    common::tx_data(units, 340_000_000_000_000_000, settle)
 }
 
-fn fp_data_v2(units: u64) -> pbv2::TransactionFingerprintData {
-    common::tx_data_v2(units, 340_000_000_000_000_000, SECS)
+fn fp_data_v2(units: u64, settle: u64) -> pbv2::TransactionFingerprintData {
+    common::tx_data_v2(units, 340_000_000_000_000_000, settle)
 }
 
-async fn try_fp(client: &FingerprintServiceClient, units: u64) -> Option<Vec<u8>> {
+async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> Option<Vec<u8>> {
     let req = pb::ComputeSingleFingerprintRequest {
-        transaction_data: Some(fp_data(units)),
+        transaction_data: Some(fp_data(units, settle)),
         _unknown_fields: Default::default(),
     };
     let resp = tokio::time::timeout(Duration::from_secs(15), client.compute_single_fingerprint(req))
@@ -149,10 +147,12 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64) -> Option<Vec<u8>
     Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
 }
 
+/// Poll node `i` until it answers. The settlement is the cluster's genesis, so the
+/// fingerprint is deterministic across the reshare waves.
 async fn fp_until(opts: &ClusterOpts, i: usize, units: u64, secs: u64, label: &str) -> Vec<u8> {
     let client = opts.client(i);
     for _ in 0..(secs * 5) {
-        if let Some(f) = try_fp(&client, units).await {
+        if let Some(f) = try_fp(&client, units, opts.genesis_secs).await {
             return f;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -163,12 +163,13 @@ async fn fp_until(opts: &ClusterOpts, i: usize, units: u64, secs: u64, label: &s
 async fn try_claim(
     client: &FingerprintServiceClientV2,
     units: u64,
+    settle: u64,
     ctx: [u8; 32],
 ) -> Option<(Vec<u8>, pbv2::DedupStatus, Vec<u8>)> {
     let req = pbv2::ComputeBatchFingerprintRequest {
         transaction_batch: vec![pbv2::compute_batch_fingerprint_request::Item {
             item_id: FastStr::new("x"),
-            transaction_data: Some(fp_data_v2(units)),
+            transaction_data: Some(fp_data_v2(units, settle)),
         }],
         loader_context: Bytes::copy_from_slice(&ctx),
         bdp_sig: Bytes::new(),
@@ -192,7 +193,7 @@ async fn claim_until(
 ) -> (Vec<u8>, pbv2::DedupStatus, Vec<u8>) {
     let client = opts.client_v2(i);
     for _ in 0..40 {
-        if let Some(r) = try_claim(&client, units, ctx).await {
+        if let Some(r) = try_claim(&client, units, opts.genesis_secs, ctx).await {
             return r;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -272,17 +273,20 @@ fn count(log: &str, needle: &str) -> usize {
 #[ignore = "heavy multi-process e2e: spawns N node-full processes; run with --ignored"]
 async fn a_proactive_reshare_completes_over_the_real_network() {
     let s = Scratch::new("complete");
-    let mut cluster = common::spawn_cluster_in(&s.cfg, &OPTS, Some(&s.storage));
+    // Consensus days are leader-stamped real-clock timestamps, so genesis is the spawn
+    // instant — the cluster boots at day 0.
+    let opts = ClusterOpts { genesis_secs: common::now_secs(), ..OPTS };
+    let mut cluster = common::spawn_cluster_in(&s.cfg, &opts, Some(&s.storage));
 
     // 1. Boot: 4 processes find each other and complete the four in-window gen-0 ceremonies.
-    let f_before = fp_until(&OPTS, 0, 12, 300, "first boot").await;
+    let f_before = fp_until(&opts, 0, 12, 300, "first boot").await;
     assert_eq!(f_before.len(), 32, "F is a 32-byte field element");
     cluster.assert_all_running("first boot");
 
     // Claim F under ctx_a BEFORE the reshare — the dedup-continuity anchor for step 4.
     let ctx_a = [0xA7_u8; 32];
     let ctx_b = [0xB8_u8; 32];
-    let (f_claimed, status_a, _) = claim_until(&OPTS, 0, 12, ctx_a, "pre-reshare claim").await;
+    let (f_claimed, status_a, _) = claim_until(&opts, 0, 12, ctx_a, "pre-reshare claim").await;
     assert_eq!(f_claimed, f_before, "the claimed F is the computed F");
     assert!(
         matches!(
@@ -337,16 +341,16 @@ async fn a_proactive_reshare_completes_over_the_real_network() {
 
     // 4. Every node serves the SAME F post-reshare (k_e refreshed shares, unchanged secret)…
     for i in 0..N {
-        let f_after = fp_until(&OPTS, i, 12, 120, "post-reshare").await;
+        let f_after = fp_until(&opts, i, 12, 120, "post-reshare").await;
         assert_eq!(f_after, f_before, "node {i} computes a DIFFERENT F after the reshare");
     }
     // …and a different transaction still differs (a real OPRF, not a cached answer).
-    let f_other = fp_until(&OPTS, 0, 99, 60, "post-reshare, other tx").await;
+    let f_other = fp_until(&opts, 0, 99, 60, "post-reshare, other tx").await;
     assert_ne!(f_other, f_before, "different tx ⇒ different F");
 
     // The dedup plane crossed the reshare intact: the pre-reshare claim is a duplicate on a
     // DIFFERENT node, resolved to the original cursor.
-    let (f_dup, status_b, winner) = claim_until(&OPTS, 1, 12, ctx_b, "post-reshare dedup").await;
+    let (f_dup, status_b, winner) = claim_until(&opts, 1, 12, ctx_b, "post-reshare dedup").await;
     assert_eq!(f_dup, f_before, "same tx ⇒ same F");
     assert_eq!(
         status_b,

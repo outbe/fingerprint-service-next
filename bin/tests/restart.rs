@@ -35,15 +35,13 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintS
 use common::ClusterOpts;
 
 const N: usize = 4;
-/// The genesis instant (`dedup.genesis_secs`); a settlement at it lands in epoch 0.
-const SECS: u64 = 1_758_628_800;
 /// The epoch open at genesis — always 0 under genesis-relative time; `Live` from the first
 /// finalized height (its window is days [0, 27] and genesis is day 0).
 const EPOCH_LIVE: u32 = 0;
 /// The whole boot set (`schedule::boot_epochs`): the cold boot runs one gen-0 ceremony per
 /// entry, so a fresh store ends up with one `share-e{e}-g0.bin` per entry.
 const EPOCHS: [u32; 1] = [0];
-/// The epoch the S4 gate's compressed consensus clock expires: epoch 0 drops out on day 28
+/// The epoch the S4 gate's compressed calendar expires: epoch 0 drops out on day 28
 /// (`expires_day(0) = 27`). The per-epoch control (the erase must not over-delete) comes
 /// from the rollover that gate leaves ENABLED: epoch 1 rolls in ahead of day 7 and its
 /// share file must survive epoch 0's erase.
@@ -51,7 +49,8 @@ const EPOCH_EXPIRING: u32 = 0;
 /// The rolled-over epoch whose share file must SURVIVE the S4 erase.
 const EPOCH_SURVIVOR: u32 = 1;
 
-/// The base shape; each test overrides its ports and (for the S4 gate) the consensus clock.
+/// The base shape; each test overrides its ports and genesis (the spawn instant,
+/// `common::now_secs`), and the S4 gate additionally compresses the calendar.
 ///
 /// `log_to_files` is required: the boot decision is observed through the node's own log. The
 /// `RUST_LOG` filter is deliberately narrow — a blanket `info` turns on `commonware_runtime`'s
@@ -63,14 +62,14 @@ const BASE: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: 0,
     seed: 41,
-    genesis_secs: SECS,
+    genesis_secs: 0, // each test sets the spawn instant (`common::now_secs`)
     base_port: 0,
     grpc_base: 0,
     combine_timeout_ms: 5000,
     log_level: "warn",
     reshare_interval_blocks: None,
     active_generations: Some(3),
-    block_interval_secs: None,
+    epoch_len_secs: None,
     // Kill switch: keep rollover inert so a rolled-in epoch can't skew the "exactly one
     // ceremony / one share file" counts below (the S4 gate re-enables it for its
     // survivor control; the roll itself is `multiprocess_epoch_rollover`'s gate).
@@ -138,18 +137,19 @@ impl Scratch {
 
 // ----- gRPC helpers (the same shapes `multiprocess.rs` uses) -----
 
-fn fp_data(units: u64) -> pb::TransactionFingerprintData {
-    common::tx_data(units, 340_000_000_000_000_000, SECS)
+fn fp_data(units: u64, settle: u64) -> pb::TransactionFingerprintData {
+    common::tx_data(units, 340_000_000_000_000_000, settle)
 }
 
-fn fp_data_v2(units: u64) -> pbv2::TransactionFingerprintData {
-    common::tx_data_v2(units, 340_000_000_000_000_000, SECS)
+fn fp_data_v2(units: u64, settle: u64) -> pbv2::TransactionFingerprintData {
+    common::tx_data_v2(units, 340_000_000_000_000_000, settle)
 }
 
-/// One compute-only fingerprint; `None` if the node is not answering yet.
-async fn try_fp(client: &FingerprintServiceClient, units: u64) -> Option<Vec<u8>> {
+/// One compute-only fingerprint of a tx settled at `settle`; `None` if the node is not
+/// answering yet.
+async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> Option<Vec<u8>> {
     let req = pb::ComputeSingleFingerprintRequest {
-        transaction_data: Some(fp_data(units)),
+        transaction_data: Some(fp_data(units, settle)),
         _unknown_fields: Default::default(),
     };
     let resp = tokio::time::timeout(Duration::from_secs(15), client.compute_single_fingerprint(req))
@@ -159,11 +159,12 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64) -> Option<Vec<u8>
     Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
 }
 
-/// Poll node `i`'s front door until it answers, for up to `secs`.
+/// Poll node `i`'s front door until it answers, for up to `secs`. The settlement is the
+/// cluster's genesis, so the fingerprint is deterministic across both boots of a node.
 async fn fp_until(opts: &ClusterOpts, i: usize, units: u64, secs: u64, label: &str) -> Vec<u8> {
     let client = opts.client(i);
     for _ in 0..(secs * 5) {
-        if let Some(f) = try_fp(&client, units).await {
+        if let Some(f) = try_fp(&client, units, opts.genesis_secs).await {
             return f;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -175,12 +176,13 @@ async fn fp_until(opts: &ClusterOpts, i: usize, units: u64, secs: u64, label: &s
 async fn try_claim(
     client: &FingerprintServiceClientV2,
     units: u64,
+    settle: u64,
     ctx: [u8; 32],
 ) -> Option<(Vec<u8>, pbv2::DedupStatus, Vec<u8>)> {
     let req = pbv2::ComputeBatchFingerprintRequest {
         transaction_batch: vec![pbv2::compute_batch_fingerprint_request::Item {
             item_id: FastStr::new("x"),
-            transaction_data: Some(fp_data_v2(units)),
+            transaction_data: Some(fp_data_v2(units, settle)),
         }],
         loader_context: Bytes::copy_from_slice(&ctx),
         bdp_sig: Bytes::new(),
@@ -204,7 +206,7 @@ async fn claim_until(
 ) -> (Vec<u8>, pbv2::DedupStatus, Vec<u8>) {
     let client = opts.client_v2(i);
     for _ in 0..40 {
-        if let Some(r) = try_claim(&client, units, ctx).await {
+        if let Some(r) = try_claim(&client, units, opts.genesis_secs, ctx).await {
             return r;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -305,7 +307,8 @@ const RESTART_WAIT_LINE: &str = "restart detected (recovered directory)";
 #[ignore = "heavy multi-process e2e: spawns N node-full processes twice; run with --ignored"]
 async fn a_restarted_node_rejoins_a_live_committee_and_serves() {
     let s = Scratch::new("rejoin");
-    let opts = ClusterOpts { base_port: 29_100, grpc_base: 53_100, ..BASE };
+    let opts =
+        ClusterOpts { base_port: 29_100, grpc_base: 53_100, genesis_secs: common::now_secs(), ..BASE };
     let mut cluster = common::spawn_cluster_in(&s.cfg, &opts, Some(&s.storage));
 
     // Boot: 4 processes find each other and complete epoch 0's single gen-0 ceremony.
@@ -421,7 +424,8 @@ async fn a_restarted_node_rejoins_a_live_committee_and_serves() {
 #[ignore = "heavy multi-process e2e: spawns N node-full processes twice; run with --ignored"]
 async fn the_whole_cluster_restarts_from_its_share_files_and_serves() {
     let s = Scratch::new("quorum");
-    let opts = ClusterOpts { base_port: 29_180, grpc_base: 53_180, ..BASE };
+    let opts =
+        ClusterOpts { base_port: 29_180, grpc_base: 53_180, genesis_secs: common::now_secs(), ..BASE };
     let mut cluster = common::spawn_cluster_in(&s.cfg, &opts, Some(&s.storage));
 
     let f_before = fp_until(&opts, 0, 12, 300, "first boot").await;
@@ -478,18 +482,19 @@ async fn the_whole_cluster_restarts_from_its_share_files_and_serves() {
 // 3. FORWARD SECRECY (S4), asserted against the filesystem.
 // =====================================================================================
 
-/// Compressed consensus time for the S4 gate: 2 h of "day math" per block → 12 blocks per
-/// day (the `multiprocess_epoch_rollover` compression). Genesis is day 0, so epoch 1's
-/// rollover lead window opens at height 60 (day 5), its boundary is height 84 (day 7), and
-/// epoch 0's expiry boundary (day 28 = `expires_day(0) + 1`) arrives at height 336 —
-/// leaving the boot ceremony and epoch 1's rollover round a wide margin inside epoch 0's
-/// window even on a runner whose block production outpaces 1 block/s (block cadence is not
-/// wall-clock-paced; only the height→day mapping is compressed).
-const S4_BLOCK_INTERVAL: u64 = 7_200;
+/// Compressed calendar for the S4 gate: 84-second epochs of seven 12-second days (the
+/// `multiprocess_epoch_rollover` compression). The calendar is wall-clock-driven
+/// (consensus days come from the blocks' leader-stamped real-clock timestamps), so the
+/// margins are pure real time and block production rate is not load-bearing: genesis is
+/// day 0, epoch 1's rollover lead window opens at 60 s (day 5), its boundary is at 84 s
+/// (day 7), and epoch 0's expiry boundary (day 28 = `expires_day(0) + 1`) arrives at
+/// 336 s — leaving the boot ceremony and epoch 1's rollover round a wide margin inside
+/// epoch 0's window.
+const S4_EPOCH_LEN: u64 = 84;
 
 /// **After the epoch expires, the persisted share is GONE FROM DISK.**
 ///
-/// The expiry happens live: the committee boots epoch 0 on a compressed consensus clock,
+/// The expiry happens live: the committee boots epoch 0 on a compressed calendar,
 /// rollover (left ENABLED here, unlike [`BASE`]) rolls epoch 1 in ahead of day 7 and
 /// persists its share too, and epoch 0 expires at day 28. The lifecycle verdict then erases
 /// epoch 0's share file, disk before memory.
@@ -507,7 +512,10 @@ async fn an_expired_epoch_erases_the_persisted_share_from_disk() {
     let opts = ClusterOpts {
         base_port: 29_120,
         grpc_base: 53_120,
-        block_interval_secs: Some(S4_BLOCK_INTERVAL),
+        // The compressed calendar makes genesis-freshness load-bearing: at 12 s per day, a
+        // genesis even minutes in the past would boot the cluster days past day 0.
+        genesis_secs: common::now_secs(),
+        epoch_len_secs: Some(S4_EPOCH_LEN),
         // The binary's default 2-day lead: epoch 1 rolls in ahead of its day-7 boundary and
         // becomes the erase's per-epoch survivor control.
         rollover_lead_days: None,
@@ -523,8 +531,8 @@ async fn an_expired_epoch_erases_the_persisted_share_from_disk() {
         log_until(&s.cfg, i, BOOT_ROUND_LINE, 60).await;
     }
     for i in 0..N {
-        // …and then epoch 0's expiry verdict (day 28, height ~336) erases its share
-        // FROM DISK. Budget sized for a ~1 block/s cadence reaching height 336.
+        // …and then epoch 0's expiry verdict (day 28 = 336 s of wall time past genesis)
+        // erases its share FROM DISK. Budget: the 336 s ride to the boundary plus sweep slack.
         log_until(&s.cfg, i, ERASE_LINE, 600).await;
     }
     cluster.assert_all_running("after the expiry");
@@ -576,7 +584,8 @@ async fn an_expired_epoch_erases_the_persisted_share_from_disk() {
 #[ignore = "heavy multi-process e2e: spawns N node-full processes twice; run with --ignored"]
 async fn a_restart_without_the_share_files_halts_naming_both() {
     let s = Scratch::new("no-share");
-    let opts = ClusterOpts { base_port: 29_140, grpc_base: 53_140, ..BASE };
+    let opts =
+        ClusterOpts { base_port: 29_140, grpc_base: 53_140, genesis_secs: common::now_secs(), ..BASE };
     let mut cluster = common::spawn_cluster_in(&s.cfg, &opts, Some(&s.storage));
     fp_until(&opts, 0, 12, 300, "first boot").await;
     for i in 0..N {
@@ -633,7 +642,8 @@ async fn a_restart_without_the_share_files_halts_naming_both() {
 #[ignore = "heavy multi-process e2e: spawns N node-full processes; run with --ignored"]
 async fn a_restart_without_the_fs_store_halts_naming_both() {
     let s = Scratch::new("no-store");
-    let opts = ClusterOpts { base_port: 29_160, grpc_base: 53_160, ..BASE };
+    let opts =
+        ClusterOpts { base_port: 29_160, grpc_base: 53_160, genesis_secs: common::now_secs(), ..BASE };
     let mut cluster = common::spawn_cluster_in(&s.cfg, &opts, Some(&s.storage));
     fp_until(&opts, 0, 12, 300, "first boot").await;
     for i in 0..N {

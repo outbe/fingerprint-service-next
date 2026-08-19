@@ -36,7 +36,6 @@ use fp_state::dedup::{BucketAccumulator, LoaderContext, SumAccumulator};
 use fp_types::Suite;
 
 const N: usize = 4;
-const SECS: u64 = 1_758_628_800; // the genesis instant; a settlement at it lands in epoch 0
 const SEED: u64 = 7;
 const BASE_PORT: u16 = 29_000; // ONE identity per host: node i → +i (light slot i would be +N+i)
 const GRPC_BASE: u16 = 53_000; // node i's gRPC → +i
@@ -45,35 +44,35 @@ const OPTS: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: 0,
     seed: SEED,
-    genesis_secs: SECS,
+    genesis_secs: 0, // the gate sets the spawn instant (`common::now_secs`) per cluster
     base_port: BASE_PORT,
     grpc_base: GRPC_BASE,
     combine_timeout_ms: 5000,
     log_level: "warn",
     reshare_interval_blocks: Some(32),
     active_generations: Some(3),
-    block_interval_secs: None,
-    // Kill switch: keep rollover inert so this gate isolates the dedup path (at 1 s
-    // blocks the day never leaves 0 mid-test anyway; the roll itself is exercised by
-    // `multiprocess_epoch_rollover` below).
+    epoch_len_secs: None,
+    // Kill switch: keep rollover inert so this gate isolates the dedup path (with real
+    // 86 400-s days the consensus day never leaves 0 mid-test anyway; the roll itself is
+    // exercised by `multiprocess_epoch_rollover` below).
     rollover_lead_days: Some(0),
     log_to_files: false,
     rust_log: None,
     client_name: "fp-mp",
 };
 
-fn fp_data(units: u64) -> pb::TransactionFingerprintData {
-    common::tx_data(units, 340_000_000_000_000_000, SECS)
+fn fp_data(units: u64, settle: u64) -> pb::TransactionFingerprintData {
+    common::tx_data(units, 340_000_000_000_000_000, settle)
 }
 
-fn fp_data_v2(units: u64) -> pbv2::TransactionFingerprintData {
-    common::tx_data_v2(units, 340_000_000_000_000_000, SECS)
+fn fp_data_v2(units: u64, settle: u64) -> pbv2::TransactionFingerprintData {
+    common::tx_data_v2(units, 340_000_000_000_000_000, settle)
 }
 
-/// Compute-only fingerprint; `None` if the node isn't answering yet.
-async fn try_fp(client: &FingerprintServiceClient, units: u64) -> Option<Vec<u8>> {
+/// Compute-only fingerprint of a tx settled at `settle`; `None` if the node isn't answering yet.
+async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> Option<Vec<u8>> {
     let req = pb::ComputeSingleFingerprintRequest {
-        transaction_data: Some(fp_data(units)),
+        transaction_data: Some(fp_data(units, settle)),
         _unknown_fields: Default::default(),
     };
     let resp = tokio::time::timeout(Duration::from_secs(15), client.compute_single_fingerprint(req))
@@ -88,12 +87,13 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64) -> Option<Vec<u8>
 async fn try_claim(
     client: &FingerprintServiceClientV2,
     units: u64,
+    settle: u64,
     ctx: [u8; 32],
 ) -> Option<(Vec<u8>, pbv2::DedupStatus, Vec<u8>)> {
     let req = pbv2::ComputeBatchFingerprintRequest {
         transaction_batch: vec![pbv2::compute_batch_fingerprint_request::Item {
             item_id: FastStr::new("x"),
-            transaction_data: Some(fp_data_v2(units)),
+            transaction_data: Some(fp_data_v2(units, settle)),
         }],
         loader_context: Bytes::copy_from_slice(&ctx),
         bdp_sig: Bytes::new(),
@@ -111,11 +111,12 @@ async fn try_claim(
 async fn claim_until(
     client: &FingerprintServiceClientV2,
     units: u64,
+    settle: u64,
     ctx: [u8; 32],
     label: &str,
 ) -> (Vec<u8>, pbv2::DedupStatus, Vec<u8>) {
     for _ in 0..30 {
-        if let Some(r) = try_claim(client, units, ctx).await {
+        if let Some(r) = try_claim(client, units, settle, ctx).await {
             return r;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -213,9 +214,13 @@ async fn get_sealed_until(
 async fn multiprocess_dkg_and_cross_node_dedup() {
     let dir = std::env::temp_dir().join(format!("fp-mp-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let _cluster = common::spawn_cluster(&dir, &OPTS);
+    // Consensus days are leader-stamped real-clock timestamps, so genesis is the spawn
+    // instant — the cluster boots at day 0 and every settlement below derives from it.
+    let genesis = common::now_secs();
+    let opts = ClusterOpts { genesis_secs: genesis, ..OPTS };
+    let _cluster = common::spawn_cluster(&dir, &opts);
 
-    let c0 = OPTS.client(0);
+    let c0 = opts.client(0);
 
     // Boot: N separate processes must find each other + complete the distributed DKG.
     // Budget: the driver-owned boot is 4 serialized gen-0 rounds (~12 s each: pre-install
@@ -228,7 +233,7 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // margin the rollover gate already needed — 05cea41 lineage).
     let mut fp_a = None;
     for _ in 0..2400 {
-        if let Some(v) = try_fp(&c0, 12).await {
+        if let Some(v) = try_fp(&c0, 12, genesis).await {
             fp_a = Some(v);
             break;
         }
@@ -238,35 +243,35 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     assert_eq!(fp_a.len(), 32, "F is a 32-byte field element");
 
     // The committee is a correct OPRF: same tx → same F, different tx → different F.
-    assert_eq!(fp_a, try_fp(&c0, 12).await.expect("second"), "same tx ⇒ same F");
-    assert_ne!(fp_a, try_fp(&c0, 99).await.expect("third"), "different tx ⇒ different F");
+    assert_eq!(fp_a, try_fp(&c0, 12, genesis).await.expect("second"), "same tx ⇒ same F");
+    assert_ne!(fp_a, try_fp(&c0, 99, genesis).await.expect("third"), "different tx ⇒ different F");
 
-    // The cold boot keys the WHOLE in-window epoch set, not just genesis' own week: a
-    // settlement dated 20 days back (epoch 2904) must fingerprint too. This is the production
-    // defect multi-epoch boot exists to fix — previously a FAILED_PRECONDITION "no key for
-    // epoch 2904". It is asserted on THIS cluster because the rollover kill switch
-    // (`rollover_lead_days = 0`) and uncompressed day math mean no epoch expires mid-test, so
-    // the assertion cannot race a window boundary — which is what made it flaky inside
-    // `multiprocess_epoch_rollover`, whose compressed clock retires 2904 seconds after boot.
-    let settle_old = SECS - 20 * 86_400;
-    assert_eq!(settle_old / 604_800, 2904, "20 days before genesis lands in epoch 2904");
+    // The launch-window backlog needs no backfill epochs: a settlement dated 20 days BEFORE
+    // genesis saturates into epoch 0 (pre-genesis instants floor to day 0), so it must serve
+    // from the very first boot under the epoch-0 key. Asserted on THIS cluster because the
+    // rollover kill switch (`rollover_lead_days = 0`) and real 86 400-s days mean no epoch
+    // expires mid-test, so the assertion cannot race a window boundary — unlike
+    // `multiprocess_epoch_rollover`, whose compressed calendar retires epoch 0 minutes
+    // after boot.
+    let settle_old = genesis - 20 * 86_400;
+    assert_eq!(fp_canonical::epoch_of(settle_old, genesis), 0, "pre-genesis settlements saturate into epoch 0");
     let fp_old = fp_until(&c0, settle_old, 100).await.expect("a 20-day-old settlement must serve at boot");
-    assert_ne!(fp_a, fp_old, "distinct epochs carry distinct keys");
+    assert_ne!(fp_a, fp_old, "distinct settlement instants yield distinct fingerprints");
 
     // Cross-process dedup: claim F under ctx_a on NODE 0, then claim the same F under a
     // different cursor on NODE 1 (a different OS process) → duplicate, resolved by the
     // finalized consensus order over the replicated log.
     let ctx_a = [0xAA_u8; 32];
     let ctx_b = [0xBB_u8; 32];
-    let c0v2 = OPTS.client_v2(0);
-    let (f_a, status_a, _) = claim_until(&c0v2, 12, ctx_a, "first@node0").await;
+    let c0v2 = opts.client_v2(0);
+    let (f_a, status_a, _) = claim_until(&c0v2, 12, genesis, ctx_a, "first@node0").await;
     assert!(
         matches!(status_a, pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT),
         "ctx_a must hold F, got {status_a:?}"
     );
 
-    let c1v2 = OPTS.client_v2(1);
-    let (f_b, status_b, winner) = claim_until(&c1v2, 12, ctx_b, "duplicate@node1").await;
+    let c1v2 = opts.client_v2(1);
+    let (f_b, status_b, winner) = claim_until(&c1v2, 12, genesis, ctx_b, "duplicate@node1").await;
     assert_eq!(f_a, f_b, "same tx yields the same F on every node");
     assert_eq!(
         status_b,
@@ -322,30 +327,31 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
 const RO_BASE_PORT: u16 = 31_000;
 const RO_GRPC_BASE: u16 = 55_000;
 
-/// Compressed consensus time: 2 h of "day math" per block → 12 blocks per day. Genesis is
-/// day 0 (genesis-relative), so epoch 1's rollover lead window (opens day 7, default
-/// 2-day lead → due from day 5) opens at height 60 — right after the single gen-0 boot
-/// round — the boundary itself is height 84, and epoch 0's expiry (day 28) arrives at
-/// height 336. The 252-block gap between the boundary and the expiry is the margin the
-/// post-roll "epoch 0 keeps serving" assertion lives in: block production is not
-/// wall-clock-paced (a fast runner finalizes faster than 1 block/s), so the compression
-/// must keep that gap wide enough to survive a CI box racing the day clock. Only the
-/// height→day mapping is compressed.
-const RO_BLOCK_INTERVAL: u64 = 7_200;
+/// The compressed calendar's day length: 12 real seconds per consensus day.
+const RO_DAY: u64 = 12;
+/// Compressed calendar: 84-second epochs of seven 12-second days (`dedup.epoch_len_secs`).
+/// The calendar is wall-clock-driven now (consensus days come from the blocks'
+/// leader-stamped real-clock timestamps), so the compression is pure real time and block
+/// production rate is not load-bearing: epoch 1's rollover lead window (opens day 7,
+/// default 2-day lead → due from day 5) opens 60 s after genesis — right after the single
+/// gen-0 boot round — the boundary itself is at 84 s, and epoch 0's expiry (day 28)
+/// arrives at 336 s. The ~252 s of wall time between the boundary and the expiry is the
+/// margin the post-roll "epoch 0 keeps serving" assertion lives in.
+const RO_EPOCH_LEN: u64 = 7 * RO_DAY;
 
 const RO_OPTS: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: 0,
     seed: 8, // a different committee than the dedup gate (its own storage partitions)
-    genesis_secs: SECS,
+    genesis_secs: 0, // the gate sets the spawn instant (`common::now_secs`) per cluster
     base_port: RO_BASE_PORT,
     grpc_base: RO_GRPC_BASE,
     combine_timeout_ms: 5000,
     log_level: "warn",
     reshare_interval_blocks: None, // reshare off — this gate isolates rollover + expiry
     active_generations: None,
-    block_interval_secs: Some(RO_BLOCK_INTERVAL),
-    rollover_lead_days: None, // the binary's default lead (2 days) — due immediately
+    epoch_len_secs: Some(RO_EPOCH_LEN),
+    rollover_lead_days: None, // the binary's default lead (2 days) — epoch 1 is due from day 5
     log_to_files: false,
     rust_log: None,
     client_name: "fp-ro",
@@ -371,27 +377,34 @@ async fn fp_until(client: &FingerprintServiceClient, settlement: u64, tries: usi
     None
 }
 
-/// Epoch rollover + expiry over REAL `node-full` processes (compressed consensus time):
-/// the boot serves epoch 0 — including a settlement dated 20 days BEFORE genesis, which
-/// saturates into epoch 0 (the launch-window backlog needs no backfill epochs) — then
-/// epoch 1 rolls in automatically ahead of its day-7 boundary while epoch 0 keeps serving
-/// byte-stably, and epoch 0 stops being served once its window closes (day 28).
-/// ~60–120 s wall (boot DKG + a few real blocks), so `#[ignore]`d.
+/// Epoch rollover + expiry over REAL `node-full` processes (compressed calendar, 12-s
+/// days): the boot serves epoch 0 — including a settlement dated 20 days BEFORE genesis,
+/// which saturates into epoch 0 (the launch-window backlog needs no backfill epochs) —
+/// then epoch 1 rolls in automatically ahead of its day-7 boundary while epoch 0 keeps
+/// serving byte-stably, and epoch 0 stops being served once its window closes (day 28,
+/// 336 s of wall time past genesis). ~6–8 min wall (boot DKG + the wall-clock ride to the
+/// expiry boundary), so `#[ignore]`d.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "heavy multi-process e2e: spawns N node-full processes; run with --ignored"]
 async fn multiprocess_epoch_rollover() {
     let dir = std::env::temp_dir().join(format!("fp-ro-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let _cluster = common::spawn_cluster(&dir, &RO_OPTS);
+    // The compressed calendar makes genesis-freshness load-bearing: at 12 s per day, a
+    // genesis even minutes in the past would boot the cluster days past day 0.
+    let genesis = common::now_secs();
+    let opts = ClusterOpts { genesis_secs: genesis, ..RO_OPTS };
+    let _cluster = common::spawn_cluster(&dir, &opts);
 
-    let c0 = RO_OPTS.client(0);
-    const DAY: u64 = 86_400;
-    let settle_cur = SECS; // at genesis → epoch 0
-    let settle_old = SECS - 20 * DAY; // 20 days pre-genesis → saturates into epoch 0
-    let settle_next = SECS + 7 * DAY; // next week of network time → epoch 1 (the rollover target)
-    assert_eq!(fp_canonical::epoch_of(settle_cur, SECS), 0);
-    assert_eq!(fp_canonical::epoch_of(settle_old, SECS), 0, "pre-genesis settlements saturate into epoch 0");
-    assert_eq!(fp_canonical::epoch_of(settle_next, SECS), 1);
+    let c0 = opts.client(0);
+    // Settlement instants in COMPRESSED units — the server-side settlement→epoch mapping
+    // uses the deployment calendar, which this cluster runs at 12-s days.
+    let settle_cur = genesis; // at genesis → epoch 0
+    let settle_old = genesis - 20 * RO_DAY; // 20 compressed days pre-genesis → saturates into epoch 0
+    let settle_next = genesis + RO_EPOCH_LEN; // one compressed epoch on → epoch 1 (the rollover target)
+    let cal = fp_canonical::Calendar::new(genesis, RO_DAY);
+    assert_eq!(cal.epoch_of(settle_cur), 0);
+    assert_eq!(cal.epoch_of(settle_old), 0, "pre-genesis settlements saturate into epoch 0");
+    assert_eq!(cal.epoch_of(settle_next), 1);
 
     // Boot: the single gen-0 round keys epoch 0 and it serves. Budget: one driver round,
     // height-anchored — generous margin for a contended CI runner (the wait exits on
@@ -402,20 +415,20 @@ async fn multiprocess_epoch_rollover() {
     let f_old = fp_until(&c0, settle_old, 100).await.expect("a pre-genesis settlement must serve at boot");
     assert_ne!(f_old, f_cur, "distinct settlement instants yield distinct fingerprints");
 
-    // Rollover: epoch 1 goes Live at its boundary (day 7 = height 84 compressed; the lead
+    // Rollover: epoch 1 goes Live at its boundary (day 7 = 84 s past genesis; the lead
     // window opens at day 5) with NO restart and NO config bump — the whole point.
     // Budget: a rejected probe fails fast (~200 ms/try), so 900 tries comfortably covers
-    // the ~84 blocks to the boundary even at a 1 block/s cadence.
+    // the 84 s of wall time to the boundary.
     let f_next = fp_until(&c0, settle_next, 900).await.expect("epoch 1 never rolled in");
     assert_ne!(f_next, f_cur, "the rolled-in epoch has a fresh key");
 
     // Across the roll, epoch 0 keeps serving byte-stably… (asserted well inside the
-    // 252-block gap before its own expiry — see RO_BLOCK_INTERVAL).
+    // ~252 s gap before its own expiry — see RO_EPOCH_LEN).
     let f_cur2 = fp_until(&c0, settle_cur, 200).await.expect("epoch 0 must keep serving");
     assert_eq!(f_cur2, f_cur, "epoch 0's fingerprint drifted across the roll");
 
-    // …and once its window closes (expires_day 27 → dropped from day 28 = height 336),
-    // epoch 0 expires: shares erased (S4), gateway retired → the compute is rejected. Poll
+    // …and once its window closes (expires_day 27 → dropped from day 28 = 336 s past
+    // genesis), epoch 0 expires: shares erased (S4), gateway retired → the compute is rejected. Poll
     // until the lifecycle bridge has swept it; require THREE consecutive rejections so a
     // transient combine hiccup can't fake an expiry.
     let mut consecutive_rejects = 0;
