@@ -104,7 +104,11 @@ Line references are a snapshot of branch `refactor/phase-6-seams-channel-merge`
    moved to `keyring/schedule.rs`, and the old `spawn_eval_plane`'s
    `too_many_arguments` allow died with the fn; the remaining families
    (mesh/keyfile, `fp_grpc::serve*`, oprf blinder) ride later phases, tracked
-   in the refactoring plan §3.4. `bin/src/sharefile.rs` (P2) keeps a small
+   in the refactoring plan §3.4. The sequential boot itself has since become the
+   typestate chain in `bin/src/engine/lifecycle.rs` (`docs/engine-state-machine.md`):
+   one state vocabulary — `Configured → Resolved → PeerUp → FsRecovered → BootDecided →
+   EvalPlaneUp → KeyringDriving → BootComplete → Serving` — with wiring.rs keeping only
+   the `Engine` facade and the bridge actors. `bin/src/sharefile.rs` (P2) keeps a small
    free-fn read surface deliberately (`load_epoch`/`list_shares`/
    `delete_epoch`/…): its only callers are `crate::boot`'s pure decision rules
    and the `ShareDisk` impl, the writes are packed behind
