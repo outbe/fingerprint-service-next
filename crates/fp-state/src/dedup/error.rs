@@ -25,6 +25,22 @@ pub enum DedupError {
         current_day: u64,
     },
 
+    /// A claim into an fs-epoch too far in the future (`docs/consensus-time.md` §7): with
+    /// the consensus clock trustworthy, `fs_epoch` is bounded by the applying block's own
+    /// epoch plus [`FUTURE_EPOCH_SLACK`](super::state::FUTURE_EPOCH_SLACK) — a settlement
+    /// is fingerprinted after it settles, so an honest batch can never be dated past the
+    /// next epoch. Unbounded, a future-dated claim would open a bucket that outlives its
+    /// seal bucket. Rejected whole, like [`Self::ClaimEpochExpired`].
+    #[error("fs_epoch {fs_epoch}: claim rejected — future-dated past epoch {max_epoch} (day {current_day})")]
+    ClaimEpochFuture {
+        /// The future-dated bucket.
+        fs_epoch: u32,
+        /// The highest fs-epoch a claim may name on this day (`epoch_of(day) + slack`).
+        max_epoch: u32,
+        /// The consensus current day at the claim's block.
+        current_day: u64,
+    },
+
     /// A `Seal` for `ctx` conflicts with a prior seal recorded for the same batch
     /// (different `cfold`/`total_c`/`count`). Re-sealing with identical values is a
     /// silent idempotent no-op (`FR-5`); only a *different* seal is a conflict, and

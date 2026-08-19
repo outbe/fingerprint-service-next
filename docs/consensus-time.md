@@ -264,18 +264,19 @@ The idle-pace heartbeat (700 ms empty blocks while consensus is live)
 guarantees the clock keeps ticking on a quiet-but-healthy network, so
 "chain live but no transactions" never stalls the calendar.
 
-## 7. Enabled follow-up: bounding future-dated claims
+## 7. Bounding future-dated claims
 
-`docs/sealing-implementation-plan.md:34-50` documents that `fs_epoch` on a
-claim has no upper bound, so a future-dated claim can outlive its seal bucket.
-With a trustworthy consensus clock this closes naturally:
+With the consensus clock trustworthy, a claim's `fs_epoch` is bounded from
+above at apply (the gap where a future-dated claim could outlive its seal
+bucket is closed):
 
 ```
-reject claim unless fs_epoch <= epoch_of(block.ts) + FUTURE_EPOCH_SLACK   // slack: 1
+reject claim unless fs_epoch <= epoch_of(block day) + FUTURE_EPOCH_SLACK   // slack: 1
 ```
 
-Out of scope for the first cut, but the design should not preclude it (it
-doesn't — the apply path has the block timestamp in hand).
+`DedupError::ClaimEpochFuture`, checked beside `ClaimEpochExpired` in
+`apply_claim_batch`; the one-epoch slack covers a settlement landing just past
+an epoch boundary a hair before the chain's clock crosses it.
 
 ## 8. Testing strategy (replacing the compressed anchor)
 
