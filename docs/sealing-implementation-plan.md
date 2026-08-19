@@ -29,12 +29,13 @@ into that document.
    per-`(ctx, fs_epoch)` lookup (including the rollover overlap I0 conservatively rejects).
    The claimed/clean + nonzero checks are subsumed: only a `Claimed` outcome populates a
    pool (a live pool is always ≥1), so a cursor whose every record lost to another batch
-   has no pool → rejected. *Follow-ups (out of `PL-255` scope, noted for later hardening):*
+   has no pool → rejected. *Follow-up (out of `PL-255` scope):*
    the front-door groups claims per settlement-week under one ctx, so a genuinely
-   multi-week batch fails closed here — the BDP keeps a batch single-epoch by design; and
-   `ClaimBatch` bounds `fs_epoch` only from below (`ClaimEpochExpired`), so a Byzantine
-   future-dated claim can outlive its seal bucket — an upper-bound claim-epoch check belongs
-   with the claim-path epoch validation, not this counter.
+   multi-week batch fails closed here — the BDP keeps a batch single-epoch by design.
+   `ClaimBatch` bounds `fs_epoch` on both sides: `ClaimEpochExpired` from below and — with
+   the consensus clock trustworthy — `ClaimEpochFuture` from above (`PL-386`:
+   `fs_epoch ≤ epoch_of(block day) + FUTURE_EPOCH_SLACK(1)`, in the claim-path epoch
+   validation), so a future-dated claim can no longer outlive its seal bucket.
 2. **`ClaimAfterSeal` freeze:** ✅ **landed** (`PL-260`). The claim apply consults the seal
    store (`seal_lookup`) and deterministically rejects a **new** first-claim under a
    `SEALED` ctx (`DedupError::ClaimAfterSeal`), checked **before** the mutation loop so the
@@ -45,9 +46,9 @@ into that document.
    ctx (throughput unchanged, ~6.5k tx/s). *Durability:* the freeze holds while its seal
    record is live; for an honestly-dated batch (`fs_epoch ≤` the seal's apply epoch) the
    seal bucket outlives (co-expires with) the claim bucket, so the freeze covers the whole
-   live window and `ClaimEpochExpired` covers it after — the freeze only lifts early under a
-   *future-dated* `fs_epoch`, which is the same no-upper-bound-on-`fs_epoch` claim-path gap
-   noted under item 1 (deterministic; closed by the claim-epoch upper-bound check, not here).
+   live window and `ClaimEpochExpired` covers it after — a
+   future-dated `fs_epoch` is refused outright by the claim-path upper bound
+   (`ClaimEpochFuture`, `PL-386`), so no batch can date itself past its seal bucket.
 3. **`GetSealedBatch(ctx)` read surface:** ✅ **landed** (`PL-265`). Exposes the existing
    `DedupState::seal_of` state read through `FsMailbox::seal_of` (a new `SealOf` query routed
    to the state-owning applier, mirroring `IsClaimed`) and a v2 gRPC `GetSealedBatch` RPC

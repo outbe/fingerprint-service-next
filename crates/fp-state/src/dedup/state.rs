@@ -383,6 +383,14 @@ impl FixedSize for BucketMeta {
     const SIZE: usize = Checkpoint::SIZE + 32 + 8;
 }
 
+/// How many epochs past the applying block's own epoch a claim's `fs_epoch` may run
+/// (`docs/consensus-time.md` §7): one — for a settlement landing just past an epoch
+/// boundary a hair before the chain's clock crosses it. The consensus clock is bounded
+/// ahead of real time by the verify drift bound (seconds), so a larger slack is never
+/// honest; without any bound, a future-dated claim opens a bucket whose retention
+/// outlives its seal bucket.
+pub const FUTURE_EPOCH_SLACK: u32 = 1;
+
 /// Freezer tuning + the partition-name prefix. Defaults are production-reasonable.
 #[derive(Clone, Debug)]
 pub struct DedupConfig {
@@ -858,6 +866,15 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
     ) -> Result<ApplyResult, ApplyError> {
         if is_expired(fs_epoch, current_day) {
             return Err(DedupError::ClaimEpochExpired { fs_epoch, current_day }.into());
+        }
+        // The future bound (`docs/consensus-time.md` §7): a batch is fingerprinted after it
+        // settles, so an honest `fs_epoch` never exceeds the applying block's epoch + the
+        // one-epoch slack (a settlement landing just past a boundary a hair before the
+        // chain's clock crosses it). Unbounded, a future-dated claim would open a bucket
+        // whose retention outlives its seal bucket.
+        let max_epoch = epoch_of_day(current_day).saturating_add(FUTURE_EPOCH_SLACK);
+        if fs_epoch > max_epoch {
+            return Err(DedupError::ClaimEpochFuture { fs_epoch, max_epoch, current_day }.into());
         }
         self.open_claim_bucket(fs_epoch).await?;
 
@@ -1693,6 +1710,31 @@ mod tests {
         });
     }
 
+    /// The future-epoch bound (`docs/consensus-time.md` §7): on day `d` a claim may name
+    /// at most `epoch_of(d) + FUTURE_EPOCH_SLACK`. The boundary table pins the slack edge
+    /// (next epoch allowed, next-but-one refused, whole — no partial state), and that the
+    /// bound tracks the day: what day 0 refuses, day 7 (epoch 1) accepts.
+    #[test]
+    fn future_dated_claims_are_bounded_by_the_consensus_day() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context, "fut").await;
+            // Day 0 (epoch 0): the next epoch is inside the slack…
+            s.apply_claim_batch(1, entries(&[(1, 7)]), 1, 0).await.unwrap();
+            // …the one after is not, and the rejection names the bound.
+            let err = s.apply_claim_batch(2, entries(&[(2, 7)]), 2, 0).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ApplyError::Rejected(DedupError::ClaimEpochFuture { fs_epoch: 2, max_epoch: 1, current_day: 0 })
+                ),
+                "epoch 2 on day 0 must be refused as future-dated, got {err:?}"
+            );
+            assert!(s.is_claimed(2, &[2; 32]).await.unwrap().is_none(), "a refused batch claims nothing");
+            // The bound follows the clock: on epoch 1's opens-day the same claim is honest.
+            s.apply_claim_batch(2, entries(&[(2, 7)]), 3, 7).await.unwrap();
+        });
+    }
+
     // Multi-bucket atomicity: three live fs-epochs all recover to the same committed point.
     #[test]
     fn every_live_bucket_recovers_together() {
@@ -1700,7 +1742,9 @@ mod tests {
             let (roots, root) = {
                 let mut s = fresh(context.child("mba"), "mb").await;
                 for e in 0..3u32 {
-                    s.apply_claim_batch(e, entries(&[(e as u8 + 1, 7)]), 1, day_at(1)).await.unwrap();
+                    // Each epoch claimed on its own opens-day: the future bound
+                    // (`FUTURE_EPOCH_SLACK`) refuses a claim more than one epoch ahead.
+                    s.apply_claim_batch(e, entries(&[(e as u8 + 1, 7)]), 1, (e as u64) * 7).await.unwrap();
                 }
                 s.sync().await.unwrap();
                 ((0..3u32).map(|e| s.bucket_root(e)).collect::<Vec<_>>(), s.committed_root())
