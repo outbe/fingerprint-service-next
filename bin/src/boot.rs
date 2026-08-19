@@ -55,6 +55,7 @@ use std::path::PathBuf;
 use commonware_codec::Encode as _;
 use commonware_utils::Participant;
 
+use fp_canonical::Calendar;
 use fp_consensus::keyring::{schedule, RoundOutput};
 use fp_core::ed25519::PublicKey;
 use fp_core::{EpochStatus, FpSuite, Sharing};
@@ -502,6 +503,36 @@ impl ShareDisk for ShareFileStore {
     fn delete_epoch(&self, epoch: u32) -> anyhow::Result<Vec<u32>> {
         crate::sharefile::delete_epoch(self.path(), epoch)
     }
+}
+
+/// The S4 **wall-clock backstop** verdicts (`docs/consensus-time.md` §6): every epoch with
+/// share material still on disk whose calendar expiry lies more than `margin_secs` of real
+/// time in the past — `wall_deadline(e) = genesis + (expires_day(e) + 1) × day_secs +
+/// margin`. Consensus time is driven by finalized-block timestamps, so a halted chain
+/// freezes the normal ping-driven erasure; this is the only place a wall clock enters the
+/// lifecycle, and it can never fire early: consensus time runs at most the drift bound
+/// (seconds) ahead of wall time, and a resumed chain stamps real "now" — past this deadline
+/// it necessarily reads the epoch Expired, so no schedule exists on which consensus still
+/// wants the erased share. Pure, so the deadline rule is table-testable.
+pub fn s4_backstop_verdicts(
+    on_disk: &BTreeSet<u32>,
+    calendar: &Calendar,
+    now_secs: u64,
+    margin_secs: u64,
+) -> BTreeMap<u32, EpochStatus> {
+    on_disk
+        .iter()
+        .copied()
+        .filter(|&e| {
+            let expires_day = canonical_window(e).1;
+            let deadline = calendar
+                .genesis_secs
+                .saturating_add((expires_day + 1).saturating_mul(calendar.day_secs))
+                .saturating_add(margin_secs);
+            now_secs >= deadline
+        })
+        .map(|e| (e, EpochStatus::Expired))
+        .collect()
 }
 
 /// The in-memory half — [`fp_p2p::EvalMailbox`] in production, a recorder in the ordering test.
@@ -1155,5 +1186,39 @@ mod tests {
         );
         assert!(!on_disk(&dir, 9).is_empty(), "the failing epoch's file survives to retry");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The S4 wall-clock backstop deadline table (`docs/consensus-time.md` §6):
+    /// `deadline(e) = genesis + (expires_day(e) + 1) × day_secs + margin`, inclusive at the
+    /// boundary; only epochs actually on disk are ever named; an epoch inside (or exactly
+    /// at) its expiry day is never due — the margin keeps wall-triggered erasure strictly
+    /// behind the true calendar expiry.
+    #[test]
+    fn s4_backstop_deadline_table() {
+        const G: u64 = 1_000_000; // genesis
+        const M: u64 = 3_600; // margin
+        let cal = Calendar::new(G, 86_400);
+        let e0_expires = canonical_window(0).1; // day 27
+        let deadline0 = G + (e0_expires + 1) * 86_400 + M;
+        let on_disk: BTreeSet<u32> = [0u32, 1].into_iter().collect();
+        let cases: &[(u64, &[u32], &str)] = &[
+            (G, &[], "at genesis nothing is due"),
+            (G + e0_expires * 86_400, &[], "inside epoch 0's expiry day: not due"),
+            (deadline0 - 1, &[], "one second before the deadline: not due"),
+            (deadline0, &[0], "at the deadline exactly: epoch 0 due, epoch 1 not"),
+            (deadline0 + 7 * 86_400, &[0, 1], "a week later epoch 1's deadline passed too"),
+        ];
+        for &(now, want, note) in cases {
+            let got: Vec<u32> =
+                s4_backstop_verdicts(&on_disk, &cal, now, M).keys().copied().collect();
+            assert_eq!(got, want, "{note}");
+            for (_, s) in s4_backstop_verdicts(&on_disk, &cal, now, M) {
+                assert_eq!(s, EpochStatus::Expired, "backstop verdicts are always Expired");
+            }
+        }
+        // Only what is on disk is ever named: epoch 0 absent from the disk set → absent
+        // from the verdicts even long past its deadline.
+        let only_1: BTreeSet<u32> = [1u32].into_iter().collect();
+        assert!(!s4_backstop_verdicts(&only_1, &cal, deadline0, M).contains_key(&0));
     }
 }

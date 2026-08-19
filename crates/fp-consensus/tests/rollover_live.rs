@@ -1,7 +1,9 @@
 //! Live N-node **epoch-rollover** test, on the deterministic runtime + simulated p2p —
-//! modeled 1:1 on `reshare_live.rs`, with a **compressed** [`TimeAnchor`] (2 h of consensus
-//! time per block, so a settlement week crosses in a few dozen blocks) driving every
-//! trigger from finalized height only — no wall clock anywhere.
+//! modeled 1:1 on `reshare_live.rs`, with a **compressed** [`Calendar`] (12-second days, so
+//! a settlement week crosses in under two simulated minutes) driving every trigger from the
+//! finalized blocks' consensus timestamps — the deterministic runtime owns the clock the
+//! leaders stamp from, and block rate is deliberately NOT load-bearing for the calendar
+//! (`docs/consensus-time.md` §8).
 //!
 //! It stands up a faithful slice of `node-full` for every node — the always-on unified FS
 //! engine, the cold boot (the single gen-0 DKG for epoch 0 — with genesis-relative time,
@@ -48,7 +50,8 @@ use fp_core::{EpochStatus, PsoFpV1};
 use fp_node::FpNode;
 use fp_p2p::{Ceremony, DirectGateway, DkgShare, EvalActor, EvalConfig, OprfError};
 use fp_state::management::LocalAgreement;
-use fp_state::dedup::{DedupConfig, TimeAnchor};
+use fp_canonical::Calendar;
+use fp_state::dedup::DedupConfig;
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
 use fp_state::management::canonical_window;
 
@@ -56,25 +59,27 @@ type Suite = PsoFpV1;
 
 const N: usize = 4; // committee size; N3f1 quorum(4) = 3
 
-/// The absolute genesis instant — used ONLY at the external boundary, to demonstrate the
-/// settlement-timestamp → epoch mapping (`fp_canonical::epoch_of`). Consensus time itself
-/// is genesis-relative: day 0 opens at height 0.
+/// An absolute production genesis instant — used ONLY in the pure settlement-timestamp →
+/// epoch assertion (`fp_canonical::epoch_of` under the production calendar). The *running*
+/// network's calendar is `CAL` below: the deterministic clock starts at Unix epoch 0, so
+/// its genesis is 0.
 const GENESIS_UNIX_SECS: u64 = 1_758_628_800;
-/// The compressed anchor: 2 h of consensus time per block → 12 blocks per day, so day 28
-/// (epoch 0 expires) arrives at height 336 — comfortably inside the simulated-time budget,
-/// while a 2-day rollover lead window still spans 24 blocks.
-const BLOCK_INTERVAL_SECS: u64 = 7_200;
-const ANCHOR: TimeAnchor = TimeAnchor::new(BLOCK_INTERVAL_SECS);
+/// The compressed calendar: 12-second days on the deterministic clock, so day 28 (epoch 0
+/// expires) arrives at 336 s of simulated time — comfortably inside the budget — while the
+/// 2-day rollover lead window still spans ~24 s of block production. Blocks land at their
+/// own pace (~0.7–1 s simulated, the idle heartbeat); the calendar no longer cares.
+const DAY_SECS: u64 = 12;
+const CAL: Calendar = Calendar::new(0, DAY_SECS);
 
 /// The epoch open at genesis (always 0 under genesis-relative time) and its rollover
 /// successor.
 const EPOCH_CUR: u32 = 0;
 const EPOCH_NEXT: u32 = 1;
-/// Rollover lead (production default): epoch 1 (opens day 7) is due from day 5 = height 60.
+/// Rollover lead (production default): epoch 1 (opens day 7) is due from day 5 = 60 s in.
 const LEAD_DAYS: u64 = 2;
 /// Per-epoch reshare cadence in blocks — far enough out that the rollover + boundary legs
-/// run first, near enough that epoch 1's generation 1 (origin ≈ height 60) arrives well
-/// before the day-28 expiry leg ends the run.
+/// run first, near enough that epoch 1's generation 1 (origin ≈ the day-5 trigger height)
+/// arrives well inside the simulated-time budget.
 const R: u64 = 200;
 
 const PHASE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -236,7 +241,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     for (idx, pk) in node_pks.iter().enumerate() {
         let state = FsState::<Suite, _>::open_with_keep_generations(
             context.child("state").with_attribute("node", idx),
-            DedupConfig::new(ANCHOR, format!("ro{idx}")),
+            DedupConfig::new(format!("ro{idx}")),
             3, // active_generations (default; aligned with the node rings + Evaluate actors below)
         )
         .await
@@ -249,6 +254,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
             oracle.control(pk.clone()),
             FsEngineConfig::new(
                 pk.clone(),
+                CAL,
                 MgmtRestore::Restore,
                 NonZeroU64::new(1_000_000).unwrap(),
                 format!("ro{idx}"),
@@ -352,8 +358,8 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         context.child("bridge").with_attribute("node", idx).spawn(move |_| async move {
             let Some(mut pings) = bridge_handle.subscribe().await else { return };
             let mut retired = std::collections::BTreeSet::new();
-            while let Some(h) = pings.recv().await {
-                let day = ANCHOR.current_day(h);
+            while let Some((_h, now_secs)) = pings.recv().await {
+                let day = CAL.day_of(now_secs);
                 let Some(verdicts) = bridge_handle.epoch_statuses(day).await else { break };
                 if verdicts.is_empty() {
                     continue;
@@ -398,7 +404,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
             crossover_grace: CROSSOVER_GRACE,
             reshare_interval_blocks: R,
             rollover_lead_days: LEAD_DAYS,
-            anchor: ANCHOR,
+            calendar: CAL,
             finalize_members: finalize_members.clone(),
             next_epoch_floor: 0, // nothing recovered — a fresh scenario
         };
@@ -523,16 +529,16 @@ where
     None
 }
 
-/// The consensus "today" as of the latest applied height.
+/// The consensus "today" as of the latest applied block's timestamp.
 async fn current_day(handle: &FsMailbox<Suite>) -> u64 {
     let mut pings = handle.subscribe().await.expect("fs plane live");
-    let h = pings.recv().await.expect("a height ping");
-    ANCHOR.current_day(h)
+    let (_, now_secs) = pings.recv().await.expect("an applied-block ping");
+    CAL.day_of(now_secs)
 }
 
 /// Poll the directory until `epoch` is finalized; returns the consensus day the finalize
 /// was first OBSERVED on (an upper bound on its landing day — tight enough here, where a
-/// poll happens every 500 ms of simulated time and a day is ~17 s of block production).
+/// poll happens every 500 ms of simulated time and a day is 12 s of it).
 async fn wait_for_epoch_finalized<E: Clock>(ctx: &E, handle: &FsMailbox<Suite>, epoch: u32) -> Option<u64> {
     for _ in 0..2400 {
         let day = current_day(handle).await;

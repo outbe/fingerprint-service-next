@@ -47,10 +47,13 @@ pub(crate) enum ApplierMessage<S: FpSuite> {
 }
 
 /// The applier's report to the front actor once a finalized block is durably applied: the new
-/// applied height (for subscribers + idle pacing) and the per-command results (for the sync
-/// claim/seal waiters the front owns).
+/// applied height + the block's consensus timestamp (for subscribers + idle pacing) and the
+/// per-command results (for the sync claim/seal waiters the front owns).
 pub struct ApplyDone {
     pub(crate) applied_height: u64,
+    /// The applied block's [`timestamp_secs`](crate::block::FsBlock::timestamp_secs) — the
+    /// consensus clock reading the `(height, ts)` subscriber pings carry.
+    pub(crate) applied_timestamp_secs: u64,
     /// Per-command results: an applied outcome or a **deterministic** rejection. A local
     /// `Storage` fault never appears here — it aborts the whole block apply instead (the
     /// applier halts un-acked; see the `ApplierMessage::Apply` arm), so the type rules it out.
@@ -127,20 +130,25 @@ impl<S: FpSuite> ApplierMailbox<S> {
 pub struct FsApplier<S: FpSuite, E: StoreContext + Spawner> {
     context: ContextCell<E>,
     pub(crate) state: FsState<S, E>,
+    /// The deployment calendar — the one place a block's `timestamp_secs` becomes the
+    /// consensus day the state fold and eviction run on (`docs/consensus-time.md` §5).
+    calendar: fp_canonical::Calendar,
     mailbox: mpsc::UnboundedReceiver<ApplierMessage<S>>,
     to_front: mpsc::UnboundedSender<ApplyDone>,
 }
 
 impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
-    /// Build the applier over the recovered `state` (which it solely owns from here on), its
-    /// mailbox receiver, and the completion-report sender back to the front actor.
+    /// Build the applier over the recovered `state` (which it solely owns from here on), the
+    /// deployment calendar, its mailbox receiver, and the completion-report sender back to
+    /// the front actor.
     pub(crate) fn new(
         context: E,
         state: FsState<S, E>,
+        calendar: fp_canonical::Calendar,
         mailbox: mpsc::UnboundedReceiver<ApplierMessage<S>>,
         to_front: mpsc::UnboundedSender<ApplyDone>,
     ) -> Self {
-        Self { context: ContextCell::new(context), state, mailbox, to_front }
+        Self { context: ContextCell::new(context), state, calendar, mailbox, to_front }
     }
 
     /// Spawn the applier's `run` loop.
@@ -227,16 +235,21 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
     pub(crate) async fn apply_block(&mut self, block: FsBlk<S>) -> Result<ApplyDone, FsApplyError> {
         let apply_start = Instant::now();
         let height = block.height().get();
+        // The consensus clock: the applying block's leader-stamped, quorum-verified
+        // timestamp, read through the deployment calendar exactly once per block. Verified
+        // monotone non-decreasing, so `day` never regresses across applies.
+        let timestamp_secs = block.timestamp_secs;
+        let day = self.calendar.day_of(timestamp_secs);
         let cmds = block.commands;
         let n_cmds = cmds.len();
         let ids: Vec<Digest> = cmds.iter().map(command_id).collect();
         // A storage fault mid-block aborts here (`?`, the block is not fully applied). Commands
         // already applied re-apply idempotently when the restarted node replays.
-        let results = self.state.apply_block(cmds, height).await?;
+        let results = self.state.apply_block(cmds, height, day).await?;
         let outcomes: Vec<_> = ids.into_iter().zip(results).collect();
         let cmds_ms = apply_start.elapsed().as_millis() as u64;
         let evict_t0 = Instant::now();
-        self.state.evict_expired(height).await?;
+        self.state.evict_expired(height, day).await?;
         let evict_ms = evict_t0.elapsed().as_millis() as u64;
         // The dedup store flush — every finalized block awaits this storage `sync()` before the
         // NEXT block applies; this is the durability point the marshal ack asserts, so a failed
@@ -262,6 +275,6 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
         } else {
             tracing::debug!(height, cmds = 0, cmds_ms, evict_ms, sync_ms, total_ms, "fs apply_block (heartbeat)");
         }
-        Ok(ApplyDone { applied_height: self.state.applied_height(), outcomes })
+        Ok(ApplyDone { applied_height: self.state.applied_height(), applied_timestamp_secs: timestamp_secs, outcomes })
     }
 }

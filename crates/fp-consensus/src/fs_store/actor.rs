@@ -57,11 +57,14 @@ pub struct FsStore<S: FpSuite, E: StoreContext + Spawner> {
     /// Pending commands keyed by id, in submit order.
     pub(crate) pending: Vec<(Digest, FsCommand<S>)>,
     genesis: Digest,
+    /// The genesis block's timestamp (`Calendar::genesis_secs`) — the parent timestamp a
+    /// height-1 build stamps against when no parent ref is supplied.
+    genesis_timestamp_secs: u64,
     /// When the most recent finalized block was applied (post-commit state) — the reference the
     /// idle residual pace is measured from (see
     /// [`IDLE_PACE_INTERVAL`](super::policy::IDLE_PACE_INTERVAL)).
     pub(crate) last_finalized_at: SystemTime,
-    subscriptions: Vec<mpsc::Sender<u64>>,
+    subscriptions: Vec<mpsc::Sender<(u64, u64)>>,
     /// Sync-claim waiters keyed by command-id.
     pending_claims: ClaimWaiters,
     /// Sync-seal waiters keyed by command-id.
@@ -81,6 +84,7 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
         applier: ApplierMailbox<S>,
         from_applier: mpsc::UnboundedReceiver<ApplyDone>,
         genesis: Digest,
+        genesis_timestamp_secs: u64,
     ) -> (Self, FsMailbox<S>) {
         let (handle, mailbox) = FsMailbox::channel();
         let clock = context.child("fs_pace");
@@ -94,6 +98,7 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
                 from_applier,
                 pending: Vec::new(),
                 genesis,
+                genesis_timestamp_secs,
                 last_finalized_at,
                 subscriptions: Vec::new(),
                 pending_claims: HashMap::new(),
@@ -122,16 +127,19 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
     }
 
     /// Build a block extending `parent` from the pending mempool (leader propose), embedding
-    /// the leader's consensus `context`.
-    pub(crate) fn build(&self, parent: Option<(Digest, u64)>, context: FsContext) -> FsBlk<S> {
-        let (parent_digest, height) = match parent {
-            Some((d, h)) => (d, h + 1),
-            None => (self.genesis, 1),
+    /// the leader's consensus `context` and the leader's timestamp stamp
+    /// (`docs/consensus-time.md` §3.2): `max(parent_ts, wall now)`, monotone non-decreasing
+    /// by construction on the honest path.
+    pub(crate) fn build(&self, parent: Option<(Digest, u64, u64)>, context: FsContext) -> FsBlk<S> {
+        let (parent_digest, height, parent_ts) = match parent {
+            Some((d, h, t)) => (d, h + 1, t),
+            None => (self.genesis, 1, self.genesis_timestamp_secs),
         };
+        let timestamp_secs = parent_ts.max(super::policy::unix_secs(self.clock.current()));
         // Bound the block to the p2p frame limit (see `select_block_commands`): take as many
         // whole pending commands as fit, leaving any remainder for the next block.
         let commands = self.select_block_commands();
-        FsBlock::new::<Sha256>(context, parent_digest, Height::new(height), commands)
+        FsBlock::new::<Sha256>(context, parent_digest, Height::new(height), timestamp_secs, commands)
     }
 
     /// Reply to any sync claim/seal request waiting on command-id `id`, now applied. A
@@ -260,7 +268,7 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
                     self.reply_to_waiters(id, result);
                 }
                 self.last_finalized_at = self.clock.current();
-                self.subscriptions.retain(|s| s.try_send_lossy(done.applied_height));
+                self.subscriptions.retain(|s| s.try_send_lossy((done.applied_height, done.applied_timestamp_secs)));
             },
         }
     }
@@ -278,7 +286,11 @@ mod tests {
     use commonware_utils::acknowledgement::Exact;
     use commonware_utils::Acknowledgement as _;
     use fp_core::{EpochStatus, PsoFpV1};
-    use fp_state::dedup::{ClaimEntry, DedupConfig, LoaderContext, TimeAnchor};
+    use fp_canonical::Calendar;
+    use fp_state::dedup::{ClaimEntry, DedupConfig, LoaderContext};
+
+    /// The production calendar at genesis 0 — the unit-test deployment calendar.
+    const CAL: Calendar = Calendar::production(0);
     use fp_state::fs::FsState;
     use fp_state::management::dkg::{DealtKey, LocalCommittee};
     use rand::{rngs::StdRng, SeedableRng};
@@ -298,8 +310,8 @@ mod tests {
     ) -> (FsStore<PsoFpV1, deterministic::Context>, FsMailbox<PsoFpV1>, FsApplier<PsoFpV1, deterministic::Context>) {
         let (applier_mailbox, applier_rx) = ApplierMailbox::channel();
         let (to_front, from_applier) = mpsc::unbounded_channel();
-        let applier = FsApplier::new(context.child("fs_applier"), state, applier_rx, to_front);
-        let (store, handle) = FsStore::new(context, applier_mailbox, from_applier, genesis);
+        let applier = FsApplier::new(context.child("fs_applier"), state, CAL, applier_rx, to_front);
+        let (store, handle) = FsStore::new(context, applier_mailbox, from_applier, genesis, CAL.genesis_secs);
         (store, handle, applier)
     }
 
@@ -313,9 +325,9 @@ mod tests {
             // No state needed: pruning touches only the front actor's mempool.
             let (applier_mailbox, _applier_rx) = ApplierMailbox::channel();
             let (_to_front, from_applier) = mpsc::unbounded_channel();
-            let genesis = fs_genesis_block::<PsoFpV1>().digest();
+            let genesis = fs_genesis_block::<PsoFpV1>(&CAL).digest();
             let (mut store, _handle) =
-                FsStore::<PsoFpV1, _>::new(context.child("store"), applier_mailbox, from_applier, genesis);
+                FsStore::<PsoFpV1, _>::new(context.child("store"), applier_mailbox, from_applier, genesis, CAL.genesis_secs);
 
             // Distinct commands with distinct ids; `ack` is a closure so we can mint the same
             // command bytes (⇒ the same command-id) again for the finalized block.
@@ -329,7 +341,7 @@ mod tests {
 
             // Finalize a block carrying acks 0 and 2 (as if another leader proposed them).
             let block: FsBlk<PsoFpV1> =
-                FsBlock::new::<Sha256>(fs_genesis_context(), genesis, Height::new(1), vec![ack(0), ack(2)]);
+                FsBlock::new::<Sha256>(fs_genesis_context(&CAL), genesis, Height::new(1), CAL.genesis_secs, vec![ack(0), ack(2)]);
             store.prune_committed(&block);
 
             // Exactly the finalized ids are gone (0 twice, 2 once); survivors keep submit order.
@@ -352,14 +364,14 @@ mod tests {
             let d = dealt(0xC0);
             let state = FsState::<PsoFpV1, deterministic::Context>::open(
                 context.child("state"),
-                DedupConfig::new(TimeAnchor::new(1), "fsm"),
+                DedupConfig::new("fsm"),
             )
             .await
             .unwrap()
             .recover(0)
             .await
             .unwrap();
-            let genesis = fs_genesis_block::<PsoFpV1>().digest();
+            let genesis = fs_genesis_block::<PsoFpV1>(&CAL).digest();
             let (mut store, _handle, mut applier) = store_with_applier(context.child("store"), state, genesis);
 
             // Queue a mgmt Finalize + a dedup ClaimBatch, propose a block, apply it.
@@ -387,7 +399,7 @@ mod tests {
                 qualified: d.members.iter().map(|id| (id.clone(), [7u8; 32])).collect(),
             });
 
-            let block = store.build(None, fs_genesis_context());
+            let block = store.build(None, fs_genesis_context(&CAL));
             assert_eq!(block.commands.len(), 3, "block carries all pending commands");
             assert_eq!(block.height, Height::new(1));
 
@@ -422,14 +434,14 @@ mod tests {
             let d = dealt(0xDA);
             let state = FsState::<PsoFpV1, deterministic::Context>::open(
                 context.child("state"),
-                DedupConfig::new(TimeAnchor::new(1), "fsm-ack"),
+                DedupConfig::new("fsm-ack"),
             )
             .await
             .unwrap()
             .recover(0)
             .await
             .unwrap();
-            let genesis = fs_genesis_block::<PsoFpV1>().digest();
+            let genesis = fs_genesis_block::<PsoFpV1>(&CAL).digest();
             let (mut store, _handle, mut applier) = store_with_applier(context.child("store"), state, genesis);
 
             // Finalize epoch 0 first — `committee_size` (5) is what the quorum derives from.
@@ -452,8 +464,8 @@ mod tests {
             for node_id in [0u32, 1, 2, 2] {
                 store.push(FsCommand::DestructionAck { epoch: 0, node_id });
             }
-            let block = store.build(None, fs_genesis_context());
-            let parent = (block.digest(), block.height().get());
+            let block = store.build(None, fs_genesis_context(&CAL));
+            let parent = (block.digest(), block.height().get(), block.timestamp_secs);
             applier.apply_block(block).await.expect("apply block 1");
             assert_eq!(applier.state.ack_count(0), 3, "duplicate ack must not double-count");
             assert!(!applier.state.is_destroyed(0), "3 distinct acks < quorum(5) = 4");
@@ -462,7 +474,7 @@ mod tests {
             // holds block 1's commands — live-loop pruning is out of scope here — and
             // re-applying them is idempotent, exactly as a marshal redelivery would be.)
             store.push(FsCommand::DestructionAck { epoch: 0, node_id: 3 });
-            let block2 = store.build(Some(parent), fs_genesis_context());
+            let block2 = store.build(Some(parent), fs_genesis_context(&CAL));
             applier.apply_block(block2).await.expect("apply block 2");
             assert_eq!(applier.state.ack_count(0), 4);
             assert!(applier.state.is_destroyed(0), "quorum acks ⇒ is_destroyed");
@@ -482,27 +494,28 @@ mod tests {
     #[test]
     fn marshal_ack_implies_the_block_is_durably_recoverable() {
         deterministic::Runner::default().start(|context| async move {
-            let cfg = || DedupConfig::new(TimeAnchor::new(1), "fsm-ack-durable");
+            let cfg = || DedupConfig::new("fsm-ack-durable");
             let state = FsState::<PsoFpV1, deterministic::Context>::open(context.child("boot"), cfg())
                 .await
                 .unwrap()
                 .recover(0)
                 .await
                 .unwrap();
-            let genesis = fs_genesis_block::<PsoFpV1>().digest();
+            let genesis = fs_genesis_block::<PsoFpV1>(&CAL).digest();
 
             // The applier task exactly as `FsEngine` wires + spawns it. The front actor is not
             // needed: the ack gate under test lives in the applier's `ApplierMessage::Apply` arm.
             let (mailbox, applier_rx) = ApplierMailbox::channel();
             let (to_front, mut from_applier) = mpsc::unbounded_channel();
-            let handle = FsApplier::new(context.child("fs_applier"), state, applier_rx, to_front).start();
+            let handle = FsApplier::new(context.child("fs_applier"), state, CAL, applier_rx, to_front).start();
 
             // Deliver finalized block 1 the way marshal does: with an `Exact` ack whose waiter
             // is the marshal-side "processed" gate.
             let block: FsBlk<PsoFpV1> = FsBlock::new::<Sha256>(
-                fs_genesis_context(),
+                fs_genesis_context(&CAL),
                 genesis,
                 Height::new(1),
+                CAL.genesis_secs,
                 vec![FsCommand::ClaimBatch {
                     fs_epoch: 0,
                     claims: vec![ClaimEntry::new([1; 32], LoaderContext::new([9; 32]))],

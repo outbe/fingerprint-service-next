@@ -23,13 +23,19 @@ pub struct DedupConfig {
     /// dedup calls. Defaults **off** — a node is compute-only until dedup is opted in.
     #[serde(default)]
     pub enabled: bool,
-    /// UTC seconds at consensus genesis (height 0) — the time anchor for eviction and the
-    /// epoch-status day. Should sit within the served epoch's validity window.
+    /// UTC seconds at consensus genesis — epoch 0 / day 0 open here. **Consensus-binding**:
+    /// it stamps the genesis block's timestamp and is folded into the genesis digest, so
+    /// every node of a deployment must share it (a mismatched node cannot join). Operators
+    /// must set it to the real launch instant; it also anchors the gRPC settlement→epoch
+    /// mapping.
     #[serde(default)]
     pub genesis_secs: u64,
-    /// Fixed seconds per FS block (the Simplex cadence), for the height→day mapping.
-    #[serde(default = "DedupConfig::default_block_interval_secs")]
-    pub block_interval_secs: u64,
+    /// Key-epoch length in seconds (default 604 800 = 7 real days). **Consensus-binding**
+    /// like `genesis_secs` (folded into the genesis digest). Must be a positive multiple of
+    /// 7 — the calendar's day is `epoch_len_secs / 7`. Non-default values are a test lever
+    /// (compressed calendars for e2e); every party of a deployment must share it.
+    #[serde(default = "DedupConfig::default_epoch_len_secs")]
+    pub epoch_len_secs: u64,
     /// Marshal/cert epoch length in blocks (the `FixedEpocher` window).
     #[serde(default = "DedupConfig::default_blocks_per_epoch")]
     pub blocks_per_epoch: u64,
@@ -40,8 +46,8 @@ pub struct DedupConfig {
     /// How many days BEFORE an epoch's `opens_day` its rollover DKG runs (a fresh `k_{e+1}`
     /// for the next settlement week, finalized + installed Pending so it flips Live exactly
     /// at the boundary). `0` = **kill switch**: no automatic rollover, the pre-rollover
-    /// single-epoch behavior. The trigger is a pure function of finalized height via the
-    /// `TimeAnchor` — never wall clock.
+    /// single-epoch behavior. The trigger is a pure function of the finalized block's
+    /// consensus timestamp through the deployment calendar — never a node's wall clock.
     #[serde(default = "DedupConfig::default_rollover_lead_days")]
     pub rollover_lead_days: u64,
     /// How many reshare generations to keep live concurrently (`≥ 1`). Aligns the directory
@@ -51,9 +57,22 @@ pub struct DedupConfig {
 }
 
 impl DedupConfig {
-    /// Seconds per FS block (default `1`).
-    fn default_block_interval_secs() -> u64 {
-        1
+    /// Key-epoch length in seconds (default 7 real days).
+    fn default_epoch_len_secs() -> u64 {
+        fp_canonical::EPOCH_LEN_DAYS as u64 * fp_canonical::SECS_PER_DAY
+    }
+
+    /// The deployment [`fp_canonical::Calendar`] these settings describe. Errors when
+    /// `epoch_len_secs` is not a positive multiple of 7 (the day length would not be whole).
+    pub fn calendar(&self) -> Result<fp_canonical::Calendar, String> {
+        let l = fp_canonical::EPOCH_LEN_DAYS as u64;
+        if self.epoch_len_secs == 0 || self.epoch_len_secs % l != 0 {
+            return Err(format!(
+                "dedup.epoch_len_secs must be a positive multiple of {l} (got {})",
+                self.epoch_len_secs
+            ));
+        }
+        Ok(fp_canonical::Calendar::new(self.genesis_secs, self.epoch_len_secs / l))
     }
     /// Blocks per marshal epoch (default `1_000_000`).
     fn default_blocks_per_epoch() -> u64 {
@@ -74,7 +93,7 @@ impl Default for DedupConfig {
         Self {
             enabled: false,
             genesis_secs: 0,
-            block_interval_secs: Self::default_block_interval_secs(),
+            epoch_len_secs: Self::default_epoch_len_secs(),
             blocks_per_epoch: Self::default_blocks_per_epoch(),
             reshare_interval_blocks: 0,
             rollover_lead_days: Self::default_rollover_lead_days(),
@@ -242,7 +261,7 @@ mod tests {
         assert_eq!(s.dedup.active_generations, 4);
         assert_eq!(s.dedup.rollover_lead_days, 3);
         // Field-level defaults honored for omitted dedup keys.
-        assert_eq!(s.dedup.block_interval_secs, 1);
+        assert_eq!(s.dedup.epoch_len_secs, 604_800);
         assert_eq!(s.dedup.blocks_per_epoch, 1_000_000);
         // Whole [log] section omitted → LogConfig::default().
         assert_eq!(s.log.level, "info");
@@ -279,7 +298,7 @@ mod tests {
         let dedup = DedupConfig::default();
         assert!(!dedup.enabled);
         assert_eq!(dedup.genesis_secs, 0);
-        assert_eq!(dedup.block_interval_secs, 1);
+        assert_eq!(dedup.epoch_len_secs, 604_800);
         assert_eq!(dedup.blocks_per_epoch, 1_000_000);
         assert_eq!(dedup.reshare_interval_blocks, 0);
         assert_eq!(dedup.rollover_lead_days, 2);

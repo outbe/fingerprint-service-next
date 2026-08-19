@@ -16,11 +16,12 @@ use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
 use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
 use commonware_runtime::{deterministic, Clock, Quota, Runner, Supervisor};
 
+use fp_canonical::Calendar;
 use fp_consensus::{FsEngine, FsEngineConfig, FsSubmitError};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_state::dedup::{
     BucketAccumulator, ClaimEntry, ClaimStatus, DedupConfig, DedupError, LoaderContext,
-    SumAccumulator, TimeAnchor,
+    SumAccumulator,
 };
 use fp_state::fs::{FsCommand, FsRejection, FsState, MgmtRestore};
 use fp_state::management::dkg::LocalCommittee;
@@ -89,7 +90,7 @@ fn live_marshal_fs_converges() {
         for (idx, v) in participants.iter().enumerate() {
             let state = FsState::<PsoFpV1, _>::open(
                 context.child("state").with_attribute("node", idx),
-                DedupConfig::new(TimeAnchor::new(1), format!("st{idx}")),
+                DedupConfig::new(format!("st{idx}")),
             )
             .await
             .unwrap();
@@ -102,6 +103,7 @@ fn live_marshal_fs_converges() {
                 oracle.control(v.clone()),
                 FsEngineConfig::new(
                     v.clone(),
+                    Calendar::production(0),
                     MgmtRestore::Restore,
                     NonZeroU64::new(1_000_000).unwrap(),
                     format!("fs{idx}"),
@@ -359,7 +361,7 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         for (idx, v) in participants.iter().enumerate() {
             let state = FsState::<PsoFpV1, _>::open(
                 context.child("state").with_attribute("node", idx),
-                DedupConfig::new(TimeAnchor::new(1), format!("rst{idx}")),
+                DedupConfig::new(format!("rst{idx}")),
             )
             .await
             .unwrap();
@@ -372,6 +374,7 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
                 oracle.control(v.clone()),
                 FsEngineConfig::new(
                     v.clone(),
+                    Calendar::production(0),
                     MgmtRestore::Restore,
                     NonZeroU64::new(1_000_000).unwrap(),
                     format!("rfs{idx}"),
@@ -459,7 +462,7 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         let (vote, cert, res, backfill, broadcast) = register(v0.clone()).await;
         let state = FsState::<PsoFpV1, _>::open(
             context.child("state_restarted"),
-            DedupConfig::new(TimeAnchor::new(1), "rst0".to_string()),
+            DedupConfig::new("rst0".to_string()),
         )
         .await
         .unwrap();
@@ -471,6 +474,7 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
             oracle.control(v0.clone()),
             FsEngineConfig::new(
                 v0,
+                Calendar::production(0),
                 MgmtRestore::Restore,
                 NonZeroU64::new(1_000_000).unwrap(),
                 "rfs0".to_string(),

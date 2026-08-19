@@ -11,7 +11,7 @@ use commonware_runtime::{Clock, Spawner};
 use commonware_utils::ordered::Set;
 
 use fp_core::{FpSuite, PsoFpV1, Sharing};
-use fp_state::dedup::TimeAnchor;
+use fp_canonical::Calendar;
 use fp_state::fs::FsCommand;
 use fp_state::management::{canonical_window, AgreementError, DkgAgreement, QualifiedLogs};
 
@@ -50,11 +50,12 @@ pub struct KeyringParams {
     /// only drives the cadence.
     pub reshare_interval_blocks: u64,
     /// How many days before `opens_day(e_next)` the rollover DKG runs (`0` = kill switch:
-    /// no automatic rollover). Height-pure via `anchor`, so every node triggers identically.
+    /// no automatic rollover). Chain-pure via the block timestamps in the pings, so every
+    /// node triggers identically.
     pub rollover_lead_days: u64,
-    /// The consensus height → UTC-day mapping (genesis + block interval) — the ONLY clock
-    /// the driver ever reads.
-    pub anchor: TimeAnchor,
+    /// The deployment calendar — maps the applied block's consensus timestamp (carried in
+    /// every ping) to the genesis-relative day. The ONLY clock the driver ever reads.
+    pub calendar: Calendar,
     /// The directory `Finalize.members` `(node_id, endpoint, ed25519 key)`, byte-identical on
     /// every node so the N `Finalize` submissions command-id-dedup to one.
     pub finalize_members: Vec<(u32, String, PublicKey)>,
@@ -347,7 +348,7 @@ where
         // it fails fail-safe (gate/timeout) and the ping loop below carries the retries.
         if let Some(b) = &mut boot {
             if matches!(
-                Self::boot_step(&ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, b, 0)
+                Self::boot_step(&ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, b, 0, 0)
                     .await,
                 BootStep::Finished
             ) {
@@ -359,7 +360,11 @@ where
         // after every boot attempt and re-set whenever the recurring half runs (or idles), so
         // when both halves have work they strictly alternate pings.
         let mut boot_turn = true;
-        while let Some(mut height) = pings.recv().await {
+        // The first ping height that opened the pending rollover's lead window — captured
+        // once and held across retry attempts, so the new chain's reshare-cadence origin is
+        // the window-opening block, not this node's local completion time.
+        let mut rollover_origin: Option<u64> = None;
+        while let Some((mut height, mut now_secs)) = pings.recv().await {
             // Boot live-edge anchor: while boot rounds are still owed, act only on a ping
             // received at the live edge (an empty queue) — a pass that drained a backlog is
             // skipped WHOLE, boot and recurring halves alike. Three reasons, the first two
@@ -387,16 +392,18 @@ where
             // behavior is untouched).
             if boot.is_some() {
                 let mut drained = false;
-                while let Ok(h) = pings.try_recv() {
+                while let Ok((h, t)) = pings.try_recv() {
                     height = h;
+                    now_secs = t;
                     drained = true;
                 }
                 if drained {
                     continue;
                 }
             }
-            // Consensus "today" — height-pure (never wall clock), so all nodes agree on it.
-            let day = params.anchor.current_day(height);
+            // Consensus "today" — the applied block's quorum-verified timestamp through the
+            // deployment calendar (never this node's wall clock), so all nodes agree on it.
+            let day = params.calendar.day_of(now_secs);
 
             // 1. Prune chains past their window: the driver stops driving them. Share erasure
             //    (S4) is the lifecycle bridge's job, via Expired verdicts — not ours.
@@ -414,7 +421,7 @@ where
             if boot_turn {
                 if let Some(b) = &mut boot {
                     match Self::boot_step(
-                        &ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, b, height,
+                        &ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, b, height, day,
                     )
                     .await
                     {
@@ -432,6 +439,10 @@ where
             //    pure trigger, one epoch per ping (a long stall catches up ping by ping).
             if schedule::rollover_due(day, next_epoch, lead) {
                 let epoch = next_epoch;
+                // Cadence origin = the first fresh ping inside the lead window (block-
+                // deterministic up to retry skew), held across retries — NOT this node's
+                // local completion height.
+                let origin_height = *rollover_origin.get_or_insert(height);
                 tracing::info!(height, day, epoch, "rollover window open — driving the next epoch's DKG");
                 match Self::run_round(
                     &ctx, &fs_handle, &mut channel, &mut sink, &mut dkg, &params, epoch, 0, None,
@@ -440,13 +451,8 @@ where
                 .await
                 {
                     Some(share) => {
-                        // Cadence origin = the trigger day's first height (deterministic across
-                        // nodes), NOT this node's local completion height.
-                        let origin_height = schedule::first_height_of_day(
-                            &params.anchor,
-                            canonical_window(epoch).0.saturating_sub(lead),
-                        );
                         chains.insert(epoch, EpochChain { generation: 0, origin_height, prior: share });
+                        rollover_origin = None;
                         next_epoch += 1;
                         tracing::info!(epoch, "rollover complete — new epoch installed (Live at opens_day)");
                     }
@@ -515,7 +521,7 @@ where
             //    off-turn attempt (no starvation possible when there is nothing to starve).
             if let Some(b) = &mut boot {
                 match Self::boot_step(
-                    &ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, b, height,
+                    &ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, b, height, day,
                 )
                 .await
                 {
@@ -557,6 +563,7 @@ where
         params: &KeyringParams,
         boot: &mut BootRounds,
         height: u64,
+        day: u64,
     ) -> BootStep {
         // The applier answers from `ManagementState` — the same recovered-set consultation
         // the old `run_boot_dkg` did, re-read every pass so epochs finalized meanwhile
@@ -575,7 +582,6 @@ where
         // already past its window is excluded too — its directory record is the S4
         // tombstone, its share was deliberately erased, and "cannot serve it" is the point,
         // not a gap.
-        let day = params.anchor.current_day(height);
         for &e in &already_finalized {
             if day > canonical_window(e).1 {
                 continue;

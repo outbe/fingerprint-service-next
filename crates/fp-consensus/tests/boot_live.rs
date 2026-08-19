@@ -53,7 +53,8 @@ use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_node::FpNode;
 use fp_p2p::{DirectGateway, EvalActor, EvalConfig, EvalMailbox};
-use fp_state::dedup::{DedupConfig, TimeAnchor};
+use fp_canonical::Calendar;
+use fp_state::dedup::DedupConfig;
 use fp_state::fs::{FsState, MgmtRestore};
 use fp_state::management::dkg::LocalCommittee;
 
@@ -147,11 +148,12 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
     } else {
         b"pso-fp-boot-live".to_vec()
     };
-    // Genesis is day 0 (genesis-relative time) and the boot set is exactly {0}. 1 s of
-    // consensus time per block, so the day — and with it every window verdict — is stable
-    // at 0 for the whole run (no rollover/expiry interference; those legs live in
+    // Genesis is day 0 and the boot set is exactly {0}. The production calendar at
+    // genesis 0: the deterministic clock starts at Unix epoch 0 and the run spans seconds
+    // of simulated time, so the consensus day — and with it every window verdict — is
+    // stable at 0 for the whole run (no rollover/expiry interference; those legs live in
     // rollover_live.rs).
-    let anchor = TimeAnchor::new(1);
+    let calendar = Calendar::production(0);
     let boot_epochs: Vec<u32> = vec![0];
 
     // ---- identities: N peers, ONE per host (node 0's own Evaluate actor is the front
@@ -219,7 +221,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
     for (idx, pk) in node_pks.iter().enumerate() {
         let state = FsState::<Suite, _>::open_with_keep_generations(
             context.child("state").with_attribute("node", idx),
-            DedupConfig::new(anchor, format!("bo{idx}")),
+            DedupConfig::new(format!("bo{idx}")),
             3, // active_generations (default; aligned with the node rings + actors below)
         )
         .await
@@ -232,6 +234,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
             oracle.control(pk.clone()),
             FsEngineConfig::new(
                 pk.clone(),
+                Calendar::production(0),
                 MgmtRestore::Restore,
                 NonZeroU64::new(1_000_000).unwrap(),
                 format!("bo{idx}"),
@@ -302,8 +305,8 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
         let bridge_mailbox = mailbox.clone();
         context.child("bridge").with_attribute("node", idx).spawn(move |_| async move {
             let Some(mut pings) = bridge_handle.subscribe().await else { return };
-            while let Some(h) = pings.recv().await {
-                let day = anchor.current_day(h);
+            while let Some((_h, now_secs)) = pings.recv().await {
+                let day = calendar.day_of(now_secs);
                 let Some(verdicts) = bridge_handle.epoch_statuses(day).await else { break };
                 if verdicts.is_empty() {
                     continue;
@@ -341,7 +344,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
             crossover_grace: CROSSOVER_GRACE,
             reshare_interval_blocks: 0, // kill switch — boot-only scenario
             rollover_lead_days: 0,      // kill switch — boot-only scenario
-            anchor,
+            calendar,
             finalize_members: finalize_members.clone(),
             next_epoch_floor: 0, // nothing recovered — a fresh deployment
         };

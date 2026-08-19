@@ -109,6 +109,11 @@ const MAX_PENDING_ACKS: usize = 1;
 pub struct FsEngineConfig {
     /// This node's public identity (buffered broadcast + backfill resolver).
     pub me: PublicKey,
+    /// The deployment calendar (`genesis_secs`, `day_secs`) — consensus-binding: it is
+    /// folded into the genesis digest (the Simplex/marshal floor), so a node with a
+    /// divergent calendar cannot join; it stamps the genesis block's timestamp and is the
+    /// applier's block-timestamp → consensus-day mapping (`docs/consensus-time.md`).
+    pub calendar: fp_canonical::Calendar,
     /// Whether to read the management half's durable snapshot back. Not a tuning knob — see
     /// `UnrecoveredFsState::recover_with`: restoring the directory while the DKG share is
     /// still non-durable leaves a node stuck rather than served, so the binaries pass `Skip`
@@ -125,8 +130,14 @@ pub struct FsEngineConfig {
 
 impl FsEngineConfig {
     /// Pack the per-deployment inputs with the default (production) [`FsEngineTuning`].
-    pub fn new(me: PublicKey, mgmt: MgmtRestore, blocks_per_epoch: NonZeroU64, partition_prefix: String) -> Self {
-        Self { me, mgmt, blocks_per_epoch, partition_prefix, tuning: FsEngineTuning::default() }
+    pub fn new(
+        me: PublicKey,
+        calendar: fp_canonical::Calendar,
+        mgmt: MgmtRestore,
+        blocks_per_epoch: NonZeroU64,
+        partition_prefix: String,
+    ) -> Self {
+        Self { me, calendar, mgmt, blocks_per_epoch, partition_prefix, tuning: FsEngineTuning::default() }
     }
 }
 
@@ -297,8 +308,8 @@ where
         PS: P2pSender<PublicKey = PublicKey>,
         PR: P2pReceiver<PublicKey = PublicKey>,
     {
-        let FsEngineConfig { me, mgmt, blocks_per_epoch, partition_prefix, tuning } = config;
-        let genesis_block = fs_genesis_block::<S>();
+        let FsEngineConfig { me, calendar, mgmt, blocks_per_epoch, partition_prefix, tuning } = config;
+        let genesis_block = fs_genesis_block::<S>(&calendar);
         let genesis_digest = genesis_block.digest();
 
         let page_cache = CacheRef::from_pooler(&context, NonZeroU16::new(1024).unwrap(), NonZeroUsize::new(10).unwrap());
@@ -399,8 +410,9 @@ where
         // exceeds the front actor's drain lag (~1).
         let (to_front, from_applier) = mpsc::unbounded_channel();
         let store_context = context.child("fs_store");
-        let applier = FsApplier::new(store_context.child("fs_applier"), state, applier_rx, to_front);
-        let (store_actor, fs_handle) = FsStore::new(store_context, applier_mailbox, from_applier, genesis_digest);
+        let applier = FsApplier::new(store_context.child("fs_applier"), state, calendar, applier_rx, to_front);
+        let (store_actor, fs_handle) =
+            FsStore::new(store_context, applier_mailbox, from_applier, genesis_digest, calendar.genesis_secs);
 
         // (6) Deferred (== alto `Marshaled`): provides Automaton/Relay from our Application,
         // defers verify to marshal (park-on-miss backfill), and forwards finalized

@@ -57,7 +57,8 @@ use fp_p2p::{
     directory_refresh_channel, DirectGateway, DirectoryClient, DirectoryServer, EvalActor,
     EvalConfig, EvalMailbox,
 };
-use fp_state::dedup::{DedupConfig as DedupStoreConfig, TimeAnchor};
+use fp_canonical::Calendar;
+use fp_state::dedup::DedupConfig as DedupStoreConfig;
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
 use fp_state::management::canonical_window;
 use fp_state::management::dkg::LocalCommittee;
@@ -79,13 +80,11 @@ use super::channels::{
 /// The BLS variant under our OPRF `Suite` — `Sharing<Var>` is the DKG's public output.
 type Var = <Suite as FpSuite>::Variant;
 
-/// Crossover-grace clamp (wall-clock seconds), applied to the derived `2 × block_interval`:
-/// at least 1 s so peers get a real window to install a fresh share before the pinned view
-/// rolls, and at most 10 s so a compressed-time anchor (test configs set `block_interval_secs`
-/// to minutes-or-hours of DAY MATH per block while blocks still land ~1 s apart) can't turn
-/// the grace into an hours-long wall sleep.
-const CROSSOVER_GRACE_MIN_SECS: u64 = 1;
-const CROSSOVER_GRACE_MAX_SECS: u64 = 10;
+/// Crossover grace (wall-clock): the window peers get to install a fresh share before the
+/// pinned view rolls. A plain real-seconds constant — with the consensus clock carried in
+/// block timestamps there is no compressed anchor to clamp against anymore
+/// (`docs/consensus-time.md` §4); ~2 finalization intervals is ample.
+const CROSSOVER_GRACE: Duration = Duration::from_secs(2);
 
 /// A seed epoch far outside any real in-window set: [`EvalConfig`] needs SOME seed
 /// `(epoch, sharing)` at construction, but at a §6.1 cold boot no real sharing exists yet —
@@ -163,12 +162,12 @@ impl Engine {
         self.boot_start.elapsed().as_millis() as u64
     }
 
-    /// The consensus height → genesis-relative-day mapping (day 0 = height 0 = genesis;
-    /// only the block interval enters) — the only clock any lifecycle decision ever reads.
-    /// The absolute `dedup.genesis_secs` survives solely at the gRPC boundary, where a
-    /// client's settlement timestamp is mapped to a key epoch.
-    fn anchor(&self) -> TimeAnchor {
-        TimeAnchor::new(self.cfg.dedup.block_interval_secs)
+    /// The deployment calendar (`genesis_secs` + day length) — the ONE mapping from a
+    /// finalized block's consensus timestamp to the genesis-relative day, shared by every
+    /// lifecycle decision and the gRPC settlement→epoch boundary. Validated at config load
+    /// (`Config::load`), so the `expect` here is unreachable on a booted node.
+    fn calendar(&self) -> Calendar {
+        self.cfg.dedup.calendar().expect("validated at config load")
     }
 
     /// Where this node's DKG share files live: the node's durable storage directory
@@ -222,9 +221,9 @@ impl Engine {
                 .subscribe()
                 .await
                 .context("FS actor closed before the boot decision's height subscription")?;
-            let height =
+            let (_, now_secs) =
                 pings.recv().await.context("FS plane closed before its first applied height")?;
-            self.anchor().current_day(height)
+            self.calendar().day_of(now_secs)
         };
         // Re-read after the wait: catch-up blocks applied meanwhile (e.g. a peer's rollover
         // Finalize) belong in the decision's `D`.
@@ -393,13 +392,13 @@ impl Engine {
         tracing::info!(listen = %self.cfg.grpc.listen, dedup = self.cfg.dedup.enabled, financial_institution_id_schemes = %schemes, boot_ms = self.boot_ms(), "node-full ready — serving FingerprintService v1+v2");
         let compute = ComputeService::new(OprfBackendAdapter::new(backend))
             .with_scheme_policy(schemes.clone())
-            .with_genesis_secs(self.cfg.dedup.genesis_secs);
+            .with_calendar(self.calendar());
         let fingerprint = FingerprintService::from_arc(
             compute.oprf(),
             FsBackendAdapter::new(fs_handle.clone(), self.cfg.dedup.enabled),
         )
         .with_scheme_policy(schemes)
-        .with_genesis_secs(self.cfg.dedup.genesis_secs);
+        .with_calendar(self.calendar());
         let result = fp_grpc::serve(self.cfg.grpc.listen, compute, fingerprint).await;
         drop(net_handles); // keep the p2p peer alive until the server returns
         drop(fs_engine_handles); // and the always-on FS engine
@@ -459,7 +458,7 @@ impl Engine {
         // step there).
         let fs_state = FsState::<Suite, _>::open_with_keep_generations(
             self.ctx.child("fs_state"),
-            DedupStoreConfig::new(self.anchor(), format!("fs-st-{me}")),
+            DedupStoreConfig::new(format!("fs-st-{me}")),
             active_generations,
         )
         .await
@@ -472,7 +471,7 @@ impl Engine {
             oracle,         // Blocker — resolver
             // Default tuning = the production values; `MgmtRestore::Restore` — see the doc
             // comment above: the boot rounds depend on this.
-            FsEngineConfig::new(node_pk, MgmtRestore::Restore, blocks_per_epoch, format!("fs-{me}")),
+            FsEngineConfig::new(node_pk, self.calendar(), MgmtRestore::Restore, blocks_per_epoch, format!("fs-{me}")),
             dedup.backfill, // marshal backfill resolver channel (consumed at assembly)
         )
         .await
@@ -565,13 +564,13 @@ impl Engine {
         // with the S4 expiry routed disk-first through `boot::Expiry` over this same store.
         let bridge = LifecycleBridge {
             fs_handle: fs_handle.clone(),
-            anchor: self.anchor(),
+            calendar: self.calendar(),
             mailbox: mailbox.clone(),
             store: share_store,
             watch_epoch,
             boot_start: self.boot_start,
         };
-        self.ctx.child("lifecycle").spawn(move |_| bridge.run());
+        self.ctx.child("lifecycle").spawn(move |c| bridge.run(c));
 
         EvalPlane { backend, mailbox }
     }
@@ -632,13 +631,10 @@ impl Engine {
             namespace: P2P_NAMESPACE.to_vec(),
             phase_timeout: Duration::from_secs(self.cfg.committee.dkg_phase_timeout_secs),
             agreement_timeout: Duration::from_secs(self.cfg.committee.reshare_agreement_timeout_secs),
-            crossover_grace: Duration::from_secs(
-                (self.cfg.dedup.block_interval_secs * 2)
-                    .clamp(CROSSOVER_GRACE_MIN_SECS, CROSSOVER_GRACE_MAX_SECS),
-            ),
+            crossover_grace: CROSSOVER_GRACE,
             reshare_interval_blocks: self.cfg.dedup.reshare_interval_blocks,
             rollover_lead_days: self.cfg.dedup.rollover_lead_days,
-            anchor: self.anchor(),
+            calendar: self.calendar(),
             finalize_members,
             next_epoch_floor,
         };
@@ -850,7 +846,7 @@ impl Engine {
         tracing::info!(listen = %self.cfg.grpc.listen, financial_institution_id_schemes = %schemes, "node-light ready — serving FingerprintService v1 (compute-only)");
         let service = ComputeService::new(OprfBackendAdapter::new(backend))
             .with_scheme_policy(schemes)
-            .with_genesis_secs(self.cfg.dedup.genesis_secs);
+            .with_calendar(self.calendar());
         let result = fp_grpc::serve_compute(self.cfg.grpc.listen, service).await;
         drop(net_handles); // keep the p2p peer alive until the server returns
         result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))
@@ -895,10 +891,10 @@ impl DestructionAckForwarder {
 /// erase/retire bookkeeping. The ordering, the withhold rule, and their tests live in
 /// [`crate::boot`] — this bridge stays the thin actor around them.
 pub struct LifecycleBridge {
-    /// The FS plane: height pings + per-day status verdicts.
+    /// The FS plane: applied-block pings + per-day status verdicts.
     fs_handle: FsMailbox<Suite>,
-    /// Height → UTC-day mapping (the only clock read).
-    anchor: TimeAnchor,
+    /// Block-timestamp → genesis-relative-day mapping (the only clock read).
+    calendar: Calendar,
     /// The Evaluate actor's lifecycle surface (the production `StatusSink`).
     mailbox: EvalMailbox,
     /// The durable share store (the production `ShareDisk`) — the SAME store the round
@@ -911,36 +907,90 @@ pub struct LifecycleBridge {
     boot_start: Instant,
 }
 
+/// S4 wall-clock backstop margin (`docs/consensus-time.md` §6): how far past an epoch's
+/// calendar expiry the wall clock must be before the bridge erases its disk material
+/// without a consensus ping. Vastly larger than the timestamp drift bound (~5 s) + any
+/// clock skew, so wall-triggered erasure is always *behind* the epoch's true expiry.
+const S4_BACKSTOP_MARGIN: Duration = Duration::from_secs(3600);
+/// How often the bridge checks the backstop while no pings arrive (a halted or partitioned
+/// FS plane). Coarse on purpose — the margin is an hour.
+const S4_BACKSTOP_POLL: Duration = Duration::from_secs(60);
+
 impl LifecycleBridge {
     /// Run until the FS plane closes.
-    async fn run(self) {
-        let Self { fs_handle, anchor, mailbox, store, watch_epoch, boot_start } = self;
+    async fn run(self, ctx: Ctx) {
+        let Self { fs_handle, calendar, mailbox, store, watch_epoch, boot_start } = self;
         let Some(mut pings) = fs_handle.subscribe().await else {
             tracing::warn!("lifecycle bridge: FS plane closed before subscribe");
             return;
         };
         let mut logged_live = false;
         // The S4 expiry bookkeeping (one-shot disk erase + once-per-epoch view retire),
-        // single-owned by this actor per the house rule — see `boot::Expiry`.
+        // single-owned by this actor per the house rule — see `boot::Expiry`. The
+        // wall-clock backstop below shares it, so a backstop-erased epoch is never
+        // re-erased (or re-retired) when pings resume — and vice versa.
         let mut expiry = Expiry::new();
-        while let Some(h) = pings.recv().await {
-            let day = anchor.current_day(h);
-            let Some(verdicts) = fs_handle.epoch_statuses(day).await else {
-                tracing::warn!(height = h, "lifecycle bridge: FS actor closed mid-ping — no more verdicts");
-                break;
-            };
-            if verdicts.is_empty() {
-                continue; // nothing finalized yet — the actor stays Pending
+        loop {
+            commonware_macros::select! {
+                ping = pings.recv() => {
+                    let Some((h, now_secs)) = ping else {
+                        tracing::warn!("lifecycle bridge: applied-height ping stream ended");
+                        return;
+                    };
+                    let day = calendar.day_of(now_secs);
+                    let Some(verdicts) = fs_handle.epoch_statuses(day).await else {
+                        tracing::warn!(height = h, "lifecycle bridge: FS actor closed mid-ping — no more verdicts");
+                        return;
+                    };
+                    if verdicts.is_empty() {
+                        continue; // nothing finalized yet — the actor stays Pending
+                    }
+                    if !logged_live && verdicts.get(&watch_epoch) == Some(&EpochStatus::Live) {
+                        tracing::info!(epoch = watch_epoch, boot_ms = boot_start.elapsed().as_millis() as u64, "epoch went Live (time-to-Live — node now serves Evaluate)");
+                        logged_live = true;
+                    }
+                    // DISK before memory (S4): failures are logged + withheld inside, and re-fire
+                    // with the next ping's verdicts — nothing to do with the returned held set here.
+                    let _held = expiry.expiry_action(verdicts, &store, &mailbox);
+                },
+                _ = ctx.sleep(S4_BACKSTOP_POLL) => {
+                    // The S4 wall-clock backstop: consensus time freezes when the chain
+                    // halts, so an epoch whose calendar window has genuinely closed could
+                    // otherwise keep its share on disk indefinitely. Disk deletion is not a
+                    // state transition, so this is the one lifecycle decision allowed to
+                    // read the wall clock (`docs/consensus-time.md` §6). Verdicts flow
+                    // through the SAME disk-before-memory `expiry_action`; a missing epoch
+                    // stays Pending downstream, so nothing else is demoted.
+                    let now_secs = ctx
+                        .current()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    match store.epochs_on_disk() {
+                        Ok(on_disk) => {
+                            let verdicts = crate::boot::s4_backstop_verdicts(
+                                &on_disk,
+                                &calendar,
+                                now_secs,
+                                S4_BACKSTOP_MARGIN.as_secs(),
+                            );
+                            if !verdicts.is_empty() {
+                                tracing::warn!(
+                                    epochs = ?verdicts.keys().collect::<Vec<_>>(),
+                                    "S4 wall-clock backstop: calendar-expired share material on \
+                                     disk with no consensus ping to erase it — erasing now"
+                                );
+                                let _held = expiry.expiry_action(verdicts, &store, &mailbox);
+                            }
+                        }
+                        Err(err) => tracing::warn!(
+                            error = %format!("{err:#}"),
+                            "S4 wall-clock backstop: could not enumerate on-disk epochs; retrying"
+                        ),
+                    }
+                },
             }
-            if !logged_live && verdicts.get(&watch_epoch) == Some(&EpochStatus::Live) {
-                tracing::info!(epoch = watch_epoch, boot_ms = boot_start.elapsed().as_millis() as u64, "epoch went Live (time-to-Live — node now serves Evaluate)");
-                logged_live = true;
-            }
-            // DISK before memory (S4): failures are logged + withheld inside, and re-fire
-            // with the next ping's verdicts — nothing to do with the returned held set here.
-            let _held = expiry.expiry_action(verdicts, &store, &mailbox);
         }
-        tracing::warn!("lifecycle bridge: applied-height ping stream ended");
     }
 }
 
