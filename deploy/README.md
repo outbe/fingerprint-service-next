@@ -167,6 +167,12 @@ mesh {
   profile           = "recommended"     # or "local" — DEV/TEST ONLY, see below
   allow_private_ips = false             # true for ANY VPC / VPN / Tailscale / loopback deployment
   bypass_ip_check   = false             # global, not per-peer; prefer a correct `egress`
+
+  # p2p tuning (defaults shown; sized so peers sharing a source IP — NAT, a load
+  # balancer without client-IP preservation — never serialise behind one quota)
+  handshakes_per_ip_per_sec     = 128   # inbound handshakes per source IP per second
+  handshakes_per_subnet_per_sec = 256   # same, per source /24 (v4) / /48 (v6) subnet
+  peer_connection_cooldown_secs = 30    # wait between attempts to the same peer
 }
 
 committee { combine_timeout_ms = 5000 }
@@ -209,9 +215,12 @@ published in `committee_peers` reaches it.
 |---|---|
 | `address` | What peers **DIAL**. `"ip:port"` or `"hostname:port"`. A hostname is re-resolved on **every dial attempt** (no cache), so a host can DNS-fail-over without anyone restarting; an already-established connection is not re-validated. Hostnames are RFC 1035/1123 — ASCII letters, digits, hyphens only, so a docker-compose service named `fp_node_0` is **not** a legal address but `fp-node-0` is. |
 | `egress` | The source **IP** (never a socket — the port is never examined) a peer's **inbound** connections are expected to arrive from. Never dialed. Omit it when `address` is an IP and the host dials out from that same IP. **Required** when `address` is a hostname (a name carries no IP), and whenever the host's outbound IP differs from its dial IP (NAT, multi-homed, egress proxy/sidecar). |
-| `profile` | `"recommended"` (default, production): 60 s peer cooldown, 1 s dial frequency, **one inbound handshake per source IP per 5 s**. `"local"`: upstream's demo timings, **DEV/TEST ONLY** — it exists because a loopback cluster shares one source IP and would otherwise serialise behind that quota. |
+| `profile` | `"recommended"` (default, production) or `"local"` (upstream's demo timings, **DEV/TEST ONLY**). Sets the base p2p timings (dial frequency, block duration, …); the handshake quotas and peer cooldown are NOT the profile's — they are the three tuning keys below. |
 | `allow_private_ips` | `is_global` excludes far more than loopback: RFC 1918, `100.64.0.0/10` CGNAT (Tailscale's range), link-local, documentation (`203.0.113.0/24`, `198.51.100.0/24`), benchmarking, reserved. Set `true` for **any** VPC-internal, VPN, Tailscale or loopback deployment. A non-global address with this off is rejected at load, naming both keys, rather than becoming an undialable peer. |
 | `bypass_ip_check` | Escape hatch for a host whose source IP genuinely cannot be known up front. **Global, not per-peer** — it disables the inbound source-IP check for every peer on this host. It does *not* weaken key authentication. Prefer a correct `egress`. |
+| `handshakes_per_ip_per_sec` | Inbound handshakes allowed per source IP per second (≥ 1; default **128**). Upstream's built-in quota (one per 5 s) assumed each peer arrives from its own source IP — behind shared NAT or a load balancer **without client-IP preservation**, every peer's handshakes arrive from a few shared addresses and serialise behind one quota. The symptom is a partial mesh: consensus advances through relayed certificates while the full-pairwise DKG boot fails every retry wave with `gathered k of n dealer logs`. The default is sized so a whole committee behind one source IP never throttles. |
+| `handshakes_per_subnet_per_sec` | Inbound handshakes allowed per source subnet (/24 v4, /48 v6) per second (≥ 1; default **256**) — the same shared-source headroom one aggregation level up. |
+| `peer_connection_cooldown_secs` | Seconds a failed or closed connection waits before the next attempt to the **same** peer (default **30**; upstream used 60). A throttled or flapping mesh heals in tens of seconds instead of minutes; the dialer's own frequency still paces attempts. |
 
 Note the **direction** of `egress`: it is the receiver's filter. A wrong `egress` for peer C in
 host A's config stops C's dials *into* A but not A's dials *out to* C, so a one-sided mistake is
