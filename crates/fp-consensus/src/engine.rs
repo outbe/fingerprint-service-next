@@ -16,10 +16,8 @@ use commonware_broadcast::buffered;
 use commonware_consensus::marshal::core::{Actor as MarshalActor, Mailbox as MarshalMailbox};
 use commonware_consensus::marshal::standard::{Deferred, Standard};
 use commonware_consensus::marshal::{resolver, Config as MarshalConfig, Start};
-use commonware_consensus::simplex::elector::RoundRobin;
 use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
 use commonware_consensus::simplex::types::{Activity as SimplexActivity, Context as SimplexContext, Finalization};
-use commonware_consensus::simplex::{Config as SimplexConfig, Engine as SimplexEngine, Floor, ForwardingPolicy};
 use commonware_consensus::types::{Epoch, FixedEpocher, Height, ViewDelta};
 use commonware_consensus::{Reporter, Reporters};
 // 2026.7 split the old `Scheme` trait in two: `Verifier` (the verification surface, which
@@ -30,6 +28,7 @@ use commonware_cryptography::certificate::{ConstantProvider, Verifier as _};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_cryptography::sha256::Digest;
 use commonware_cryptography::Digestible;
+use commonware_p2p::utils::mux::{Builder as _, Muxer};
 use commonware_p2p::{Blocker, Provider, Receiver as P2pReceiver, Sender as P2pSender};
 use commonware_parallel::Sequential;
 use commonware_runtime::buffer::paged::CacheRef;
@@ -45,6 +44,7 @@ use crate::block::FsBlock;
 use crate::fs_store::applier::{ApplierMailbox, FsApplier};
 use crate::fs_store::{FsMailbox, FsStore};
 use crate::genesis::fs_genesis_block;
+use crate::rotation::Rotor;
 
 /// The Simplex/marshal certificate scheme (ed25519), same validator set as L2.
 pub(crate) type Sch = ed_scheme::Scheme;
@@ -56,15 +56,15 @@ pub(crate) type FsContext = SimplexContext<Digest, PublicKey>;
 /// embedded context against the consensus context before voting.
 pub type FsBlk<S> = FsBlock<S, Digest, FsContext>;
 /// The marshal `Variant` for the FS block (standard, non-erasure-coded).
-type FsVariant<S> = Standard<FsBlk<S>>;
+pub(crate) type FsVariant<S> = Standard<FsBlk<S>>;
 /// The consensus `Activity` reported by Simplex (notarizations / finalizations).
 type FsActivity = SimplexActivity<Sch, Digest>;
 /// Our automaton/relay: the [`FsMailbox`] wrapped in `Deferred` (== alto's `Marshaled`),
 /// which defers verification to marshal (fast `true` + park-on-miss backfill of the parent).
-type Marshaled<S, E> = Deferred<E, Sch, FsMailbox<S>, FsBlk<S>, FixedEpocher>;
+pub(crate) type Marshaled<S, E> = Deferred<E, Sch, FsMailbox<S>, FsBlk<S>, FixedEpocher>;
 /// The consensus reporter fan-out (alto `engine.rs`): the marshal mailbox is the one real
 /// sink; the second slot is a typed no-op placeholder kept for alignment + future sinks.
-type FsReporter<S> = Reporters<FsActivity, MarshalMailbox<Sch, FsVariant<S>>, Option<NoopReporter>>;
+pub(crate) type FsReporter<S> = Reporters<FsActivity, MarshalMailbox<Sch, FsVariant<S>>, Option<NoopReporter>>;
 /// The marshal actor over the FS block/variant (aliased to keep the [`FsEngine`] field readable).
 type FsMarshalActor<S, E> = MarshalActor<
     E,
@@ -75,9 +75,6 @@ type FsMarshalActor<S, E> = MarshalActor<
     FixedEpocher,
     Sequential,
 >;
-/// The Simplex consensus engine specialized to our scheme / `Deferred` automaton+relay / reporter.
-type FsConsensus<S, E, BL> =
-    SimplexEngine<E, Sch, RoundRobin<commonware_cryptography::Sha256>, BL, Digest, Marshaled<S, E>, Marshaled<S, E>, FsReporter<S>, Sequential>;
 /// The marshal block-backfill resolver tuple (request receiver + resolver mailbox).
 type ResolverTuple = (resolver::handler::Receiver<Digest>, resolver::p2p::Mailbox<Digest, PublicKey>);
 
@@ -85,7 +82,7 @@ type ResolverTuple = (resolver::handler::Receiver<Digest>, resolver::p2p::Mailbo
 /// We have exactly one real consumer (the marshal mailbox), but adopt alto's `Reporters`
 /// tuple shape so a second sink (e.g. an indexer/pusher) can be added without rewiring.
 #[derive(Clone)]
-struct NoopReporter;
+pub(crate) struct NoopReporter;
 
 impl Reporter for NoopReporter {
     type Activity = FsActivity;
@@ -190,6 +187,10 @@ pub struct FsEngineTuning {
     pub replay_buffer: NonZeroUsize,
     /// Items per archive section (immutable archives + marshal's prunable ones).
     pub items_per_section: NonZeroU64,
+    /// Replay-buffer size for each per-epoch Simplex voter journal.
+    pub simplex_replay_buffer: NonZeroUsize,
+    /// Write-buffer size for each per-epoch Simplex voter journal.
+    pub simplex_write_buffer: NonZeroUsize,
 }
 
 impl Default for FsEngineTuning {
@@ -212,6 +213,8 @@ impl Default for FsEngineTuning {
             write_buffer: NonZeroUsize::new(64 * 1024).unwrap(),
             replay_buffer: NonZeroUsize::new(64 * 1024).unwrap(),
             items_per_section: NonZeroU64::new(4096).unwrap(),
+            simplex_replay_buffer: NonZeroUsize::new(1024 * 1024).unwrap(),
+            simplex_write_buffer: NonZeroUsize::new(1024 * 1024).unwrap(),
         }
     }
 }
@@ -261,19 +264,27 @@ where
     S: fp_core::FpSuite,
     E: StoreContext + Spawner + Supervisor + CryptoRng,
     NP: Provider<PublicKey = PublicKey>,
-    BL: Blocker<PublicKey = PublicKey>,
+    BL: Blocker<PublicKey = PublicKey> + Sync,
 {
     fs_handle: FsMailbox<S>,
     store_actor: FsStore<S, E>,
     /// The ordered applier — the sole owner of the recovered state. Constructed in
-    /// [`FsEngine::new`] and spawned explicitly by [`FsEngine::start`] as the fifth listed
+    /// [`FsEngine::new`] and spawned explicitly by [`FsEngine::start`] as the last listed
     /// handle (no hidden components).
     applier: FsApplier<S, E>,
     buffer: buffered::Engine<E, PublicKey, FsBlk<S>, NP>,
     buffer_mailbox: buffered::Mailbox<PublicKey, FsBlk<S>>,
     marshal: FsMarshalActor<S, E>,
     marshaled: Marshaled<S, E>,
-    consensus: FsConsensus<S, E, BL>,
+    /// The per-epoch Simplex lifecycle (unified-plane §5 step 7): spawns one consensus
+    /// instance per `FixedEpocher` epoch and rotates it at each finalized boundary.
+    rotor: Rotor<S, E, BL>,
+    /// Context the three channel [`Muxer`]s (vote / cert / resolver) are built under at
+    /// [`FsEngine::start`] — held here because `new` consumes the assembly context but
+    /// the muxers can only exist once the runtime channel pairs arrive.
+    mux_context: E,
+    /// Mailbox depth for the channel muxers (mirrors [`FsEngineTuning::mailbox_size`]).
+    mux_mailbox_size: usize,
     resolver_tuple: ResolverTuple,
 }
 
@@ -282,7 +293,7 @@ where
     S: fp_core::FpSuite,
     E: StoreContext + Spawner + Supervisor + CryptoRng,
     NP: Provider<PublicKey = PublicKey>,
-    BL: Blocker<PublicKey = PublicKey>,
+    BL: Blocker<PublicKey = PublicKey> + Sync,
 {
     /// Assemble all components (buffer, marshal archives + actor, the `Deferred` automaton,
     /// and the Simplex engine) without spawning any of them. The marshal block-backfill
@@ -401,7 +412,7 @@ where
         // non-durable makes a restarted node stuck rather than served.
         let state = state.recover_with(resume_height, mgmt).await?;
         // The applier owns `state` and runs on its own task — spawned explicitly by
-        // [`FsEngine::start`] as the fifth listed handle — so heavy applies never block the
+        // [`FsEngine::start`] as the last listed handle — so heavy applies never block the
         // front actor's propose/submit path. The front actor takes the applier's typed
         // mailbox + the completion-report receiver.
         let (applier_mailbox, applier_rx) = ApplierMailbox::channel();
@@ -424,38 +435,39 @@ where
             FixedEpocher::new(blocks_per_epoch),
         );
 
-        // (7) the Simplex engine, with the consensus `Reporter` fan-out (marshal mailbox is
-        // the one real sink; the second slot is a typed no-op placeholder for alignment).
-        let reporter: FsReporter<S> = (marshal_mailbox.clone(), Option::<NoopReporter>::None).into();
-        let consensus = SimplexEngine::new(
-            context.child("simplex"),
-            SimplexConfig {
-                scheme,
-                elector: RoundRobin::<commonware_cryptography::Sha256>::default(),
-                blocker,
-                automaton: marshaled.clone(),
-                relay: marshaled.clone(),
-                reporter,
-                strategy: Sequential,
-                partition: format!("{partition_prefix}-simplex"),
-                mailbox_size: tuning.mailbox_size,
-                epoch: Epoch::new(0),
-                floor: Floor::Genesis(genesis_digest),
-                replay_buffer: NonZeroUsize::new(1024 * 1024).unwrap(),
-                write_buffer: NonZeroUsize::new(1024 * 1024).unwrap(),
-                page_cache,
-                leader_timeout: tuning.leader_timeout,
-                certification_timeout: tuning.certification_timeout,
-                timeout_retry: tuning.timeout_retry,
-                activity_timeout: ViewDelta::new(tuning.activity_timeout_views),
-                skip_timeout: ViewDelta::new(tuning.skip_timeout_views),
-                fetch_timeout: tuning.fetch_timeout,
-                fetch_concurrent: tuning.fetch_concurrent,
-                forwarding: ForwardingPolicy::Disabled,
-            },
+        // (7) the per-epoch Simplex lifecycle: instead of ONE engine pinned to epoch 0,
+        // the rotor derives the epoch + certified root from marshal's finalized tip and
+        // runs one Simplex instance per `FixedEpocher` epoch, rotating at each finalized
+        // boundary (unified-plane §5 step 7 — see `crate::rotation`). It packs every
+        // epoch-independent ingredient here; the per-epoch subchannels come from the
+        // muxers `start` builds over the vote/cert/resolver runtime channels.
+        let mux_mailbox_size = tuning.mailbox_size.get();
+        let rotor = Rotor::new(
+            context.child("rotor"),
+            scheme,
+            blocker,
+            marshaled.clone(),
+            marshal_mailbox.clone(),
+            FixedEpocher::new(blocks_per_epoch),
+            tuning,
+            page_cache,
+            partition_prefix,
+            genesis_digest,
         );
 
-        Ok(Self { fs_handle, store_actor, applier, buffer, buffer_mailbox, marshal, marshaled, consensus, resolver_tuple })
+        Ok(Self {
+            fs_handle,
+            store_actor,
+            applier,
+            buffer,
+            buffer_mailbox,
+            marshal,
+            marshaled,
+            rotor,
+            mux_context: context.child("fs_mux"),
+            mux_mailbox_size,
+            resolver_tuple,
+        })
     }
 
     /// Spawn all components in the canonical alto order — **buffer → marshal → application
@@ -463,8 +475,10 @@ where
     /// can always be handled (the application is live before consensus produces activity),
     /// avoiding a startup deadlock (alto `engine.rs:428-444`) — then the ordered
     /// [`FsApplier`](crate::fs_store::applier::FsApplier) (the state owner; its mailbox
-    /// buffers until it drains, so listing it last cannot stall the others). Returns the
-    /// [`FsMailbox`] and the five spawned handles (keep alive; never abort).
+    /// buffers until it drains, so listing it last cannot stall the others). "Consensus"
+    /// here is the channel muxers plus the rotor, which spawns (and rotates) the
+    /// actual per-epoch Simplex instances — see `crate::rotation`. Returns the
+    /// [`FsMailbox`] and the eight spawned handles (keep alive; never abort).
     ///
     /// The four `(sender, receiver)` pairs are the FS-plane p2p channels the caller registered
     /// (node-full's channel-registration site), ids + quotas from `fp_types`:
@@ -474,6 +488,11 @@ where
     /// `FS_BROADCAST_CHANNEL` (7, `BROADCAST_QUOTA_PER_S`). The fifth FS channel —
     /// `FS_BACKFILL_CHANNEL` (6, `BACKFILL_QUOTA_PER_S`) — was already consumed by
     /// [`FsEngine::new`] as `backfill` (the marshal block-backfill resolver).
+    ///
+    /// The vote / cert / resolver channels are wrapped in per-epoch subchannel
+    /// [`Muxer`]s here (frames gain a varint subchannel prefix on the wire — see
+    /// `docs/channels.md` §1); the broadcast channel stays unmuxed (the buffered
+    /// block-gossip engine is epoch-agnostic).
     pub fn start(
         self,
         vote: (impl P2pSender<PublicKey = PublicKey>, impl P2pReceiver<PublicKey = PublicKey>),
@@ -481,16 +500,68 @@ where
         resolver_simplex: (impl P2pSender<PublicKey = PublicKey>, impl P2pReceiver<PublicKey = PublicKey>),
         broadcast: (impl P2pSender<PublicKey = PublicKey>, impl P2pReceiver<PublicKey = PublicKey>),
     ) -> (FsMailbox<S>, Vec<Handle<()>>) {
+        // Per-epoch subchannel muxers over the three Simplex channels. The vote muxer
+        // carries the backup channel: unrouted subchannel traffic (an epoch we are not
+        // running) is the rotor's catch-up wake-up. Each muxer's demux loop runs as its
+        // own task so its stop signal is the runtime's, not any single epoch's.
+        let (vote_mux, vote_handle, backup) = {
+            let (muxer, handle, backup) = Muxer::builder(
+                self.mux_context.child("vote_mux"),
+                vote.0,
+                vote.1,
+                self.mux_mailbox_size,
+            )
+            .with_backup()
+            .build();
+            let run = self.mux_context.child("vote_mux_task").spawn(move |_| async move {
+                if let Err(e) = muxer.run().await {
+                    tracing::warn!(err = ?e, "fs vote muxer stopped");
+                }
+            });
+            (handle, run, backup)
+        };
+        let (cert_mux, cert_handle) = {
+            let (muxer, handle) = Muxer::new(
+                self.mux_context.child("cert_mux"),
+                certificate.0,
+                certificate.1,
+                self.mux_mailbox_size,
+            );
+            let run = self.mux_context.child("cert_mux_task").spawn(move |_| async move {
+                if let Err(e) = muxer.run().await {
+                    tracing::warn!(err = ?e, "fs cert muxer stopped");
+                }
+            });
+            (handle, run)
+        };
+        let (resolver_mux, resolver_handle) = {
+            let (muxer, handle) = Muxer::new(
+                self.mux_context.child("resolver_mux"),
+                resolver_simplex.0,
+                resolver_simplex.1,
+                self.mux_mailbox_size,
+            );
+            let run = self.mux_context.child("resolver_mux_task").spawn(move |_| async move {
+                if let Err(e) = muxer.run().await {
+                    tracing::warn!(err = ?e, "fs resolver muxer stopped");
+                }
+            });
+            (handle, run)
+        };
+
         // `vec!` elements evaluate left-to-right, so this fixes the canonical alto order:
-        // buffer → marshal (drives the `Deferred` automaton + finalized-block delivery to the
-        // FsMailbox) → application (the FS state actor, live BEFORE consensus) → consensus —
-        // then the ordered applier, spawned explicitly here (previously hidden inside the
-        // front actor's run loop) as the fifth listed handle.
+        // buffer → marshal (drives the `Deferred` automaton + finalized-block delivery to
+        // the FsMailbox) → application (the FS state actor, live BEFORE consensus) → the
+        // three channel muxers → the rotor (which spawns the per-epoch Simplex instances)
+        // — then the ordered applier as the last listed handle.
         let handles = vec![
             self.buffer.start(broadcast),
             self.marshal.start(self.marshaled, self.buffer_mailbox, self.resolver_tuple),
             self.store_actor.start(),
-            self.consensus.start(vote, certificate, resolver_simplex),
+            vote_handle,
+            cert_handle,
+            resolver_handle,
+            self.rotor.start((vote_mux, backup), cert_mux, resolver_mux),
             self.applier.start(),
         ];
         (self.fs_handle, handles)

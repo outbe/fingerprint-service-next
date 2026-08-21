@@ -174,7 +174,7 @@ noise against 7-day epochs and 21-day retention windows.
 | Directory status / lifecycle bridge (`wiring.rs:915-943`) | `epoch_statuses(day-from-height)` | `epoch_statuses(day-from-ts)`; `derive_status` unchanged |
 | `crossover_grace` (`wiring.rs:83-88, 640-644`) | Derived from the anchor, clamped `[1 s, 10 s]` to survive compressed anchors | A plain real-seconds constant; the clamp hack dies |
 | Config: `dedup.block_interval_secs` | Feeds the anchor | **Removed.** No remaining role (idle pace is a code constant) |
-| Config: `dedup.blocks_per_epoch` / `FixedEpocher` | Consensus-epoch partitioning, hardcoded epoch 0 | **Untouched.** Separate open item (`unified-plane-architecture.md` step 7); unrelated to key epochs |
+| Config: `dedup.blocks_per_epoch` / `FixedEpocher` | Consensus-epoch partitioning | **Untouched** here; per-epoch rotation landed separately (`unified-plane-architecture.md` step 7, `fp-consensus/src/rotation.rs`); unrelated to key epochs |
 | gRPC boundary (`fp-grpc/convert.rs`, `service.rs`, `compute.rs`) | `epoch_of(settlement, genesis_secs)` | **Unchanged** — and now provably consistent with the consensus clock |
 
 ## 5. Ordering within one applied block

@@ -913,7 +913,7 @@ plan violation.
 
 | deferred item | landing site the refactor prepares | pick up when |
 |---|---|---|
-| unified-plane §5 step 7: consensus-epoch rotation (today `Epoch::new(0)`/`Floor::Genesis` hardcoded, `marshal.rs:1210`) | `fp-consensus/engine.rs` (Phase 2 creates it); Phase 1's step-ledger keeps it visibly open | before first production deployment — committee membership changes must map to consensus epochs; fresh-genesis freedom makes it cheapest now-ish |
+| unified-plane §5 step 7: consensus-epoch rotation | **DONE** — landed as `fp-consensus/src/rotation.rs` (per-epoch Simplex instances over muxed subchannels + hint-driven catch-up); the unified-plane §5 ledger records the as-built shape | — (landed) |
 | sealing phases 2–3 (AttestationVerifier, f_fold, two-step seal) | pure seal-decision module (Phase 5) — checks slot in beside count-binding and Phase 7's sum-binding; v2 fields already carried | the sealing plan's phase 2 starts (external protocol doc drives timing) |
 | attestation/TEE-sig verification (fields carried unverified) | same seam; per-handler "intentionally unread" notes (Phase 1) | same trigger as sealing phase 2 |
 | gateway HA / remote front-door topology | `frontdoor.rs` + `OprfBackend` seam — backends multiply without touching the eval actor | a second front-door host is provisioned |
