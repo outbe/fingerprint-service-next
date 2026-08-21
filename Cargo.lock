@@ -1611,7 +1611,7 @@ dependencies = [
 
 [[package]]
 name = "fp-bin"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "ark-bn254",
@@ -1648,7 +1648,7 @@ dependencies = [
 
 [[package]]
 name = "fp-canonical"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "hex",
  "thiserror 2.0.19",
@@ -1656,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "fp-client"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "fp-grpc",
  "pilota",
@@ -1667,7 +1667,7 @@ dependencies = [
 
 [[package]]
 name = "fp-config"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "fp-canonical",
@@ -1679,7 +1679,7 @@ dependencies = [
 
 [[package]]
 name = "fp-consensus"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ark-bn254",
  "bytes",
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "fp-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ark-bn254",
  "ark-ff",
@@ -1734,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "fp-grpc"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ark-bn254",
  "bs58",
@@ -1763,7 +1763,7 @@ dependencies = [
 
 [[package]]
 name = "fp-node"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "commonware-codec",
  "commonware-cryptography",
@@ -1779,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "fp-p2p"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ark-bn254",
  "blst",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "fp-state"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ark-bn254",
  "ark-ff",
@@ -1826,7 +1826,7 @@ dependencies = [
 
 [[package]]
 name = "fp-types"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "commonware-codec",
