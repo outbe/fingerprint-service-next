@@ -14,7 +14,7 @@
 //!   the gRPC backend and the DKG agreement seam.
 //! - [`policy`] is the block-budget + idle-pace policy the leader's `Build` applies.
 //! - [`FsEngine`](crate::engine::FsEngine) assembles this subsystem with the marshal/Simplex
-//!   stack (see [`crate::engine`]) and spawns the applier as its fifth listed handle.
+//!   stack (see [`crate::engine`]) and spawns the applier as its last listed handle.
 //!
 //! `FsCommand` is not `Eq`/`Hash`/`PartialEq` (its `Sharing`/`QualifiedLogs` payloads
 //! aren't), so — unlike the dedup store — the mempool and the sync-reply waiters are keyed

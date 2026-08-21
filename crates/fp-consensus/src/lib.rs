@@ -12,6 +12,10 @@
 //!   idle-pace [`policy`](fs_store::policy).
 //! - [`engine`] — [`FsEngine`](engine::FsEngine)
 //!   (`Deferred`/`Marshaled` + Simplex + marshal + broadcast + backfill).
+//! - `rotation` — the per-epoch Simplex lifecycle: one consensus instance per
+//!   `FixedEpocher` epoch over per-epoch muxed subchannels, rotated at each finalized
+//!   boundary, with the backup-channel → `hint_finalized` catch-up for nodes that
+//!   rejoin epochs late (unified-plane §5 step 7).
 //! - [`genesis`] — the deterministic height-0 genesis anchor block.
 //! - [`agreement`] — the consensus-backed [`DkgAgreement`](fp_state::management::DkgAgreement)
 //!   ([`FsConsensusAgreement`](agreement::FsConsensusAgreement)) over the one log.
@@ -27,6 +31,7 @@ pub mod engine;
 pub mod fs_store;
 pub mod genesis;
 pub mod keyring;
+mod rotation;
 
 pub use engine::{FsBlk, FsEngine, FsEngineConfig, FsEngineTuning};
 pub use fs_store::{FsMailbox, FsStore, FsStoreMessage, FsSubmitError};

@@ -1,7 +1,7 @@
 //! The ordered [`FsApplier`] task — the sole owner of [`FsState`] — plus its typed
 //! [`ApplierMailbox`] / [`ApplierMessage`] protocol and the [`ApplyDone`] completion report.
 //! Constructed and spawned explicitly by [`FsEngine`](crate::engine::FsEngine) (`new` builds
-//! it beside the front actor; `start` spawns it as the fifth listed handle).
+//! it beside the front actor; `start` spawns it as the last listed handle).
 
 use std::collections::BTreeMap;
 use std::time::Instant;

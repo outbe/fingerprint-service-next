@@ -1,6 +1,6 @@
 # Unified FS Consensus Plane — Design
 
-**Status:** implemented (as-built reference; §5 step 7 open) · **Scope:** the FS node (Simplex instance #2) · **Supersedes:** the two-engine (mgmt + dedup) split
+**Status:** implemented (as-built reference) · **Scope:** the FS node (Simplex instance #2) · **Supersedes:** the two-engine (mgmt + dedup) split
 
 ## 1. Summary
 
@@ -304,7 +304,7 @@ backstop), and thereafter the `fp-consensus::keyring` driver rolls forward autom
 
 ## 5. Migration order + status ledger
 
-Steps 1–6 and 8 are DONE; step 7 is the one OPEN item.
+All eight steps are DONE.
 
 | step | status | action | landed in |
 |---|---|---|---|
@@ -314,7 +314,7 @@ Steps 1–6 and 8 are DONE; step 7 is the one OPEN item.
 | 4 | DONE | the DKG agreement holds the pre-booted `FsMailbox` (submit `AgreeQualifiedLogs`, inspect `dkg_qualified`) | `crates/fp-consensus/src/agreement.rs` |
 | 5 | DONE | epoch lifecycle driven: the keyring driver proposes `Finalize` for the gen-0 boot rounds, rollover boundaries and each reshare; `apply_status` wired via the lifecycle bridge (Expired-erase + `DestructionAck`); shards generation-tagged, gateway version-matches | `crates/fp-consensus/src/keyring/`, `bin/src/engine/wiring.rs`, `crates/fp-p2p/src/eval/` |
 | 6 | DONE | unified plane inherits the dedup namespace (renamed `FS_NAMESPACE` in refactor Phase 2) + the dedup genesis; `MGMT_NAMESPACE`/`mgmt_genesis` deleted; the DKG agreement signs/orders under the FS namespace | `crates/fp-types/src/lib.rs:29` |
-| 7 | **OPEN** | wire real per-epoch **consensus** rotation — today hardcoded `Epoch::new(0)` + `Floor::Genesis` (`crates/fp-consensus/src/engine.rs:373-374`); `Start::Floor` sync for long-run liveness/catch-up | `crates/fp-consensus/src/engine.rs` |
+| 7 | DONE | per-epoch **consensus** rotation: the rotor runs one Simplex instance per `FixedEpocher` epoch (epoch + floor derived from marshal's finalized tip — `Floor::Finalized` mid-epoch, `Floor::Genesis(boundary)` at an opening) over per-epoch **muxed subchannels** on the existing vote/cert/resolver channels (subchannel id = epoch; varint prefix on the wire, no new channel ids), rotating at each finalized boundary and pruning the retired instance's journal with one rotation of grace. Long-run catch-up: the vote muxer's backup channel (traffic on a subchannel above the running epoch) triggers `marshal.hint_finalized(last(s-1), [peer])` — a targeted, verified certificate fetch + ordered block repair, never a floor jump (full replay stands until FR-13 state sync) | `crates/fp-consensus/src/rotation.rs`, `crates/fp-consensus/src/engine.rs` |
 | 8 | DONE | `start_mgmt_engine`, `MgmtStore`, body-relay task, `Finalizer`, `CmdBlock` deleted; the mgmt channel ids freed (2 reused for DIRECTORY; the interim reuse of 10 for a separate reshare channel, and the 3/4 gaps, were later erased by the refactor Phase 6 merge + renumber below); OPRF (ch 0, 1) untouched; `LocalAgreement` kept for tests | — |
 
 **Channels: 11 ids → 8 in use (as built — the refactor Phase 6 merge + renumber)**
@@ -339,11 +339,13 @@ overflow) is `docs/channels.md` §1.
 3. **`Finalize`** — kept as-is (carries the full `Sharing` inline; now with a `generation` field).
 4. **`verify()`** — stays **structural-only** (`crates/fp-consensus/src/fs_store/ingress.rs:292`);
    semantic validity is decided deterministically at apply. Correct — keep.
-5. **Consensus-epoch rotation** — to be **wired** (step 7, the one open item); today hardcoded
-   `Epoch::new(0)` + `Floor::Genesis` (`crates/fp-consensus/src/engine.rs:373-374`).
+5. **Consensus-epoch rotation** — one Simplex instance per epoch, rotated by the rotor
+   (`crates/fp-consensus/src/rotation.rs`; step 7 of §5). Epoch subchannels are muxed onto the
+   existing vote/cert/resolver channels; catch-up is hint-driven ordered repair, not a floor
+   jump — state sync (`Start::Floor` proper) waits on FR-13.
 
 ---
 
 *Anchors are `file:line` into the current tree (they point at the item or its immediately preceding
 doc-comment/attribute). Diagrams are Mermaid. This doc is the implementation reference; §5 records
-each step's status (step 7 remains open).*
+each step's status (all eight done).*

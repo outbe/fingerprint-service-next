@@ -76,7 +76,7 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
     ///
     /// The applier — the sole owner of [`FsState`](fp_state::fs::FsState) — is constructed
     /// and spawned by [`FsEngine`](crate::engine::FsEngine) (`new` builds it, `start` spawns
-    /// it as the fifth listed handle); this front actor takes its typed [`ApplierMailbox`]
+    /// it as the last listed handle); this front actor takes its typed [`ApplierMailbox`]
     /// plus the completion-report receiver so heavy applies never block the propose/submit
     /// path.
     pub fn new(
