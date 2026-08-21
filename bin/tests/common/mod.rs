@@ -413,15 +413,28 @@ pub struct MeshOpts {
     /// fail-safe keyring-driver rounds that retry until the mesh completes (there is no
     /// warmup knob to absorb it, and no one-shot DKG to kill a node).
     pub profile: &'static str,
+    /// `mesh.handshakes_per_ip_per_sec` when `Some` — the config-governed per-source-IP
+    /// handshake quota. `None` ships the production default (128/s), which four hosts
+    /// sharing `127.0.0.1` never touch; `mesh_recommended.rs` pins `1` to reconstruct the
+    /// serialised-clique boot the old upstream quota used to force.
+    pub handshakes_per_ip_per_sec: Option<u32>,
+    /// `mesh.peer_connection_cooldown_secs` when `Some`. `None` ships the production
+    /// default (30 s); loopback clusters pin `1` — a dial that races a peer's bind (or
+    /// lands on `::1` in the DNS cases) must retry in seconds, not sit out a
+    /// production-length cooldown.
+    pub peer_connection_cooldown_secs: Option<u64>,
 }
 
 impl MeshOpts {
     /// The shape every mesh test used before any of them varied it: IP-addressed loopback peers,
-    /// upstream's demo profile.
+    /// upstream's demo profile, and the 1 s cooldown loopback timing has always relied on
+    /// (it was `local`'s value before the cooldown became config-governed).
     pub const LOOPBACK: Self = Self {
         peer_host: "127.0.0.1",
         egress: None,
         profile: "local",
+        handshakes_per_ip_per_sec: None,
+        peer_connection_cooldown_secs: Some(1),
     };
 }
 
@@ -436,11 +449,11 @@ pub fn spawn_mesh_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
 /// committee is the declared peer list.
 ///
 /// `allow_private_ips = true` is REQUIRED on loopback and is not incidental: `is_global` excludes
-/// loopback, so under the default every peer would be undialable. `mesh.profile` is the caller's
-/// (`MeshOpts::profile`) because it is the one thing a loopback box makes expensive:
-/// `recommended()` admits ONE inbound handshake per source IP per 5 s and then holds a failed
-/// peer down for a 60 s cooldown, which serialises four hosts that all share `127.0.0.1` — see
-/// `mesh_recommended.rs`.
+/// loopback, so under the default every peer would be undialable. The handshake quota and peer
+/// cooldown are config-governed (`P2pTuning`; the defaults are shared-source-IP-safe), so the
+/// profile no longer decides them — a test that needs upstream's old serialised-clique behaviour
+/// pins the quota keys explicitly (`mesh_recommended.rs`), and loopback clusters pin the 1 s
+/// cooldown their timing has always assumed (`MeshOpts::LOOPBACK`).
 ///
 /// Writes `dir/node{i}.conf` and `dir/node{i}.key`; the configs are readable back through
 /// `fp_bin::config::Config` so a test can assert what each host resolved.
@@ -459,13 +472,19 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
         .collect();
     // The cluster-wide half: byte-identical in every host's config, which is the property the
     // gen-0 `Finalize` members bytes depend on.
-    let cluster_block = format!(
+    let mut cluster_block = format!(
         "  committee_peers = [\n    {}\n  ]\n  \
          profile           = \"{}\"\n  \
          allow_private_ips = true\n",
         peers.join("\n    "),
         mesh.profile,
     );
+    if let Some(rate) = mesh.handshakes_per_ip_per_sec {
+        cluster_block.push_str(&format!("  handshakes_per_ip_per_sec = {rate}\n"));
+    }
+    if let Some(secs) = mesh.peer_connection_cooldown_secs {
+        cluster_block.push_str(&format!("  peer_connection_cooldown_secs = {secs}\n"));
+    }
 
     let mut kids = Vec::with_capacity(opts.n);
     for i in 0..opts.n {

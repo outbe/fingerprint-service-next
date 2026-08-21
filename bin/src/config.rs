@@ -173,12 +173,50 @@ pub struct MeshConfig {
     /// already-connected peer is still refused. Prefer a correct `egress`.
     #[serde(default)]
     pub bypass_ip_check: bool,
+    /// **Cluster-wide.** Inbound handshakes allowed per source IP per second (≥ 1; default
+    /// 128, [`P2pTuning::DEFAULT_HANDSHAKES_PER_IP_PER_SEC`]). Applied over the profile,
+    /// whose upstream quota (`recommended`: ONE per 5 s) assumed each peer arrives from its
+    /// own source IP — behind shared NAT or a load balancer without client-IP preservation,
+    /// the whole mesh's handshakes serialise behind one per-IP quota. The visible symptom is
+    /// a PARTIAL mesh: consensus limps on through relayed certificates while the
+    /// full-pairwise DKG boot fails every wave with "gathered k of n dealer logs". The
+    /// default is sized so a whole committee behind one source IP never throttles.
+    ///
+    /// [`P2pTuning::DEFAULT_HANDSHAKES_PER_IP_PER_SEC`]: crate::mesh::P2pTuning::DEFAULT_HANDSHAKES_PER_IP_PER_SEC
+    #[serde(default = "MeshConfig::default_handshakes_per_ip_per_sec")]
+    pub handshakes_per_ip_per_sec: u32,
+    /// **Cluster-wide.** Inbound handshakes allowed per source /24 (v4) / /48 (v6) subnet per
+    /// second (≥ 1; default 256) — the same shared-source headroom as
+    /// `handshakes_per_ip_per_sec`, one aggregation level up.
+    #[serde(default = "MeshConfig::default_handshakes_per_subnet_per_sec")]
+    pub handshakes_per_subnet_per_sec: u32,
+    /// **Cluster-wide.** Seconds a failed or closed peer connection waits before the next
+    /// attempt to the SAME peer (default 30; upstream `recommended` used 60). Applied over
+    /// the profile: a throttled or flapping mesh heals in tens of seconds instead of
+    /// minutes, while the dialer's own frequency still paces attempts.
+    #[serde(default = "MeshConfig::default_peer_connection_cooldown_secs")]
+    pub peer_connection_cooldown_secs: u64,
 }
 
 impl MeshConfig {
     /// Default mesh profile (`recommended` — upstream's production timings).
     fn default_profile() -> String {
         "recommended".to_string()
+    }
+
+    /// Default `handshakes_per_ip_per_sec` — the one value, owned by [`crate::mesh::P2pTuning`].
+    fn default_handshakes_per_ip_per_sec() -> u32 {
+        crate::mesh::P2pTuning::DEFAULT_HANDSHAKES_PER_IP_PER_SEC
+    }
+
+    /// Default `handshakes_per_subnet_per_sec` — the one value, owned by [`crate::mesh::P2pTuning`].
+    fn default_handshakes_per_subnet_per_sec() -> u32 {
+        crate::mesh::P2pTuning::DEFAULT_HANDSHAKES_PER_SUBNET_PER_SEC
+    }
+
+    /// Default `peer_connection_cooldown_secs` — the one value, owned by [`crate::mesh::P2pTuning`].
+    fn default_peer_connection_cooldown_secs() -> u64 {
+        crate::mesh::P2pTuning::DEFAULT_PEER_CONNECTION_COOLDOWN_SECS
     }
 }
 
@@ -531,11 +569,28 @@ mod tests {
         assert_eq!(mesh.committee_peers[0].address, "fp0.example.net:18100");
         assert_eq!(mesh.committee_peers[0].egress.as_deref(), Some("203.0.113.10"));
         assert_eq!(mesh.committee_peers[2].egress, None, "a plain IP peer omits egress");
-        // The three optional cluster-wide knobs and their documented defaults.
+        // The optional cluster-wide knobs and their documented defaults.
         assert_eq!(mesh.profile, "recommended", "the production profile is the mesh-mode default");
         assert!(!mesh.allow_private_ips);
         assert!(!mesh.bypass_ip_check);
         assert_eq!(mesh.directory_server, None);
+        // The p2p tuning defaults are the one set of values `P2pTuning` owns — pinned here so
+        // the serde attributes cannot drift from the constants (or from `default.conf`'s text).
+        assert_eq!(
+            mesh.handshakes_per_ip_per_sec,
+            crate::mesh::P2pTuning::DEFAULT_HANDSHAKES_PER_IP_PER_SEC,
+        );
+        assert_eq!(mesh.handshakes_per_ip_per_sec, 128, "default.conf documents 128");
+        assert_eq!(
+            mesh.handshakes_per_subnet_per_sec,
+            crate::mesh::P2pTuning::DEFAULT_HANDSHAKES_PER_SUBNET_PER_SEC,
+        );
+        assert_eq!(mesh.handshakes_per_subnet_per_sec, 256, "default.conf documents 256");
+        assert_eq!(
+            mesh.peer_connection_cooldown_secs,
+            crate::mesh::P2pTuning::DEFAULT_PEER_CONNECTION_COOLDOWN_SECS,
+        );
+        assert_eq!(mesh.peer_connection_cooldown_secs, 30, "default.conf documents 30");
         assert!(matches!(cfg.mode().expect("mesh mode"), IdentityMode::Mesh(_)));
         // `node.index` survives as storage identity; the seed scalars are simply absent.
         assert_eq!(cfg.node.index, 0);
@@ -690,6 +745,8 @@ mod tests {
             // mesh { … } (+ peer entries) — documentation-only, commented out
             "listen", "private_key_file", "committee_peers", "light_peers",
             "directory_server", "profile", "allow_private_ips", "bypass_ip_check",
+            "handshakes_per_ip_per_sec", "handshakes_per_subnet_per_sec",
+            "peer_connection_cooldown_secs",
             "public_key", "address", "egress",
             // committee { … }
             "combine_timeout_ms", "dkg_phase_timeout_secs", "boot_agreement_timeout_secs",

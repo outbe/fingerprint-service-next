@@ -87,6 +87,10 @@ const DNS_MESH: MeshOpts = MeshOpts {
     peer_host: "localhost",
     egress: Some("127.0.0.1"),
     profile: "local",
+    handshakes_per_ip_per_sec: None,
+    // The ~half of dials that land on `[::1]` (see above) are absorbed by retrying in
+    // seconds — the timing this DNS case has always assumed.
+    peer_connection_cooldown_secs: Some(1),
 };
 
 const OPTS: ClusterOpts = ClusterOpts {
@@ -384,6 +388,8 @@ async fn an_unresolvable_peer_name_is_only_a_debug_log_in_the_dialer() {
         peer_host: "fp-node.invalid",
         egress: Some("127.0.0.1"),
         profile: "local",
+        handshakes_per_ip_per_sec: None,
+        peer_connection_cooldown_secs: Some(1),
     };
     let opts = ClusterOpts {
         base_port: PROBE_BASE,
@@ -453,6 +459,8 @@ async fn a_wrong_egress_is_refused_before_the_handshake() {
         peer_host: "localhost",
         egress: Some("127.0.0.2"), // loopback, so `allow_private_ips` accepts it — just not ours
         profile: "local",
+        handshakes_per_ip_per_sec: None,
+        peer_connection_cooldown_secs: Some(1),
     };
     let opts = ClusterOpts {
         base_port: PROBE_BASE,

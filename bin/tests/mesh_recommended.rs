@@ -1,53 +1,61 @@
-//! Multi-process e2e for the **production p2p profile**: the committee of `mesh_mode.rs` with
-//! `mesh.profile = "recommended"` instead of `"local"`.
+//! Multi-process e2e for the **production p2p profile under a throttled mesh**: the committee
+//! of `mesh_mode.rs` with `mesh.profile = "recommended"`, plus the handshake quota pinned to
+//! its tightest expressible value through the config-governed tuning keys.
 //!
-//! Every other mesh test runs `"local"`, which upstream documents as *not recommended in
-//! production*. It is used because four nodes on one box share one source IP, and `recommended()`
-//! is built for hosts that do not:
+//! The handshake quota and peer cooldown are CONFIG-governed now (`P2pTuning`; shipped
+//! defaults 128/s per IP, 30 s cooldown — sized so peers sharing a source IP never throttle),
+//! so the `recommended` profile alone no longer serialises a shared-loopback clique the way
+//! upstream's built-ins (1 handshake per IP per 5 s, 60 s cooldown) used to. This test pins
+//! that adversarial posture back on deliberately:
 //!
-//! | knob | `local` | `recommended` |
+//! | knob | shipped default | pinned here |
 //! |---|---|---|
-//! | `allowed_handshake_rate_per_ip` | 16/s | **1 per 5 s** |
-//! | `peer_connection_cooldown` | 1 s | **60 s** |
-//! | `dial_frequency` | 500 ms | 1 s |
+//! | `handshakes_per_ip_per_sec` | 128 | **1** |
+//! | `peer_connection_cooldown_secs` | 30 | **60** |
 //!
-//! On shared loopback those two combine into a hard, quantised cost. Each listener admits ONE
-//! inbound handshake per 5 s from `127.0.0.1`, so of the three peers dialing a given host inside
-//! the first seconds, two are turned away before the handshake
-//! (`.../lookup/actors/listener.rs:250`, `ip exceeded handshake rate limit`). A turned-away dial
-//! releases its reservation, and `Record::reserve` has already pushed `next_reservable_at` out by
-//! the 60 s cooldown — so the retry is a full **round** later, not a second later. A four-node
-//! clique needs six links and gets ~4 in round 1, so it costs two or three rounds.
+//! On shared loopback those two combine into a hard, quantised cost. Four nodes start
+//! simultaneously and each listener sees several handshakes from `127.0.0.1` in the same
+//! first second, so all but one are turned away before the handshake
+//! (`.../lookup/actors/listener.rs`, `ip exceeded handshake rate limit`). A turned-away dial
+//! releases its reservation, and `Record::reserve` has already pushed `next_reservable_at` out
+//! by the 60 s cooldown — so the retry is a full **round** later, not a second later. A
+//! four-node clique needs six links, so it costs one or more rounds. That serialised-then-
+//! converged boot is exactly the shape a mis-set production topology (e.g. every peer arriving
+//! through one load-balancer source IP) produces — and pinning it through the config keys also
+//! proves, end-to-end in real processes, that the tuning keys reach the transport.
 //!
 //! The boot DKG used to be **one-shot** behind a `mesh_warmup_secs` sleep, and this test's
 //! original job was measuring how much warmup the profile needed (300 s, measured). That
 //! knob is DELETED (refactoring plan §6.1): gen-0 boot ceremonies are keyring-driver
 //! rounds now — height-anchored, retried fail-safe until the whole committee is connected
-//! — so the question this test answers became "does a committee under the production
-//! handshake profile CONVERGE on shared loopback through those retries, and did the
-//! profile's quota really bite while it did".
+//! — so the question this test answers became "does a committee CONVERGE on shared loopback
+//! through those retries while the handshake quota really bites".
 //!
 //! # Measured, on this box (pre-§6.1, still the formation-cost reference)
 //!
-//! Mesh completion (every node holding all three peers), 13 runs of four `node-full` processes on
-//! `127.0.0.1` under `recommended`: **78, 86, 88, 93, 101, 102, 106, 109, 109, 114, 115, 115,
-//! 118 s** — i.e. two to three 60–90 s rounds, never the sub-2 s that `local` gives. The
-//! serve budget below is that worst formation plus generous slack for the retry cadence
-//! (a failed boot attempt is bounded by its phase deadlines and re-anchors on a later
-//! finalized height) and the four serialized DKGs themselves.
+//! Mesh completion (every node holding all three peers), 13 runs of four `node-full` processes
+//! on `127.0.0.1` under upstream `recommended`'s built-in 1-per-5 s quota: **78, 86, 88, 93,
+//! 101, 102, 106, 109, 109, 114, 115, 115, 118 s** — i.e. two to three 60–90 s rounds, never
+//! the sub-2 s an unthrottled clique gives. The pinned reconstruction (1/s instead of
+//! 1-per-5 s, same 60 s cooldown) is quantised by the same cooldown rounds, so it lands in
+//! the same order of magnitude; the serve budget below is that worst formation plus generous
+//! slack for the retry cadence (a failed boot attempt is bounded by its phase deadlines and
+//! re-anchors on a later finalized height) and the four serialized DKGs themselves.
 //!
 //! # Why this test cannot pass vacuously
 //!
-//! A `profile` typo, or a harness that quietly fell back to `local`, would make this test *faster*
-//! and still green. Three assertions close that off before any behaviour is asserted:
-//!   * the config each node is running resolves to `P2pPolicy::Mesh { profile: Recommended, .. }`;
-//!   * the cluster logged `ip exceeded handshake rate limit` — a line the 16/s `local` quota
-//!     cannot produce here;
+//! A tuning-key typo, or a harness that quietly dropped the pinned quota, would make this test
+//! *faster* and still green. Three assertions close that off before any behaviour is asserted:
+//!   * the config each node is running resolves to `P2pPolicy::Mesh` with the Recommended
+//!     profile AND the pinned tuning (1 handshake/s per IP, 60 s cooldown) — proving the keys
+//!     travelled config → resolve → policy;
+//!   * the cluster logged `ip exceeded handshake rate limit` — a line the shipped 128/s
+//!     default cannot produce from four loopback hosts;
 //!   * mesh completion took longer than [`MIN_FORMATION_SECS`], read out of the nodes' own log
-//!     timestamps. This cluster, run with the single word `recommended` changed to `local`,
-//!     completes in **1.6 s** (per-node 0.5–1.6) against **115 s** under `recommended` — the
-//!     threshold sits in a two-order-of-magnitude gap, so it discriminates the profiles without
-//!     pinning any timing.
+//!     timestamps. This cluster, run without the pinned quota keys, completes in under 2 s
+//!     (measured 1.6 s under `local`'s 16/s, and the shipped default is 8× looser still)
+//!     against ~2 min throttled — the threshold sits in a two-order-of-magnitude gap, so it
+//!     discriminates throttled from unthrottled without pinning any timing.
 //!
 //! Slow by construction (a ~2 min mesh formation under the production profile, then the
 //! DKGs), so `#[ignore]`d — run with
@@ -84,19 +92,25 @@ const GRPC_BASE: u16 = 53_500;
 /// returns as soon as the committee serves.
 const SERVE_BUDGET: Duration = Duration::from_secs(420);
 
-/// The mesh must take LONGER than this to form, or the profile under test is not the one being
-/// exercised. Well above `local`'s sub-2 s and well below every `recommended` measurement (78 s
-/// was the fastest of 13), so it discriminates the two profiles without pinning the timing.
+/// The mesh must take LONGER than this to form, or the pinned throttling posture is not the
+/// one being exercised. Well above an unthrottled clique's sub-2 s and well below every
+/// throttled measurement (78 s was the fastest of 13 under upstream's tighter 1-per-5 s), so
+/// it discriminates throttled from unthrottled without pinning the timing.
 const MIN_FORMATION_SECS: f64 = 30.0;
 
 const RECOMMENDED_MESH: MeshOpts = MeshOpts {
-    // IP-addressed peers, exactly as `mesh_mode.rs` writes them: `profile` is the ONE variable
-    // this test changes. (Names are `mesh_dns.rs`'s subject, and `localhost` resolving to both
-    // `127.0.0.1` and `::1` would put half of all dials on a dead address — under a 60 s cooldown
-    // that would confound the measurement above with a second, unrelated cost.)
+    // IP-addressed peers, exactly as `mesh_mode.rs` writes them. (Names are `mesh_dns.rs`'s
+    // subject, and `localhost` resolving to both `127.0.0.1` and `::1` would put half of all
+    // dials on a dead address — under a 60 s cooldown that would confound the measurement
+    // above with a second, unrelated cost.)
     peer_host: "127.0.0.1",
     egress: None,
     profile: "recommended",
+    // The adversarial posture this test exists for (see the module doc): the tightest
+    // expressible per-IP quota plus upstream `recommended`'s original 60 s cooldown — the
+    // shipped defaults (128/s, 30 s) deliberately never throttle a shared-source clique.
+    handshakes_per_ip_per_sec: Some(1),
+    peer_connection_cooldown_secs: Some(60),
 };
 
 const OPTS: ClusterOpts = ClusterOpts {
@@ -255,9 +269,10 @@ async fn the_production_handshake_profile_converges_on_shared_loopback() {
     let opts = ClusterOpts { genesis_secs: genesis, ..OPTS };
     let mut cluster = common::spawn_mesh_cluster_with(&dir, &opts, &RECOMMENDED_MESH);
 
-    // 0. Before anything else: every node really is running the production profile. A `profile`
-    // typo is a load error, but a harness that wrote `"local"` would be a green test proving
-    // nothing, so this is read back out of the file each node is running.
+    // 0. Before anything else: every node really is running the production profile WITH the
+    // pinned throttling posture. A key typo is a load error, but a harness that quietly
+    // dropped the tuning keys would be a green test proving nothing, so this is read back out
+    // of the file each node is running.
     for i in 0..N {
         let path = dir.join(format!("node{i}.conf"));
         let cfg = Config::load(path.to_str().unwrap()).expect("the node's own config");
@@ -267,8 +282,13 @@ async fn the_production_handshake_profile_converges_on_shared_loopback() {
                 profile: MeshProfile::Recommended,
                 allow_private_ips: true,
                 bypass_ip_check: false,
+                tuning: fp_bin::mesh::P2pTuning {
+                    handshakes_per_ip_per_sec: std::num::NonZeroU32::new(1).unwrap(),
+                    peer_connection_cooldown_secs: 60,
+                    ..fp_bin::mesh::P2pTuning::default()
+                },
             },
-            "node {i} is not running the production profile"
+            "node {i} is not running the production profile with the pinned quota"
         );
     }
 
@@ -309,9 +329,9 @@ async fn the_production_handshake_profile_converges_on_shared_loopback() {
     );
     assert_eq!(winner.as_slice(), &ctx_a[..], "the winning cursor is node 0's first claim");
 
-    // 3. **The quota really bit.** Under `local`'s 16 handshakes/s per IP this cluster connects in
-    // under two seconds and never logs a rate-limit rejection; under `recommended` the shared
-    // `127.0.0.1` is throttled to one per 5 s. If this assertion ever stops holding, the test has
+    // 3. **The quota really bit.** Under the shipped 128/s default this cluster connects in
+    // under two seconds and never logs a rate-limit rejection; with the pinned 1/s the shared
+    // `127.0.0.1` throttles the clique. If this assertion ever stops holding, the test has
     // stopped exercising the thing it is named after.
     let rejected: usize = (0..N)
         .map(|i| {
@@ -323,7 +343,7 @@ async fn the_production_handshake_profile_converges_on_shared_loopback() {
     assert!(
         rejected > 0,
         "no node turned away an inbound handshake on the per-source-IP quota — four hosts sharing \
-         127.0.0.1 under `recommended` must, so this run did not use that profile's limits"
+         127.0.0.1 under the pinned 1/s quota must, so this run did not apply the tuning keys"
     );
 
     // 4. …and the cost it imposes is the one the fail-safe boot retries absorb: the mesh took
@@ -340,8 +360,8 @@ async fn the_production_handshake_profile_converges_on_shared_loopback() {
     assert!(
         slowest > MIN_FORMATION_SECS,
         "the mesh completed in {slowest:.1}s (per-node {formation:?}), faster than \
-         {MIN_FORMATION_SECS}s — that is `local` timing, so the 60 s cooldown and the per-IP \
-         handshake quota were not in force and this test proves nothing about `recommended`"
+         {MIN_FORMATION_SECS}s — that is unthrottled timing, so the pinned 60 s cooldown and \
+         1/s per-IP quota were not in force and this test proves nothing about a throttled boot"
     );
     // Not an assertion, a record: the number the serve budget was chosen from, so a future
     // flake can be read against it.

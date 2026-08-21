@@ -24,7 +24,9 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::NonZeroU32;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use commonware_codec::DecodeExt as _;
@@ -33,6 +35,7 @@ use commonware_cryptography::{Hasher as _, Sha256, Signer};
 use commonware_math::algebra::Random as _;
 use commonware_p2p::authenticated::lookup;
 use commonware_p2p::{Address, Ingress};
+use commonware_runtime::Quota;
 use commonware_utils::ordered::{Map, Set};
 use commonware_utils::{Hostname, IpAddrExt};
 use rand::{rngs::StdRng, SeedableRng};
@@ -103,14 +106,67 @@ pub enum Role {
 /// The base timing/limits profile a host's p2p peer is built from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeshProfile {
-    /// Upstream's production profile (`lookup::Config::recommended`): 60 s peer-connection
-    /// cooldown, 1 s dial frequency, ONE inbound handshake per source IP per 5 s, 4 h blocks.
+    /// Upstream's production profile (`lookup::Config::recommended`): 1 s dial frequency,
+    /// 4 h blocks. (Its handshake quotas and peer cooldown are superseded by [`P2pTuning`],
+    /// whose config-governed defaults replace upstream's one-handshake-per-IP-per-5 s /
+    /// 60 s-cooldown values — those serialised any committee whose peers share a source IP,
+    /// e.g. behind a load balancer without client-IP preservation.)
     Recommended,
-    /// Upstream's demo profile (`lookup::Config::local`): 1 s cooldown, 500 ms dial, 16
-    /// handshakes/s per IP. Upstream documents it as **not recommended in production**; it
-    /// exists here because a loopback cluster shares one source IP and would otherwise
-    /// serialise behind `recommended`'s one-handshake-per-IP-per-5 s quota.
+    /// Upstream's demo profile (`lookup::Config::local`): 500 ms dial, 1 h blocks, demo
+    /// timings throughout. Upstream documents it as **not recommended in production**.
+    /// (Handshake quotas and peer cooldown are superseded by [`P2pTuning`] here too.)
     Local,
+}
+
+/// The three transport values mesh mode governs by CONFIG rather than by profile — always
+/// applied on top of the base [`MeshProfile`], so the profiles' own values for these three
+/// are superseded (every other profile value is untouched).
+///
+/// Why they left the profiles: upstream's quotas assume each peer arrives from its own
+/// source IP. Behind a load balancer without client-IP preservation (or any shared NAT),
+/// every peer's inbound handshakes arrive from the same few source addresses and serialise
+/// behind ONE per-IP quota (upstream `recommended`: one handshake per IP per 5 s, plus a
+/// 60 s per-peer retry cooldown). The visible symptom is a PARTIAL mesh: consensus limps on
+/// through relayed certificates, while the full-pairwise DKG boot fails every retry wave
+/// with "gathered k of n dealer logs". The defaults below are sized so a whole committee
+/// arriving through a handful of shared source IPs never throttles, while still bounding a
+/// handshake flood.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct P2pTuning {
+    /// Inbound handshakes allowed per source IP per second
+    /// (`lookup::Config::allowed_handshake_rate_per_ip`).
+    pub handshakes_per_ip_per_sec: NonZeroU32,
+    /// Inbound handshakes allowed per source subnet (/24 v4, /48 v6) per second
+    /// (`lookup::Config::allowed_handshake_rate_per_subnet`).
+    pub handshakes_per_subnet_per_sec: NonZeroU32,
+    /// Seconds between connection attempts to the same peer
+    /// (`lookup::Config::peer_connection_cooldown`).
+    pub peer_connection_cooldown_secs: u64,
+}
+
+impl P2pTuning {
+    /// Default `handshakes_per_ip_per_sec`: comfortably above a whole committee's handshake
+    /// traffic funneled through one shared source IP, still a real flood bound.
+    pub const DEFAULT_HANDSHAKES_PER_IP_PER_SEC: u32 = 128;
+    /// Default `handshakes_per_subnet_per_sec` (/24 v4, /48 v6): the same headroom one
+    /// aggregation level up.
+    pub const DEFAULT_HANDSHAKES_PER_SUBNET_PER_SEC: u32 = 256;
+    /// Default `peer_connection_cooldown_secs`: half upstream `recommended`'s 60 s — a
+    /// throttled or flapping link heals in tens of seconds, not minutes, without hot-looping
+    /// (the dialer's own `dial_frequency` still paces attempts).
+    pub const DEFAULT_PEER_CONNECTION_COOLDOWN_SECS: u64 = 30;
+}
+
+impl Default for P2pTuning {
+    fn default() -> Self {
+        Self {
+            handshakes_per_ip_per_sec: NonZeroU32::new(Self::DEFAULT_HANDSHAKES_PER_IP_PER_SEC)
+                .expect("non-zero const"),
+            handshakes_per_subnet_per_sec: NonZeroU32::new(Self::DEFAULT_HANDSHAKES_PER_SUBNET_PER_SEC)
+                .expect("non-zero const"),
+            peer_connection_cooldown_secs: Self::DEFAULT_PEER_CONNECTION_COOLDOWN_SECS,
+        }
+    }
 }
 
 /// How this host builds its `lookup::Config` — the p2p timing profile and IP posture.
@@ -119,7 +175,8 @@ pub enum P2pPolicy {
     /// Seed mode: `lookup::Config::local` **verbatim**, exactly as both binaries have always
     /// called it. The only policy [`resolve_seed`] produces.
     Local,
-    /// Explicit mesh mode: a base profile plus the two IP-posture flags an operator sets.
+    /// Explicit mesh mode: a base profile plus the two IP-posture flags an operator sets,
+    /// plus the config-governed [`P2pTuning`] values.
     Mesh {
         /// Base timing/limits profile.
         profile: MeshProfile,
@@ -129,6 +186,8 @@ pub enum P2pPolicy {
         /// Whether to skip the inbound source-IP check for every peer on this host. It does
         /// NOT weaken key authentication.
         bypass_ip_check: bool,
+        /// The handshake-quota / cooldown values, always applied on top of `profile`.
+        tuning: P2pTuning,
     },
 }
 
@@ -144,7 +203,7 @@ impl P2pPolicy {
     ) -> lookup::Config<ed25519::PrivateKey> {
         match self {
             Self::Local => lookup::Config::local(key, namespace, listen, max_message_size),
-            Self::Mesh { profile, allow_private_ips, bypass_ip_check } => {
+            Self::Mesh { profile, allow_private_ips, bypass_ip_check, tuning } => {
                 let mut cfg = match profile {
                     MeshProfile::Recommended => {
                         lookup::Config::recommended(key, namespace, listen, max_message_size)
@@ -155,6 +214,10 @@ impl P2pPolicy {
                 };
                 cfg.allow_private_ips = allow_private_ips;
                 cfg.bypass_ip_check = bypass_ip_check;
+                cfg.allowed_handshake_rate_per_ip = Quota::per_second(tuning.handshakes_per_ip_per_sec);
+                cfg.allowed_handshake_rate_per_subnet =
+                    Quota::per_second(tuning.handshakes_per_subnet_per_sec);
+                cfg.peer_connection_cooldown = Duration::from_secs(tuning.peer_connection_cooldown_secs);
                 cfg
             }
         }
@@ -516,6 +579,24 @@ pub fn resolve_mesh(cfg: &MeshConfig, role: Role) -> anyhow::Result<Resolved> {
         );
     }
     let profile = MeshProfile::parse(&cfg.profile)?;
+    // A zero rate is not "off", it is a listener that accepts nobody — reject it by name
+    // rather than let the mesh die with `debug!`-only symptoms.
+    let handshake_rate = |v: u32, key: &str| -> anyhow::Result<NonZeroU32> {
+        NonZeroU32::new(v).ok_or_else(|| {
+            anyhow::anyhow!(
+                "mesh.{key} = 0 would refuse every inbound handshake. Omit it to keep the \
+                 default, or set it to at least 1."
+            )
+        })
+    };
+    let tuning = P2pTuning {
+        handshakes_per_ip_per_sec: handshake_rate(cfg.handshakes_per_ip_per_sec, "handshakes_per_ip_per_sec")?,
+        handshakes_per_subnet_per_sec: handshake_rate(
+            cfg.handshakes_per_subnet_per_sec,
+            "handshakes_per_subnet_per_sec",
+        )?,
+        peer_connection_cooldown_secs: cfg.peer_connection_cooldown_secs,
+    };
     let listen: SocketAddr = cfg.listen.parse().map_err(|_| {
         anyhow::anyhow!(
             "mesh.listen = {:?} is not a socket address. It is BIND-only (`0.0.0.0:18100` is \
@@ -653,6 +734,7 @@ pub fn resolve_mesh(cfg: &MeshConfig, role: Role) -> anyhow::Result<Resolved> {
             profile,
             allow_private_ips: cfg.allow_private_ips,
             bypass_ip_check: cfg.bypass_ip_check,
+            tuning,
         },
     })
 }
@@ -906,6 +988,9 @@ mod tests {
             profile: "local".into(),
             allow_private_ips: true,
             bypass_ip_check: false,
+            handshakes_per_ip_per_sec: P2pTuning::DEFAULT_HANDSHAKES_PER_IP_PER_SEC,
+            handshakes_per_subnet_per_sec: P2pTuning::DEFAULT_HANDSHAKES_PER_SUBNET_PER_SEC,
+            peer_connection_cooldown_secs: P2pTuning::DEFAULT_PEER_CONNECTION_COOLDOWN_SECS,
         }
     }
 
@@ -941,7 +1026,8 @@ mod tests {
             P2pPolicy::Mesh {
                 profile: MeshProfile::Local,
                 allow_private_ips: true,
-                bypass_ip_check: false
+                bypass_ip_check: false,
+                tuning: P2pTuning::default(),
             },
         );
 
@@ -987,7 +1073,10 @@ mod tests {
                committee_peers = [\n    {}\n  ]\n  \
                light_peers = [\n    {}\n  ]\n  \
                profile = \"local\"\n  \
-               allow_private_ips = true\n\
+               allow_private_ips = true\n  \
+               handshakes_per_ip_per_sec = 16\n  \
+               handshakes_per_subnet_per_sec = 128\n  \
+               peer_connection_cooldown_secs = 5\n\
              }}\n\
              grpc {{ listen = \"127.0.0.1:53000\" }}\n",
             m.node_addrs[2],
@@ -1005,6 +1094,20 @@ mod tests {
         assert_eq!(r.mesh, m.mesh, "the tracked map matches the derivation it transcribes");
         assert_eq!(r.node_set, m.node_set);
         assert_eq!(r.directory_server, m.node_pks[0]);
+        // The tuning keys spelled in HOCON above landed as the resolved overrides.
+        assert_eq!(
+            r.p2p,
+            P2pPolicy::Mesh {
+                profile: MeshProfile::Local,
+                allow_private_ips: true,
+                bypass_ip_check: false,
+                tuning: P2pTuning {
+                    handshakes_per_ip_per_sec: NonZeroU32::new(16).unwrap(),
+                    handshakes_per_subnet_per_sec: NonZeroU32::new(128).unwrap(),
+                    peer_connection_cooldown_secs: 5,
+                },
+            },
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1066,7 +1169,8 @@ mod tests {
             P2pPolicy::Mesh {
                 profile: MeshProfile::Local,
                 allow_private_ips: true,
-                bypass_ip_check: false
+                bypass_ip_check: false,
+                tuning: P2pTuning::default(),
             },
         );
 
@@ -1226,6 +1330,9 @@ mod tests {
             profile: "recommended".into(),
             allow_private_ips: false,
             bypass_ip_check: false,
+            handshakes_per_ip_per_sec: P2pTuning::DEFAULT_HANDSHAKES_PER_IP_PER_SEC,
+            handshakes_per_subnet_per_sec: P2pTuning::DEFAULT_HANDSHAKES_PER_SUBNET_PER_SEC,
+            peer_connection_cooldown_secs: P2pTuning::DEFAULT_PEER_CONNECTION_COOLDOWN_SECS,
         };
         let r = resolve_mesh(&cfg, Role::Full).expect("resolve");
 
@@ -1258,6 +1365,7 @@ mod tests {
             profile: MeshProfile::Recommended,
             allow_private_ips: false,
             bypass_ip_check: false,
+            tuning: P2pTuning::default(),
         });
 
         // Fourth case: a hostname with no egress is rejected — unless `bypass_ip_check`, and then
@@ -1284,6 +1392,80 @@ mod tests {
                 egress: "0.0.0.0:18100".parse().unwrap(),
             }),
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The [`P2pTuning`] contract, at the seam where it becomes transport behaviour: the three
+    /// governed values land in the built `lookup::Config` — the defaults on BOTH profiles
+    /// (superseding upstream's shared-source-hostile quotas), an explicit value verbatim —
+    /// while every non-governed profile value stays the profile's own.
+    #[test]
+    fn p2p_tuning_governs_exactly_its_three_values() {
+        let m = derive_mesh(7, 1, 0, 30000).expect("derive");
+        let key = || m.node_keys[0].clone();
+        let listen: SocketAddr = "0.0.0.0:18100".parse().unwrap();
+        let build = |profile: MeshProfile, tuning: P2pTuning| {
+            P2pPolicy::Mesh { profile, allow_private_ips: true, bypass_ip_check: true, tuning }
+                .lookup_config(key(), b"ns", listen, 1 << 20)
+        };
+
+        // The defaults land regardless of profile: 128/s per IP, 256/s per subnet, 30 s cooldown.
+        for profile in [MeshProfile::Recommended, MeshProfile::Local] {
+            let cfg = build(profile, P2pTuning::default());
+            assert_eq!(
+                cfg.allowed_handshake_rate_per_ip,
+                Quota::per_second(NonZeroU32::new(128).unwrap()),
+            );
+            assert_eq!(
+                cfg.allowed_handshake_rate_per_subnet,
+                Quota::per_second(NonZeroU32::new(256).unwrap()),
+            );
+            assert_eq!(cfg.peer_connection_cooldown, Duration::from_secs(30));
+        }
+
+        // An explicit tuning lands verbatim…
+        let tuned = build(
+            MeshProfile::Recommended,
+            P2pTuning {
+                handshakes_per_ip_per_sec: NonZeroU32::new(1).unwrap(),
+                handshakes_per_subnet_per_sec: NonZeroU32::new(64).unwrap(),
+                peer_connection_cooldown_secs: 60,
+            },
+        );
+        assert_eq!(tuned.allowed_handshake_rate_per_ip, Quota::per_second(NonZeroU32::new(1).unwrap()));
+        assert_eq!(
+            tuned.allowed_handshake_rate_per_subnet,
+            Quota::per_second(NonZeroU32::new(64).unwrap()),
+        );
+        assert_eq!(tuned.peer_connection_cooldown, Duration::from_secs(60));
+
+        // …and the values the tuning does NOT govern stay the profile's own.
+        let reference = lookup::Config::recommended(key(), b"ns", listen, 1 << 20);
+        assert_eq!(tuned.dial_frequency, reference.dial_frequency);
+        assert_eq!(tuned.block_duration, reference.block_duration);
+        assert_eq!(tuned.handshake_timeout, reference.handshake_timeout);
+        assert_eq!(tuned.max_concurrent_handshakes, reference.max_concurrent_handshakes);
+    }
+
+    /// A zero handshake rate is a listener that accepts nobody: rejected at resolve, naming
+    /// the key, instead of surfacing as a silently-dead mesh.
+    #[test]
+    fn a_zero_handshake_rate_is_rejected_by_name() {
+        let m = derive_mesh(42, 4, 0, 30000).expect("derive");
+        let dir = scratch("zero-rate");
+        let cfg = loopback_mesh(&m, key_file(&dir, &m.node_keys[1]));
+        for key in ["handshakes_per_ip_per_sec", "handshakes_per_subnet_per_sec"] {
+            let mut zeroed = cfg.clone();
+            match key {
+                "handshakes_per_ip_per_sec" => zeroed.handshakes_per_ip_per_sec = 0,
+                _ => zeroed.handshakes_per_subnet_per_sec = 0,
+            }
+            let Err(e) = resolve_mesh(&zeroed, Role::Full) else {
+                panic!("mesh.{key} = 0 must be rejected")
+            };
+            let msg = e.to_string();
+            assert!(msg.contains(key), "the error must name the key, got: {msg}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
