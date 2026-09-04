@@ -96,8 +96,9 @@ async fn try_claim(
             transaction_data: Some(fp_data_v2(units, settle)),
         }],
         loader_context: Bytes::copy_from_slice(&ctx),
-        bdp_sig: Bytes::new(),
         page_sig: Bytes::new(),
+        attester_sig: Bytes::new(),
+        attester: Bytes::new(),
         _unknown_fields: Default::default(),
     };
     let resp = tokio::time::timeout(Duration::from_secs(25), client.compute_batch_fingerprint(req))
@@ -131,7 +132,9 @@ fn seal_req(ctx: [u8; 32], count: u64, f_fold: [u8; 32]) -> pbv2::SealBatchReque
         count,
         f_fold: Bytes::copy_from_slice(&f_fold),
         attestation: Bytes::new(),
-        bdp_sig: Bytes::new(),
+        attester_sig: Bytes::new(),
+        attester: Bytes::new(),
+        seal_id: Bytes::new(),
         _unknown_fields: Default::default(),
     }
 }

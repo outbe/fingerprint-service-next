@@ -6,14 +6,27 @@ import "net/pso/transaction_fingerprinting/common/v1/money.proto";
 import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
 
 // v2 — the **trust surface** on top of v1's compute-only fingerprinting: in-context
-// dedup storage (`loader_context`), the two-step seal (`SealBatch`), and the optional
-// BDP/TEE attestation fields the later "identity on the wire" milestone will verify.
+// dedup storage (`loader_context`), the two-step seal (`SealBatch`), and the attester
+// signature + enclave attestation fields the later "identity on the wire" milestone
+// will verify.
 //
 // The compute half is identical to v1 (blind → threshold OPRF → F); v2 adds the
 // consensus-backed dedup claim on every batch and the sealed-batch finalization.
 // The signature/attestation fields below are carried on the wire now so the shape is
 // stable, but the FS does NOT verify them yet — verification arrives with the identity
-// enforcement milestone. Empty ⇒ absent.
+// enforcement milestone (sealing plan phase 2). Empty ⇒ absent.
+//
+// **Who signs a request.** Requests are authenticated by the *organisation's attester
+// key*, never by a per-enclave key: one attester per infrastructure, registered on the
+// L2 `AttesterRegistry`, and `attester_sig` is checked against that registry (a
+// registered, active attester) by the attester address the request carries. The
+// enclave's identity reaches the FS only through `attestation` (its quote) and is not
+// what authenticates the request. This is the cross-repo contract agreed with the BDP
+// (`bank-data-provider`, `docs/rfc/0015-batch-seal.md`).
+//
+// **What the seal returns.** The BDP configures no committee — no group key, no
+// hash-to-curve tag, no pin — so every sealed response carries the committee key the
+// handle was signed under and the tag it verifies under (see `SealBatchResponse`).
 
 // The raw debit/credit signal (spec-0001 §4.3).
 enum Direction {
@@ -65,14 +78,44 @@ message ComputeBatchFingerprintRequest {
   // consensus and the response carries the first/duplicate outcome.
   bytes loader_context = 20;
 
-  // OPTIONAL BDP enclave signature over the page (identity milestone — carried now,
-  // NOT verified yet). Empty ⇒ absent. (Plain `bytes`, not proto3 `optional`, which
-  // the pilota codegen drops; empty-means-absent matches `loader_context` above.)
-  bytes bdp_sig = 30;
+  // Renamed to `attester_sig` (field 32). The old name said "the BDP signed this",
+  // which is not what the check will be: a claim page is authenticated by the
+  // organisation's *attester* key against the L2 `AttesterRegistry`, not by whatever
+  // key the calling process holds. Reserved so neither the number nor the name can
+  // come back meaning something else; a producer still sending 30 is unaffected —
+  // v2 is generated with `keep_unknown_fields`, so the bytes land in the unknown-field
+  // set instead of erroring.
+  reserved 30;
+  reserved "bdp_sig";
 
   // OPTIONAL per-page signature (identity milestone — carried now, NOT verified yet).
   // Empty ⇒ absent.
   bytes page_sig = 31;
+
+  // OPTIONAL Ed25519 signature (64 bytes) by the **organisation's attester key** over
+  // the page's canonical bytes. Empty ⇒ absent. (Plain `bytes`, not proto3 `optional`,
+  // which the pilota codegen drops; empty-means-absent matches `loader_context` above.)
+  //
+  // Verified — from sealing plan phase 2 — against the **L2 `AttesterRegistry`**: the
+  // address in `attester` must resolve to a registered, active attester whose key makes
+  // this signature. It is NOT checked against an enclave key: there is one attester per
+  // infrastructure, and an enclave's identity reaches the FS only through a quote, never
+  // as the authenticator of a request.
+  //
+  // Proposed canonical bytes (to be pinned with the BDP in phase 2, when the check
+  // lands — carried, not verified, today):
+  //
+  //     "pso-fp-claim-page-v1" ‖ loader_context ‖ [ item_id ‖ … ]
+  //
+  // i.e. the domain tag, the batch cursor, then the page's items in request order. The
+  // exact per-item canonicalisation (which fields, what framing) is deliberately not
+  // frozen here; it is pinned together with the verifier.
+  bytes attester_sig = 32;
+
+  // OPTIONAL 20-byte address of the attester that produced `attester_sig`, so the FS
+  // can look the key up on the L2 `AttesterRegistry`. Empty ⇒ absent. Carried now,
+  // NOT verified yet.
+  bytes attester = 33;
 }
 
 message ComputeBatchFingerprintResponse {
@@ -132,14 +175,103 @@ message SealBatchRequest {
   // ComputeBatchFingerprintRequest on why not proto3 `optional`.)
   bytes attestation = 10;
 
-  // OPTIONAL BDP enclave signature over the seal message (identity milestone —
-  // carried now, NOT verified yet). Empty ⇒ absent.
-  bytes bdp_sig = 11;
+  // Renamed to `attester_sig` (field 12) — see `ComputeBatchFingerprintRequest` for
+  // why the old name was wrong. Reserved so neither the number nor the name can come
+  // back meaning something else; a producer still sending 11 is unaffected
+  // (`keep_unknown_fields`).
+  reserved 11;
+  reserved "bdp_sig";
+
+  // OPTIONAL Ed25519 signature (64 bytes) by the **organisation's attester key** over
+  // this request's canonical bytes. Empty ⇒ absent.
+  //
+  // Verified — from sealing plan phase 2 — against the **L2 `AttesterRegistry`**: the
+  // address in `attester` must resolve to a registered, active attester whose key makes
+  // this signature. Never against an enclave key; `attestation` (field 10) is where the
+  // enclave's identity travels, and a quote authenticates the enclave's *statement*, not
+  // this request. Carried now, NOT verified yet — the check lands with phase 2.
+  //
+  // Proposed canonical bytes (to be pinned with the BDP in phase 2):
+  //
+  //     "pso-fp-seal-request-v1" ‖ loader_context ‖ u64le(count) ‖ f_fold
+  bytes attester_sig = 12;
+
+  // OPTIONAL 20-byte address of the attester that produced `attester_sig`, so the FS
+  // can look the key up on the L2 `AttesterRegistry`. Empty ⇒ absent. Carried now,
+  // NOT verified yet.
+  //
+  // It is also an input to the handle message the committee signs (see
+  // `SealBatchResponse.handle_sig`), and the BDP echo-checks the value it sent.
+  bytes attester = 13;
+
+  // The batch's seal id: 32 bytes, **supplied by the BDP**, distinct per seal attempt.
+  // Empty ⇒ absent (today's producers send none).
+  //
+  //     seal_id = SHA-256("bdp-seal-id-v1" ‖ loader_context ‖ u64le(sequence))
+  //
+  // Neither input is secret — the cursor is rederivable and `sequence` is on the wire in
+  // the BDP's commitment — so the id binds nothing on its own. What binds it is the
+  // committee's signature over it (`handle_sig`) and the enclave's over the seal. The FS
+  // needs it because it is in the handle message and today's request carries none.
+  bytes seal_id = 14;
 }
 
 message SealBatchResponse {
   bool sealed = 1;           // true once finalized
   uint64 applied_height = 2; // the finalized height the seal was applied at
+
+  // ---------------------------------------------------------------------------
+  // The seal certificate (sealing plan phase 3 — the cross-repo handle contract
+  // agreed with the BDP, `bank-data-provider/docs/rfc/0015-batch-seal.md`).
+  //
+  // Until phase 3 the service returns these fields **empty** (`fs_epoch` and
+  // `worldwide_day` zero, `group_key`/`dst`/`handle_sig` empty); an empty
+  // `handle_sig` means *no seal certificate*, which is the BDP's `NotServedYet`
+  // path and not an error.
+  //
+  // `group_key` and `dst` travel with **every** seal rather than being configured
+  // once, because the BDP is not a place a committee's key set can be kept current:
+  // it pins no committee, verifies under exactly the two values delivered here, and
+  // discloses both on the wire bound into its own signature. Whether `group_key` is
+  // the committee's real key for `fs_epoch` is L2's question, answered against the
+  // committee's on-chain epoch directory — not the BDP's, and not a config file.
+  //
+  // The BDP additionally echo-checks `{attester, loader_context, seal_id}` against
+  // what it sent, so a valid signature over a different tuple unlocks nothing.
+  // ---------------------------------------------------------------------------
+
+  // The committee signing epoch that produced `handle_sig`.
+  uint32 fs_epoch = 3;
+
+  // The settlement day the committee dates this batch to. Signed, so the enclave
+  // certifies a day the **committee** stated rather than one an untrusted host put
+  // in the response.
+  uint64 worldwide_day = 4;
+
+  // The committee's threshold public key for `fs_epoch`: BLS12-381 **G2, compressed,
+  // 96 bytes**.
+  bytes group_key = 5;
+
+  // The RFC 9380 hash-to-curve domain separation tag `handle_sig` is verified under:
+  // non-empty ASCII. The tag is the **service's** to choose — a protocol constant on
+  // this service's existing naming scheme, e.g.
+  // `PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_` — and is delivered per seal so
+  // the BDP hardcodes nothing.
+  string dst = 6;
+
+  // The committee's threshold BLS signature over the handle message: BLS12-381
+  // **G1, compressed, 48 bytes**.
+  //
+  //     handle_message = "bdp-fs-handle-v2" ‖ attester(20) ‖ ctx(32)
+  //                      ‖ u32le(len(seal_id)) ‖ seal_id
+  //                      ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
+  //
+  //     verify: e(handle_sig, G2) == e(H2C(handle_message, dst), group_key)
+  //
+  // where `attester` and `ctx` are this request's `attester` and `loader_context`, and
+  // `seal_id` is the `SealBatchRequest.seal_id` the BDP supplied. This is byte-for-byte
+  // what the BDP verifies (`bdp-sync-prover`, `seal::handle_message`/`verify_handle`).
+  bytes handle_sig = 7;
 }
 
 // Recover a sealed batch's finalized record from FS state (so a lost SealBatch response
@@ -161,6 +293,17 @@ message GetSealedBatchResponse {
   // reused for something that means anything different.
   reserved 2, 3;
   reserved "cfold", "total_c";
+
+  // The same seal certificate `SealBatchResponse` returns, so a lost `SealBatch`
+  // response is **fully** recoverable from finalized state — key, tag and signature
+  // included, not just the record. Semantics, encodings and the signed
+  // `handle_message` are identical; see `SealBatchResponse`. Empty until sealing plan
+  // phase 3, and an empty `handle_sig` means no seal certificate.
+  uint32 fs_epoch = 7;
+  uint64 worldwide_day = 8;
+  bytes group_key = 9;
+  string dst = 10;
+  bytes handle_sig = 11;
 }
 
 /**

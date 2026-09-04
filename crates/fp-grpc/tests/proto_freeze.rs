@@ -40,8 +40,23 @@ const FROZEN: &[(&str, &str)] = &[
         "net/pso/transaction_fingerprinting/fingerprint/v1/external_service.proto",
         "7d883641b2d0a6a2732f13d4f46b199ef3c3ddf8f2d82fc8350348a474fd0ca0",
     ),
-    // Re-pinned for the deliberate product decision this gate asks to see: the v2 seal now carries
-    // and stores only what the FS can check.
+    // Re-pinned (2) for the cross-repo seal contract agreed with the BDP
+    // (`bank-data-provider/docs/rfc/0015-batch-seal.md`). Contract only — no verification or
+    // signing logic lands with it; the checks are sealing plan phases 2 and 3.
+    //   * `bdp_sig` → `attester_sig` on both requests (`SealBatchRequest` 11 → 12,
+    //     `ComputeBatchFingerprintRequest` 30 → 32), with the old numbers and the old name
+    //     reserved, plus `attester` (the 20-byte address to look the key up by). A request is
+    //     authenticated by the ORGANISATION's attester key against the L2 `AttesterRegistry`,
+    //     never by a per-enclave key — the rename says what the check actually is.
+    //   * `SealBatchRequest.seal_id` (14) — the BDP-supplied id that goes into the signed handle
+    //     message; today's request carries none.
+    //   * `SealBatchResponse` / `GetSealedBatchResponse` — the seal certificate: `fs_epoch`,
+    //     `worldwide_day`, `group_key` (committee threshold key, G2 compressed), `dst` (the RFC
+    //     9380 tag), `handle_sig` (threshold BLS, G1 compressed). The key and the tag travel with
+    //     every seal because the BDP configures no committee; the read surface carries the same
+    //     five so a lost `SealBatch` response is fully recoverable. Returned empty until phase 3.
+    //
+    // Re-pinned (1), still in force: the v2 seal carries and stores only what the FS can check.
     //   * `SealBatchRequest.f_fold` (field 5) — REQUIRED; the one declared aggregate the FS
     //     recomputes and refutes, checked on every seal. No staged activation: the network deploys
     //     from fresh genesis, so there is no existing producer to migrate.
@@ -55,7 +70,7 @@ const FROZEN: &[(&str, &str)] = &[
     // v1 is untouched.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "af5c4c10f0ee002f1f2ff5ca3c19c3c459da253711d18e1acfe20471c13a45ed",
+        "19a04891df28c046cd9f81ceb043017f09c81fe27b2356d8eb0198adeff1b786",
     ),
 ];
 

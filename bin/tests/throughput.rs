@@ -100,8 +100,9 @@ fn batch_req(base: u64, settle: u64, ctx: [u8; 32]) -> pbv2::ComputeBatchFingerp
     pbv2::ComputeBatchFingerprintRequest {
         transaction_batch,
         loader_context: Bytes::copy_from_slice(&ctx),
-        bdp_sig: Bytes::new(),
         page_sig: Bytes::new(),
+        attester_sig: Bytes::new(),
+        attester: Bytes::new(),
         _unknown_fields: Default::default(),
     }
 }
@@ -147,8 +148,9 @@ fn batch_req_one(units: u64, settle: u64, ctx: [u8; 32]) -> pbv2::ComputeBatchFi
             transaction_data: Some(tx_data_v2(units, settle)),
         }],
         loader_context: Bytes::copy_from_slice(&ctx),
-        bdp_sig: Bytes::new(),
         page_sig: Bytes::new(),
+        attester_sig: Bytes::new(),
+        attester: Bytes::new(),
         _unknown_fields: Default::default(),
     }
 }

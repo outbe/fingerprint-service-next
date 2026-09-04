@@ -172,8 +172,9 @@ async fn try_claim(
             transaction_data: Some(fp_data_v2(units, settle)),
         }],
         loader_context: Bytes::copy_from_slice(&ctx),
-        bdp_sig: Bytes::new(),
         page_sig: Bytes::new(),
+        attester_sig: Bytes::new(),
+        attester: Bytes::new(),
         _unknown_fields: Default::default(),
     };
     let resp = tokio::time::timeout(Duration::from_secs(25), client.compute_batch_fingerprint(req))

@@ -4,9 +4,17 @@
 //! batch's `loader_context` through consensus (returning the first/duplicate
 //! outcome); `SealBatch` finalizes the batch, binding its declared `count` and `f_fold`
 //! to the cursor's finalized claim pool. The optional
-//! `bdp_sig`/`page_sig`/`attestation` fields are carried on the wire but not yet
-//! verified (the identity-enforcement milestone). Error handling mirrors the BDP
-//! pattern via `crate::error`.
+//! `attester_sig`/`attester`/`page_sig`/`attestation` fields are carried on the wire but
+//! not yet verified (the identity-enforcement milestone): when the check lands,
+//! `attester_sig` is verified against the **L2 `AttesterRegistry`** by the request's
+//! attester address — the organisation's attester key, never a per-enclave key. Error
+//! handling mirrors the BDP pattern via `crate::error`.
+//!
+//! Likewise the seal certificate on `SealBatchResponse`/`GetSealedBatchResponse`
+//! (`fs_epoch`, `worldwide_day`, `group_key`, `dst`, `handle_sig`) is part of the wire
+//! contract but not yet produced: this service returns those fields empty, and an empty
+//! `handle_sig` means *no certificate* — the BDP's `NotServedYet` path, not an error.
+//! Signing them is sealing plan phase 3.
 //!
 //! The FS is amount-blind and stays that way: the seal carries no amount aggregate, because
 //! the FS could not check one. `Σ C_j` is computed in the BDP enclave and travels to L2 through
@@ -205,6 +213,14 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         Ok(Response::new(pb::SealBatchResponse {
             sealed: true,
             applied_height: handle.record.applied_height,
+            // The seal certificate is phase 3: the committee does not threshold-sign handles
+            // yet, so these stay empty. An empty `handle_sig` is the contracted "no
+            // certificate" answer (the BDP's `NotServedYet` path), not an error.
+            fs_epoch: 0,
+            worldwide_day: 0,
+            group_key: Bytes::new(),
+            dst: FastStr::empty(),
+            handle_sig: Bytes::new(),
             _unknown_fields: Default::default(),
         }))
     }
@@ -223,6 +239,13 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
                 count: r.count,
                 applied_height: r.applied_height,
                 f_fold: Bytes::copy_from_slice(&r.f_fold),
+                // Empty for the same reason as on `SealBatchResponse`: the finalized record
+                // holds no certificate to recover until the committee signs handles (phase 3).
+                fs_epoch: 0,
+                worldwide_day: 0,
+                group_key: Bytes::new(),
+                dst: FastStr::empty(),
+                handle_sig: Bytes::new(),
                 _unknown_fields: Default::default(),
             },
             // Unsealed cursor: a normal negative answer, not an error.
@@ -352,8 +375,9 @@ mod tests {
         let req = pb::ComputeBatchFingerprintRequest {
             transaction_batch: vec![item("a", 11), item("b", 22), item("c", 33)],
             loader_context: Bytes::copy_from_slice(&[0x33; 32]),
-            bdp_sig: Bytes::new(),
             page_sig: Bytes::new(),
+            attester_sig: Bytes::new(),
+            attester: Bytes::new(),
             _unknown_fields: Default::default(),
         };
         let resp = svc.compute_batch_fingerprint(Request::new(req)).await.expect("v2 batch").into_inner();
@@ -378,8 +402,9 @@ mod tests {
         let req = pb::ComputeBatchFingerprintRequest {
             transaction_batch: vec![item("a", 11), item("b", 11)], // same units ⇒ same F
             loader_context: Bytes::copy_from_slice(&[0x33; 32]),
-            bdp_sig: Bytes::new(),
             page_sig: Bytes::new(),
+            attester_sig: Bytes::new(),
+            attester: Bytes::new(),
             _unknown_fields: Default::default(),
         };
         let resp = svc.compute_batch_fingerprint(Request::new(req)).await.expect("v2 batch").into_inner();
@@ -400,8 +425,9 @@ mod tests {
         let req = pb::ComputeBatchFingerprintRequest {
             transaction_batch: vec![item("a", 11)],
             loader_context: Bytes::new(),
-            bdp_sig: Bytes::new(),
             page_sig: Bytes::new(),
+            attester_sig: Bytes::new(),
+            attester: Bytes::new(),
             _unknown_fields: Default::default(),
         };
         let status = svc.compute_batch_fingerprint(Request::new(req)).await.expect_err("must reject");
@@ -420,7 +446,9 @@ mod tests {
             count: 5,
             f_fold: Bytes::copy_from_slice(&[3; 32]),
             attestation: Bytes::new(),
-            bdp_sig: Bytes::new(),
+            attester_sig: Bytes::new(),
+            attester: Bytes::new(),
+            seal_id: Bytes::new(),
             _unknown_fields: Default::default(),
         };
         let resp = svc.seal_batch(Request::new(req)).await.expect("seal").into_inner();
@@ -444,7 +472,9 @@ mod tests {
             count: 5,
             f_fold: Bytes::copy_from_slice(&[3; 32]),
             attestation: Bytes::new(),
-            bdp_sig: Bytes::new(),
+            attester_sig: Bytes::new(),
+            attester: Bytes::new(),
+            seal_id: Bytes::new(),
             _unknown_fields: Default::default(),
         };
         // Empty cursor → InvalidArgument.
