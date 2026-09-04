@@ -25,7 +25,7 @@ into that document.
    foreign epoch's count for its own (and with no `f_fold` recheck until phase 3, `count`
    is the sole binding to the claim set), and a cross-epoch cursor is malformed anyway
    under the settled "an attempt never spans epochs." `ProposeSeal` carries `worldwide_day`
-   under `bdp_sig` in phase 3, naming the epoch, and supersedes this with the exact
+   under `attester_sig` in phase 3, naming the epoch, and supersedes this with the exact
    per-`(ctx, fs_epoch)` lookup (including the rollover overlap I0 conservatively rejects).
    The claimed/clean + nonzero checks are subsumed: only a `Claimed` outcome populates a
    pool (a live pool is always ≥1), so a cursor whose every record lost to another batch
@@ -156,24 +156,48 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
 > cover — a compromised-but-still-quoting enclave settling value over a record set other than the
 > deduplicated one — is now TEE-rooted, bound by the enclave quote rather than by FS consensus.
 > **Consequence for the certificate:** the FS must therefore not threshold-sign `blinded_sum`, or
-> it signs a fact it did not verify. The thin handle should carry `{attester, ctx, seal_id, N}`
-> and `blinded_sum` should move to the quote's `report_data` beside `total`/`currency`/`wwd`.
-> That is a cross-repo change (`PL-239`'s handle, L2's sum-proof check, the BDP's `report_data`
-> layout) and is **not** done here.
+> it signs a fact it did not verify. `blinded_sum` moves to the quote's `report_data` beside
+> `total`/`currency`/`wwd`. That is a cross-repo change (`PL-239`'s handle, L2's sum-proof check,
+> the BDP's `report_data` layout) and is **not** done here. The handle's own shape — which was
+> sketched here as `{attester, ctx, seal_id, N}` — is now settled as the v2 five-field message in
+> phase 3 below: the ephemeral `N` is gone, and the epoch and the day the committee dated the
+> batch to are signed instead.
 
 **Phase 2 — attester ownership + the `AttestationVerifier` seam** (FR-2/FR-3):
 
-4. An attester registry (config-provisioned first; the L2 registry read replaces the
-   *source* later, not the check): `attester → key set + allowlisted
+4. An attester registry (config-provisioned first; the **L2 `AttesterRegistry`** read
+   replaces the *source* later, not the check): `attester → key set + allowlisted
    measurement/version`. The verifier trait in `fp-grpc` (mirroring
    `OprfBackend`/`DedupBackend`): `verify_page(attester, ctx, fs, sig)` /
    `verify_seal(attester, seal_msg, sig)` — the signature check against a registered
-   active key doubles as the **ownership check**. Wire `attester`/`bdp_sig`/`page_sig`
+   active key doubles as the **ownership check**. Wire `attester`/`attester_sig`/`page_sig`
    through the proto as **optional fields** (wire-compatible during the permissive phase);
    ship **permissive-then-enforced** (log-only flag first); the `NoAttestation` stub
    preserves current dev/test behavior; the full measurement→vendor-CA chain comes
    later. Dedup semantics stay global — ownership gates writes, never the `Duplicate`
    verdict.
+
+   **What the signature is, settled cross-repo with the BDP**
+   (`bank-data-provider/docs/rfc/0015-batch-seal.md`): `attester_sig` is an Ed25519
+   signature by the **organisation's attester key** — one attester per infrastructure —
+   and the check is a lookup in the **L2 `AttesterRegistry` by the request's 20-byte
+   `attester` address**, requiring a registered, *active* attester whose key makes the
+   signature. It is **never** checked against a per-enclave key: an enclave's identity
+   reaches the FS only through its quote (`attestation`), which attests the enclave's
+   statement, not the authenticity of the request. The config-provisioned registry stays
+   the interim *source* of that mapping; swapping it for the L2 read changes where the
+   attester set comes from and nothing about the check.
+
+   The proto carries these fields as of the seal-contract change: `bdp_sig` is renamed
+   `attester_sig` on both requests (`SealBatchRequest` 11 → 12,
+   `ComputeBatchFingerprintRequest` 30 → 32, old numbers and the old name reserved), and
+   `attester` is added beside it. The canonical bytes each signature covers are proposed
+   in the proto comments —
+   `"pso-fp-seal-request-v1" ‖ loader_context ‖ u64le(count) ‖ f_fold` for the seal and
+   `"pso-fp-claim-page-v1" ‖ loader_context ‖ [item_id ‖ …]` for a claim page — and are
+   **pinned with the BDP here, in phase 2, when the verifier lands**; the page
+   canonicalisation in particular is deliberately not frozen yet. Today the fields are
+   carried and unread.
 
 **Phase 3 — `f_fold` + the two-step seal** (blocked on §3 sign-off):
 
@@ -182,6 +206,50 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    `ConfirmSeal` command + L2-event verification; release-by-height; `PK_att` ceremony +
    partial-signature gathering on the serving node. Per-ctx state grows by one
    accumulator (32 bytes) — still no `C`.
+
+6. **The handle contract — settled with the BDP** (consumer side:
+   `bdp-sync-prover`'s `seal::handle_message` / `verify_handle`;
+   `bank-data-provider/docs/rfc/0015-batch-seal.md`). This supersedes the sketch that the
+   handle carries `{attester, ctx, seal_id, N}`: there is **no `N`** (the ephemeral key
+   the earlier plan bound in is not needed), and the signature covers the epoch and the
+   day as well, so the enclave certifies a day the *committee* stated rather than one an
+   untrusted host put in the response.
+
+   `SealBatchResponse` — and `GetSealedBatchResponse`, so a lost response is **fully**
+   recoverable, certificate included — carry five fields:
+
+   | Field | What it is |
+   |---|---|
+   | `fs_epoch` | the committee signing epoch that produced the signature |
+   | `worldwide_day` | the settlement day the committee dates the batch to |
+   | `group_key` | the committee's threshold public key for `fs_epoch`: BLS12-381 **G2, compressed, 96 bytes** |
+   | `dst` | the RFC 9380 hash-to-curve domain separation tag the signature verifies under: non-empty ASCII |
+   | `handle_sig` | the threshold BLS signature over the message below: BLS12-381 **G1, compressed, 48 bytes** |
+
+   ```text
+   handle_message = "bdp-fs-handle-v2" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
+                    ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
+   verify: e(handle_sig, G2) == e(H2C(handle_message, dst), group_key)
+   ```
+
+   `ctx` is the request's `loader_context` and `seal_id` is
+   `SHA-256("bdp-seal-id-v1" ‖ ctx ‖ u64le(sequence))`, **supplied by the BDP** — hence the
+   new `SealBatchRequest.seal_id` (field 14), since today's request carries none.
+
+   **Why the key and the tag are delivered per seal.** The BDP configures no committee: no
+   group key, no committee id, no tag, no pin. It is not a place a committee's key set can
+   be kept current, and the enclave's statement is about the key it *actually verified
+   against*. So it verifies under exactly the `group_key`/`dst` delivered with the seal and
+   discloses both on the wire, bound into its own signature; whether that key is the
+   committee's real key for `fs_epoch` is **L2's** check against the committee's epoch
+   directory. The BDP additionally echo-checks `{attester, ctx, seal_id}` against what it
+   sent, so a valid signature over a different tuple unlocks nothing. The **DST is ours to
+   choose** — a protocol constant on this service's existing naming scheme, e.g.
+   `PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_` beside `DST_H2C` — and is delivered so
+   the BDP hardcodes nothing.
+
+   Until this phase ships the service returns all five empty; an **empty `handle_sig` means
+   no seal certificate**, which is the BDP's `NotServedYet` path and not an error.
 
 Each phase gates on the standard suite + the multiprocess/throughput e2es; phase 1 adds
 `SealCountMismatch` unit + live tests (seal-before-claims must fail;
