@@ -193,8 +193,18 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   no second ceremony. The signature covers the committee's own epoch and day, so
   a consumer certifies what the committee stated rather than what a host put in
   the response, and the key and the tag are delivered with every seal so no
-  consumer configures a committee. A lost response is recoverable by reading
-  finalized state back.
+  consumer configures a committee. A lost response is recoverable in full —
+  certificate included — by reading finalized state back.
+- **Authenticated sealing.** Only a registered attester can seal a batch. An
+  attester is one per infrastructure — the organisation's secp256k1 wallet key,
+  named by its Ethereum address, the identity L2's attester registry lists — and
+  a seal request carries a recoverable signature over its own cursor, attempt
+  id, count and fold. The service stores no public keys: it recovers the signer
+  and requires that address to be an active attester and the one the request
+  declares, before anything reaches consensus. The verified identity is recorded
+  with the seal, so who sealed a batch under which attempt is an established
+  fact, a re-seal under a different one is refused as equivocation, and the read
+  path can rebuild and re-issue the certificate from state alone.
 - **Proactive resharing.** Committee shares refresh on a schedule while the
   group public key and every fingerprint stay unchanged, with several
   generations live across the crossover so there is no outage.
