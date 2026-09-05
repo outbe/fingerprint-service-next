@@ -60,6 +60,15 @@ pub enum FsCommand<S: FpSuite> {
         /// **recompute**, since it holds every finalized `F`, and does, on every seal. See the
         /// wire contract on `SealBatchRequest.f_fold`.
         f_fold: [u8; 32],
+        /// The 20-byte L2 address of the attester that asked for this seal, as the front door
+        /// **recovered it from `attester_sig`** and found it active in the attester registry.
+        /// A seal that failed that check never becomes a command, so this address is an
+        /// established fact by the time it is replicated — which is what lets the seal record
+        /// carry it and `GetSealedBatch` certify from it.
+        attester: [u8; 20],
+        /// The BDP-supplied 32-byte per-attempt seal id the attester signed over, carried into
+        /// state for the same reason: it is an input to the handle message the committee signs.
+        seal_id: [u8; 32],
     },
     /// Drop a whole fs-epoch bucket past its retention window.
     Evict {
@@ -108,9 +117,13 @@ impl<S: FpSuite> Clone for FsCommand<S> {
             FsCommand::ClaimBatch { fs_epoch, claims } => {
                 FsCommand::ClaimBatch { fs_epoch: *fs_epoch, claims: claims.clone() }
             }
-            FsCommand::Seal { ctx, count, f_fold } => {
-                FsCommand::Seal { ctx: *ctx, count: *count, f_fold: *f_fold }
-            }
+            FsCommand::Seal { ctx, count, f_fold, attester, seal_id } => FsCommand::Seal {
+                ctx: *ctx,
+                count: *count,
+                f_fold: *f_fold,
+                attester: *attester,
+                seal_id: *seal_id,
+            },
             FsCommand::Evict { fs_epoch } => FsCommand::Evict { fs_epoch: *fs_epoch },
             FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
                 FsCommand::Finalize {
@@ -140,11 +153,13 @@ impl<S: FpSuite> Write for FsCommand<S> {
                 fs_epoch.write(buf);
                 claims.write(buf);
             }
-            FsCommand::Seal { ctx, count, f_fold } => {
+            FsCommand::Seal { ctx, count, f_fold, attester, seal_id } => {
                 TAG_SEAL.write(buf);
                 ctx.write(buf);
                 count.write(buf);
                 f_fold.write(buf);
+                attester.write(buf);
+                seal_id.write(buf);
             }
             FsCommand::Evict { fs_epoch } => {
                 TAG_EVICT.write(buf);
@@ -177,7 +192,7 @@ impl<S: FpSuite> EncodeSize for FsCommand<S> {
     fn encode_size(&self) -> usize {
         1 + match self {
             FsCommand::ClaimBatch { claims, .. } => 4 + claims.encode_size(),
-            FsCommand::Seal { .. } => LoaderContext::SIZE + 8 + 32,
+            FsCommand::Seal { .. } => LoaderContext::SIZE + 8 + 32 + 20 + 32,
             FsCommand::Evict { .. } => 4,
             FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
                 epoch.encode_size()
@@ -207,7 +222,9 @@ impl<S: FpSuite> Read for FsCommand<S> {
                 let ctx = LoaderContext::read(buf)?;
                 let count = u64::read(buf)?;
                 let f_fold = <[u8; 32]>::read(buf)?;
-                Ok(FsCommand::Seal { ctx, count, f_fold })
+                let attester = <[u8; 20]>::read(buf)?;
+                let seal_id = <[u8; 32]>::read(buf)?;
+                Ok(FsCommand::Seal { ctx, count, f_fold, attester, seal_id })
             }
             TAG_EVICT => {
                 let fs_epoch = u32::read(buf)?;
@@ -292,7 +309,13 @@ mod tests {
             claims: vec![ClaimEntry::new([1; 32], ctx(9)), ClaimEntry::new([2; 32], ctx(9))],
         });
         assert_roundtrip(&Cmd::ClaimBatch { fs_epoch: 0, claims: vec![] });
-        assert_roundtrip(&Cmd::Seal { ctx: ctx(3), count: 42, f_fold: [9; 32] });
+        assert_roundtrip(&Cmd::Seal {
+            ctx: ctx(3),
+            count: 42,
+            f_fold: [9; 32],
+            attester: [0xA7; 20],
+            seal_id: [0x5D; 32],
+        });
         assert_roundtrip(&Cmd::Evict { fs_epoch: 99 });
     }
 
@@ -325,7 +348,16 @@ mod tests {
         let d = dealt();
         let cases: [(Cmd, u8); 6] = [
             (Cmd::ClaimBatch { fs_epoch: 1, claims: vec![] }, 0),
-            (Cmd::Seal { ctx: ctx(1), count: 1, f_fold: [0; 32] }, 1),
+            (
+                Cmd::Seal {
+                    ctx: ctx(1),
+                    count: 1,
+                    f_fold: [0; 32],
+                    attester: [0; 20],
+                    seal_id: [0; 32],
+                },
+                1,
+            ),
             (Cmd::Evict { fs_epoch: 1 }, 2),
             (
                 Cmd::Finalize {
@@ -384,13 +416,24 @@ mod tests {
                 "empty ClaimBatch: tag 00, epoch 0, varint len 0",
             ),
             (
-                Cmd::Seal { ctx: ctx(3), count: 42, f_fold: [9; 32] },
+                Cmd::Seal {
+                    ctx: ctx(3),
+                    count: 42,
+                    f_fold: [9; 32],
+                    attester: [0xA7; 20],
+                    seal_id: [0x5D; 32],
+                },
                 "01\
                  0303030303030303030303030303030303030303030303030303030303030303\
                  000000000000002a\
-                 0909090909090909090909090909090909090909090909090909090909090909",
-                "Seal: tag 01, ctx, count 42 BE u64, f_fold (no cfold/total_c — the FS \
-                 cannot check them, so it no longer carries them)",
+                 0909090909090909090909090909090909090909090909090909090909090909\
+                 a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7\
+                 5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d",
+                "Seal: tag 01, ctx, count 42 BE u64, f_fold, attester(20), seal_id(32) — \
+                 RE-PINNED (+52 bytes) for the seal-time attester check: the recovered \
+                 attester address and the signed attempt id are established facts and travel \
+                 with the command into replicated state. Tag unchanged; fresh-genesis \
+                 deployment, so no older frame can mis-decode",
             ),
             (Cmd::Evict { fs_epoch: 99 }, "0200000063", "Evict: tag 02, epoch 99 BE u32"),
             (

@@ -170,13 +170,21 @@ impl<S: FpSuite> FsMailbox<S> {
 
     /// Synchronously seal a batch: submit and await the finalized sealed handle. Errors are
     /// typed ([`FsSubmitError`]).
+    ///
+    /// `attester` is the address the FRONT DOOR recovered from the request's `attester_sig` and
+    /// found active in the attester registry, and `seal_id` the attempt id that signature
+    /// covered. Neither is verified down here — a request that failed the check never reaches
+    /// this call — and both are replicated so the seal record can carry them (they are the
+    /// remaining inputs to the handle message the committee signs).
     pub async fn seal(
         &self,
         ctx: LoaderContext,
         count: u64,
         f_fold: [u8; 32],
+        attester: [u8; 20],
+        seal_id: [u8; 32],
     ) -> Result<SealHandle, FsSubmitError> {
-        let command = FsCommand::Seal { ctx, count, f_fold };
+        let command = FsCommand::Seal { ctx, count, f_fold, attester, seal_id };
         let (response, rx) = oneshot::channel();
         self.sender.send_lossy(FsStoreMessage::Seal { command, response });
         rx.await.unwrap_or(Err(FsSubmitError::Closed))

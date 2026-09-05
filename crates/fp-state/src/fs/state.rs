@@ -337,9 +337,9 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
-            FsCommand::Seal { ctx, count, f_fold } => self
+            FsCommand::Seal { ctx, count, f_fold, attester, seal_id } => self
                 .dedup
-                .apply_seal(ctx, count, f_fold, height, day)
+                .apply_seal(ctx, count, f_fold, attester, seal_id, height, day)
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
@@ -517,6 +517,11 @@ mod tests {
     fn ctx(n: u8) -> LoaderContext {
         LoaderContext::new([n; 32])
     }
+    /// The attester address + attempt id a `Seal` command carries. The state machine never
+    /// verifies them (the front door did, before submitting) — it only records them — so any
+    /// fixed pair serves here.
+    const ATTESTER: [u8; 20] = [0xA7; 20];
+    const SEAL_ID: [u8; 32] = [0x5D; 32];
     /// Open + recover a state over a fresh store: nothing has ever been acked, so the block
     /// source resumes at height 0.
     async fn open(context: deterministic::Context, tag: &'static str) -> St {
@@ -591,7 +596,13 @@ mod tests {
             assert!(s.pool_sum(&ctx(9), 1).is_none(), "a non-live bucket holds none");
 
             // A binding failure is a value in the block fold (slot-positional), not a halt.
-            let bad = FsCommand::Seal { ctx: ctx(9), count: 5, f_fold: [0; 32] };
+            let bad = FsCommand::Seal {
+                ctx: ctx(9),
+                count: 5,
+                f_fold: [0; 32],
+                attester: ATTESTER,
+                seal_id: SEAL_ID,
+            };
             let outcomes = s.apply_block(vec![bad], 3, day_at(3)).await.expect("no storage fault");
             assert!(
                 matches!(
@@ -604,7 +615,13 @@ mod tests {
             // The correctly-bound seal (count == the pool's 2, fold == the pool's own) passes
             // every binding. The fold is read back from the pool rather than restated, since this
             // test's subject is the facade read and the reject-as-value discipline.
-            let good = FsCommand::Seal { ctx: ctx(9), count: 2, f_fold: p.sum };
+            let good = FsCommand::Seal {
+                ctx: ctx(9),
+                count: 2,
+                f_fold: p.sum,
+                attester: ATTESTER,
+                seal_id: SEAL_ID,
+            };
             assert!(matches!(s.apply(good, 4, day_at(4)).await, Ok(FsOutcome::Dedup(ApplyResult::Sealed(_)))));
         });
     }
