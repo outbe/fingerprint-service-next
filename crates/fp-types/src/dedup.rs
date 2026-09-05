@@ -139,15 +139,26 @@ impl FixedSize for ClaimEntry {
 /// fp-state — the codec impl here is the one the store persists with):
 ///
 /// ```text
-/// f_fold(32) ‖ count(8) ‖ applied_height(8) ‖ fs_epoch(4) ‖ worldwide_day(8)   = 60 bytes
+/// f_fold(32) ‖ count(8) ‖ applied_height(8) ‖ fs_epoch(4) ‖ worldwide_day(8)
+///            ‖ attester(20) ‖ seal_id(32)                                     = 112 bytes
 /// ```
 ///
-/// **The last two fields are what the committee signs.** They were appended when the seal
-/// certificate landed (sealing plan phase 3): the handle message binds the epoch and the day,
-/// and both must come from FS-established state rather than from the response, or the enclave
-/// would certify a day an untrusted host chose. Keeping them in the record is also what makes
-/// a replayed `Seal` return the committee's ORIGINAL statement, so the certificate is stable
-/// across retries.
+/// **The last four fields are what the committee signs.** `fs_epoch`/`worldwide_day` were
+/// appended when the seal certificate landed (sealing plan phase 3): the handle message binds
+/// the epoch and the day, and both must come from FS-established state rather than from the
+/// response, or the enclave would certify a day an untrusted host chose. Keeping them in the
+/// record is also what makes a replayed `Seal` return the committee's ORIGINAL statement, so
+/// the certificate is stable across retries.
+///
+/// `attester`/`seal_id` were appended with the seal-time attester check (phase 2), and they
+/// belong here for exactly the reason the other fields do: once the front door has recovered
+/// the signer from `attester_sig` and found it in the attester registry, **who sealed this
+/// batch under which attempt id is an established fact**, not a caller's assertion. Recording
+/// them makes `GetSealedBatch` self-sufficient — the read rebuilds the same handle message and
+/// returns the same certificate `SealBatch` did, with no new request fields and nothing
+/// re-signed that was never verified — and it makes equivocation detectable on the pair: a
+/// re-seal of the same cursor under a different attester or a different attempt is a
+/// `SealConflict`, while the identical tuple stays idempotent.
 ///
 /// This is a **replicated-state layout change** and it is deliberately unversioned, exactly as
 /// the `cfold`/`total_c` removal before it was: the network deploys from fresh genesis, so
@@ -173,6 +184,15 @@ pub struct SealRecord {
     /// the seal applied at. Signed into the handle, so the enclave certifies a day the
     /// **committee** stated.
     pub worldwide_day: u64,
+    /// The 20-byte L2 address of the attester that sealed this batch — **recovered** from the
+    /// request's `attester_sig` and found active in the attester registry before the seal was
+    /// submitted, never merely copied off the wire. It is the first field of the handle
+    /// message the committee signs.
+    pub attester: [u8; 20],
+    /// The BDP-supplied 32-byte per-attempt seal id the attester signed over. Opaque to the
+    /// FS (it derives nothing from it) and, like `attester`, established by the front door's
+    /// signature check before the command reached consensus.
+    pub seal_id: [u8; 32],
 }
 
 impl Write for SealRecord {
@@ -182,6 +202,8 @@ impl Write for SealRecord {
         self.applied_height.write(buf);
         self.fs_epoch.write(buf);
         self.worldwide_day.write(buf);
+        self.attester.write(buf);
+        self.seal_id.write(buf);
     }
 }
 
@@ -193,12 +215,14 @@ impl Read for SealRecord {
         let applied_height = u64::read(buf)?;
         let fs_epoch = u32::read(buf)?;
         let worldwide_day = u64::read(buf)?;
-        Ok(Self { f_fold, count, applied_height, fs_epoch, worldwide_day })
+        let attester = <[u8; 20]>::read(buf)?;
+        let seal_id = <[u8; 32]>::read(buf)?;
+        Ok(Self { f_fold, count, applied_height, fs_epoch, worldwide_day, attester, seal_id })
     }
 }
 
 impl FixedSize for SealRecord {
-    const SIZE: usize = 32 + 8 + 8 + 4 + 8;
+    const SIZE: usize = 32 + 8 + 8 + 4 + 8 + 20 + 32;
 }
 
 /// The per-entry result of a claim.
@@ -271,9 +295,15 @@ mod tests {
         assert_eq!(ClaimEntry::decode(bytes).unwrap(), e);
     }
 
-    /// The record's exact 60-byte layout — it is replicated state AND the source of the two
-    /// values the committee signs, so a field reorder must fail here rather than surface as
+    /// The record's exact 112-byte layout — it is replicated state AND the source of every
+    /// value the committee signs, so a field reorder must fail here rather than surface as
     /// certificates the BDP silently refuses.
+    ///
+    /// **Re-pinned** (60 → 112 bytes) when the seal-time attester check landed and made the
+    /// attester address and the attempt id established facts. Unversioned, as the two layout
+    /// changes before it were: the network deploys from fresh genesis, so there is no store
+    /// written by an older build to migrate, and a 60-byte record would fail the freezer's
+    /// checksum on read (a loud halt) rather than decode into different meanings.
     #[test]
     fn seal_record_round_trips_with_the_pinned_layout() {
         let r = SealRecord {
@@ -282,15 +312,19 @@ mod tests {
             applied_height: 100,
             fs_epoch: 2907,
             worldwide_day: 20_354,
+            attester: [0xA7; 20],
+            seal_id: [0x5D; 32],
         };
         let bytes = r.encode();
         assert_eq!(bytes.len(), SealRecord::SIZE);
-        assert_eq!(SealRecord::SIZE, 60);
+        assert_eq!(SealRecord::SIZE, 112);
         assert_eq!(&bytes[..32], &[1u8; 32], "f_fold first");
         assert_eq!(&bytes[32..40], &9u64.to_be_bytes(), "count");
         assert_eq!(&bytes[40..48], &100u64.to_be_bytes(), "applied_height");
         assert_eq!(&bytes[48..52], &2907u32.to_be_bytes(), "fs_epoch");
-        assert_eq!(&bytes[52..], &20_354u64.to_be_bytes(), "worldwide_day");
+        assert_eq!(&bytes[52..60], &20_354u64.to_be_bytes(), "worldwide_day");
+        assert_eq!(&bytes[60..80], &[0xA7; 20], "attester address");
+        assert_eq!(&bytes[80..], &[0x5D; 32], "seal_id");
         assert_eq!(SealRecord::decode(bytes).unwrap(), r);
     }
 }
