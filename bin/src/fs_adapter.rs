@@ -55,11 +55,15 @@ impl DedupBackend for FsBackendAdapter {
         ctx: LoaderContext,
         count: u64,
         f_fold: [u8; 32],
+        attester: [u8; 20],
+        seal_id: [u8; 32],
     ) -> Result<SealHandle, DedupBackendError> {
         if !self.enabled {
             return Err(DedupBackendError::NotConfigured);
         }
-        self.handle.seal(ctx, count, f_fold).await.map_err(to_backend_error)
+        // `attester`/`seal_id` were verified at the front door (the signature recovered that
+        // address and the registry holds it); this adapter only forwards them into the log.
+        self.handle.seal(ctx, count, f_fold, attester, seal_id).await.map_err(to_backend_error)
     }
 
     async fn get_sealed_batch(&self, ctx: LoaderContext) -> Result<Option<SealRecord>, DedupBackendError> {

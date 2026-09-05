@@ -1268,7 +1268,19 @@ impl Serving {
             ))
             .into());
         };
-        tracing::info!(listen = %core.cfg.grpc.listen, dedup = core.cfg.dedup.enabled, financial_institution_id_schemes = %schemes, boot_ms = core.boot_ms(), "node-full ready — serving FingerprintService v1+v2");
+        // The attester set this node accepts seals from. Validated at config load, so this
+        // cannot fail here; an EMPTY set is legal and means "no seals" — correct for a
+        // compute-only node, and a misconfiguration a sealing node must see, hence the warning.
+        let attesters = fp_grpc::ConfigAttesterRegistry::new(
+            core.cfg.attesters.addresses().expect("attester addresses validated at config load"),
+        );
+        if core.cfg.dedup.enabled && attesters.is_empty() {
+            tracing::warn!(
+                "dedup is enabled but `attesters.addresses` is empty — every SealBatch will be \
+                 refused PERMISSION_DENIED until this node is told which attesters to accept"
+            );
+        }
+        tracing::info!(listen = %core.cfg.grpc.listen, dedup = core.cfg.dedup.enabled, financial_institution_id_schemes = %schemes, attesters = attesters.len(), boot_ms = core.boot_ms(), "node-full ready — serving FingerprintService v1+v2");
         let compute = ComputeService::new(OprfBackendAdapter::new(backend))
             .with_scheme_policy(schemes.clone())
             .with_calendar(core.calendar());
@@ -1277,7 +1289,8 @@ impl Serving {
             FsBackendAdapter::new(fs_handle, core.cfg.dedup.enabled),
         )
         .with_scheme_policy(schemes)
-        .with_calendar(core.calendar());
+        .with_calendar(core.calendar())
+        .with_attester_registry(attesters);
         // Day-1 health (§4, resolved decision 3): SERVING on entering `Serving` — flipped
         // before the listener binds, so the first Check a probe can land already answers
         // truthfully. v2 is MOUNTED either way (one socket, both services), but only answers

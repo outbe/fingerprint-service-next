@@ -30,7 +30,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-pub use fp_config::{DedupConfig, FingerprintConfig, GrpcConfig, LogConfig};
+pub use fp_config::{AttestersConfig, DedupConfig, FingerprintConfig, GrpcConfig, LogConfig};
 
 /// One validator process's config.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -52,6 +52,10 @@ pub struct Config {
     /// financial-institution identifier schemes.
     #[serde(default)]
     pub fingerprint: FingerprintConfig,
+    /// The attesters this node accepts seals from (`attesters { … }`). Omitted ⇒ none, so a
+    /// node that does not name its attesters refuses every seal (`PERMISSION_DENIED`).
+    #[serde(default)]
+    pub attesters: AttestersConfig,
     /// The gRPC front door (`grpc { … }`).
     pub grpc: GrpcConfig,
     /// Tracing (`log { … }`).
@@ -347,6 +351,9 @@ impl Config {
         // Reject an invalid calendar (epoch_len_secs not a positive multiple of 7) at load,
         // so the engine's `calendar()` reads can never fail on a booted node.
         cfg.dedup.calendar().map_err(|e| anyhow::anyhow!(e))?;
+        // Reject a malformed attester address here: an operator's typo must be a boot failure,
+        // not a production seal refused for a reason invisible from the config file.
+        cfg.attesters.addresses()?;
         Ok(cfg)
     }
 
@@ -755,8 +762,8 @@ mod tests {
             // dedup { … }
             "enabled", "genesis_secs", "epoch_len_secs", "blocks_per_epoch",
             "reshare_interval_blocks", "rollover_lead_days", "active_generations",
-            // fingerprint / grpc / log
-            "financial_institution_id_schemes", "level",
+            // fingerprint / attesters / grpc / log
+            "financial_institution_id_schemes", "addresses", "level",
         ];
         for f in FIELDS {
             assert!(DEFAULT_CONFIG.contains(f), "the reference config does not document `{f}`");

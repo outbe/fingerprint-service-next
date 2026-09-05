@@ -31,8 +31,9 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintS
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
-use common::ClusterOpts;
-use fp_core::{handle_message, FpSuite, PsoFpV1};
+use common::{ClusterOpts, E2E_ATTESTER_SK};
+use fp_core::attester::{attester_address, sign_as_attester};
+use fp_core::{handle_message, seal_request_message, FpSuite, PsoFpV1};
 use fp_state::dedup::{BucketAccumulator, LoaderContext, SumAccumulator};
 use fp_types::Suite;
 
@@ -126,25 +127,36 @@ async fn claim_until(
     panic!("{label}: dedup claim never finalized");
 }
 
-/// The attester address and per-attempt seal id this gate proposes with. Both are inputs to
-/// the handle message the committee signs; sending them is what makes the real-process seal
-/// come back with a certificate (an omitted one is the contracted no-certificate answer, which
-/// this gate would then not be testing).
-const E2E_ATTESTER: [u8; 20] = [0xA7; 20];
+/// The per-attempt seal id this gate proposes with. Together with the attester it is an input
+/// to the handle message the committee signs — and, since the seal became authenticated, part
+/// of what the attester's own signature covers.
 const E2E_SEAL_ID: [u8; 32] = [0x5D; 32];
 
-/// Seal a batch (v2), retrying until it finalizes; returns whether it sealed.
-fn seal_req(ctx: [u8; 32], count: u64, f_fold: [u8; 32]) -> pbv2::SealBatchRequest {
+/// The attester address the spawned cluster was configured with (`common::E2E_ATTESTER_SK`) —
+/// derived, so the harness and the nodes cannot disagree about the derivation.
+fn e2e_attester() -> [u8; 20] {
+    attester_address(&E2E_ATTESTER_SK)
+}
+
+/// A `SealBatch` request signed by `sk` over exactly the values it carries — the producer's
+/// half of the wire contract, exercised end-to-end against a real node.
+fn signed_seal_req(sk: &[u8; 32], ctx: [u8; 32], count: u64, f_fold: [u8; 32]) -> pbv2::SealBatchRequest {
+    let message = seal_request_message(&ctx, &E2E_SEAL_ID, count, &f_fold);
     pbv2::SealBatchRequest {
         loader_context: Bytes::copy_from_slice(&ctx),
         count,
         f_fold: Bytes::copy_from_slice(&f_fold),
         attestation: Bytes::new(),
-        attester_sig: Bytes::new(),
-        attester: Bytes::copy_from_slice(&E2E_ATTESTER),
+        attester_sig: Bytes::copy_from_slice(&sign_as_attester(sk, &message)),
+        attester: Bytes::copy_from_slice(&attester_address(sk)),
         seal_id: Bytes::copy_from_slice(&E2E_SEAL_ID),
         _unknown_fields: Default::default(),
     }
+}
+
+/// Seal a batch (v2) as the cluster's configured attester.
+fn seal_req(ctx: [u8; 32], count: u64, f_fold: [u8; 32]) -> pbv2::SealBatchRequest {
+    signed_seal_req(&E2E_ATTESTER_SK, ctx, count, f_fold)
 }
 
 /// One `SealBatch` attempt: `Some(sealed)` if the call completed, `None` if it never answered.
@@ -157,12 +169,16 @@ async fn seal_once(
     count: u64,
     f_fold: [u8; 32],
 ) -> Option<bool> {
-    match tokio::time::timeout(
-        Duration::from_secs(25),
-        client.seal_batch(seal_req(ctx, count, f_fold)),
-    )
-    .await
-    {
+    seal_once_with(client, seal_req(ctx, count, f_fold)).await
+}
+
+/// [`seal_once`] over an arbitrary (possibly deliberately unauthorised) request — the
+/// attester-check cases build their own.
+async fn seal_once_with(
+    client: &FingerprintServiceClientV2,
+    req: pbv2::SealBatchRequest,
+) -> Option<bool> {
+    match tokio::time::timeout(Duration::from_secs(25), client.seal_batch(req)).await {
         Ok(Ok(r)) => Some(r.into_inner().sealed),
         Ok(Err(_)) => Some(false),
         Err(_) => None,
@@ -314,7 +330,34 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "a declared fold covering a record the cursor never won must be refused"
     );
 
-    // The honest fold binds.
+    // ATTESTER AUTHENTICATION, over real processes and a real config. A seal signed by a key
+    // the cluster's `attesters { addresses = [...] }` does not list is refused — and it must be
+    // ANSWERED (`Some(false)`), so a node that never replied fails the test rather than
+    // satisfying it. This runs BEFORE the honest seal, so the cursor is still unsealed
+    // afterwards: proof the refusal left nothing in replicated state.
+    let stranger = [0x7C; 32];
+    assert_ne!(attester_address(&stranger), e2e_attester(), "the stranger really is another party");
+    assert_eq!(
+        seal_once_with(&c0v2, signed_seal_req(&stranger, ctx_a, 1, f_fold)).await,
+        Some(false),
+        "a seal signed by an unregistered attester must be refused"
+    );
+    // ...and the same for a seal whose fold was altered after signing: the signature covers
+    // the cursor, the attempt, the count and the fold, so a tampered request recovers a
+    // different address and no longer authenticates.
+    let mut tampered = seal_req(ctx_a, 1, f_fold);
+    tampered.count += 1;
+    assert_eq!(
+        seal_once_with(&c0v2, tampered).await,
+        Some(false),
+        "a request altered after signing must be refused"
+    );
+    assert!(
+        !get_sealed_once(&c1v2, ctx_a).await.expect("read").sealed,
+        "a refused seal must leave the cursor unsealed"
+    );
+
+    // The honest fold, signed by the cluster's configured attester, binds.
     let sealed = seal_until(&c0v2, ctx_a, 1, f_fold, "seal@node0").await;
     assert!(sealed.sealed, "the honest fold must seal");
 
@@ -330,14 +373,19 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "the seal DST is delivered so the BDP hardcodes nothing"
     );
     let handle_msg =
-        handle_message(&E2E_ATTESTER, &ctx_a, &E2E_SEAL_ID, sealed.fs_epoch, sealed.worldwide_day);
+        handle_message(&e2e_attester(), &ctx_a, &E2E_SEAL_ID, sealed.fs_epoch, sealed.worldwide_day);
     assert!(
         PsoFpV1::verify_handle_bytes(sealed.group_key.as_ref(), &handle_msg, sealed.handle_sig.as_ref()),
         "the committee's seal certificate must verify under the delivered PK_e"
     );
     // A day the response did not state does not verify — the reason the day is signed at all.
-    let redated =
-        handle_message(&E2E_ATTESTER, &ctx_a, &E2E_SEAL_ID, sealed.fs_epoch, sealed.worldwide_day + 1);
+    let redated = handle_message(
+        &e2e_attester(),
+        &ctx_a,
+        &E2E_SEAL_ID,
+        sealed.fs_epoch,
+        sealed.worldwide_day + 1,
+    );
     assert!(
         !PsoFpV1::verify_handle_bytes(sealed.group_key.as_ref(), &redated, sealed.handle_sig.as_ref()),
         "a re-dated handle must not verify"
@@ -350,11 +398,21 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // caller derived independently from its own won records. Everything the record holds is a
     // fact the FS established; the unverifiable pre-plan aggregates are gone from the wire entirely.
     assert_eq!(got.f_fold.as_ref(), &f_fold[..], "recovered fold matches the independently computed one");
-    // The committee's epoch and day are recoverable too; the signature is not, because this
-    // request carries neither `attester` nor `seal_id` and the FS stores neither.
+    // The committee's epoch and day are recoverable too — and so is the CERTIFICATE: the seal
+    // record holds the attester and the attempt id this node verified at seal time, so a
+    // DIFFERENT node rebuilds the same handle message and re-signs it deterministically. The
+    // five fields come back byte-identical to the seal response, which is what makes a lost
+    // `SealBatch` answer fully recoverable.
     assert_eq!(got.fs_epoch, sealed.fs_epoch, "recovered signing epoch matches");
     assert_eq!(got.worldwide_day, sealed.worldwide_day, "recovered committee day matches");
-    assert!(got.handle_sig.is_empty(), "the read path carries no certificate");
+    assert_eq!(got.group_key, sealed.group_key, "the same committee key");
+    assert_eq!(got.dst, sealed.dst, "the same hash-to-curve tag");
+    assert_eq!(got.handle_sig, sealed.handle_sig, "byte-identical certificate on the read path");
+    assert!(!got.handle_sig.is_empty(), "and it is a real certificate, not two empties");
+    assert!(
+        PsoFpV1::verify_handle_bytes(got.group_key.as_ref(), &handle_msg, got.handle_sig.as_ref()),
+        "the read-back certificate must verify under the delivered PK_e"
+    );
 
     let unsealed = get_sealed_once(&c1v2, [0xEE_u8; 32]).await.expect("read");
     assert!(!unsealed.sealed, "an unsealed cursor reads back sealed=false");

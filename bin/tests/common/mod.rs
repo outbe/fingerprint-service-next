@@ -25,6 +25,20 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::{
     FingerprintServiceClientBuilder as FingerprintServiceClientBuilderV2,
 };
 
+/// The e2e attester's secp256k1 wallet key — the ONE attester every spawned cluster accepts
+/// seals from (its address goes into each full node's `attesters { addresses = [...] }`).
+///
+/// A seal is authenticated by recovering the signer of `attester_sig`, so a gate that wants a
+/// real seal must sign with THIS key; anything else is `PERMISSION_DENIED`, which is itself
+/// worth testing (`multiprocess.rs`). The address is derived, never written down, so the
+/// harness and the node cannot disagree about the derivation.
+pub const E2E_ATTESTER_SK: [u8; 32] = [0x5A; 32];
+
+/// The 20-byte Ethereum address of [`E2E_ATTESTER_SK`].
+pub fn e2e_attester_address() -> [u8; 20] {
+    fp_core::attester::attester_address(&E2E_ATTESTER_SK)
+}
+
 /// Kills every child process on drop so the test never leaks a cluster.
 pub struct KillAll(pub Vec<Child>);
 impl Drop for KillAll {
@@ -256,6 +270,11 @@ pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
 /// Spawn `opts.n` `node-full` processes (indices `0..n`) plus `opts.light_nodes` `node-light`
 /// processes (light slots `0..light_nodes`), one config each — with `storage` (if given)
 /// exported to every child as `FP_STORAGE_DIR`, the durable root the share-persistence tests
+/// Lowercase hex of an address, for the generated config files.
+fn hex_address(address: &[u8; 20]) -> String {
+    address.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The wall clock as Unix seconds — what a gate sets `genesis_secs` to at spawn, so the
 /// cluster's consensus calendar opens at ≈ day 0 (see [`ClusterOpts::genesis_secs`]).
 pub fn now_secs() -> u64 {
@@ -291,12 +310,17 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
             dedup.push_str(&format!(", rollover_lead_days = {lead}"));
         }
         let cfg_path = dir.join(format!("node{i}.conf"));
+        // Every full node accepts the harness's own attester (see `E2E_ATTESTER_SK`): a seal
+        // is authenticated against this list, so a cluster with an empty one could not seal at
+        // all. Light nodes get no list — they never serve `SealBatch`.
+        let attester = hex_address(&e2e_attester_address());
         std::fs::write(
             &cfg_path,
             format!(
                 "node {{ seed = {}, size = {}, index = {i}, base_port = {}{light_key} }}\n\
                  committee {{ combine_timeout_ms = {} }}\n\
                  dedup {{ {dedup} }}\n\
+                 attesters {{ addresses = [\"0x{attester}\"] }}\n\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
                  log {{ level = \"{}\" }}\n",
                 opts.seed,
