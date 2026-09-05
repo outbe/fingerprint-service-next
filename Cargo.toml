@@ -59,6 +59,12 @@ rand_core = "0.10"   # the CryptoRng / Rng traits every RNG bound is written aga
 rand_chacha = "0.10" # ChaCha20Rng — the CSPRNG behind fp_core::csprng() (same crate commonware uses)
 hex = "0.4"
 sha2 = "0.11"
+# The attester identity: an organisation's secp256k1 wallet key, named by its Ethereum
+# address. `k256` recovers the signer from a 65-byte recoverable ECDSA signature and `sha3`
+# supplies the legacy Keccak-256 the address derivation and the signed prehash use (NOT
+# SHA3-256 — a different padding byte, a different digest).
+k256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+sha3 = { version = "0.12", default-features = false }
 thiserror = "2.0"
 
 [profile.release]
