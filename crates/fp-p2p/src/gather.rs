@@ -52,6 +52,19 @@ impl Membership {
     }
 }
 
+/// What a gather round asks the committee for. Both kinds gather the SAME object — `t`
+/// verified shards `[s_i]·P` on the pinned polynomial — and differ only in what travels on
+/// the wire and therefore in who chooses `P`.
+pub(crate) enum RequestKind<'a> {
+    /// The OPRF (`"Q"`): the caller's blinded points travel, and each node multiplies its
+    /// share into a point the CALLER chose. That is what an oblivious PRF is.
+    Oprf,
+    /// The seal handle (`"H"`): the message travels, and each node hashes it itself under
+    /// `DST_SEAL`. The caller cannot choose the point, which is what keeps the seal path
+    /// from being an oracle for signatures over arbitrary group elements.
+    Handle(&'a [u8]),
+}
+
 /// One gather round, packed: fan `blinded` out to the committee nodes and gather `need`
 /// **verified** shards per point from this round's `inbox` (one round, bounded by
 /// `timeout`), then Lagrange-combine to `[k_e]B_j`. Each shard is authenticated by its p2p
@@ -75,7 +88,12 @@ pub(crate) struct GatherRound<'a, S, E> {
     pub(crate) rid: u64,
     pub(crate) epoch: u32,
     pub(crate) generation: u32,
+    /// The points every gathered shard is verified against — the caller's blinded batch for
+    /// [`RequestKind::Oprf`], or the single `H_seal(message)` for [`RequestKind::Handle`]
+    /// (which the gatherer computes itself, exactly as each node does).
     pub(crate) blinded: &'a [Point<Suite>],
+    /// What to fan out. The verification, collection and combine are identical either way.
+    pub(crate) kind: RequestKind<'a>,
 }
 
 impl<S, E> GatherRound<'_, S, E>
@@ -108,6 +126,7 @@ where
             epoch,
             generation,
             blinded,
+            kind,
         } = self;
         let n = blinded.len();
         // One gather round's latency breakdown, so the analysis can attribute a claim's wall-clock:
@@ -158,12 +177,16 @@ where
         // therefore measures local rate-limiting/backpressure, and is NOT a connectivity signal;
         // an absent shard with `n_dropped = 0` is the normal shape of a connectivity failure.
         // Timing the call surfaces a blocking/slow send.
+        // The request frame differs per kind; everything after it — the local shard, the
+        // collect loop, the per-shard verify, the combine — is shared verbatim.
+        let request = match kind {
+            RequestKind::Oprf => Frame::Evaluate { rid, epoch, generation, points: points.clone() },
+            RequestKind::Handle(message) => {
+                Frame::SignHandle { rid, epoch, generation, message: message.to_vec() }
+            }
+        };
         let send_t0 = Instant::now();
-        let sent = sender.send(
-            Recipients::Some(remote.clone()),
-            Frame::Evaluate { rid, epoch, generation, points: points.clone() }.encode(),
-            false,
-        );
+        let sent = sender.send(Recipients::Some(remote.clone()), request.encode(), false);
         let send_ms = send_t0.elapsed().as_millis() as u64;
         // The per-index breakdown Vecs (incl. the O(n²) `dropped` set-difference) are built only
         // when `debug` is actually enabled — this runs on every hot-path round.

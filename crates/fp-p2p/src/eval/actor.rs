@@ -13,14 +13,14 @@ use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{Clock, Spawner};
 use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt};
-use fp_core::{EpochStatus, Sharing};
+use fp_core::{EpochStatus, FpSuite, Sharing};
 use fp_node::{evaluate_wire_with, FpNode};
 
 use crate::frame::{
     compress_point, peek_combine_epoch, peek_eval_header, peek_tag_rid, Frame, TAG_COMBINE, TAG_EVALUATE,
-    TAG_SHARDS,
+    TAG_SHARDS, TAG_SIGN_HANDLE,
 };
-use crate::gather::{GatherRound, Membership};
+use crate::gather::{GatherRound, Membership, RequestKind};
 use crate::{Suite, Var};
 
 use super::ingress::{CombineHandle, EvalConfig, EvalMailbox, EvalMessage, RoundStart};
@@ -329,6 +329,47 @@ where
                                 }
                             }));
                         }
+                        // A peer asking US to sign a seal handle. Same shape as `"Q"` — resolve
+                        // the share on the loop, run the BLS off it — with ONE difference that
+                        // is the point of the frame: the node hashes the MESSAGE itself, under
+                        // `DST_SEAL`, instead of multiplying its share into a point the caller
+                        // chose. So this path can only ever produce `[s_i]·H_seal(m)`, never a
+                        // shard over an attacker-picked group element.
+                        Some((TAG_SIGN_HANDLE, rid)) => {
+                            let Some((epoch, generation)) = peek_eval_header(bytes.as_ref()) else { continue };
+                            let share = match node.live_share_cloned(epoch, generation) {
+                                Ok(share) => share,
+                                Err(err) => {
+                                    // Silent, exactly as `"Q"`: a host that cannot answer must
+                                    // not be counted toward anyone's threshold.
+                                    tracing::debug!(rid, epoch, generation, ?err, "node SignHandle: no live share, not replying");
+                                    continue;
+                                }
+                            };
+                            let mut reply_to = sender.clone();
+                            // `.shared(true)` for the same reason as `"Q"`: hash-to-curve plus a
+                            // scalar mult is CPU-bound and must not run on the routing loop.
+                            drop(context.child("sign_handle").shared(true).spawn(move |_| async move {
+                                let Ok(Frame::SignHandle { message, .. }) = Frame::decode(bytes.as_ref()) else { return };
+                                let sign_t0 = Instant::now();
+                                let partial = Suite::sign_handle_partial(&share, &message);
+                                tracing::debug!(
+                                    rid, epoch, generation, msg_len = message.len(),
+                                    sign_ms = sign_t0.elapsed().as_millis() as u64,
+                                    "node SignHandle: signed seal handle shard"
+                                );
+                                // Answered as an ordinary one-shard `"S"`: it is a shard on the
+                                // pinned polynomial and is verified as one by the gatherer.
+                                let resp = Frame::Shards {
+                                    rid,
+                                    node_id: partial.index.get(),
+                                    generation,
+                                    shards: vec![compress_point(&partial.value)],
+                                }
+                                .encode();
+                                reply_to.send(Recipients::One(from), resp, false);
+                            }));
+                        }
                         // A peer's shard for one of OUR rounds: forward the whole frame by rid,
                         // without decoding its points. The gather round re-parses and per-shard
                         // verifies.
@@ -441,6 +482,7 @@ where
             epoch,
             generation,
             blinded: &blinded,
+            kind: RequestKind::Oprf,
         }
         .run()
         .await;

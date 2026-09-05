@@ -20,10 +20,17 @@ pub(crate) type PointBytes = [u8; POINT_LEN];
 /// codec enforces it on read, replacing the old hand-rolled `n·48` length check.
 const MAX_POINTS: usize = 1 << 20;
 
+/// DoS bound on a seal-handle message. The real message is fixed at 116 bytes
+/// (`fp_core::seal::handle_message` with the 32-byte `seal_id` the front door requires);
+/// the cap is loose enough to survive a future field without letting a peer make us hash
+/// (and sign) an arbitrarily large buffer.
+const MAX_HANDLE_MESSAGE: usize = 4096;
+
 // Frame tags (the first wire byte).
 pub(crate) const TAG_EVALUATE: u8 = b'Q';
 pub(crate) const TAG_SHARDS: u8 = b'S';
 pub(crate) const TAG_COMBINE: u8 = b'C';
+pub(crate) const TAG_SIGN_HANDLE: u8 = b'H';
 const TAG_COMBINED: u8 = b'R';
 const TAG_FAILED: u8 = b'E';
 
@@ -38,6 +45,17 @@ pub(crate) enum Frame {
     /// (undecoded) bytes, so the node decodes + subgroup-checks them in parallel, not in the
     /// codec. The gateway pins one reshare generation per round (its `Y_i` polynomial).
     Evaluate { rid: u64, epoch: u32, generation: u32, points: Vec<PointBytes> },
+    /// `"H"` caller → node: a **seal-handle message** to threshold-sign for
+    /// `(epoch, generation)`. Unlike `"Q"`, what travels is the MESSAGE, not a point: each
+    /// node hashes it itself under [`FpSuite::DST_SEAL`](fp_core::FpSuite::DST_SEAL) and
+    /// answers `[s_i]·H_seal(m)`. That is the seal path's whole trust argument — a caller
+    /// never chooses the point a node signs under the seal tag — so the message must stay
+    /// on the wire rather than being pre-hashed by the gatherer.
+    ///
+    /// The reply is an ordinary `"S"` [`Frame::Shards`] carrying exactly one shard: it *is*
+    /// a shard on the same polynomial, verified against the same `Y_{e,i}` on the same
+    /// gather path, so a separate reply variant would only duplicate the collect loop.
+    SignHandle { rid: u64, epoch: u32, generation: u32, message: Vec<u8> },
     /// `"S"` node → gateway: this node's shards for the requested `generation`, raw
     /// (undecoded) bytes so the gateway decodes + subgroup-checks them in parallel. Its share
     /// index is authenticated by the p2p sender, so the wire `node_id` is only advisory; the
@@ -60,6 +78,13 @@ impl Write for Frame {
                 epoch.write(buf);
                 generation.write(buf);
                 points.write(buf);
+            }
+            Frame::SignHandle { rid, epoch, generation, message } => {
+                TAG_SIGN_HANDLE.write(buf);
+                rid.write(buf);
+                epoch.write(buf);
+                generation.write(buf);
+                message.write(buf);
             }
             Frame::Shards { rid, node_id, generation, shards } => {
                 TAG_SHARDS.write(buf);
@@ -93,6 +118,9 @@ impl EncodeSize for Frame {
             Frame::Evaluate { rid, epoch, generation, points } => {
                 rid.encode_size() + epoch.encode_size() + generation.encode_size() + points.encode_size()
             }
+            Frame::SignHandle { rid, epoch, generation, message } => {
+                rid.encode_size() + epoch.encode_size() + generation.encode_size() + message.encode_size()
+            }
             Frame::Shards { rid, node_id, generation, shards } => {
                 rid.encode_size() + node_id.encode_size() + generation.encode_size() + shards.encode_size()
             }
@@ -115,6 +143,12 @@ impl Read for Frame {
                 epoch: u32::read(buf)?,
                 generation: u32::read(buf)?,
                 points: Vec::read_cfg(buf, &points_cfg)?,
+            },
+            TAG_SIGN_HANDLE => Frame::SignHandle {
+                rid,
+                epoch: u32::read(buf)?,
+                generation: u32::read(buf)?,
+                message: Vec::read_cfg(buf, &(RangeCfg::from(0..=MAX_HANDLE_MESSAGE), ()))?,
             },
             TAG_SHARDS => Frame::Shards {
                 rid,
@@ -139,13 +173,14 @@ pub(crate) fn peek_tag_rid(bytes: &[u8]) -> Option<(u8, u64)> {
     Some((tag, rid))
 }
 
-/// Cheaply read an `"Q"` (`Evaluate`) frame's `(epoch, generation)` without decoding its
-/// points — so the merged Evaluate actor can look the share up **on its loop** and hand the
+/// Cheaply read an `"Q"` (`Evaluate`) or `"H"` (`SignHandle`) frame's `(epoch, generation)`
+/// without decoding its payload — so the merged Evaluate actor can look the share up **on its loop** and hand the
 /// still-encoded frame to an offloaded task, never allocating the point vector on the actor.
 /// Both fields are fixed-width BE `u32` right after `tag(1) ‖ rid(8)` (commonware's numeric
 /// codec is fixed-width big-endian), matching [`Frame::write`]'s `Evaluate` layout. Returns
 /// `None` if the buffer is too short; the caller must have already confirmed the tag is
-/// [`TAG_EVALUATE`] — the offsets are variant-specific.
+/// [`TAG_EVALUATE`] or [`TAG_SIGN_HANDLE`] — the offsets are variant-specific, and those two
+/// variants share this `tag ‖ rid ‖ epoch ‖ generation` prefix by construction.
 pub(crate) fn peek_eval_header(bytes: &[u8]) -> Option<(u32, u32)> {
     let epoch = u32::from_be_bytes(bytes.get(9..13)?.try_into().ok()?);
     let generation = u32::from_be_bytes(bytes.get(13..17)?.try_into().ok()?);

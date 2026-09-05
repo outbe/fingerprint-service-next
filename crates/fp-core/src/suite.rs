@@ -196,6 +196,14 @@ pub trait FpSuite: 'static {
         p.encode().to_vec()
     }
 
+    /// Compressed encoding of a key-group point (`GroupKey::SIZE` bytes, big-endian — 96
+    /// for MinSig's G2). The wire form of `PK_e` and of each `Y_{e,i}`; the seal certificate
+    /// delivers `PK_e` in exactly these bytes, which is what the BDP's
+    /// `deserialize_compressed` reads.
+    fn compress_key(pk: &GroupKey<Self>) -> Vec<u8> {
+        pk.encode().to_vec()
+    }
+
     /// `DOMAIN_F = Field(SHA-256(DST_F)[0:31])` — the fixed finalization tag.
     fn domain_f() -> Self::Field {
         let digest = Sha256::digest(Self::DST_F);

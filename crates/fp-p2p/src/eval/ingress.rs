@@ -12,10 +12,10 @@ use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::Sender;
 use commonware_runtime::{Clock, Spawner};
 use futures::channel::{mpsc, oneshot};
-use fp_core::{EpochStatus, GroupKey, Point, Share, Sharing};
+use fp_core::{EpochStatus, FpSuite, GroupKey, Point, Share, Sharing};
 use fp_node::FpNode;
 
-use crate::gather::{GatherRound, Membership};
+use crate::gather::{GatherRound, Membership, RequestKind};
 use crate::{OprfError, Suite, Var};
 
 /// Everything [`EvalActor::start`](crate::EvalActor::start) needs besides the runtime
@@ -218,9 +218,72 @@ where
             epoch,
             generation,
             blinded,
+            kind: RequestKind::Oprf,
         }
         .run()
         .await?;
         Ok((combined, pk_e))
+    }
+
+    /// Threshold-sign a **seal handle** for `epoch`: fan the MESSAGE out to the committee,
+    /// gather `need` verified shards of the pinned generation — including this host's own,
+    /// computed in-process — and combine to `[k_e]·H_seal(message)`; returns the signature
+    /// **plus the pinned view's `PK_e`**, the key the caller must publish it under.
+    ///
+    /// The same round as [`combine`](Self::combine) in every respect that matters (one
+    /// `BeginRound` hop, the same fan-out, the same per-shard verify against `Y_{e,i}`, the
+    /// same Lagrange recovery) with the one deliberate difference described on
+    /// [`RequestKind`]: the point being signed is derived from the message by each signer,
+    /// not supplied by the caller. The gatherer computes the identical point locally to
+    /// verify the shards it receives — it never has to trust the nodes' agreement about it,
+    /// because a shard over any other point fails the pairing.
+    ///
+    /// One message per seal, so this rides the EVAL channel and its existing quota.
+    /// An unknown/retired epoch fails [`OprfError::UnknownEpoch`]; the signature is
+    /// returned unverified against `PK_e`, exactly as `combine` returns σ unverified — the
+    /// caller (the front door) is the trust anchor and re-checks it.
+    pub async fn sign_handle(
+        &self,
+        epoch: u32,
+        message: &[u8],
+    ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
+        // Same unbounded round inbox, same rationale as `combine`.
+        let (tx, mut inbox) = mpsc::unbounded();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.to_actor
+            .unbounded_send(EvalMessage::BeginRound { epoch, inbox: tx.clone(), reply: reply_tx })
+            .map_err(|_| OprfError::Transport("eval actor closed".into()))?;
+        let RoundStart { rid, generation, sharing, membership, local, me } = reply_rx
+            .await
+            .map_err(|_| OprfError::Transport("eval actor closed".into()))?
+            .ok_or(OprfError::UnknownEpoch(epoch))?;
+        let pk_e = *sharing.public();
+        // The verification point, computed HERE the same way every node computes it.
+        let point = [Suite::handle_point(message)];
+        let mut sender = self.sender.clone();
+        let combined = GatherRound {
+            sender: &mut sender,
+            inbox: &mut inbox,
+            inbox_tx: &tx,
+            me: &me,
+            local,
+            m: &membership,
+            sharing: &sharing,
+            need: self.need,
+            clock: &self.clock,
+            timeout: self.timeout,
+            rid,
+            epoch,
+            generation,
+            blinded: &point,
+            kind: RequestKind::Handle(message),
+        }
+        .run()
+        .await?;
+        let signature = combined
+            .into_iter()
+            .next()
+            .ok_or_else(|| OprfError::Combine("handle round combined no signature".into()))?;
+        Ok((signature, pk_e))
     }
 }

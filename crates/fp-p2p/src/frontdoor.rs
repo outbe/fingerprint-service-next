@@ -9,7 +9,7 @@ use ark_bn254::Fr;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::Sender;
 use commonware_runtime::{Clock, Spawner};
-use fp_core::{csprng, FpSuite};
+use fp_core::{csprng, FpSuite, GroupKey, Point};
 
 use crate::eval::CombineHandle;
 use crate::oprf::{blind_batch, unblind_finalize};
@@ -89,5 +89,33 @@ where
             "DirectGateway fingerprint_batch complete"
         );
         out
+    }
+
+    /// Threshold-sign a **seal handle** for `epoch` over this host's own committee: gather
+    /// the shards, combine, and **verify the result against `PK_e`** before returning it.
+    ///
+    /// The verify is the same trust anchor `fingerprint_batch` applies to σ, for the same
+    /// reason — the aggregator is untrusted even when it is co-resident with a share holder
+    /// — and here it is also the last line of defence for a cross-repo artefact: an
+    /// unverifiable certificate must never leave this process, because downstream it is the
+    /// BDP enclave that would refuse it, one network hop and one settlement attempt later.
+    ///
+    /// Returns the signature (`[k_e]·H_seal(message)`, a G1 point) and the `PK_e` it
+    /// verifies under — the two values the seal response carries, compressed by the caller.
+    pub async fn sign_seal_handle(
+        &self,
+        epoch: u32,
+        message: &[u8],
+    ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
+        let started = Instant::now();
+        let (signature, pk_e) = self.gateway.sign_handle(epoch, message).await?;
+        if !Suite::verify_handle(&pk_e, message, &signature) {
+            return Err(OprfError::VerificationFailed);
+        }
+        tracing::info!(
+            epoch, msg_len = message.len(), total_ms = started.elapsed().as_millis() as u64,
+            "DirectGateway sign_seal_handle complete"
+        );
+        Ok((signature, pk_e))
     }
 }

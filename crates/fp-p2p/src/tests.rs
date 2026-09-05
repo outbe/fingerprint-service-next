@@ -603,6 +603,72 @@ fn byzantine_node_is_dropped() {
     });
 }
 
+/// The **seal-handle round** over the real committee (N=4 on the deterministic runtime,
+/// `t = 3`): host 0 fans the handle MESSAGE out on the EVAL channel, every host hashes it
+/// itself under `DST_SEAL` and answers a one-shard `"S"`, and the gatherer verifies each
+/// shard against `Y_{e,i}` on the point it derived from the same message before combining.
+///
+/// The load-bearing assertions are (a) the result verifies under the `PK_e` the round
+/// returns — the exact pairing the BDP enclave will run — and (b) it is byte-identical to a
+/// signature computed directly from the dealt shares, which is what makes it safe to
+/// re-sign a lost certificate.
+#[test]
+fn sign_handle_round_yields_a_certificate_verifiable_under_pk_e() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(120));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 1u32;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"seal-handle", n).unwrap().dealt_key();
+        let need = dealt.sharing.required::<N3f1>() as usize;
+        let node_pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let oracle = sim_network(&mut context, &node_pks).await;
+        let mem = members(&node_pks, &dealt);
+
+        // Every host runs its merged actor; host 0's gather seam is kept (it is the one
+        // signing on behalf of the front door), the rest are dropped as elsewhere.
+        let mut host0: Option<Handle> = None;
+        for (i, pk) in node_pks.iter().enumerate() {
+            let (mailbox, handle) = start_merged(
+                &mut context,
+                &oracle,
+                pk.clone(),
+                share_ring(epoch, 0, dealt.shares[i].clone()),
+                epoch,
+                dealt.sharing.clone(),
+                mem.clone(),
+                need,
+                Duration::from_secs(10),
+            )
+            .await;
+            drop(mailbox);
+            if i == 0 {
+                host0 = Some(handle);
+            }
+        }
+        link_all(&oracle, &node_pks).await;
+
+        let gateway = DirectGateway::new(host0.expect("host 0 keeps its gather seam"));
+        let msg = fp_core::handle_message(&[0xA7; 20], &[0xC7; 32], &[0x11; 32], 9, 20_331);
+        let (sig, pk_e) = gateway.sign_seal_handle(epoch, &msg).await.expect("seal-handle round");
+
+        assert_eq!(pk_e, *dealt.sharing.public(), "the round returns the epoch's own PK_e");
+        assert!(Suite::verify_handle(&pk_e, &msg, &sig), "the BDP's pairing check must pass");
+        assert_eq!(Suite::compress(&sig).len(), 48, "compressed G1");
+
+        // The distributed round reproduces the direct threshold signature exactly.
+        let parts: Vec<_> =
+            dealt.shares.iter().take(need).map(|s| Suite::sign_handle_partial(s, &msg)).collect();
+        let reference = Suite::combine_handle(&dealt.sharing, &parts).expect("reference combine");
+        assert_eq!(Suite::compress(&sig), Suite::compress(&reference), "signature != reference");
+
+        // The signature is over THIS message only, and no other epoch can be signed for.
+        let other = fp_core::handle_message(&[0xA7; 20], &[0xC7; 32], &[0x11; 32], 9, 20_332);
+        assert!(!Suite::verify_handle(&pk_e, &other, &sig), "another day must not verify");
+        assert!(gateway.sign_seal_handle(2, &msg).await.is_err(), "an unheld epoch cannot be signed");
+    });
+}
+
 /// The `GetEpoch` directory served over p2p: a client fetches the canonical
 /// `EpochInfo` for `(epoch, day)` and reads back `PK_e`, the day-derived status,
 /// and every member's endpoint + `Y_{e,i}` byte-for-byte; an unfinalized epoch
@@ -2889,6 +2955,7 @@ fn gather_uses_in_process_self_shard() {
             epoch,
             generation: 0,
             blinded: &blinded,
+            kind: crate::gather::RequestKind::Oprf,
         }
         .run()
         .await
