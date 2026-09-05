@@ -31,7 +31,7 @@ use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 // The generated v1 service trait (brings `compute_*` into scope) + our compute-only struct.
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintService as _;
 use fp_core::fr_to_be32;
-use crate::oprf_backend::{OprfBackend, OprfBackendError};
+use crate::oprf_backend::{HandleCertificate, OprfBackend, OprfBackendError};
 use crate::ComputeService;
 
 type Suite = PsoFpV1;
@@ -55,6 +55,18 @@ impl OprfBackend for P2pOprf {
             fp_p2p::OprfError::Transport(msg) => OprfBackendError::Unavailable(msg),
             other => OprfBackendError::Failed(other.to_string()),
         })
+    }
+
+    /// The remote-`"C"` client is compute-only: a front door with no committee share of its
+    /// own gathers OPRF rounds through a serving host but has no seal path (sealing needs the
+    /// FS engine, which such a host does not run). This test adapter says so rather than
+    /// pretending; the production adapter over `DirectGateway` signs for real.
+    async fn sign_seal_handle(
+        &self,
+        _fs_epoch: u32,
+        _message: Vec<u8>,
+    ) -> Result<HandleCertificate, OprfBackendError> {
+        Err(OprfBackendError::Failed("the remote gateway client does not sign seal handles".into()))
     }
 }
 

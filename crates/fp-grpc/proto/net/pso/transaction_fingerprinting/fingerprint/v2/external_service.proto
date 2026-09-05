@@ -198,21 +198,25 @@ message SealBatchRequest {
 
   // OPTIONAL 20-byte address of the attester that produced `attester_sig`, so the FS
   // can look the key up on the L2 `AttesterRegistry`. Empty ⇒ absent. Carried now,
-  // NOT verified yet.
+  // NOT verified yet — attester authentication is sealing plan phase 2.
   //
-  // It is also an input to the handle message the committee signs (see
-  // `SealBatchResponse.handle_sig`), and the BDP echo-checks the value it sent.
+  // It is also an input to the handle message the committee signs, so a seal that omits
+  // it (or `seal_id`) comes back with NO certificate — see `SealBatchResponse.handle_sig`.
+  // Present-but-not-20-bytes is rejected `INVALID_ARGUMENT`: the value goes into signed
+  // bytes, so a malformed one is named rather than signed over. The BDP echo-checks the
+  // value it sent.
   bytes attester = 13;
 
   // The batch's seal id: 32 bytes, **supplied by the BDP**, distinct per seal attempt.
-  // Empty ⇒ absent (today's producers send none).
+  // Empty ⇒ absent, and then the response carries no certificate (see `attester` above);
+  // present-but-not-32-bytes is rejected `INVALID_ARGUMENT`.
   //
   //     seal_id = SHA-256("bdp-seal-id-v1" ‖ loader_context ‖ u64le(sequence))
   //
   // Neither input is secret — the cursor is rederivable and `sequence` is on the wire in
   // the BDP's commitment — so the id binds nothing on its own. What binds it is the
   // committee's signature over it (`handle_sig`) and the enclave's over the seal. The FS
-  // needs it because it is in the handle message and today's request carries none.
+  // needs it because it is in the handle message and does not derive it.
   bytes seal_id = 14;
 }
 
@@ -221,13 +225,26 @@ message SealBatchResponse {
   uint64 applied_height = 2; // the finalized height the seal was applied at
 
   // ---------------------------------------------------------------------------
-  // The seal certificate (sealing plan phase 3 — the cross-repo handle contract
-  // agreed with the BDP, `bank-data-provider/docs/rfc/0015-batch-seal.md`).
+  // The seal certificate — the cross-repo handle contract agreed with the BDP
+  // (`bank-data-provider/docs/rfc/0015-batch-seal.md`).
   //
-  // Until phase 3 the service returns these fields **empty** (`fs_epoch` and
-  // `worldwide_day` zero, `group_key`/`dst`/`handle_sig` empty); an empty
-  // `handle_sig` means *no seal certificate*, which is the BDP's `NotServedYet`
-  // path and not an error.
+  // The committee threshold-signs the batch's handle with the **epoch key it already
+  // holds as shares** (`PK_e`, the same key the OPRF uses); what separates a handle
+  // signature from an OPRF evaluation is the hash-to-curve domain in `dst`, which is
+  // used for nothing else. There is no separate signing key and no second ceremony.
+  //
+  // `fs_epoch` and `worldwide_day` are read from the FINALIZED seal record — the
+  // epoch the batch's claims were made under, and the consensus day of the block the
+  // seal applied at — so the enclave certifies facts the committee established, not
+  // values an untrusted host put in a response. A replayed `SealBatch` returns the
+  // original two, so a retry re-signs the identical message.
+  //
+  // A certificate is produced only when the request carries BOTH `attester` and
+  // `seal_id` (they are inputs to the signed bytes) and the signature verifies on the
+  // serving node. Otherwise `group_key`/`dst`/`handle_sig` are empty, and an empty
+  // `handle_sig` means *no seal certificate* — the BDP's `NotServedYet` path, not an
+  // error: the batch is sealed either way, and a caller that wants a certificate
+  // retries `SealBatch` (the apply is idempotent).
   //
   // `group_key` and `dst` travel with **every** seal rather than being configured
   // once, because the BDP is not a place a committee's key set can be kept current:
@@ -238,6 +255,10 @@ message SealBatchResponse {
   //
   // The BDP additionally echo-checks `{attester, loader_context, seal_id}` against
   // what it sent, so a valid signature over a different tuple unlocks nothing.
+  //
+  // `attester_sig` on the request is still carried and NOT verified: authenticating
+  // the proposer against the L2 `AttesterRegistry` is sealing plan phase 2, and it is
+  // independent of this signature, which is the committee's statement about the batch.
   // ---------------------------------------------------------------------------
 
   // The committee signing epoch that produced `handle_sig`.
@@ -253,10 +274,10 @@ message SealBatchResponse {
   bytes group_key = 5;
 
   // The RFC 9380 hash-to-curve domain separation tag `handle_sig` is verified under:
-  // non-empty ASCII. The tag is the **service's** to choose — a protocol constant on
-  // this service's existing naming scheme, e.g.
-  // `PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_` — and is delivered per seal so
-  // the BDP hardcodes nothing.
+  // non-empty ASCII. The tag is the **service's** to choose; this deployment's is
+  // `PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_` (beside the OPRF's `...-H2C_...`),
+  // and it is delivered per seal so the BDP hardcodes nothing. Read it from here — do
+  // not hardcode it — a future suite may change it.
   string dst = 6;
 
   // The committee's threshold BLS signature over the handle message: BLS12-381
@@ -294,13 +315,22 @@ message GetSealedBatchResponse {
   reserved 2, 3;
   reserved "cfold", "total_c";
 
-  // The same seal certificate `SealBatchResponse` returns, so a lost `SealBatch`
-  // response is **fully** recoverable from finalized state — key, tag and signature
-  // included, not just the record. Semantics, encodings and the signed
-  // `handle_message` are identical; see `SealBatchResponse`. Empty until sealing plan
-  // phase 3, and an empty `handle_sig` means no seal certificate.
+  // The committee's epoch and day, recovered from the finalized record — the same two
+  // values `SealBatchResponse` returns and the same two the handle message binds.
   uint32 fs_epoch = 7;
   uint64 worldwide_day = 8;
+
+  // **The read path carries no signature**: `group_key`, `dst` and `handle_sig` are
+  // always empty here, which is the contracted "no seal certificate".
+  //
+  // Not a cost decision — the signature is deterministic, so re-signing would return
+  // the identical bytes. The signed message binds `attester` and `seal_id`, this
+  // request carries neither, and the FS does not store them (they are not facts it
+  // verifies), so the message cannot be reconstructed on a read. Recovering a lost
+  // certificate therefore means re-calling `SealBatch` with the original
+  // `attester`/`seal_id` — the apply is idempotent and re-signs the same message.
+  // Making the read fully self-sufficient needs those two inputs added here, which is
+  // a cross-repo wire change not made yet.
   bytes group_key = 9;
   string dst = 10;
   bytes handle_sig = 11;

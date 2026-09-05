@@ -10,7 +10,8 @@ use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::Sender;
 use commonware_runtime::{Clock, Spawner};
 
-use fp_grpc::{OprfBackend, OprfBackendError};
+use fp_core::{FpSuite, PsoFpV1};
+use fp_grpc::{HandleCertificate, OprfBackend, OprfBackendError};
 use fp_p2p::{DirectGateway, OprfError};
 
 /// An [`OprfBackend`] over the host's in-process [`DirectGateway`] (both binaries' one
@@ -48,5 +49,24 @@ where
         preimages: Vec<Vec<u8>>,
     ) -> Result<Vec<Fr>, OprfBackendError> {
         self.0.fingerprint_batch(epoch, preimages).await.map_err(to_backend_error)
+    }
+
+    /// The seal certificate: one committee round over the handle message, already verified
+    /// against `PK_e` inside [`DirectGateway::sign_seal_handle`] (the seam's contract). Only
+    /// the compression to wire bytes happens here — `PK_e` as compressed G2, the signature as
+    /// compressed G1, and the service's own `DST_SEAL`, delivered so the BDP hardcodes no
+    /// committee constant.
+    async fn sign_seal_handle(
+        &self,
+        fs_epoch: u32,
+        message: Vec<u8>,
+    ) -> Result<HandleCertificate, OprfBackendError> {
+        let (signature, pk_e) =
+            self.0.sign_seal_handle(fs_epoch, &message).await.map_err(to_backend_error)?;
+        Ok(HandleCertificate {
+            group_key: PsoFpV1::compress_key(&pk_e),
+            dst: String::from_utf8(PsoFpV1::DST_SEAL.to_vec()).expect("DST_SEAL is ASCII"),
+            signature: PsoFpV1::compress(&signature),
+        })
     }
 }

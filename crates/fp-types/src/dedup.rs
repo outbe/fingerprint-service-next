@@ -136,7 +136,25 @@ impl FixedSize for ClaimEntry {
 /// No `C`, `ρ`, or amount plaintext appears here (`SEC-2`/`T-9`) — the FS is amount-blind.
 ///
 /// Fixed-layout, big-endian, codec-serializable (it is also a `freezer` value in
-/// fp-state — the codec impl here is the one the store persists with).
+/// fp-state — the codec impl here is the one the store persists with):
+///
+/// ```text
+/// f_fold(32) ‖ count(8) ‖ applied_height(8) ‖ fs_epoch(4) ‖ worldwide_day(8)   = 60 bytes
+/// ```
+///
+/// **The last two fields are what the committee signs.** They were appended when the seal
+/// certificate landed (sealing plan phase 3): the handle message binds the epoch and the day,
+/// and both must come from FS-established state rather than from the response, or the enclave
+/// would certify a day an untrusted host chose. Keeping them in the record is also what makes
+/// a replayed `Seal` return the committee's ORIGINAL statement, so the certificate is stable
+/// across retries.
+///
+/// This is a **replicated-state layout change** and it is deliberately unversioned, exactly as
+/// the `cfold`/`total_c` removal before it was: the network deploys from fresh genesis, so
+/// there is no store written by an older build to migrate. If one existed, its 48-byte records
+/// would fail the freezer's checksum on read and halt the node loudly (`ApplyError::Storage`)
+/// rather than decode into different meanings — the failure mode a format byte would buy is
+/// already the one we get.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SealRecord {
     /// The batch's fold over its won records, as the FS recomputed it — `Σ Poseidon2(F ‖ ctx)`
@@ -147,6 +165,14 @@ pub struct SealRecord {
     pub count: u64,
     /// The finalized FS block height the seal was applied at.
     pub applied_height: u64,
+    /// The fs-epoch the sealed claims were made under — the single live `(ctx, fs_epoch)` pool
+    /// the sum binding established, not a value the request declared. It names the committee
+    /// key epoch the handle is signed under.
+    pub fs_epoch: u32,
+    /// The settlement day the committee dates this batch to: the consensus day of the block
+    /// the seal applied at. Signed into the handle, so the enclave certifies a day the
+    /// **committee** stated.
+    pub worldwide_day: u64,
 }
 
 impl Write for SealRecord {
@@ -154,6 +180,8 @@ impl Write for SealRecord {
         self.f_fold.write(buf);
         self.count.write(buf);
         self.applied_height.write(buf);
+        self.fs_epoch.write(buf);
+        self.worldwide_day.write(buf);
     }
 }
 
@@ -163,12 +191,14 @@ impl Read for SealRecord {
         let f_fold = <[u8; 32]>::read(buf)?;
         let count = u64::read(buf)?;
         let applied_height = u64::read(buf)?;
-        Ok(Self { f_fold, count, applied_height })
+        let fs_epoch = u32::read(buf)?;
+        let worldwide_day = u64::read(buf)?;
+        Ok(Self { f_fold, count, applied_height, fs_epoch, worldwide_day })
     }
 }
 
 impl FixedSize for SealRecord {
-    const SIZE: usize = 32 + 8 + 8;
+    const SIZE: usize = 32 + 8 + 8 + 4 + 8;
 }
 
 /// The per-entry result of a claim.
@@ -241,10 +271,26 @@ mod tests {
         assert_eq!(ClaimEntry::decode(bytes).unwrap(), e);
     }
 
+    /// The record's exact 60-byte layout — it is replicated state AND the source of the two
+    /// values the committee signs, so a field reorder must fail here rather than surface as
+    /// certificates the BDP silently refuses.
     #[test]
-    fn seal_record_round_trips() {
-        let r = SealRecord { f_fold: [1; 32], count: 9, applied_height: 100 };
-        assert_eq!(r.encode().len(), SealRecord::SIZE);
-        assert_eq!(SealRecord::decode(r.encode()).unwrap(), r);
+    fn seal_record_round_trips_with_the_pinned_layout() {
+        let r = SealRecord {
+            f_fold: [1; 32],
+            count: 9,
+            applied_height: 100,
+            fs_epoch: 2907,
+            worldwide_day: 20_354,
+        };
+        let bytes = r.encode();
+        assert_eq!(bytes.len(), SealRecord::SIZE);
+        assert_eq!(SealRecord::SIZE, 60);
+        assert_eq!(&bytes[..32], &[1u8; 32], "f_fold first");
+        assert_eq!(&bytes[32..40], &9u64.to_be_bytes(), "count");
+        assert_eq!(&bytes[40..48], &100u64.to_be_bytes(), "applied_height");
+        assert_eq!(&bytes[48..52], &2907u32.to_be_bytes(), "fs_epoch");
+        assert_eq!(&bytes[52..], &20_354u64.to_be_bytes(), "worldwide_day");
+        assert_eq!(SealRecord::decode(bytes).unwrap(), r);
     }
 }

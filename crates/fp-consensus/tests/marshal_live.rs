@@ -205,8 +205,19 @@ fn live_marshal_fs_converges() {
             .await
             .expect("seal finalized");
         assert_eq!(sealed.record.count, 1);
+        // The record also carries what the committee will SIGN into the seal handle: the
+        // fs-epoch of the single live pool the sum binding established (the claims above were
+        // made in epoch 0 — never a declared value, the `Seal` command carries no epoch), and
+        // the consensus day of the applying block. Both are FS-established facts, which is
+        // what lets the enclave certify a day the committee stated.
+        assert_eq!(sealed.record.fs_epoch, 0, "the pool epoch the claims were made under");
+        // Day 0: the deterministic runtime's clock starts at the Unix epoch and this harness
+        // runs on `Calendar::production(0)`, so every block in it stamps day 0. The value is
+        // the BLOCK's, not the caller's — nothing in the `Seal` command carries a day.
+        assert_eq!(sealed.record.worldwide_day, 0, "the consensus day of the applying block");
 
-        // Replay: an identical re-seal is an idempotent no-op returning the same record.
+        // Replay: an identical re-seal is an idempotent no-op returning the same record —
+        // INCLUDING the signed epoch/day, so a retried seal re-signs the identical message.
         let replay = fs_handles[0]
             .seal(LoaderContext::new([10; 32]), 1, fold_of(&[([1; 32], LoaderContext::new([10; 32]))]))
             .await

@@ -10,11 +10,26 @@
 //! attester address — the organisation's attester key, never a per-enclave key. Error
 //! handling mirrors the BDP pattern via `crate::error`.
 //!
-//! Likewise the seal certificate on `SealBatchResponse`/`GetSealedBatchResponse`
-//! (`fs_epoch`, `worldwide_day`, `group_key`, `dst`, `handle_sig`) is part of the wire
-//! contract but not yet produced: this service returns those fields empty, and an empty
-//! `handle_sig` means *no certificate* — the BDP's `NotServedYet` path, not an error.
-//! Signing them is sealing plan phase 3.
+//! `SealBatch` also returns the **seal certificate** (`fs_epoch`, `worldwide_day`,
+//! `group_key`, `dst`, `handle_sig`): the committee threshold-signs the batch's handle with
+//! the epoch key `PK_e` it already holds as shares, under the seal-specific hash-to-curve
+//! domain [`DST_SEAL`](fp_core::FpSuite::DST_SEAL) — no separate signing key, no `PK_att`
+//! ceremony. `fs_epoch` and `worldwide_day` come from the finalized `SealRecord` (the pool
+//! epoch the claims were made under, and the consensus day the seal applied at), so the
+//! enclave certifies facts the **committee** established rather than values an untrusted host
+//! put in a response; the key and the tag ride along because the BDP configures no committee.
+//!
+//! A certificate is produced only when the request carries both `attester` and `seal_id` —
+//! they are inputs to the signed bytes and are optional until phase 2 enforces attester
+//! identity — and only if the signature verifies here first. Otherwise the five fields stay
+//! empty, and an empty `handle_sig` is the contracted *no certificate* answer (the BDP's
+//! `NotServedYet` path), never an error: the seal itself is finalized either way.
+//!
+//! `GetSealedBatch` returns `fs_epoch`/`worldwide_day` from the record but **no** signature:
+//! its request carries neither `attester` nor `seal_id`, and the FS does not store them (they
+//! are not facts it verifies), so the signed message cannot be reconstructed on the read path.
+//! The signature is deterministic, so re-signing would otherwise be free — recovering it needs
+//! those two inputs on `GetSealedBatchRequest`, a cross-repo wire change not made here.
 //!
 //! The FS is amount-blind and stays that way: the seal carries no amount aggregate, because
 //! the FS could not check one. `Σ C_j` is computed in the BDP enclave and travels to L2 through
@@ -28,13 +43,13 @@ use tracing::{info, warn};
 use volo_grpc::{Request, Response, Status};
 
 use fp_canonical::{Calendar, SchemePolicy};
-use fp_core::fr_to_be32;
-use fp_types::dedup::{ClaimEntry, ClaimStatus};
+use fp_core::{fr_to_be32, handle_message, FpSuite, PsoFpV1};
+use fp_types::dedup::{ClaimEntry, ClaimStatus, LoaderContext, SealRecord};
 
-use crate::convert::{fingerprint_parts, fixed32, preimage_from, require_loader_context};
+use crate::convert::{fingerprint_parts, fixed32, optional_fixed, preimage_from, require_loader_context};
 use crate::dedup::DedupBackend;
 use crate::error::{fp_error_to_status, invalid_argument, FpError};
-use crate::oprf_backend::OprfBackend;
+use crate::oprf_backend::{HandleCertificate, OprfBackend};
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2 as pb;
 
 /// The v2 service: computes fingerprints over any [`OprfBackend`] AND
@@ -98,6 +113,68 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
     fn to_fingerprint(be: [u8; 32]) -> pb::Fingerprint {
         let (fingerprint, compact_fingerprint) = fingerprint_parts(be);
         pb::Fingerprint { fingerprint, compact_fingerprint, _unknown_fields: Default::default() }
+    }
+
+    /// Ask the committee for the seal certificate over a finalized `record`, or `None` when
+    /// there is none to produce.
+    ///
+    /// `None` is a normal answer, never an error, in three cases:
+    ///
+    /// - the request carried no `attester` or no `seal_id`. Both are inputs to the signed
+    ///   bytes and both are optional on the wire until sealing plan phase 2 enforces attester
+    ///   identity, so today's producers legitimately omit them.
+    /// - the committee could not sign (no key for the epoch, no quorum, transport).
+    /// - the certificate did not verify here.
+    ///
+    /// The seal is already finalized in replicated state by the time this runs, so failing the
+    /// RPC would hide an established fact behind a transport error; the contract instead says
+    /// an empty `handle_sig` means *no certificate*, which the BDP handles as its
+    /// `NotServedYet` path. A caller that wants one retries `SealBatch` — the apply is
+    /// idempotent and returns the committee's original epoch/day, so a retry re-signs the
+    /// identical message.
+    async fn seal_certificate(
+        &self,
+        attester: Option<[u8; 20]>,
+        seal_id: Option<[u8; 32]>,
+        ctx: LoaderContext,
+        record: &SealRecord,
+    ) -> Option<HandleCertificate> {
+        let (Some(attester), Some(seal_id)) = (attester, seal_id) else {
+            tracing::debug!(
+                fs_epoch = record.fs_epoch,
+                has_attester = attester.is_some(),
+                has_seal_id = seal_id.is_some(),
+                "SealBatch: no seal certificate — the request carries no attester and/or seal_id \
+                 (both are inputs to the signed handle; optional until phase 2)"
+            );
+            return None;
+        };
+        // Exactly the bytes the BDP recomputes from what it sent (`bdp-fs-handle-v2`), over
+        // the epoch and day the COMMITTEE established in `record`.
+        let message =
+            handle_message(&attester, ctx.as_bytes(), &seal_id, record.fs_epoch, record.worldwide_day);
+        let certificate = match self.oprf.sign_seal_handle(record.fs_epoch, message.clone()).await {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(
+                    fs_epoch = record.fs_epoch, error = %e,
+                    "SealBatch: the committee could not sign the seal handle; returning no certificate"
+                );
+                return None;
+            }
+        };
+        // Re-verify the exact wire bytes under the exact rule the enclave will apply —
+        // decode (which is the S2 validation) then `e(sig, G2) == e(H2C(msg, dst), PK_e)`.
+        // The backend verified its own result too; this is the check over the octets that
+        // actually leave the process, which is the artefact the other repo consumes.
+        if !PsoFpV1::verify_handle_bytes(&certificate.group_key, &message, &certificate.signature) {
+            warn!(
+                fs_epoch = record.fs_epoch,
+                "SealBatch: the committee's seal certificate did not verify under PK_e; withholding it"
+            );
+            return None;
+        }
+        Some(certificate)
     }
 }
 
@@ -205,22 +282,38 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         // REQUIRED: the fold binding always runs, so an omitted `f_fold` could only fail as a
         // mismatch against zeros. Rejecting it here names the actual problem instead.
         let f_fold = fixed32(r.f_fold.as_ref(), "f_fold").map_err(fp_error_to_status)?;
+        // The certificate's two request-side inputs, validated BEFORE anything is submitted:
+        // they end up inside signed bytes, so a malformed one must be named here rather than
+        // after the batch is already sealed. Absent is fine (phase 2 makes them mandatory).
+        let attester = optional_fixed::<20>(r.attester.as_ref(), "attester").map_err(fp_error_to_status)?;
+        let seal_id = optional_fixed::<32>(r.seal_id.as_ref(), "seal_id").map_err(fp_error_to_status)?;
         info!(count = r.count, "gRPC v2 SealBatch");
         let handle = self.dedup.seal(ctx, r.count, f_fold).await.map_err(|e| {
             warn!(count = r.count, error = %e, "v2 SealBatch failed");
             fp_error_to_status(FpError::from(e))
         })?;
+        let record = handle.record;
+        // The certificate is best-effort over an already-finalized seal; see
+        // [`Self::seal_certificate`] for why `None` is an answer and not an error.
+        let certificate = self.seal_certificate(attester, seal_id, ctx, &record).await;
+        let (group_key, dst, handle_sig) = match certificate {
+            Some(c) => (
+                Bytes::from(c.group_key),
+                FastStr::new(c.dst),
+                Bytes::from(c.signature),
+            ),
+            None => (Bytes::new(), FastStr::empty(), Bytes::new()),
+        };
         Ok(Response::new(pb::SealBatchResponse {
             sealed: true,
-            applied_height: handle.record.applied_height,
-            // The seal certificate is phase 3: the committee does not threshold-sign handles
-            // yet, so these stay empty. An empty `handle_sig` is the contracted "no
-            // certificate" answer (the BDP's `NotServedYet` path), not an error.
-            fs_epoch: 0,
-            worldwide_day: 0,
-            group_key: Bytes::new(),
-            dst: FastStr::empty(),
-            handle_sig: Bytes::new(),
+            applied_height: record.applied_height,
+            // Both come from the finalized record, so they are the committee's statement
+            // about the batch — and they are the two integers signed into `handle_sig`.
+            fs_epoch: record.fs_epoch,
+            worldwide_day: record.worldwide_day,
+            group_key,
+            dst,
+            handle_sig,
             _unknown_fields: Default::default(),
         }))
     }
@@ -239,10 +332,15 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
                 count: r.count,
                 applied_height: r.applied_height,
                 f_fold: Bytes::copy_from_slice(&r.f_fold),
-                // Empty for the same reason as on `SealBatchResponse`: the finalized record
-                // holds no certificate to recover until the committee signs handles (phase 3).
-                fs_epoch: 0,
-                worldwide_day: 0,
+                // The committee's epoch and day, recovered from the finalized record.
+                fs_epoch: r.fs_epoch,
+                worldwide_day: r.worldwide_day,
+                // No signature on the read path — and not for cost reasons: the signature is
+                // deterministic, so re-signing would be free. The signed message needs
+                // `attester` and `seal_id`, which this request does not carry and the FS does
+                // not store (they are not facts it verifies), so it cannot be reconstructed.
+                // An empty `handle_sig` is the contracted "no certificate" answer; recovering
+                // one needs those two inputs on `GetSealedBatchRequest`.
                 group_key: Bytes::new(),
                 dst: FastStr::empty(),
                 handle_sig: Bytes::new(),
@@ -265,8 +363,8 @@ mod tests {
     use volo_grpc::Code;
 
     use fp_state::management::dkg::LocalCommittee;
-    use fp_types::dedup::{ClaimOutcome, LoaderContext, SealHandle, SealRecord};
-    use fp_core::PsoFpV1;
+    use fp_types::dedup::{ClaimOutcome, SealHandle};
+    use fp_core::{GroupKey, Point, PsoFpV1, Variant};
 
     use crate::dedup::{DedupBackend, DedupBackendError, NoDedup};
     use crate::net::pso::transaction_fingerprinting::common::v1 as common;
@@ -275,6 +373,28 @@ mod tests {
 
     const SECS_V1: u64 = 20_354 * 86_400;
     const EPOCH_V1: u32 = 2907;
+    /// The day the mock committee dates a sealed batch to (the record's `worldwide_day`).
+    const SEAL_DAY: u64 = 20_354;
+    const ATTESTER: [u8; 20] = [0xA7; 20];
+    const SEAL_ID: [u8; 32] = [0x5D; 32];
+
+    /// **The BDP's verification rule, written out over the response's own bytes** — the
+    /// consumer's check (`bdp-sync-prover`'s `seal::verify_handle`) transliterated: decode the
+    /// compressed key and signature (decoding IS the on-curve/subgroup validation), hash the
+    /// message under the tag *the response delivered*, and pair. Deliberately built from
+    /// commonware primitives rather than `FpSuite::verify_handle_bytes`, so it does not simply
+    /// re-run the function the handler used.
+    fn bdp_verify(group_key: &[u8], dst: &str, signature: &[u8], message: &[u8]) -> bool {
+        use commonware_codec::DecodeExt;
+        use commonware_math::algebra::HashToGroup;
+        let (Ok(pk), Ok(sig)) =
+            (<GroupKey<PsoFpV1>>::decode(group_key), <Point<PsoFpV1>>::decode(signature))
+        else {
+            return false;
+        };
+        let h = <Point<PsoFpV1> as HashToGroup>::hash_to_group(dst.as_bytes(), message);
+        <PsoFpV1 as FpSuite>::Variant::verify(&pk, &h, &sig).is_ok()
+    }
 
     /// The captured argument tuple of a `seal` call (so a test can assert the handler
     /// extracted the wire fields correctly, since the response echoes none of them).
@@ -328,7 +448,18 @@ mod tests {
             f_fold: [u8; 32],
         ) -> Result<SealHandle, DedupBackendError> {
             self.seals.lock().unwrap().push((ctx, count, f_fold));
-            Ok(SealHandle { ctx, record: SealRecord { f_fold, count, applied_height: 7 } })
+            Ok(SealHandle {
+                ctx,
+                record: SealRecord {
+                    f_fold,
+                    count,
+                    applied_height: 7,
+                    // The epoch the in-process committee actually serves, so the certificate
+                    // path can sign; the day is the committee's own statement.
+                    fs_epoch: EPOCH_V1,
+                    worldwide_day: SEAL_DAY,
+                },
+            })
         }
         async fn get_sealed_batch(&self, _ctx: LoaderContext) -> Result<Option<SealRecord>, DedupBackendError> {
             Ok(self.stored_seal)
@@ -463,6 +594,129 @@ mod tests {
     }
 
 
+    // The seal certificate: a request carrying `attester` + `seal_id` comes back with a
+    // threshold signature over the handle, and it verifies under the BDP's own rule, over the
+    // response's own bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_returns_a_verifiable_certificate() {
+        let ctx = [0x33u8; 32];
+        let svc = FingerprintService::new(oprf(), MockDedup::new([]));
+        let req = pb::SealBatchRequest {
+            loader_context: Bytes::copy_from_slice(&ctx),
+            count: 5,
+            f_fold: Bytes::copy_from_slice(&[3; 32]),
+            attestation: Bytes::new(),
+            attester_sig: Bytes::new(),
+            attester: Bytes::copy_from_slice(&ATTESTER),
+            seal_id: Bytes::copy_from_slice(&SEAL_ID),
+            _unknown_fields: Default::default(),
+        };
+        let resp = svc.seal_batch(Request::new(req)).await.expect("seal").into_inner();
+
+        assert!(resp.sealed);
+        // The two signed integers are the COMMITTEE's, taken from the finalized record.
+        assert_eq!(resp.fs_epoch, EPOCH_V1, "the pool epoch the claims were made under");
+        assert_eq!(resp.worldwide_day, SEAL_DAY, "the day the committee dated the batch to");
+        assert_eq!(resp.group_key.len(), 96, "PK_e is a compressed G2 point");
+        assert_eq!(resp.handle_sig.len(), 48, "the handle signature is a compressed G1 point");
+        assert_eq!(
+            resp.dst.as_str(),
+            "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_",
+            "the tag is delivered so the BDP hardcodes nothing"
+        );
+        assert!(resp.dst.is_ascii() && !resp.dst.is_empty(), "the BDP refuses any other shape");
+
+        // The consumer's check, over exactly what the wire carries.
+        let message = handle_message(&ATTESTER, &ctx, &SEAL_ID, resp.fs_epoch, resp.worldwide_day);
+        assert!(
+            bdp_verify(resp.group_key.as_ref(), resp.dst.as_str(), resp.handle_sig.as_ref(), &message),
+            "e(handle_sig, G2) == e(H2C(handle_message, dst), group_key) must hold"
+        );
+        // ...and only over that message: a handle re-dated by an untrusted host does not verify.
+        let tampered = handle_message(&ATTESTER, &ctx, &SEAL_ID, resp.fs_epoch, resp.worldwide_day + 1);
+        assert!(
+            !bdp_verify(resp.group_key.as_ref(), resp.dst.as_str(), resp.handle_sig.as_ref(), &tampered),
+            "the signed day is bound"
+        );
+        // Nor under the OPRF tag — the domain separation the whole single-key design rests on.
+        assert!(
+            !bdp_verify(
+                resp.group_key.as_ref(),
+                "PSO-FP-v1-H2C_BLS12381G1_XMD:SHA-256_SSWU_RO_",
+                resp.handle_sig.as_ref(),
+                &message
+            ),
+            "a handle signature must not verify under the OPRF tag"
+        );
+    }
+
+    // Without `attester` or without `seal_id` there is nothing to sign over: the seal still
+    // succeeds and the response says so, but it carries NO certificate — the contracted
+    // empty-`handle_sig` answer (the BDP's `NotServedYet` path), not an error. Both fields are
+    // optional on the wire until sealing plan phase 2 enforces attester identity.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_without_attester_or_seal_id_has_no_certificate() {
+        let base = || pb::SealBatchRequest {
+            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
+            count: 5,
+            f_fold: Bytes::copy_from_slice(&[3; 32]),
+            attestation: Bytes::new(),
+            attester_sig: Bytes::new(),
+            attester: Bytes::copy_from_slice(&ATTESTER),
+            seal_id: Bytes::copy_from_slice(&SEAL_ID),
+            _unknown_fields: Default::default(),
+        };
+        for (name, req) in [
+            ("neither", pb::SealBatchRequest { attester: Bytes::new(), seal_id: Bytes::new(), ..base() }),
+            ("no attester", pb::SealBatchRequest { attester: Bytes::new(), ..base() }),
+            ("no seal_id", pb::SealBatchRequest { seal_id: Bytes::new(), ..base() }),
+        ] {
+            let svc = FingerprintService::new(oprf(), MockDedup::new([]));
+            let resp = svc.seal_batch(Request::new(req)).await.expect("seal still succeeds").into_inner();
+            assert!(resp.sealed, "{name}: the batch is sealed regardless");
+            assert_eq!(resp.applied_height, 7, "{name}");
+            // The record's own facts are still returned...
+            assert_eq!(resp.fs_epoch, EPOCH_V1, "{name}");
+            assert_eq!(resp.worldwide_day, SEAL_DAY, "{name}");
+            // ...but there is no certificate.
+            assert!(resp.handle_sig.is_empty(), "{name}: empty handle_sig means no certificate");
+            assert!(resp.group_key.is_empty(), "{name}");
+            assert!(resp.dst.is_empty(), "{name}");
+        }
+    }
+
+    // A present-but-wrong-length `attester`/`seal_id` is a producer bug that must be named,
+    // not signed over: both go into the handle message, and the check happens BEFORE anything
+    // is submitted to consensus.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_rejects_malformed_certificate_inputs() {
+        let base = || pb::SealBatchRequest {
+            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
+            count: 5,
+            f_fold: Bytes::copy_from_slice(&[3; 32]),
+            attestation: Bytes::new(),
+            attester_sig: Bytes::new(),
+            attester: Bytes::copy_from_slice(&ATTESTER),
+            seal_id: Bytes::copy_from_slice(&SEAL_ID),
+            _unknown_fields: Default::default(),
+        };
+        let (mock, seals) = MockDedup::with_seal_capture();
+        let svc = FingerprintService::new(oprf(), mock);
+        let mut r = base();
+        r.attester = Bytes::copy_from_slice(&[0xA7; 19]);
+        assert_eq!(
+            svc.seal_batch(Request::new(r)).await.expect_err("short attester").code(),
+            Code::InvalidArgument
+        );
+        let mut r = base();
+        r.seal_id = Bytes::copy_from_slice(&[0x5D; 16]);
+        assert_eq!(
+            svc.seal_batch(Request::new(r)).await.expect_err("short seal_id").code(),
+            Code::InvalidArgument
+        );
+        assert!(seals.lock().unwrap().is_empty(), "a malformed request must not reach consensus");
+    }
+
     // seal_batch rejects malformed input: an empty cursor, and a present-but-wrong-length f_fold.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_rejects_bad_input() {
@@ -495,7 +749,13 @@ mod tests {
     // GetSealedBatch returns the finalized record for a sealed cursor.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_get_sealed_batch_returns_record() {
-        let record = SealRecord { f_fold: [1; 32], count: 9, applied_height: 42 };
+        let record = SealRecord {
+            f_fold: [1; 32],
+            count: 9,
+            applied_height: 42,
+            fs_epoch: EPOCH_V1,
+            worldwide_day: SEAL_DAY,
+        };
         let svc = FingerprintService::new(oprf(), MockDedup::with_stored_seal(record));
         let req = pb::GetSealedBatchRequest {
             loader_context: Bytes::copy_from_slice(&[0x33; 32]),
@@ -506,6 +766,15 @@ mod tests {
         assert_eq!(resp.f_fold.as_ref(), &[1; 32], "the read returns the stored, FS-computed fold");
         assert_eq!(resp.count, 9);
         assert_eq!(resp.applied_height, 42);
+        // The committee's epoch and day ARE recoverable from finalized state...
+        assert_eq!(resp.fs_epoch, EPOCH_V1);
+        assert_eq!(resp.worldwide_day, SEAL_DAY);
+        // ...the signature is not: the read request carries neither `attester` nor `seal_id`,
+        // and the FS stores neither (they are not facts it verifies), so the signed message
+        // cannot be rebuilt here. Empty `handle_sig` is the contracted "no certificate".
+        assert!(resp.handle_sig.is_empty(), "no certificate on the read path");
+        assert!(resp.group_key.is_empty());
+        assert!(resp.dst.is_empty());
     }
 
     // GetSealedBatch on an unsealed cursor is a normal negative answer (sealed=false), not an error.

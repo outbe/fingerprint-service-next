@@ -18,7 +18,7 @@ use commonware_cryptography::bls12381::primitives::{
     sharing::Sharing,
     variant::{PartialSignature, Variant},
 };
-use commonware_codec::Encode;
+use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::{BatchVerifier, Signer};
 use commonware_math::algebra::{Field, HashToGroup, Space};
 use commonware_parallel::Sequential;
@@ -266,5 +266,21 @@ pub trait FpSuite: 'static {
     /// before answering, so a certificate that could not verify is never sent.
     fn verify_handle(pk_e: &GroupKey<Self>, message: &[u8], sig: &Point<Self>) -> bool {
         Self::verify_combined(pk_e, &Self::handle_point(message), sig)
+    }
+
+    /// Verify a handle certificate **in its wire form**: the compressed `PK_e` and signature
+    /// bytes against `message`. Decoding IS the validation — commonware's `Variant` codec
+    /// rejects non-canonical, off-curve, small-subgroup and infinity encodings (S2) — so this
+    /// is byte-for-byte the check the BDP enclave runs on what it receives
+    /// (`deserialize_compressed` + the pairing). Running it on the serving node, over exactly
+    /// the bytes about to be put on the wire, is what guarantees an unverifiable certificate
+    /// is never emitted.
+    fn verify_handle_bytes(group_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        let (Ok(pk_e), Ok(sig)) =
+            (<GroupKey<Self>>::decode(group_key), <Point<Self>>::decode(signature))
+        else {
+            return false;
+        };
+        Self::verify_handle(&pk_e, message, &sig)
     }
 }

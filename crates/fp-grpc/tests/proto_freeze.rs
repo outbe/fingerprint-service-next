@@ -56,6 +56,17 @@ const FROZEN: &[(&str, &str)] = &[
     //     every seal because the BDP configures no committee; the read surface carries the same
     //     five so a lost `SealBatch` response is fully recoverable. Returned empty until phase 3.
     //
+    // Re-pinned (3), comments only — no field, number, name or type changed — for the seal
+    // certificate landing (sealing plan phase 3). The five response fields are now PRODUCED:
+    // the committee threshold-signs the handle under the epoch key `PK_e` it already holds as
+    // shares, separated from the OPRF by the delivered `dst`
+    // (`PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_`). The comments now state what a
+    // producer must do to get one (send `attester` AND `seal_id`, both validated for length
+    // before anything is submitted), that an empty `handle_sig` is still the contracted "no
+    // certificate", and that `GetSealedBatch` returns `fs_epoch`/`worldwide_day` but never a
+    // signature — its request carries neither `attester` nor `seal_id` and the FS stores
+    // neither, so the signed message cannot be rebuilt on a read.
+    //
     // Re-pinned (1), still in force: the v2 seal carries and stores only what the FS can check.
     //   * `SealBatchRequest.f_fold` (field 5) — REQUIRED; the one declared aggregate the FS
     //     recomputes and refutes, checked on every seal. No staged activation: the network deploys
@@ -70,7 +81,7 @@ const FROZEN: &[(&str, &str)] = &[
     // v1 is untouched.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "19a04891df28c046cd9f81ceb043017f09c81fe27b2356d8eb0198adeff1b786",
+        "c222cde3c7916f76cc3b8444f0c33fc0ac12575d572ab675c8ce359a49c94a74",
     ),
 ];
 

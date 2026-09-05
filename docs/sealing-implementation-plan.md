@@ -203,9 +203,52 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
 
 5. Maintain the commutative F-accumulator per `(ctx, fs_epoch)` at claim time; on
    `ProposeSeal`, compare against the message and finalize the `PROPOSED` record;
-   `ConfirmSeal` command + L2-event verification; release-by-height; `PK_att` ceremony +
-   partial-signature gathering on the serving node. Per-ctx state grows by one
-   accumulator (32 bytes) — still no `C`.
+   `ConfirmSeal` command + L2-event verification; release-by-height. The certificate is
+   **signed under `PK_e` with `DST_SEAL` — implemented**: no `PK_att` ceremony, no second
+   key. Per-ctx state grows by one accumulator (32 bytes) — still no `C`.
+
+   **What landed (the certificate half).** The committee signs the handle with the epoch OPRF
+   key it already holds as shares. The math is the OPRF's — a shard is `[s_i]·P` — so the
+   whole path is the existing Evaluate plane: a new `"H"` frame carries the *message* (never a
+   point: each node hashes it itself under `DST_SEAL`, so the seal path can never be asked to
+   sign an element a caller chose, while the OPRF, which must let the caller choose, keeps its
+   own tag `DST_H2C`), the gather verifies each shard against `Y_{e,i}` exactly as an OPRF
+   round does, and the combine is the same Lagrange recovery. `DST_SEAL =
+   "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_"` is a protocol constant here and is
+   **delivered** on every seal, so the BDP hardcodes nothing.
+
+   - `fp-core`: `FpSuite::{DST_SEAL, handle_point, sign_handle_partial, combine_handle,
+     verify_handle, verify_handle_bytes}` beside the OPRF formulas, and
+     `fp_core::seal::handle_message` — the frozen `bdp-fs-handle-v2` layout, pinned against
+     the BDP's own offsets and against a compressed-G1 vector computed with **arkworks** (the
+     consumer's library) so the two hash-to-curve implementations are known to agree.
+   - `fp-p2p`: `CombineHandle::sign_handle` / `DirectGateway::sign_seal_handle`, which
+     re-verifies under `PK_e` before the certificate leaves the process. One message per seal,
+     so it rides the EVAL channel and its existing quota.
+   - `fp-state`: `SealRecord` gains `fs_epoch` (the single live `(ctx, fs_epoch)` pool the sum
+     binding establishes — the request declares no epoch) and `worldwide_day` (the applying
+     block's consensus day). Both are FS-established facts, and a replayed `Seal` returns the
+     original pair, so a retried seal re-signs the identical message. This is a replicated-state
+     layout change (48 → 60 bytes) and is deliberately unversioned, as the `cfold`/`total_c`
+     removal was: the network deploys from fresh genesis.
+   - `fp-grpc`: `SealBatch` fills `{fs_epoch, worldwide_day, group_key, dst, handle_sig}` when
+     the request carries both `attester` and `seal_id` — the two request-side inputs to the
+     signed bytes, validated for length *before* anything is submitted — and re-verifies the
+     wire bytes under the BDP's own rule before returning them. Otherwise the certificate is
+     empty, which is the contracted "no certificate" (the BDP's `NotServedYet` path), not an
+     error: the seal is finalized either way and a retry re-signs.
+
+   **Not done, and why.** `GetSealedBatch` returns `fs_epoch`/`worldwide_day` from the record
+   but **no signature**. Not a cost decision — the signature is deterministic, so re-signing
+   would reproduce the same bytes — but the signed message binds `attester` and `seal_id`, the
+   read request carries neither, and the FS stores neither (they are not facts it verifies).
+   Making the read fully self-sufficient means adding those two inputs to
+   `GetSealedBatchRequest`, a cross-repo wire change; until then, recovering a lost certificate
+   is a re-call of `SealBatch` with the original values.
+
+   **Attester authentication remains phase 2.** `attester_sig` is still carried and unverified.
+   It is a different statement from this signature — who proposed the seal, versus what the
+   committee established about it — and the certificate does not wait on it.
 
 6. **The handle contract — settled with the BDP** (consumer side:
    `bdp-sync-prover`'s `seal::handle_message` / `verify_handle`;
@@ -248,8 +291,12 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    `PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_` beside `DST_H2C` — and is delivered so
    the BDP hardcodes nothing.
 
-   Until this phase ships the service returns all five empty; an **empty `handle_sig` means
-   no seal certificate**, which is the BDP's `NotServedYet` path and not an error.
+   **Status: implemented** (see item 5 above). `SealBatch` returns all five whenever the
+   request supplies `attester` and `seal_id`; an **empty `handle_sig` means no seal
+   certificate**, which is the BDP's `NotServedYet` path and not an error, and is what a
+   request missing either input — or a committee that could not sign — comes back with.
+   `GetSealedBatch` returns the epoch and the day but never the signature (it cannot rebuild
+   the signed message; see item 5).
 
 Each phase gates on the standard suite + the multiprocess/throughput e2es; phase 1 adds
 `SealCountMismatch` unit + live tests (seal-before-claims must fail;

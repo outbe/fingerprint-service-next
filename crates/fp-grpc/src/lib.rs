@@ -50,7 +50,7 @@ pub use compute::ComputeService;
 pub use dedup::{DedupBackend, DedupBackendError, NoDedup};
 pub use error::{fp_error_to_status, FpError};
 pub use health::HealthReporter;
-pub use oprf_backend::{OprfBackend, OprfBackendError};
+pub use oprf_backend::{HandleCertificate, OprfBackend, OprfBackendError};
 pub use server::{serve, serve_compute};
 #[cfg(feature = "tls")]
 pub use server::{serve_compute_mtls, serve_mtls};

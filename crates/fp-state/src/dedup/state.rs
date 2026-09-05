@@ -976,6 +976,13 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
     /// while its pool-shape arm rejects with the identical `SealCountMismatch`, keeping the
     /// observable `PL-255` behavior) and the [`seal_count_binding`] (`PL-255` —
     /// `declared == n_claims(ctx, fs_epoch)`).
+    ///
+    /// The cut record also carries the two facts the committee later **signs** into the seal
+    /// handle: `fs_epoch`, the single live pool's epoch that the sum binding just established
+    /// (never a declared value — the request carries none), and `worldwide_day`, this block's
+    /// consensus day. Both are recorded rather than recomputed at response time so a replayed
+    /// `Seal` returns the committee's ORIGINAL statement and re-signing reproduces the same
+    /// certificate byte for byte.
     pub async fn apply_seal(
         &mut self,
         ctx: LoaderContext,
@@ -984,7 +991,6 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         height: u64,
         current_day: u64,
     ) -> Result<ApplyResult, ApplyError> {
-        let record = SealRecord { f_fold, count, applied_height: height };
         let result = match self.seal_lookup(&ctx).await? {
             // Equivocation detection keys on what the FS ESTABLISHED — the fold and the count.
             // While the fold binding is inactive the stored fold is whatever was declared, so a
@@ -1014,11 +1020,21 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
                 // establishes, and that binding has just confirmed the pool's decomposition
                 // re-folds to the committed truth — so the value compared here is vouched for
                 // rather than merely present.
-                let (_, pool_fold) = sums
+                // The SAME single pool also names the fs-epoch the batch's claims were made
+                // under — the epoch whose committee key signs the handle. It is read off the
+                // established pool, not off the request (which declares no epoch at all).
+                let (pool_epoch, pool_fold) = sums
                     .iter()
-                    .find_map(|b| b.pool)
+                    .find_map(|b| b.pool.map(|(_, fold)| (b.fs_epoch, fold)))
                     .expect("the sum binding returns Ok only with exactly one visible pool");
                 seal_fold_binding(ctx, f_fold, pool_fold)?;
+                let record = SealRecord {
+                    f_fold,
+                    count,
+                    applied_height: height,
+                    fs_epoch: pool_epoch,
+                    worldwide_day: current_day,
+                };
                 let seal_epoch = epoch_of_day(current_day);
                 self.open_seal_bucket(seal_epoch).await?;
                 let key = FixedBytes::new(*ctx.as_bytes());
@@ -2358,6 +2374,33 @@ mod tests {
             // binding and must not be masked as a benign SealCountMismatch (`FR-5`/`SEC-3`).
             let err = seal_own_fold(&mut s, ctx(7), 2, 4).await.unwrap_err();
             assert!(matches!(err, ApplyError::Rejected(DedupError::SealConflict { .. })));
+        });
+    }
+
+    // The record carries the two facts the committee SIGNS into the seal handle: the fs-epoch
+    // of the single live pool the sum binding established, and the applying block's consensus
+    // day. Neither is declared by the caller — `FsCommand::Seal` carries no epoch and no day —
+    // which is what lets the enclave certify a day the committee stated rather than one an
+    // untrusted host chose. Claims here land in epoch 1, so a record that echoed some default
+    // (or the seal bucket's own epoch) would fail.
+    #[test]
+    fn seal_record_carries_the_pool_epoch_and_the_block_day() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("a"), "sd").await;
+            s.apply_claim_batch(1, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
+            let seal_secs = 9 * SECS_PER_DAY;
+            let sealed = s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), seal_secs, day_at(seal_secs)).await.unwrap();
+            let ApplyResult::Sealed(handle) = sealed else { panic!("expected a sealed handle") };
+            assert_eq!(handle.record.fs_epoch, 1, "the epoch the claims were made under");
+            assert_eq!(handle.record.worldwide_day, 9, "the applying block's day");
+            assert_eq!(handle.record.applied_height, seal_secs);
+
+            // A replay on a LATER day returns the ORIGINAL statement, so a retried seal
+            // re-signs the identical message rather than dating the batch to the retry.
+            let later = 11 * SECS_PER_DAY;
+            let replay = s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), later, day_at(later)).await.unwrap();
+            let ApplyResult::Sealed(replayed) = replay else { panic!("expected a sealed handle") };
+            assert_eq!(replayed.record, handle.record, "a replay must not re-date the batch");
         });
     }
 

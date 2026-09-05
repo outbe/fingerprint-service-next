@@ -185,9 +185,16 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
 - **Consensus-ordered global dedup.** Each `(epoch, F)` is claimed at most once;
   retries under the same context are idempotent, and cross-node collisions
   resolve first-wins by consensus order.
-- **Two-step seal.** A batch's attested aggregates are finalized in the
-  replicated store, and a lost response is recoverable by reading finalized
-  state back.
+- **Two-step seal, with a committee certificate.** A batch's declared contents
+  are bound to the records it actually won and finalized in the replicated
+  store, and the committee threshold-signs the resulting handle — under the
+  **same epoch key it already holds as shares**, separated from the fingerprint
+  evaluation by a seal-specific hash-to-curve tag, so there is no second key and
+  no second ceremony. The signature covers the committee's own epoch and day, so
+  a consumer certifies what the committee stated rather than what a host put in
+  the response, and the key and the tag are delivered with every seal so no
+  consumer configures a committee. A lost response is recoverable by reading
+  finalized state back.
 - **Proactive resharing.** Committee shares refresh on a schedule while the
   group public key and every fingerprint stay unchanged, with several
   generations live across the crossover so there is no outage.

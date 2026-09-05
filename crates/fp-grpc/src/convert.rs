@@ -60,6 +60,23 @@ pub(crate) fn fixed32(bytes: &[u8], name: &str) -> Result<[u8; 32], FpError> {
     bytes.try_into().map_err(|_| FpError::InvalidArgument(format!("{name} must be 32 bytes")))
 }
 
+/// An OPTIONAL fixed-width wire field: absent (empty) ⇒ `None`; present ⇒ it must be exactly
+/// `N` bytes.
+///
+/// The seal certificate's two request-side inputs (`attester`, `seal_id`) are optional until
+/// sealing plan phase 2 enforces attester identity, but they go into bytes the committee
+/// **signs** — so a present-but-wrong-length value is a producer bug that must be named here,
+/// not silently truncated into a signature over something nobody meant.
+pub(crate) fn optional_fixed<const N: usize>(bytes: &[u8], name: &str) -> Result<Option<[u8; N]>, FpError> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    bytes
+        .try_into()
+        .map(Some)
+        .map_err(|_| FpError::InvalidArgument(format!("{name} must be {N} bytes when present")))
+}
+
 /// The batch cursor, required (v2 dedup/seal): 32 bytes ⇒ the context, else invalid.
 pub(crate) fn require_loader_context(bytes: &[u8]) -> Result<LoaderContext, FpError> {
     if bytes.is_empty() {

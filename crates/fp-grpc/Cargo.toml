@@ -45,6 +45,9 @@ fp-node = { path = "../fp-node" }
 fp-p2p = { path = "../fp-p2p" }
 fp-state = { path = "../fp-state" }
 commonware-math.workspace = true
+# The seal-certificate test decodes the response's compressed G1/G2 bytes itself, so it
+# re-runs the BDP's rule rather than calling back into `FpSuite::verify_handle_bytes`.
+commonware-codec.workspace = true
 rand.workspace = true
 futures = "0.3"
 tokio = { version = "1", features = ["full"] }

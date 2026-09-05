@@ -32,6 +32,7 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
 use common::ClusterOpts;
+use fp_core::{handle_message, FpSuite, PsoFpV1};
 use fp_state::dedup::{BucketAccumulator, LoaderContext, SumAccumulator};
 use fp_types::Suite;
 
@@ -125,6 +126,13 @@ async fn claim_until(
     panic!("{label}: dedup claim never finalized");
 }
 
+/// The attester address and per-attempt seal id this gate proposes with. Both are inputs to
+/// the handle message the committee signs; sending them is what makes the real-process seal
+/// come back with a certificate (an omitted one is the contracted no-certificate answer, which
+/// this gate would then not be testing).
+const E2E_ATTESTER: [u8; 20] = [0xA7; 20];
+const E2E_SEAL_ID: [u8; 32] = [0x5D; 32];
+
 /// Seal a batch (v2), retrying until it finalizes; returns whether it sealed.
 fn seal_req(ctx: [u8; 32], count: u64, f_fold: [u8; 32]) -> pbv2::SealBatchRequest {
     pbv2::SealBatchRequest {
@@ -133,8 +141,8 @@ fn seal_req(ctx: [u8; 32], count: u64, f_fold: [u8; 32]) -> pbv2::SealBatchReque
         f_fold: Bytes::copy_from_slice(&f_fold),
         attestation: Bytes::new(),
         attester_sig: Bytes::new(),
-        attester: Bytes::new(),
-        seal_id: Bytes::new(),
+        attester: Bytes::copy_from_slice(&E2E_ATTESTER),
+        seal_id: Bytes::copy_from_slice(&E2E_SEAL_ID),
         _unknown_fields: Default::default(),
     }
 }
@@ -167,7 +175,7 @@ async fn seal_until(
     count: u64,
     f_fold: [u8; 32],
     label: &str,
-) -> bool {
+) -> pbv2::SealBatchResponse {
     for _ in 0..30 {
         if let Ok(Ok(r)) = tokio::time::timeout(
             Duration::from_secs(25),
@@ -175,7 +183,7 @@ async fn seal_until(
         )
         .await
         {
-            return r.into_inner().sealed;
+            return r.into_inner();
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -307,7 +315,33 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     );
 
     // The honest fold binds.
-    seal_until(&c0v2, ctx_a, 1, f_fold, "seal@node0").await;
+    let sealed = seal_until(&c0v2, ctx_a, 1, f_fold, "seal@node0").await;
+    assert!(sealed.sealed, "the honest fold must seal");
+
+    // The SEAL CERTIFICATE, over real processes: the committee threshold-signed the batch's
+    // handle with the epoch key it holds as shares. Everything asserted here is what the BDP
+    // enclave checks — the shapes, the delivered tag, and the pairing over the message this
+    // caller rebuilds from what it sent plus the epoch/day the COMMITTEE stated.
+    assert_eq!(sealed.group_key.len(), 96, "PK_e is a compressed G2 point");
+    assert_eq!(sealed.handle_sig.len(), 48, "the handle signature is a compressed G1 point");
+    assert_eq!(
+        sealed.dst.as_bytes(),
+        PsoFpV1::DST_SEAL,
+        "the seal DST is delivered so the BDP hardcodes nothing"
+    );
+    let handle_msg =
+        handle_message(&E2E_ATTESTER, &ctx_a, &E2E_SEAL_ID, sealed.fs_epoch, sealed.worldwide_day);
+    assert!(
+        PsoFpV1::verify_handle_bytes(sealed.group_key.as_ref(), &handle_msg, sealed.handle_sig.as_ref()),
+        "the committee's seal certificate must verify under the delivered PK_e"
+    );
+    // A day the response did not state does not verify — the reason the day is signed at all.
+    let redated =
+        handle_message(&E2E_ATTESTER, &ctx_a, &E2E_SEAL_ID, sealed.fs_epoch, sealed.worldwide_day + 1);
+    assert!(
+        !PsoFpV1::verify_handle_bytes(sealed.group_key.as_ref(), &redated, sealed.handle_sig.as_ref()),
+        "a re-dated handle must not verify"
+    );
 
     let got = get_sealed_until(&c1v2, ctx_a, "get-sealed@node1").await;
     assert!(got.sealed, "sealed ctx must be recoverable on another node");
@@ -316,6 +350,11 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // caller derived independently from its own won records. Everything the record holds is a
     // fact the FS established; the unverifiable pre-plan aggregates are gone from the wire entirely.
     assert_eq!(got.f_fold.as_ref(), &f_fold[..], "recovered fold matches the independently computed one");
+    // The committee's epoch and day are recoverable too; the signature is not, because this
+    // request carries neither `attester` nor `seal_id` and the FS stores neither.
+    assert_eq!(got.fs_epoch, sealed.fs_epoch, "recovered signing epoch matches");
+    assert_eq!(got.worldwide_day, sealed.worldwide_day, "recovered committee day matches");
+    assert!(got.handle_sig.is_empty(), "the read path carries no certificate");
 
     let unsealed = get_sealed_once(&c1v2, [0xEE_u8; 32]).await.expect("read");
     assert!(!unsealed.sealed, "an unsealed cursor reads back sealed=false");
