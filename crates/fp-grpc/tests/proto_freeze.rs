@@ -24,9 +24,12 @@ const FROZEN: &[(&str, &str)] = &[
         "net/pso/transaction_fingerprinting/common/v1/currency.proto",
         "93c06983130a673b0f0921a246226d928cb32bba0e92c6b42bdc0afd60ec348d",
     ),
+    // Re-pinned for the seal-time attester check: a new `AttesterRejectedError { reason }`
+    // detail, carried on the `PERMISSION_DENIED` a seal gets when its `attester_sig` does not
+    // authenticate a trusted attester. Additive — no existing message, field or number moved.
     (
         "net/pso/transaction_fingerprinting/common/v1/errors.proto",
-        "10bcb51f4b7f4afb8e203652714e9141c93106e1b3d8f3c5dc6ad7aeb466ba81",
+        "0fc8e39172a00fd426a68f39c583d547a9d7b50508dfc82f9c09c41b5f8161f3",
     ),
     (
         "net/pso/transaction_fingerprinting/common/v1/money.proto",
@@ -62,10 +65,9 @@ const FROZEN: &[(&str, &str)] = &[
     // shares, separated from the OPRF by the delivered `dst`
     // (`PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_`). The comments now state what a
     // producer must do to get one (send `attester` AND `seal_id`, both validated for length
-    // before anything is submitted), that an empty `handle_sig` is still the contracted "no
-    // certificate", and that `GetSealedBatch` returns `fs_epoch`/`worldwide_day` but never a
-    // signature — its request carries neither `attester` nor `seal_id` and the FS stores
-    // neither, so the signed message cannot be rebuilt on a read.
+    // before anything is submitted) and that an empty `handle_sig` is the contracted "no
+    // certificate". (Superseded in part by re-pin (4) below, which makes both fields required
+    // and the read path self-sufficient.)
     //
     // Re-pinned (1), still in force: the v2 seal carries and stores only what the FS can check.
     //   * `SealBatchRequest.f_fold` (field 5) — REQUIRED; the one declared aggregate the FS
@@ -79,9 +81,23 @@ const FROZEN: &[(&str, &str)] = &[
     //     longer stores the two unverifiable aggregates and the read has nothing truthful to say
     //     about them.
     // v1 is untouched.
+    //
+    // Re-pinned (4), comments only — no field, number, name or type changed — for the
+    // seal-time attester check (sealing plan phase 2) and the certified read (phase 3):
+    //   * `SealBatchRequest.attester`/`seal_id`/`attester_sig` are documented as REQUIRED and
+    //     VERIFIED. The attester is an organisation's secp256k1 wallet key named by its
+    //     Ethereum address; `attester_sig` is a 65-byte recoverable ECDSA (`r ‖ s ‖ v`, low-s,
+    //     no EIP-191) over `keccak256` of the now-FROZEN canonical bytes
+    //     `"pso-fp-seal-request-v1" ‖ ctx(32) ‖ seal_id(32) ‖ u64le(count) ‖ f_fold(32)`.
+    //     A request that does not authenticate is `PERMISSION_DENIED` and is never sealed.
+    //   * `ComputeBatchFingerprintRequest.attester_sig` stays carried and UNVERIFIED — page
+    //     authentication is a separate item and its canonical bytes are still a proposal.
+    //   * `GetSealedBatchResponse` now carries the certificate: the record holds the verified
+    //     attester and attempt id, so the read rebuilds the handle message and returns the same
+    //     five fields `SealBatch` did. The "the read path carries no signature" text is gone.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "c222cde3c7916f76cc3b8444f0c33fc0ac12575d572ab675c8ce359a49c94a74",
+        "e51de3c96e6357d132c29db210873adbe9ca7fe4a7e994788f16c64930914bbd",
     ),
 ];
 

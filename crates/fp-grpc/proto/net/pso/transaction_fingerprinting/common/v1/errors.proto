@@ -15,6 +15,7 @@ package net.pso.transaction_fingerprinting.common.v1;
 //   DedupNotConfiguredError    FAILED_PRECONDITION
 //   DedupOverloadedError       RESOURCE_EXHAUSTED
 //   DedupRejectedError         ABORTED
+//   AttesterRejectedError      PERMISSION_DENIED
 //   InternalError              INTERNAL
 
 // Malformed / unfingerprintable request input.
@@ -52,6 +53,19 @@ message DedupOverloadedError {
 // A claim or seal was rejected or could not be finalized by consensus.
 message DedupRejectedError {
   string message = 1;
+}
+
+// The request was not authenticated as a trusted attester: its `attester_sig` did not
+// recover a signer (malformed, high-s, bad recovery byte), recovered an address other
+// than the one the request declared in `attester`, or recovered an address the service
+// does not hold as an active attester.
+//
+// `reason` names WHICH of those it was, in service terms, and carries no key material and
+// no secret: the address is public (L2 lists it) and the signature travelled on the wire.
+// It is deliberately specific — an operator debugging a rejected seal otherwise cannot
+// tell a wrong key from an unregistered organisation from an encoder bug.
+message AttesterRejectedError {
+  string reason = 1;
 }
 
 // An unexpected internal failure.

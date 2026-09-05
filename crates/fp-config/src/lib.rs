@@ -4,8 +4,8 @@
 //! top-level `Config` (`node { }` identity, `committee { }` timing, plus the sections
 //! defined here: `dedup { }`, `fingerprint { }`, `grpc { }`, `log { }`). Everything
 //! reusable (the dedup / FS-consensus knobs, the accepted financial-institution identifier schemes, the
-//! gRPC listener, the log level) lives in this crate, and both binaries load via
-//! [`load`] (HOCON, not TOML).
+//! accepted attester addresses, the gRPC listener, the log level) lives in this crate, and both
+//! binaries load via [`load`] (HOCON, not TOML).
 
 use std::net::SocketAddr;
 
@@ -139,6 +139,54 @@ impl FingerprintConfig {
     }
 }
 
+/// The attesters this node accepts seals from (`attesters { addresses = [...] }`).
+///
+/// An attester is one per SRA infrastructure: the organisation's secp256k1 wallet key, named
+/// by its **Ethereum address**. That address set is L2's `AttesterRegistry` to own; until the
+/// L2 read exists in this repo the set is provisioned here, which changes where it comes from
+/// and nothing about the check the front door performs (recover the signer of a seal request,
+/// require the recovered address to be listed and to equal the one the request declares).
+///
+/// **Empty (the default) means no seals are accepted at all.** A node that was never told its
+/// attesters cannot authenticate one, and failing open on a missing section would silently turn
+/// an authenticated surface into an unauthenticated one. A compute-only deployment wants
+/// exactly this; a sealing node must list its attesters.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttestersConfig {
+    /// The accepted attester addresses, as 20-byte hex — with or without the `0x` prefix, in
+    /// any case (they are compared as bytes; EIP-55 checksums are neither required nor
+    /// verified). Every node of a network should carry the same list.
+    #[serde(default)]
+    pub addresses: Vec<String>,
+}
+
+impl AttestersConfig {
+    /// The parsed 20-byte addresses, or an error naming the offending entry.
+    ///
+    /// Validated at startup so a mistyped address is a boot failure rather than a seal that is
+    /// refused in production for a reason nobody can see. Duplicates are refused too: a list
+    /// that names one attester twice is a config someone edited without reading, and silently
+    /// deduplicating it would hide that.
+    pub fn addresses(&self) -> anyhow::Result<Vec<[u8; 20]>> {
+        let mut out = Vec::with_capacity(self.addresses.len());
+        for entry in &self.addresses {
+            let hex = entry.strip_prefix("0x").or_else(|| entry.strip_prefix("0X")).unwrap_or(entry);
+            let bytes = hex::decode(hex).map_err(|e| {
+                anyhow::anyhow!("attesters.addresses: `{entry}` is not hex ({e})")
+            })?;
+            let address: [u8; 20] = bytes.try_into().map_err(|_| {
+                anyhow::anyhow!("attesters.addresses: `{entry}` is not a 20-byte address")
+            })?;
+            if out.contains(&address) {
+                anyhow::bail!("attesters.addresses: `{entry}` is listed twice");
+            }
+            out.push(address);
+        }
+        Ok(out)
+    }
+}
+
 /// The gRPC front-door listener.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -240,6 +288,8 @@ mod tests {
         dedup: DedupConfig,
         #[serde(default)]
         fingerprint: FingerprintConfig,
+        #[serde(default)]
+        attesters: AttestersConfig,
         grpc: GrpcConfig,
         #[serde(default)]
         log: LogConfig,
@@ -291,6 +341,51 @@ mod tests {
         assert!(err.contains("fingerprint.financial_institution_id_schemes"), "error should name the key, got: {err}");
     }
 
+    /// `attesters { addresses = [...] }` parses hex with or without `0x`, in any case, and an
+    /// omitted section means NO attesters — a node that cannot name its attesters accepts no
+    /// seals rather than accepting everyone.
+    #[test]
+    fn hocon_attester_addresses() {
+        let src = r#"
+            grpc { listen = "0.0.0.0:1" }
+            attesters { addresses = [
+              "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf",
+              "2B5AD5C4795C026514F8317C7A215E218DCCD6CF",
+            ] }
+        "#;
+        let s: Sample = load_str(src).unwrap();
+        let parsed = s.attesters.addresses().expect("valid addresses");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(hex::encode(parsed[0]), "7e5f4552091a69125d5dfcb7b8c2659029395bdf", "0x stripped");
+        assert_eq!(hex::encode(parsed[1]), "2b5ad5c4795c026514f8317c7a215e218dccd6cf", "case-insensitive");
+
+        let none: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap();
+        assert!(none.attesters.addresses.is_empty(), "no section ⇒ no attesters");
+        assert!(none.attesters.addresses().unwrap().is_empty());
+    }
+
+    /// A malformed or repeated address is a config error naming the offending entry — at
+    /// startup, not at the first refused seal.
+    #[test]
+    fn bad_attester_addresses_are_errors() {
+        let cases = [
+            (r#"["0xzz5f4552091a69125d5dfcb7b8c2659029395bdf"]"#, "not hex"),
+            (r#"["0x7e5f4552091a69125d5dfcb7b8c2659029395b"]"#, "not a 20-byte address"),
+            (r#"["0x7e5f4552091a69125d5dfcb7b8c2659029395bdfaa"]"#, "not a 20-byte address"),
+            (
+                r#"["0x7e5f4552091a69125d5dfcb7b8c2659029395bdf", "7E5F4552091A69125D5DFCB7B8C2659029395BDF"]"#,
+                "listed twice",
+            ),
+        ];
+        for (addresses, expected) in cases {
+            let src = format!(r#"grpc {{ listen = "0.0.0.0:1" }}, attesters {{ addresses = {addresses} }}"#);
+            let s: Sample = load_str(&src).unwrap();
+            let err = s.attesters.addresses().expect_err("must reject").to_string();
+            assert!(err.contains("attesters.addresses"), "error should name the key, got: {err}");
+            assert!(err.contains(expected), "error should say `{expected}`, got: {err}");
+        }
+    }
+
     /// Every default VALUE pinned on a default-constructed section — the config-default
     /// packing (free fns → associated fns) must not move a single number.
     #[test]
@@ -304,6 +399,7 @@ mod tests {
         assert_eq!(dedup.rollover_lead_days, 2);
         assert_eq!(dedup.active_generations, 3);
         assert_eq!(FingerprintConfig::default().financial_institution_id_schemes, ["dbc", "aba"]);
+        assert!(AttestersConfig::default().addresses.is_empty(), "no attesters unless configured");
         assert_eq!(LogConfig::default().level, "info");
     }
 

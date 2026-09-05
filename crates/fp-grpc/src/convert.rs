@@ -55,26 +55,21 @@ pub(crate) fn fingerprint_parts(be: [u8; 32]) -> (Bytes, FastStr) {
     (Bytes::copy_from_slice(&be), FastStr::new(bs58::encode(be).into_string()))
 }
 
-/// A required fixed 32-byte wire field.
-pub(crate) fn fixed32(bytes: &[u8], name: &str) -> Result<[u8; 32], FpError> {
-    bytes.try_into().map_err(|_| FpError::InvalidArgument(format!("{name} must be 32 bytes")))
+/// A REQUIRED fixed-width wire field: absent (empty) or any length but `N` is an
+/// `INVALID_ARGUMENT` naming the field.
+///
+/// The seal's identity inputs (`attester`, `seal_id`, `attester_sig`) go through here: every
+/// one of them enters bytes that are **signed** — by the attester, then by the committee — so a
+/// missing or mis-sized value must be named at the front door rather than truncated into a
+/// signature over something nobody meant, or hashed into a message that then fails to
+/// authenticate for no visible reason.
+pub(crate) fn fixed<const N: usize>(bytes: &[u8], name: &str) -> Result<[u8; N], FpError> {
+    bytes.try_into().map_err(|_| FpError::InvalidArgument(format!("{name} must be {N} bytes")))
 }
 
-/// An OPTIONAL fixed-width wire field: absent (empty) ⇒ `None`; present ⇒ it must be exactly
-/// `N` bytes.
-///
-/// The seal certificate's two request-side inputs (`attester`, `seal_id`) are optional until
-/// sealing plan phase 2 enforces attester identity, but they go into bytes the committee
-/// **signs** — so a present-but-wrong-length value is a producer bug that must be named here,
-/// not silently truncated into a signature over something nobody meant.
-pub(crate) fn optional_fixed<const N: usize>(bytes: &[u8], name: &str) -> Result<Option<[u8; N]>, FpError> {
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    bytes
-        .try_into()
-        .map(Some)
-        .map_err(|_| FpError::InvalidArgument(format!("{name} must be {N} bytes when present")))
+/// A required fixed 32-byte wire field.
+pub(crate) fn fixed32(bytes: &[u8], name: &str) -> Result<[u8; 32], FpError> {
+    fixed::<32>(bytes, name)
 }
 
 /// The batch cursor, required (v2 dedup/seal): 32 bytes ⇒ the context, else invalid.

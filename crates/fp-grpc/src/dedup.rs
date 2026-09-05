@@ -53,11 +53,20 @@ pub trait DedupBackend: Send + Sync + 'static {
     /// the apply **recomputes and compares** it (all-zero ⇒ not declared; the binding is gated on
     /// a configured height). The seal carries no amount aggregate at all: the FS could not check
     /// one, so `Σ C_j` stays in the BDP enclave and reaches L2 through its per-batch quote.
+    ///
+    /// `attester` and `seal_id` are ESTABLISHED FACTS by the time they cross this seam: the
+    /// handler recovered the attester address from the request's signature and found it active
+    /// in the [`AttesterRegistry`](crate::AttesterRegistry) before calling, and a request that
+    /// failed either check never gets here. They are replicated with the seal so the record can
+    /// carry them — they are the remaining inputs to the handle message the committee signs,
+    /// and holding them is what lets `get_sealed_batch` return a certificate too.
     fn seal(
         &self,
         ctx: LoaderContext,
         count: u64,
         f_fold: [u8; 32],
+        attester: [u8; 20],
+        seal_id: [u8; 32],
     ) -> impl Future<Output = Result<SealHandle, DedupBackendError>> + Send;
 
     /// Read the finalized seal record for a batch cursor (`GetSealedBatch`), or `None` if
@@ -85,6 +94,8 @@ impl DedupBackend for NoDedup {
         _ctx: LoaderContext,
         _count: u64,
         _f_fold: [u8; 32],
+        _attester: [u8; 20],
+        _seal_id: [u8; 32],
     ) -> Result<SealHandle, DedupBackendError> {
         Err(DedupBackendError::NotConfigured)
     }
