@@ -30,7 +30,9 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-pub use fp_config::{AttestersConfig, DedupConfig, FingerprintConfig, GrpcConfig, LogConfig};
+pub use fp_config::{
+    AttestersConfig, DedupConfig, FingerprintConfig, GrpcConfig, L2Config, LogConfig,
+};
 
 /// One validator process's config.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -52,10 +54,16 @@ pub struct Config {
     /// financial-institution identifier schemes.
     #[serde(default)]
     pub fingerprint: FingerprintConfig,
-    /// The attesters this node accepts seals from (`attesters { … }`). Omitted ⇒ none, so a
-    /// node that does not name its attesters refuses every seal (`PERMISSION_DENIED`).
+    /// A statically provisioned attester set (`attesters { … }`) — compute-only and dev
+    /// deployments. Omitted ⇒ none, so a node that does not name its attesters refuses every
+    /// seal (`PERMISSION_DENIED`). Mutually exclusive with `l2 { }`.
     #[serde(default)]
     pub attesters: AttestersConfig,
+    /// The L2 attester-registry read (`l2 { … }`). **Its presence selects the L2 source**:
+    /// the node polls the co-located L2 node's `attesters_snapshot` and answers the seal
+    /// path's membership test from that snapshot. See [`Config::attester_source`].
+    #[serde(default)]
+    pub l2: Option<L2Config>,
     /// The gRPC front door (`grpc { … }`).
     pub grpc: GrpcConfig,
     /// Tracing (`log { … }`).
@@ -246,6 +254,24 @@ pub enum IdentityMode<'a> {
     Mesh(&'a MeshConfig),
 }
 
+/// Where the attester set comes from — chosen by the PRESENCE of `l2 { }` and by whether
+/// `attesters.addresses` is non-empty, and nothing else. Built by
+/// [`Config::attester_source`], which rejects the config that names both.
+///
+/// The three arms are the three registries behind `fp_grpc::AttesterRegistry`:
+/// `fp_l2::L2AttesterRegistry`, `fp_grpc::ConfigAttesterRegistry`, `fp_grpc::NoAttesters`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttesterSource<'a> {
+    /// `l2 { }` present: poll the L2 node's finalized registry (the source of record).
+    L2(&'a L2Config),
+    /// `attesters.addresses` non-empty: the statically provisioned set, already parsed to
+    /// 20-byte addresses.
+    List(Vec<[u8; 20]>),
+    /// Neither: **no seals are accepted**. Correct for a compute-only deployment, and a
+    /// misconfiguration a sealing node must see in its startup log.
+    None,
+}
+
 /// Committee timing (identity is in `node`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -351,10 +377,40 @@ impl Config {
         // Reject an invalid calendar (epoch_len_secs not a positive multiple of 7) at load,
         // so the engine's `calendar()` reads can never fail on a booted node.
         cfg.dedup.calendar().map_err(|e| anyhow::anyhow!(e))?;
-        // Reject a malformed attester address here: an operator's typo must be a boot failure,
-        // not a production seal refused for a reason invisible from the config file.
-        cfg.attesters.addresses()?;
+        // Reject a malformed attester address, an unusable `l2 { }` section, or a config that
+        // names TWO attester sources: an operator's typo must be a boot failure, not a
+        // production seal refused for a reason invisible from the config file.
+        cfg.attester_source()?;
         Ok(cfg)
+    }
+
+    /// Where this node's attester set comes from, rejecting the half-configured state.
+    ///
+    /// Serde cannot express this either (a document carrying both `l2 { }` and a non-empty
+    /// `attesters.addresses` parses cleanly), so the mutual exclusion lives here and it
+    /// **rejects** rather than picking a winner: which of the two a node silently preferred
+    /// is exactly the question an operator cannot answer from the config file, and getting
+    /// it wrong means either honouring a revoked attester or refusing a live one.
+    ///
+    /// Cheap and side-effect-free (it re-parses the address list), so both `Config::load`
+    /// and the engine's phase 8 call it.
+    pub fn attester_source(&self) -> anyhow::Result<AttesterSource<'_>> {
+        let addresses = self.attesters.addresses()?;
+        match (&self.l2, addresses.is_empty()) {
+            (Some(_), false) => anyhow::bail!(
+                "`l2 {{ }}` and `attesters.addresses` both name an attester source, and one node \
+                 cannot have two answers to who may seal here. Keep `l2 {{ }}` (a sealing node \
+                 reads the registry from L2, which is the only source that carries suspension) \
+                 and delete `attesters.addresses`, or keep the list for a compute-only / dev \
+                 deployment and delete `l2 {{ }}`."
+            ),
+            (Some(l2), true) => {
+                l2.validate()?;
+                Ok(AttesterSource::L2(l2))
+            }
+            (None, false) => Ok(AttesterSource::List(addresses)),
+            (None, true) => Ok(AttesterSource::None),
+        }
     }
 
     /// Which addressing mode this config selects, rejecting every half-configured state.
@@ -702,6 +758,64 @@ mod tests {
     const REQUIRED: &str = "node { seed = 7, size = 4, index = 0, base_port = 29000 }\n\
                             grpc { listen = \"127.0.0.1:53000\" }\n";
 
+    /// The three attester sources, selected exactly as documented: `l2 { }` present, a
+    /// non-empty list, or neither.
+    #[test]
+    fn the_attester_source_is_selected_by_the_config() {
+        let l2: Config = fp_config::load_str(&format!(
+            "{REQUIRED}l2 {{ rpc_url = \"http://127.0.0.1:8546\" }}\n"
+        ))
+        .unwrap();
+        match l2.attester_source().expect("valid") {
+            AttesterSource::L2(cfg) => assert_eq!(cfg.rpc_url, "http://127.0.0.1:8546"),
+            other => panic!("expected the L2 source, got {other:?}"),
+        }
+
+        let list: Config = fp_config::load_str(&format!(
+            "{REQUIRED}attesters {{ addresses = [\"0x7e5f4552091a69125d5dfcb7b8c2659029395bdf\"] }}\n"
+        ))
+        .unwrap();
+        match list.attester_source().expect("valid") {
+            AttesterSource::List(addresses) => assert_eq!(addresses.len(), 1),
+            other => panic!("expected the configured list, got {other:?}"),
+        }
+
+        let none: Config = fp_config::load_str(REQUIRED).unwrap();
+        assert_eq!(none.attester_source().expect("valid"), AttesterSource::None);
+    }
+
+    /// Both sources at once is a REJECTION naming both keys — never a silent preference.
+    #[test]
+    fn two_attester_sources_are_rejected_by_name() {
+        let src = format!(
+            "{REQUIRED}attesters {{ addresses = [\"0x7e5f4552091a69125d5dfcb7b8c2659029395bdf\"] }}\n\
+             l2 {{ rpc_url = \"http://127.0.0.1:8546\" }}\n"
+        );
+        let cfg: Config = fp_config::load_str(&src).unwrap();
+        let err = cfg.attester_source().expect_err("must reject").to_string();
+        assert!(err.contains("l2 {"), "the error names `l2 {{ }}`: {err}");
+        assert!(err.contains("attesters.addresses"), "the error names the list: {err}");
+    }
+
+    /// An unusable `l2 { }` fails the LOAD, not the first poll — and the message names the
+    /// key an operator has to fix.
+    #[test]
+    fn an_unusable_l2_section_fails_the_load() {
+        for (body, expected) in [
+            (r#"rpc_url = "ws://127.0.0.1:8546""#, "l2.rpc_url"),
+            (r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 0"#, "l2.poll_secs"),
+            (
+                r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 30, max_stale_secs = 30"#,
+                "l2.max_stale_secs",
+            ),
+        ] {
+            let cfg: Config =
+                fp_config::load_str(&format!("{REQUIRED}l2 {{ {body} }}\n")).unwrap();
+            let err = cfg.attester_source().expect_err("must reject").to_string();
+            assert!(err.contains(expected), "expected `{expected}`, got: {err}");
+        }
+    }
+
     /// The reference (`--print-default-config` output) is one of the two places a default
     /// lives — the other is a serde attribute. Pin them to each other so neither can drift:
     /// a config parsed WITH the reference layer and one parsed with serde defaults alone
@@ -715,8 +829,11 @@ mod tests {
         assert_eq!(eff, bare, "a reference default drifted from its serde attribute");
 
         // Mode-selecting shapes must survive the layer untouched: no active `mesh { }`
-        // (presence would flip every config to mesh mode) and no active seed scalar
-        // (each is rejected by name beside an operator's `mesh { }` block).
+        // (presence would flip every config to mesh mode), no active `l2 { }` (presence
+        // would put every config on the L2 attester source, boot gate and all), and no
+        // active seed scalar (each is rejected by name beside an operator's `mesh { }`
+        // block).
+        assert!(eff.l2.is_none(), "the reference must never activate `l2 {{ }}`");
         assert!(eff.mesh.is_none(), "the reference must never activate `mesh {{ }}`");
         let mesh: Config = fp_config::load_str_with_defaults(&mesh_doc("", ""), DEFAULT_CONFIG)
             .expect("a mesh-mode config still parses over the reference layer");
@@ -764,6 +881,8 @@ mod tests {
             "reshare_interval_blocks", "rollover_lead_days", "active_generations",
             // fingerprint / attesters / grpc / log
             "financial_institution_id_schemes", "addresses", "level",
+            // l2 { … } — documentation-only, commented out (presence selects the source)
+            "rpc_url", "poll_secs", "max_stale_secs", "boot_wait_secs",
         ];
         for f in FIELDS {
             assert!(DEFAULT_CONFIG.contains(f), "the reference config does not document `{f}`");

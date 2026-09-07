@@ -38,7 +38,7 @@ use fp_consensus::keyring::{BootParams, KeyringDriver, KeyringParams};
 use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
 use fp_core::ed25519::{PrivateKey, PublicKey};
 use fp_core::{FpSuite, N3f1, Sharing};
-use fp_grpc::{ComputeService, FingerprintService};
+use fp_grpc::{AttesterRegistry, ComputeService, FingerprintService};
 use fp_node::FpNode;
 use fp_p2p::{DirectGateway, DirectoryClient, EvalActor, EvalConfig, EvalMailbox, FetchedEpoch};
 use fp_state::dedup::DedupConfig as DedupStoreConfig;
@@ -48,7 +48,7 @@ use fp_state::management::dkg::LocalCommittee;
 use fp_types::{Suite, FS_NAMESPACE, MAX_MSG, P2P_NAMESPACE};
 
 use crate::boot::{Artifacts, BootDecision};
-use crate::config::Config;
+use crate::config::{AttesterSource, Config};
 use crate::fs_adapter::{FsBackendAdapter, SealReader};
 use crate::keyring_adapter::{CeremonyRound, EvalSink, StrayTranscriptServer};
 use crate::light_sync;
@@ -136,6 +136,11 @@ pub enum BootError {
     /// Light node: the initial directory-fetch budget was exhausted — is the committee up?
     #[error(transparent)]
     DirectoryUnavailable(anyhow::Error),
+    /// `l2 { }` is configured and the L2 node produced no attester snapshot within
+    /// `l2.boot_wait_secs` — refusing to start beats coming up healthy and answering
+    /// `PERMISSION_DENIED` to every seal.
+    #[error(transparent)]
+    RegistryUnavailable(anyhow::Error),
 }
 
 /// THE ordered teardown — the one place drop order is decided (§2.2): the FS engine's
@@ -1204,6 +1209,87 @@ impl BootComplete {
     }
 }
 
+/// Phase 8's first act: build the registry the seal path asks "may this address seal here",
+/// from whichever source the config names, and say which one in the log.
+///
+/// Three sources, one seam (`fp_grpc::AttesterRegistry`):
+///
+/// * `l2 { }` — [`fp_l2::L2AttesterRegistry`]: poll the co-located L2 node's finalized
+///   `AttesterRegistry` and answer from the snapshot. **Fail fast**: the poller is started
+///   here and the boot waits up to `l2.boot_wait_secs` for the FIRST snapshot, because a
+///   sealing node that comes up without one is a node that passes its health check and
+///   answers `PERMISSION_DENIED` to every seal — a failure that looks like an authorisation
+///   bug to whoever is holding the batch.
+/// * `attesters.addresses` — the statically provisioned set (compute-only / dev).
+/// * neither — `NoAttesters`: no seals at all, which is correct for a compute-only node and
+///   a misconfiguration a sealing node has to be able to see, hence the warning.
+///
+/// The source is re-derived here rather than threaded down from `Config::load` so the phase
+/// that installs it is the phase that names it; `Config::attester_source` is side-effect
+/// free and already validated once, so the only error this can add is the L2 client build.
+async fn install_attester_registry(core: &Core) -> Result<Arc<dyn AttesterRegistry>, BootError> {
+    let source = core.cfg.attester_source().map_err(BootError::ConfigRejected)?;
+    match source {
+        AttesterSource::L2(l2) => {
+            let (registry, poller) = fp_l2::L2AttesterRegistry::start(&fp_l2::L2Options {
+                rpc_url: l2.rpc_url.clone(),
+                poll: l2.poll(),
+                max_stale: l2.max_stale(),
+            })
+            .map_err(|e| BootError::ConfigRejected(anyhow::anyhow!(e)))?;
+            // The poller outlives this call and is never awaited: it has no failure to
+            // report that the snapshot going stale does not already express.
+            core.ctx.child("l2_attesters").spawn(move |_| poller.run());
+            let Some(finalized_height) = registry.wait_for_snapshot(l2.boot_wait()).await else {
+                return Err(BootError::RegistryUnavailable(anyhow::anyhow!(
+                    "no attester snapshot from the L2 node at {} within l2.boot_wait_secs = {}s \
+                     — refusing to start rather than serving PERMISSION_DENIED to every seal. \
+                     Is the node up, is its attester JSON-RPC port reachable, and has its \
+                     attester index finished building (it answers `not ready` until it has)?",
+                    registry.rpc_url(),
+                    l2.boot_wait_secs,
+                )));
+            };
+            tracing::info!(
+                source = "l2",
+                rpc_url = %registry.rpc_url(),
+                finalized_height,
+                active = registry.active_count().unwrap_or(0),
+                poll_secs = l2.poll_secs,
+                max_stale_secs = l2.max_stale_secs,
+                boot_ms = core.boot_ms(),
+                "attester registry installed — seals are authenticated against L2"
+            );
+            Ok(registry)
+        }
+        AttesterSource::List(addresses) => {
+            tracing::info!(
+                source = "config list",
+                attesters = addresses.len(),
+                boot_ms = core.boot_ms(),
+                "attester registry installed — the configured `attesters.addresses` set, which \
+                 carries no suspension state; a sealing deployment reads L2 (`l2 {{ }}`)"
+            );
+            Ok(Arc::new(fp_grpc::ConfigAttesterRegistry::new(addresses)))
+        }
+        AttesterSource::None => {
+            if core.cfg.dedup.enabled {
+                tracing::warn!(
+                    "dedup is enabled but no attester source is configured — every SealBatch \
+                     will be refused PERMISSION_DENIED until this node is told where its \
+                     attesters come from (`l2 {{ }}`, or `attesters.addresses` off-chain)"
+                );
+            }
+            tracing::info!(
+                source = "none",
+                boot_ms = core.boot_ms(),
+                "attester registry installed — none, so no seals are accepted"
+            );
+            Ok(Arc::new(fp_grpc::NoAttesters))
+        }
+    }
+}
+
 /// Phase 7: serve the GetEpoch directory (spec-0004 §6) so a storage-less light node can
 /// fetch any served epoch's (PK_e, committee incl. ed25519 keys, window, sharing) and
 /// gather to the committee — via the named [`DirectoryServerBridge`]. Never aborted.
@@ -1274,19 +1360,17 @@ impl Serving {
             ))
             .into());
         };
-        // The attester set this node accepts seals from. Validated at config load, so this
-        // cannot fail here; an EMPTY set is legal and means "no seals" — correct for a
-        // compute-only node, and a misconfiguration a sealing node must see, hence the warning.
-        let attesters = fp_grpc::ConfigAttesterRegistry::new(
-            core.cfg.attesters.addresses().expect("attester addresses validated at config load"),
-        );
-        if core.cfg.dedup.enabled && attesters.is_empty() {
-            tracing::warn!(
-                "dedup is enabled but `attesters.addresses` is empty — every SealBatch will be \
-                 refused PERMISSION_DENIED until this node is told which attesters to accept"
-            );
-        }
-        tracing::info!(listen = %core.cfg.grpc.listen, dedup = core.cfg.dedup.enabled, financial_institution_id_schemes = %schemes, attesters = attesters.len(), boot_ms = core.boot_ms(), "node-full ready — serving FingerprintService v1+v2");
+        // The attester set this node accepts seals from, and where it comes from. With
+        // `l2 { }` configured this is also a BOOT GATE: no first snapshot inside
+        // `l2.boot_wait_secs` and the node refuses to start.
+        let attesters = match install_attester_registry(&core).await {
+            Ok(attesters) => attesters,
+            Err(e) => {
+                ordered_teardown(fs_engine_handles, net_handles);
+                return Err(e.into());
+            }
+        };
+        tracing::info!(listen = %core.cfg.grpc.listen, dedup = core.cfg.dedup.enabled, financial_institution_id_schemes = %schemes, boot_ms = core.boot_ms(), "node-full ready — serving FingerprintService v1+v2");
         let compute = ComputeService::new(OprfBackendAdapter::new(backend))
             .with_scheme_policy(schemes.clone())
             .with_calendar(core.calendar());
