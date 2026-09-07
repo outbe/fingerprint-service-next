@@ -8,9 +8,12 @@
 //! **`"Q"` vs `"H"`.** They are the same threshold math on the same key: a shard is `[s_i]·P`.
 //! What differs is who picks `P`. The OPRF must let the caller pick it (that is what makes it
 //! oblivious); the seal must not, or the seal path would be an oracle for signatures over
-//! arbitrary points. So `"H"` carries the MESSAGE and each node hashes it under
+//! arbitrary points. So `"H"` carries neither a point nor a message but the batch CURSOR: each
+//! node looks it up in its own finalized seal state ([`SealLookup`]), rebuilds the handle
+//! message from the record it finds, and hashes THAT under
 //! [`FpSuite::DST_SEAL`](fp_core::FpSuite::DST_SEAL) — a domain used for nothing else, which
-//! is why one epoch key `k_e` can safely serve both.
+//! is why one epoch key `k_e` can safely serve both. A peer can therefore obtain a partial
+//! only over a statement this node's own state establishes; no record, no reply.
 //!
 //! **Why one actor is forced, not chosen.** `commonware_p2p::Receiver::recv` takes `&mut self`
 //! and `Receiver` is not `Clone`, while `Sender` is — so a channel has exactly one possible
@@ -50,4 +53,4 @@ pub mod actor;
 pub mod ingress;
 
 pub use actor::EvalActor;
-pub use ingress::{CombineHandle, EvalConfig, EvalMailbox, EvalMessage, RoundStart};
+pub use ingress::{CombineHandle, EvalConfig, EvalMailbox, EvalMessage, RoundStart, SealLookup};

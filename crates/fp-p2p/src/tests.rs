@@ -97,6 +97,44 @@ async fn link_all(oracle: &SimOracle, peers: &[ed25519::PublicKey]) {
     }
 }
 
+/// A stand-in for a host's finalized seal state: the records this host would answer a `"H"`
+/// from, keyed by cursor. The production implementation reads the FS store through the same
+/// mailbox `GetSealedBatch` uses; what a test needs is only "does this node's state establish
+/// this batch, and with what contents".
+#[derive(Default, Clone)]
+struct MemSeals(std::collections::BTreeMap<[u8; 32], fp_state::dedup::SealRecord>);
+
+impl MemSeals {
+    /// A host holding one sealed record for `ctx`, with the pinned attester/attempt pair.
+    fn one(ctx: [u8; 32], record: fp_state::dedup::SealRecord) -> std::sync::Arc<dyn crate::SealLookup> {
+        std::sync::Arc::new(Self(std::collections::BTreeMap::from([(ctx, record)])))
+    }
+}
+
+impl crate::SealLookup for MemSeals {
+    fn seal_of(
+        &self,
+        ctx: fp_state::dedup::LoaderContext,
+    ) -> futures::future::BoxFuture<'_, Option<fp_state::dedup::SealRecord>> {
+        let found = self.0.get(ctx.as_bytes()).copied();
+        Box::pin(async move { found })
+    }
+}
+
+/// The seal record every `"H"` test host holds for the cursor under test.
+fn test_seal_record(day: u64) -> fp_state::dedup::SealRecord {
+    fp_state::dedup::SealRecord {
+        f_fold: [0x1F; 32],
+        count: 7,
+        applied_height: 11,
+        fs_epoch: 1,
+        worldwide_day: day,
+        attester: [0xA7; 20],
+        seal_id: [0x11; 32],
+        certificate: None,
+    }
+}
+
 /// Register `me`'s ONE Evaluate channel and start its merged actor on it. `node` carries the
 /// host's share ring — `FpNode::new()` for a share-less (light) host, which then answers no
 /// `"Q"` at all but still gathers normally. `epoch` seeds the actor's generation-0 view (the
@@ -113,6 +151,26 @@ async fn start_merged(
     need: usize,
     timeout: Duration,
 ) -> (crate::EvalMailbox, Handle) {
+    // No seal state: the host answers `"Q"` normally and no `"H"` at all, which is what
+    // every test but the seal-handle ones is about.
+    start_merged_with_seals(context, oracle, me, node, epoch, sharing, members, need, timeout, None).await
+}
+
+/// [`start_merged`] for a host that also holds finalized seal state — the source its `"H"`
+/// answers are rebuilt from.
+#[allow(clippy::too_many_arguments)]
+async fn start_merged_with_seals(
+    context: &mut deterministic::Context,
+    oracle: &SimOracle,
+    me: ed25519::PublicKey,
+    node: fp_node::FpNode<Suite>,
+    epoch: u32,
+    sharing: fp_core::Sharing<Var>,
+    members: Vec<(ed25519::PublicKey, u32)>,
+    need: usize,
+    timeout: Duration,
+    seals: Option<std::sync::Arc<dyn crate::SealLookup>>,
+) -> (crate::EvalMailbox, Handle) {
     let quota = Quota::per_second(NonZeroU32::MAX);
     let (tx, rx) = oracle.control(me.clone()).register(0, quota).await.unwrap();
     let (mailbox, handle, _erased_rx) = crate::EvalActor::start(
@@ -128,6 +186,7 @@ async fn start_merged(
             need,
             timeout,
             active_generations: 3,
+            seals,
         },
     );
     (mailbox, handle)
@@ -604,20 +663,25 @@ fn byzantine_node_is_dropped() {
 }
 
 /// The **seal-handle round** over the real committee (N=4 on the deterministic runtime,
-/// `t = 3`): host 0 fans the handle MESSAGE out on the EVAL channel, every host hashes it
-/// itself under `DST_SEAL` and answers a one-shard `"S"`, and the gatherer verifies each
-/// shard against `Y_{e,i}` on the point it derived from the same message before combining.
+/// `t = 3`): host 0 fans the CURSOR out on the EVAL channel, every host looks that cursor up
+/// in its own seal state, rebuilds the handle message from the record it finds, hashes it
+/// under `DST_SEAL` and answers a one-shard `"S"`; the gatherer verifies each shard against
+/// `Y_{e,i}` on the point it derived from ITS OWN record before combining.
 ///
 /// The load-bearing assertions are (a) the result verifies under the `PK_e` the round
-/// returns — the exact pairing the BDP enclave will run — and (b) it is byte-identical to a
-/// signature computed directly from the dealt shares, which is what makes it safe to
-/// re-sign a lost certificate.
+/// returns — the exact pairing the BDP enclave will run — (b) it is byte-identical to a
+/// signature computed directly from the dealt shares over the message the RECORD implies,
+/// which is what makes a re-signed certificate stable, and (c) a cursor no host has sealed
+/// yields nothing at all: with the message off the wire, a peer cannot obtain a partial over
+/// a statement the signers' state does not establish.
 #[test]
 fn sign_handle_round_yields_a_certificate_verifiable_under_pk_e() {
     let executor = deterministic::Runner::timed(Duration::from_secs(120));
     executor.start(|mut context| async move {
         let n = 4usize;
         let epoch = 1u32;
+        let ctx = [0xC7u8; 32];
+        let record = test_seal_record(20_331);
         let dealt = LocalCommittee::<Suite>::generate(&mut context, b"seal-handle", n).unwrap().dealt_key();
         let need = dealt.sharing.required::<N3f1>() as usize;
         let node_pks: Vec<ed25519::PublicKey> =
@@ -625,11 +689,12 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_e() {
         let oracle = sim_network(&mut context, &node_pks).await;
         let mem = members(&node_pks, &dealt);
 
-        // Every host runs its merged actor; host 0's gather seam is kept (it is the one
-        // signing on behalf of the front door), the rest are dropped as elsewhere.
+        // Every host runs its merged actor over the same finalized seal state (they are
+        // replicas of one log); host 0's gather seam is kept (it is the one signing on behalf
+        // of the front door), the rest are dropped as elsewhere.
         let mut host0: Option<Handle> = None;
         for (i, pk) in node_pks.iter().enumerate() {
-            let (mailbox, handle) = start_merged(
+            let (mailbox, handle) = start_merged_with_seals(
                 &mut context,
                 &oracle,
                 pk.clone(),
@@ -639,6 +704,7 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_e() {
                 mem.clone(),
                 need,
                 Duration::from_secs(10),
+                Some(MemSeals::one(ctx, record)),
             )
             .await;
             drop(mailbox);
@@ -649,8 +715,18 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_e() {
         link_all(&oracle, &node_pks).await;
 
         let gateway = DirectGateway::new(host0.expect("host 0 keeps its gather seam"));
-        let msg = fp_core::handle_message(&[0xA7; 20], &[0xC7; 32], &[0x11; 32], 9, 20_331);
-        let (sig, pk_e) = gateway.sign_seal_handle(epoch, &msg).await.expect("seal-handle round");
+        // The message the gatherer verifies against: rebuilt from its own record, with the
+        // epoch it is signing under — the same derivation every signer runs.
+        let msg = fp_core::handle_message(
+            &record.attester,
+            &ctx,
+            &record.seal_id,
+            record.count,
+            &record.f_fold,
+            epoch,
+            record.worldwide_day,
+        );
+        let (sig, pk_e) = gateway.sign_seal_handle(epoch, &ctx, &msg).await.expect("seal-handle round");
 
         assert_eq!(pk_e, *dealt.sharing.public(), "the round returns the epoch's own PK_e");
         assert!(Suite::verify_handle(&pk_e, &msg, &sig), "the BDP's pairing check must pass");
@@ -662,10 +738,105 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_e() {
         let reference = Suite::combine_handle(&dealt.sharing, &parts).expect("reference combine");
         assert_eq!(Suite::compress(&sig), Suite::compress(&reference), "signature != reference");
 
-        // The signature is over THIS message only, and no other epoch can be signed for.
-        let other = fp_core::handle_message(&[0xA7; 20], &[0xC7; 32], &[0x11; 32], 9, 20_332);
+        // The signature is over THIS statement only, and no other epoch can be signed for.
+        let other = fp_core::handle_message(
+            &record.attester,
+            &ctx,
+            &record.seal_id,
+            record.count,
+            &record.f_fold,
+            epoch,
+            record.worldwide_day + 1,
+        );
         assert!(!Suite::verify_handle(&pk_e, &other, &sig), "another day must not verify");
-        assert!(gateway.sign_seal_handle(2, &msg).await.is_err(), "an unheld epoch cannot be signed");
+        assert!(gateway.sign_seal_handle(2, &ctx, &msg).await.is_err(), "an unheld epoch cannot be signed");
+
+        // An UNSEALED cursor: every host looks it up, finds nothing, and stays silent, so the
+        // round cannot reach `t` and times out. This is the no-oracle property — a caller
+        // cannot have the committee sign a handle for a batch no one sealed, and it cannot
+        // steer the bytes either, because it never supplies them.
+        let unsealed = [0xEEu8; 32];
+        let unsealed_msg = fp_core::handle_message(
+            &record.attester,
+            &unsealed,
+            &record.seal_id,
+            record.count,
+            &record.f_fold,
+            epoch,
+            record.worldwide_day,
+        );
+        assert!(
+            gateway.sign_seal_handle(epoch, &unsealed, &unsealed_msg).await.is_err(),
+            "an unsealed cursor must gather no shards at all"
+        );
+    });
+}
+
+/// A record that already carries a certificate under ANOTHER epoch is settled: its committee
+/// statement exists, and a second one under a second epoch would be a rival. Every host stays
+/// silent, so the round gathers nothing — the same silence as an unsealed cursor.
+///
+/// (The same epoch is deliberately NOT refused: threshold BLS has no nonce, so re-signing
+/// reproduces the stored bytes, which is how a lost reply heals.)
+#[test]
+fn a_record_certified_under_another_epoch_is_not_signed_again() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(120));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 1u32;
+        let ctx = [0xC7u8; 32];
+        // Certified under epoch 5; the round below asks for epoch 1.
+        let record = fp_state::dedup::SealRecord {
+            certificate: Some(fp_state::dedup::SealCertificate {
+                fs_epoch: 5,
+                group_key: [0x6B; 96],
+                signature: [0x51; 48],
+            }),
+            ..test_seal_record(20_331)
+        };
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"seal-handle-2", n).unwrap().dealt_key();
+        let need = dealt.sharing.required::<N3f1>() as usize;
+        let node_pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let oracle = sim_network(&mut context, &node_pks).await;
+        let mem = members(&node_pks, &dealt);
+
+        let mut host0: Option<Handle> = None;
+        for (i, pk) in node_pks.iter().enumerate() {
+            let (mailbox, handle) = start_merged_with_seals(
+                &mut context,
+                &oracle,
+                pk.clone(),
+                share_ring(epoch, 0, dealt.shares[i].clone()),
+                epoch,
+                dealt.sharing.clone(),
+                mem.clone(),
+                need,
+                Duration::from_secs(5),
+                Some(MemSeals::one(ctx, record)),
+            )
+            .await;
+            drop(mailbox);
+            if i == 0 {
+                host0 = Some(handle);
+            }
+        }
+        link_all(&oracle, &node_pks).await;
+
+        let gateway = DirectGateway::new(host0.expect("host 0 keeps its gather seam"));
+        let msg = fp_core::handle_message(
+            &record.attester,
+            &ctx,
+            &record.seal_id,
+            record.count,
+            &record.f_fold,
+            epoch,
+            record.worldwide_day,
+        );
+        assert!(
+            gateway.sign_seal_handle(epoch, &ctx, &msg).await.is_err(),
+            "a batch already certified under another epoch must not be re-certified under this one"
+        );
     });
 }
 

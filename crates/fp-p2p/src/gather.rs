@@ -59,10 +59,11 @@ pub(crate) enum RequestKind<'a> {
     /// The OPRF (`"Q"`): the caller's blinded points travel, and each node multiplies its
     /// share into a point the CALLER chose. That is what an oblivious PRF is.
     Oprf,
-    /// The seal handle (`"H"`): the message travels, and each node hashes it itself under
-    /// `DST_SEAL`. The caller cannot choose the point, which is what keeps the seal path
-    /// from being an oracle for signatures over arbitrary group elements.
-    Handle(&'a [u8]),
+    /// The seal handle (`"H"`): the batch CURSOR travels, and each node rebuilds the handle
+    /// message from its own seal record before hashing it under `DST_SEAL`. The caller
+    /// chooses neither the point nor the message, which is what keeps the seal path from
+    /// being an oracle for committee signatures over bytes no one's state establishes.
+    Handle(&'a [u8; 32]),
 }
 
 /// One gather round, packed: fan `blinded` out to the committee nodes and gather `need`
@@ -89,8 +90,9 @@ pub(crate) struct GatherRound<'a, S, E> {
     pub(crate) epoch: u32,
     pub(crate) generation: u32,
     /// The points every gathered shard is verified against — the caller's blinded batch for
-    /// [`RequestKind::Oprf`], or the single `H_seal(message)` for [`RequestKind::Handle`]
-    /// (which the gatherer computes itself, exactly as each node does).
+    /// [`RequestKind::Oprf`], or the single `H_seal(message)` for [`RequestKind::Handle`],
+    /// which the gatherer derives from ITS OWN seal record exactly as each node derives it
+    /// from theirs (the message itself never travels).
     pub(crate) blinded: &'a [Point<Suite>],
     /// What to fan out. The verification, collection and combine are identical either way.
     pub(crate) kind: RequestKind<'a>,
@@ -181,9 +183,7 @@ where
         // collect loop, the per-shard verify, the combine — is shared verbatim.
         let request = match kind {
             RequestKind::Oprf => Frame::Evaluate { rid, epoch, generation, points: points.clone() },
-            RequestKind::Handle(message) => {
-                Frame::SignHandle { rid, epoch, generation, message: message.to_vec() }
-            }
+            RequestKind::Handle(ctx) => Frame::SignHandle { rid, epoch, generation, ctx: *ctx },
         };
         let send_t0 = Instant::now();
         let sent = sender.send(Recipients::Some(remote.clone()), request.encode(), false);

@@ -62,7 +62,7 @@ pub use dkg::{
 };
 
 pub mod eval;
-pub use eval::{CombineHandle, EvalActor, EvalConfig, EvalMailbox, EvalMessage};
+pub use eval::{CombineHandle, EvalActor, EvalConfig, EvalMailbox, EvalMessage, SealLookup};
 
 pub use client::{FrontdoorMessage, GatewayClient};
 pub use frame::POINT_LEN;
