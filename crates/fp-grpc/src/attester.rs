@@ -30,6 +30,7 @@
 //! service, the server and every test would buy nothing.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// The set of attesters this deployment accepts seals from.
 ///
@@ -41,6 +42,18 @@ pub trait AttesterRegistry: Send + Sync + 'static {
     /// `false` is a refusal, never an error: a caller cannot distinguish "not registered" from
     /// "registered but suspended", and neither may seal.
     fn is_active(&self, address: &[u8; 20]) -> bool;
+}
+
+/// A shared registry is a registry.
+///
+/// The L2-backed source ([`fp_l2::L2AttesterRegistry`](https://docs.rs/fp-l2)) is held by
+/// two owners — the service that asks it, and the background task that refreshes it — so it
+/// arrives here as an `Arc`. Without this impl every such source would need a newtype whose
+/// only content is this forward.
+impl<T: AttesterRegistry + ?Sized> AttesterRegistry for Arc<T> {
+    fn is_active(&self, address: &[u8; 20]) -> bool {
+        (**self).is_active(address)
+    }
 }
 
 /// A registry that accepts nobody — every seal is refused.
@@ -109,6 +122,15 @@ mod tests {
         assert!(!reg.is_active(&B), "an unlisted address is not an attester");
         assert_eq!(reg.len(), 1);
         assert!(!reg.is_empty());
+    }
+
+    /// An `Arc`-shared registry answers exactly like the registry it wraps — the shape the
+    /// background-refreshed L2 source is wired in as.
+    #[test]
+    fn a_shared_registry_forwards_to_its_inner_one() {
+        let shared: Arc<dyn AttesterRegistry> = Arc::new(ConfigAttesterRegistry::new([A]));
+        assert!(shared.is_active(&A));
+        assert!(!shared.is_active(&B));
     }
 
     /// An empty configured registry behaves exactly like [`NoAttesters`] — fail closed.

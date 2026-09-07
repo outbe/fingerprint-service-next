@@ -10,6 +10,7 @@ members = [
     "crates/fp-consensus",
     "crates/fp-p2p",
     "crates/fp-grpc",
+    "crates/fp-l2",
     "crates/fp-client",
     "bin",
 ]
@@ -23,6 +24,7 @@ default-members = [
     "crates/fp-consensus",
     "crates/fp-p2p",
     "crates/fp-grpc",
+    "crates/fp-l2",
     "crates/fp-client",
     "bin",
 ]
@@ -66,6 +68,17 @@ sha2 = "0.11"
 k256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 sha3 = { version = "0.12", default-features = false }
 thiserror = "2.0"
+# The L2 attester-registry read (`fp-l2`): a JSON-RPC 2.0 POST at the co-located PSO L2
+# node's attester port. `reqwest` is NOT a new HTTP stack here — it is already compiled
+# into the binaries through commonware-runtime's telemetry (opentelemetry-otlp →
+# opentelemetry-http → reqwest); this only names it directly. `default-features = false`
+# drops the charset / http2 / system-proxy defaults (a JSON-RPC POST needs none of them),
+# and `rustls` is 0.13's name for the old `rustls-tls`: without it an `https://` rpc_url
+# would parse and then fail at the first request.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde_json = "1"
+url = "2"
+arc-swap = "1"
 
 [profile.release]
 opt-level = 3

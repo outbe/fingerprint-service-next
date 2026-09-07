@@ -19,3 +19,6 @@ indexmap = "2"
 anyhow = "1"
 # Attester addresses arrive as hex strings in the config file.
 hex = "0.4"
+# `l2.rpc_url` is validated here, at load, rather than at the first poll — so the operator
+# sees a typo as a boot failure. Already in the graph (reqwest/idna), no new subtree.
+url.workspace = true
