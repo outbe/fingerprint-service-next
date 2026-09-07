@@ -196,28 +196,48 @@ message SealBatchRequest {
   //     "pso-fp-seal-request-v1" ‖ loader_context ‖ u64le(count) ‖ f_fold
   bytes attester_sig = 12;
 
-  // OPTIONAL 20-byte address of the attester that produced `attester_sig`, so the FS
-  // can look the key up on the L2 `AttesterRegistry`. Empty ⇒ absent. Carried now,
-  // NOT verified yet — attester authentication is sealing plan phase 2.
-  //
-  // It is also an input to the handle message the committee signs, so a seal that omits
-  // it (or `seal_id`) comes back with NO certificate — see `SealBatchResponse.handle_sig`.
-  // Present-but-not-20-bytes is rejected `INVALID_ARGUMENT`: the value goes into signed
-  // bytes, so a malformed one is named rather than signed over. The BDP echo-checks the
-  // value it sent.
+  // REQUIRED 20-byte address of the attester that produced `attester_sig`, so the FS can
+  // look the key up on the L2 `AttesterRegistry`. The signature itself is carried and NOT
+  // verified yet — attester authentication is sealing plan phase 2 — but the address is
+  // recorded with the seal and is the first field of the handle message the committee
+  // signs, so a seal cannot be finalized without it: absent or not-20-bytes is
+  // `INVALID_ARGUMENT`, named rather than signed over. The BDP echo-checks the value it
+  // sent.
   bytes attester = 13;
 
-  // The batch's seal id: 32 bytes, **supplied by the BDP**, distinct per seal attempt.
-  // Empty ⇒ absent, and then the response carries no certificate (see `attester` above);
-  // present-but-not-32-bytes is rejected `INVALID_ARGUMENT`.
+  // The batch's seal id: 32 bytes, **supplied by the BDP**, one per **batch** — NOT per
+  // attempt. REQUIRED, like `attester`: both are recorded as facts about the seal and both
+  // are inputs to the signed handle, so absent or not-32-bytes is `INVALID_ARGUMENT`.
   //
   //     seal_id = SHA-256("bdp-seal-id-v1" ‖ loader_context ‖ u64le(sequence))
+  //
+  // Both inputs are stable until the batch commits — the cursor is the batch's own, and
+  // `sequence` is the batch's position in the BDP's commitment — so **every attempt at one
+  // batch derives the identical id**. That is what makes an honest retry recognisable as
+  // one; see the retry semantics below.
   //
   // Neither input is secret — the cursor is rederivable and `sequence` is on the wire in
   // the BDP's commitment — so the id binds nothing on its own. What binds it is the
   // committee's signature over it (`handle_sig`) and the enclave's over the seal. The FS
   // needs it because it is in the handle message and does not derive it.
   bytes seal_id = 14;
+
+  // **Retry semantics.** A `SealBatch` whose response was lost is re-sent with the
+  // *identical* tuple `(loader_context, attester, seal_id, count, f_fold)` — the seal id is
+  // per batch, and the other four are the batch's established contents — and the FS answers
+  // it **idempotently**: the original `SealRecord` and the original certificate, byte for
+  // byte, with no second seal and no second signature.
+  //
+  // A re-seal of an already-sealed cursor whose `seal_id`, `attester`, `count` or `f_fold`
+  // differs is **equivocation**, not a retry: one sealed cursor may not carry two
+  // certificates stating different contents or naming different sealers. It is refused —
+  // `ABORTED` with `DedupRejectedError` (a seal conflict) — and the stored record is
+  // unchanged.
+  //
+  // The consequence for the proposer is worth stating plainly: **a retry whose contents
+  // changed cannot seal that cursor.** It does not get a second certificate under a new id;
+  // it completes uncertified, and the next batch derives a new cursor (and therefore a new
+  // seal id) to seal under.
 }
 
 message SealBatchResponse {
@@ -233,18 +253,19 @@ message SealBatchResponse {
   // signature from an OPRF evaluation is the hash-to-curve domain in `dst`, which is
   // used for nothing else. There is no separate signing key and no second ceremony.
   //
-  // `fs_epoch` and `worldwide_day` are read from the FINALIZED seal record — the
-  // epoch the batch's claims were made under, and the consensus day of the block the
-  // seal applied at — so the enclave certifies facts the committee established, not
-  // values an untrusted host put in a response. A replayed `SealBatch` returns the
-  // original two, so a retry re-signs the identical message.
+  // Every value in the signed message comes from the FINALIZED seal record — the
+  // attester and attempt id the seal was recorded under, the count and fold the FS
+  // bound to the cursor's claim pool, and the consensus day the seal applied on — so
+  // the enclave certifies facts the committee established, not values an untrusted
+  // host put in a response. Only `fs_epoch` is not the record's: it is the epoch the
+  // committee signed under, which is the live one at certification time.
   //
-  // A certificate is produced only when the request carries BOTH `attester` and
-  // `seal_id` (they are inputs to the signed bytes) and the signature verifies on the
-  // serving node. Otherwise `group_key`/`dst`/`handle_sig` are empty, and an empty
-  // `handle_sig` means *no seal certificate* — the BDP's `NotServedYet` path, not an
-  // error: the batch is sealed either way, and a caller that wants a certificate
-  // retries `SealBatch` (the apply is idempotent).
+  // An empty `handle_sig` means *no seal certificate is (yet) available* — the BDP's
+  // `NotServedYet` path, never an error and never a statement about the seal: **the
+  // batch is sealed** (`sealed = true`, `applied_height` set) either way. The
+  // certificate is produced once, at seal time; if that round did not complete, a
+  // later `GetSealedBatch` — or a replayed `SealBatch`, which re-runs the
+  // certification for a record that carries none — may return it.
   //
   // `group_key` and `dst` travel with **every** seal rather than being configured
   // once, because the BDP is not a place a committee's key set can be kept current:
@@ -261,7 +282,10 @@ message SealBatchResponse {
   // independent of this signature, which is the committee's statement about the batch.
   // ---------------------------------------------------------------------------
 
-  // The committee signing epoch that produced `handle_sig`.
+  // The committee signing epoch that produced `handle_sig` — the epoch whose key the
+  // committee signed with at certification time. It is NOT the epoch the batch's claims
+  // were pooled under: the two coincide in the ordinary case, and differ when the batch is
+  // sealed after an epoch rollover.
   uint32 fs_epoch = 3;
 
   // The settlement day the committee dates this batch to. Signed, so the enclave
@@ -283,20 +307,42 @@ message SealBatchResponse {
   // The committee's threshold BLS signature over the handle message: BLS12-381
   // **G1, compressed, 48 bytes**.
   //
-  //     handle_message = "bdp-fs-handle-v2" ‖ attester(20) ‖ ctx(32)
-  //                      ‖ u32le(len(seal_id)) ‖ seal_id
-  //                      ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
+  //     handle_message = "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
+  //                    ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
   //
   //     verify: e(handle_sig, G2) == e(H2C(handle_message, dst), group_key)
   //
-  // where `attester` and `ctx` are this request's `attester` and `loader_context`, and
-  // `seal_id` is the `SealBatchRequest.seal_id` the BDP supplied. This is byte-for-byte
-  // what the BDP verifies (`bdp-sync-prover`, `seal::handle_message`/`verify_handle`).
+  // The certificate is **the committee's statement of the batch's cursor, attempt, count,
+  // fold, epoch and day**: `attester` and `ctx` are this request's `attester` and
+  // `loader_context`, `seal_id` the `SealBatchRequest.seal_id` the BDP supplied, `count`
+  // and `f_fold` the **finalized record's** (the values the FS established and bound to
+  // the cursor's claim pool, not whatever the request declared), `fs_epoch` the committee
+  // signing epoch that produced this signature, and `worldwide_day` the record's day.
+  //
+  // `count` and `f_fold` are inside the signed bytes because a certificate that did not
+  // commit to the batch's contents certified only that *something* was sealed under this
+  // cursor. This is byte-for-byte what the BDP verifies (`bdp-sync-prover`,
+  // `seal::handle_message`/`verify_handle`).
+  //
+  // `applied_height` deliberately stays OUTSIDE the message: it is consensus-internal
+  // bookkeeping (which finalized block the seal applied at), not a fact about the batch,
+  // and binding it would make the certificate depend on this network's block numbering.
   bytes handle_sig = 7;
 }
 
 // Recover a sealed batch's finalized record from FS state (so a lost SealBatch response
-// is recoverable — FR-3). A pure read of finalized state; nothing is submitted.
+// is recoverable — FR-3). A pure read of finalized state; nothing is submitted and nothing
+// is signed.
+//
+// **Retry semantics.** This is the read half of the same rule `SealBatchRequest` states.
+// The seal id is per **batch** (`SHA-256("bdp-seal-id-v1" ‖ loader_context ‖
+// u64le(sequence))`, both inputs stable until the batch commits), so a lost response is
+// recovered either by re-sending the identical `SealBatch` tuple — answered idempotently
+// with the original record and the original certificate — or by reading the cursor back
+// here, which returns those same bytes without re-signing anything. A re-seal of a sealed
+// cursor under a different `seal_id`, attester, count or fold is equivocation and is
+// refused (`DedupRejectedError`, a seal conflict); such a retry never seals that cursor,
+// completes uncertified, and the next batch derives a new cursor.
 message GetSealedBatchRequest {
   bytes loader_context = 1;  // the batch cursor to look up
 }
@@ -315,25 +361,37 @@ message GetSealedBatchResponse {
   reserved 2, 3;
   reserved "cfold", "total_c";
 
-  // The committee's epoch and day, recovered from the finalized record — the same two
-  // values `SealBatchResponse` returns and the same two the handle message binds.
+  // The same seal certificate `SealBatchResponse` returned, read back from finalized
+  // state — key, tag and signature included, not just the record. Semantics, encodings
+  // and the signed `handle_message` are identical; see `SealBatchResponse`. The read
+  // NEVER signs: it returns the stored certificate or nothing.
+  //
+  // An empty `handle_sig` means *no certificate is (yet) available*, not that the batch
+  // is unsealed (`sealed` says that): the certification round at seal time may not have
+  // completed. A replayed `SealBatch` re-runs it for a record that carries none.
+  //
+  // `fs_epoch` is the **certificate's signing epoch** — the epoch whose key produced
+  // `handle_sig`, which is the epoch that was live when the batch was certified, not the
+  // epoch the batch's claims were pooled under.
   uint32 fs_epoch = 7;
   uint64 worldwide_day = 8;
 
-  // **The read path carries no signature**: `group_key`, `dst` and `handle_sig` are
-  // always empty here, which is the contracted "no seal certificate".
-  //
-  // Not a cost decision — the signature is deterministic, so re-signing would return
-  // the identical bytes. The signed message binds `attester` and `seal_id`, this
-  // request carries neither, and the FS does not store them (they are not facts it
-  // verifies), so the message cannot be reconstructed on a read. Recovering a lost
-  // certificate therefore means re-calling `SealBatch` with the original
-  // `attester`/`seal_id` — the apply is idempotent and re-signs the same message.
-  // Making the read fully self-sufficient needs those two inputs added here, which is
-  // a cross-repo wire change not made yet.
   bytes group_key = 9;
   string dst = 10;
   bytes handle_sig = 11;
+
+  // The 20-byte attester address and the 32-byte seal id the seal was recorded under —
+  // the FS-established facts (the signer recovered from `attester_sig` and found active in
+  // the attester registry, and the id that signature covered), not values echoed off a
+  // request.
+  //
+  // They are here so a reader can **rebuild the handle message from this response alone**:
+  // `attester`, `loader_context`, `seal_id`, `count`, `f_fold`, `fs_epoch` and
+  // `worldwide_day` are then all in hand, which is exactly the v3 preimage. Without them a
+  // recovering party would have to have kept its own copy of what it sent, which is the
+  // situation this RPC exists to repair.
+  bytes attester = 12;
+  bytes seal_id = 13;
 }
 
 /**
