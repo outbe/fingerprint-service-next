@@ -58,6 +58,25 @@ pub trait DedupBackend: Send + Sync + 'static {
         ctx: LoaderContext,
         count: u64,
         f_fold: [u8; 32],
+        attester: [u8; 20],
+        seal_id: [u8; 32],
+    ) -> impl Future<Output = Result<SealHandle, DedupBackendError>> + Send;
+
+    /// Attach the committee's certificate to an already-sealed cursor; await finalization;
+    /// return the record as replicated state now holds it.
+    ///
+    /// A second command rather than part of `seal`, because the signature covers the record
+    /// the seal produces (its count, fold and day). The apply verifies the certificate on
+    /// every replica — the key must be the one the finalized directory holds for `fs_epoch`,
+    /// and the signature must verify over the handle message rebuilt from the record — so a
+    /// certificate that cannot pass comes back as a rejection and nothing is stored. A record
+    /// that already holds one is an idempotent no-op returning the original.
+    fn certify(
+        &self,
+        ctx: LoaderContext,
+        fs_epoch: u32,
+        group_key: [u8; 96],
+        signature: [u8; 48],
     ) -> impl Future<Output = Result<SealHandle, DedupBackendError>> + Send;
 
     /// Read the finalized seal record for a batch cursor (`GetSealedBatch`), or `None` if
@@ -85,6 +104,18 @@ impl DedupBackend for NoDedup {
         _ctx: LoaderContext,
         _count: u64,
         _f_fold: [u8; 32],
+        _attester: [u8; 20],
+        _seal_id: [u8; 32],
+    ) -> Result<SealHandle, DedupBackendError> {
+        Err(DedupBackendError::NotConfigured)
+    }
+
+    async fn certify(
+        &self,
+        _ctx: LoaderContext,
+        _fs_epoch: u32,
+        _group_key: [u8; 96],
+        _signature: [u8; 48],
     ) -> Result<SealHandle, DedupBackendError> {
         Err(DedupBackendError::NotConfigured)
     }

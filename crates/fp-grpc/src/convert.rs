@@ -60,21 +60,17 @@ pub(crate) fn fixed32(bytes: &[u8], name: &str) -> Result<[u8; 32], FpError> {
     bytes.try_into().map_err(|_| FpError::InvalidArgument(format!("{name} must be 32 bytes")))
 }
 
-/// An OPTIONAL fixed-width wire field: absent (empty) ⇒ `None`; present ⇒ it must be exactly
-/// `N` bytes.
+/// A REQUIRED fixed-width wire field: absent or the wrong width is `INVALID_ARGUMENT`.
 ///
-/// The seal certificate's two request-side inputs (`attester`, `seal_id`) are optional until
-/// sealing plan phase 2 enforces attester identity, but they go into bytes the committee
-/// **signs** — so a present-but-wrong-length value is a producer bug that must be named here,
-/// not silently truncated into a signature over something nobody meant.
-pub(crate) fn optional_fixed<const N: usize>(bytes: &[u8], name: &str) -> Result<Option<[u8; N]>, FpError> {
+/// The seal's `attester` and `seal_id` go through here. Both are recorded in replicated state
+/// as facts about the seal and both are inside the bytes the committee **signs**, so neither a
+/// missing nor a truncated value may be substituted with something plausible: it would be
+/// recorded, and signed over, as a statement nobody made.
+pub(crate) fn required_fixed<const N: usize>(bytes: &[u8], name: &str) -> Result<[u8; N], FpError> {
     if bytes.is_empty() {
-        return Ok(None);
+        return Err(FpError::InvalidArgument(format!("{name} missing")));
     }
-    bytes
-        .try_into()
-        .map(Some)
-        .map_err(|_| FpError::InvalidArgument(format!("{name} must be {N} bytes when present")))
+    bytes.try_into().map_err(|_| FpError::InvalidArgument(format!("{name} must be {N} bytes")))
 }
 
 /// The batch cursor, required (v2 dedup/seal): 32 bytes ⇒ the context, else invalid.

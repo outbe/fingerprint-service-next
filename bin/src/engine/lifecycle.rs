@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -48,7 +49,7 @@ use fp_types::{Suite, FS_NAMESPACE, MAX_MSG, P2P_NAMESPACE};
 
 use crate::boot::{Artifacts, BootDecision};
 use crate::config::Config;
-use crate::fs_adapter::FsBackendAdapter;
+use crate::fs_adapter::{FsBackendAdapter, SealReader};
 use crate::keyring_adapter::{CeremonyRound, EvalSink, StrayTranscriptServer};
 use crate::light_sync;
 use crate::mesh::{resolve, P2pPolicy, Role};
@@ -757,6 +758,11 @@ impl BootDecided {
                 timeout: Duration::from_millis(core.cfg.committee.combine_timeout_ms),
                 // the SAME N as the FS directory + node ring (all three aligned)
                 active_generations,
+                // This host's finalized seal state: a `"H"` frame is answered only from the
+                // record this node holds for the cursor, through the same read
+                // `GetSealedBatch` serves. Ungated by `dedup.enabled` — that flag governs the
+                // client surface, not whether this node will vouch for its own state.
+                seals: Some(Arc::new(SealReader::new(fs_handle.clone()))),
             },
         );
         // Epoch-agnostic backend (D3): each round verifies against the PK_e its pinned view
@@ -1477,6 +1483,10 @@ impl DirectoryFetched {
                 need,
                 timeout: Duration::from_millis(core.cfg.committee.combine_timeout_ms),
                 active_generations: core.cfg.dedup.active_generations as usize,
+                // A light host runs no FS engine, so it holds no seal state and answers no
+                // `"H"` — it has nothing to establish a handle from, and signing on someone
+                // else's word is precisely what the frame is designed to prevent.
+                seals: None,
             },
         );
         // Epoch-agnostic backend (D3): each round verifies against the PK_e its pinned view

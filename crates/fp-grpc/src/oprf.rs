@@ -182,10 +182,11 @@ impl InProcessOprf {
     /// and verify under `PK_e`.
     ///
     /// Reference-backend caveat, deliberate: the nodes here are handed the already-hashed
-    /// point (the in-process `NodeBackend` seam takes points, not messages), whereas over the
-    /// wire each node hashes the message itself — that is the `"H"` frame's whole purpose. The
-    /// artefact produced is identical; only the "who hashes" property is not exercised by this
-    /// backend, and it is exercised by fp-p2p's own seal-handle round test.
+    /// point (the in-process `NodeBackend` seam takes points, not cursors), whereas over the
+    /// wire each node is handed the CURSOR and rebuilds the message from its own seal record —
+    /// that is the `"H"` frame's whole purpose. The artefact produced is identical; only the
+    /// "who derives the message" property is not exercised by this backend, and it is
+    /// exercised by fp-p2p's own seal-handle round tests.
     fn sign_handle_sync(&self, fs_epoch: u32, message: &[u8]) -> Result<HandleCertificate, OprfBackendError> {
         let committee = self.committees.get(&fs_epoch).ok_or(OprfBackendError::UnknownEpoch { epoch: fs_epoch })?;
         let point = Suite::handle_point(message);
@@ -214,11 +215,19 @@ impl OprfBackend for InProcessOprf {
         self.fingerprint_batch_sync(epoch, &preimages)
     }
 
+    /// The single epoch this reference backend was built for — it holds exactly one committee.
+    async fn signing_epoch(&self) -> Option<u32> {
+        self.committees.keys().next_back().copied()
+    }
+
     async fn sign_seal_handle(
         &self,
         fs_epoch: u32,
+        _ctx: [u8; 32],
         message: Vec<u8>,
     ) -> Result<HandleCertificate, OprfBackendError> {
+        // `ctx` is what would travel to the committee; in process there is no frame, and the
+        // caller's message is already the one this backend's nodes would rebuild.
         self.sign_handle_sync(fs_epoch, &message)
     }
 }

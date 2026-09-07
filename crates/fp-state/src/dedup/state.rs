@@ -448,6 +448,14 @@ impl DedupConfig {
 pub use fp_types::dedup::{ClaimOutcome, ClaimStatus, SealHandle};
 
 /// What a successfully-applied command produced.
+///
+/// `Sealed` is the big variant (a `SealRecord` is fixed-width and now carries the 148-byte
+/// certificate slot), which `clippy::large_enum_variant` notices. Boxing it is refused
+/// deliberately: this value is produced once per applied command and moved a couple of times
+/// into a waiter's oneshot, so the box would buy a smaller discriminant at the cost of an
+/// allocation on the apply path — and it would make `SealHandle`, a plain `Copy` record, into
+/// something callers have to dereference.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyResult {
     /// Per-entry outcomes for a `ClaimBatch`.

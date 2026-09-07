@@ -66,6 +66,11 @@ pub struct FsState<S: FpSuite, E: StoreContext> {
 }
 
 /// A successful `apply`, tagged by which half handled it.
+///
+/// Size-asymmetric by construction — see the note on [`ApplyResult`]: the dedup arm carries a
+/// fixed-width seal record, the committee arm carries nothing, and boxing either would put an
+/// allocation on the apply path to shrink a value that is moved twice.
+#[allow(clippy::large_enum_variant)]
 pub enum FsOutcome {
     /// A dedup mutation's per-command result.
     Dedup(ApplyResult),
@@ -580,7 +585,6 @@ mod tests {
     use commonware_runtime::{deterministic, Metrics as _, Runner, Storage as _, Supervisor};
     use fp_core::{ed25519, IdentityPublic, PsoFpV1};
     use crate::dedup::{ClaimEntry, LoaderContext};
-    use fp_core::FpSuite as _;
     use crate::management::dkg::{DealtKey, LocalCommittee};
     use rand::{rngs::StdRng, SeedableRng};
 
