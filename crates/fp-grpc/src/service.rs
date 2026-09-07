@@ -246,6 +246,12 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
                 group_key: Bytes::new(),
                 dst: FastStr::empty(),
                 handle_sig: Bytes::new(),
+                // The two values a reader needs to rebuild the handle message from this
+                // response alone. Empty here for the same reason: the record does not carry
+                // them yet — recording the front door's verified attester and the attempt id
+                // is the seal-time identity check (phase 2).
+                attester: Bytes::new(),
+                seal_id: Bytes::new(),
                 _unknown_fields: Default::default(),
             },
             // Unsealed cursor: a normal negative answer, not an error.

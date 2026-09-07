@@ -227,14 +227,32 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    | `handle_sig` | the threshold BLS signature over the message below: BLS12-381 **G1, compressed, 48 bytes** |
 
    ```text
-   handle_message = "bdp-fs-handle-v2" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
-                    ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
+   handle_message = "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
+                  ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
    verify: e(handle_sig, G2) == e(H2C(handle_message, dst), group_key)
    ```
 
-   `ctx` is the request's `loader_context` and `seal_id` is
+   The certificate is the committee's statement of the batch's **cursor, attempt, count,
+   fold, epoch and day**. `ctx` is the request's `loader_context` and `seal_id` is
    `SHA-256("bdp-seal-id-v1" ‖ ctx ‖ u64le(sequence))`, **supplied by the BDP** — hence the
-   new `SealBatchRequest.seal_id` (field 14), since today's request carries none.
+   new `SealBatchRequest.seal_id` (field 14), since today's request carries none. `count`
+   and `f_fold` are the **finalized record's** — what the FS established against the
+   cursor's claim pool, not what the request declared — and they are in the message because
+   a certificate that did not commit to the batch's contents certified only that *something*
+   was sealed under this cursor. `fs_epoch` is the **committee signing epoch that produced
+   the signature** (the epoch live at certification time, which is the claim-pool epoch in
+   the ordinary case and differs when a batch is sealed across a rollover), and
+   `worldwide_day` the record's day. `applied_height` stays **outside** the message:
+   consensus-internal bookkeeping, not a fact about the batch.
+
+   **Retry rule.** The seal id is per **batch**, not per attempt: both its inputs are stable
+   until the batch commits, so every attempt at one batch derives the identical id. An
+   honest retry (the response was lost) therefore re-sends the identical tuple
+   `(ctx, attester, seal_id, count, f_fold)` and is answered idempotently — the original
+   record and the original certificate, byte for byte. A re-seal of a sealed cursor under a
+   different `seal_id`, attester, count or fold is **equivocation** → `DedupRejectedError`
+   (seal conflict). For the proposer this means a retry whose contents changed cannot seal
+   that cursor: it completes uncertified, and the next batch derives a new cursor.
 
    **Why the key and the tag are delivered per seal.** The BDP configures no committee: no
    group key, no committee id, no tag, no pin. It is not a place a committee's key set can
@@ -248,8 +266,10 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    `PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_` beside `DST_H2C` — and is delivered so
    the BDP hardcodes nothing.
 
-   Until this phase ships the service returns all five empty; an **empty `handle_sig` means
-   no seal certificate**, which is the BDP's `NotServedYet` path and not an error.
+   An **empty `handle_sig` means the certificate is not (yet) available** — the BDP's
+   `NotServedYet` path, not an error and not a statement about the seal: the batch is sealed
+   either way. A later `GetSealedBatch` may return it (the certificate is stored, and a
+   replayed `SealBatch` re-runs a certification round that did not complete).
 
 Each phase gates on the standard suite + the multiprocess/throughput e2es; phase 1 adds
 `SealCountMismatch` unit + live tests (seal-before-claims must fail;

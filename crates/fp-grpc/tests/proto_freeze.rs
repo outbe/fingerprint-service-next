@@ -40,6 +40,26 @@ const FROZEN: &[(&str, &str)] = &[
         "net/pso/transaction_fingerprinting/fingerprint/v1/external_service.proto",
         "7d883641b2d0a6a2732f13d4f46b199ef3c3ddf8f2d82fc8350348a474fd0ca0",
     ),
+    // Re-pinned (3): the handle contract becomes `v3`, and the retry rule is stated where the
+    // wire states it.
+    //   * `handle_message` gains the finalized record's `count` and `f_fold` and moves to the
+    //     `"bdp-fs-handle-v3"` domain. A certificate that did not commit to the batch's contents
+    //     certified only that SOMETHING was sealed under the cursor; now it is the committee's
+    //     statement of cursor, attempt, count, fold, epoch and day. `fs_epoch` is the committee
+    //     SIGNING epoch (live at certification time), not the claim-pool epoch; `applied_height`
+    //     stays outside the message (consensus-internal).
+    //   * `seal_id` is per BATCH, not per attempt — `SHA-256("bdp-seal-id-v1" ‖ ctx ‖
+    //     u64le(sequence))` over inputs stable until the batch commits — so an honest retry
+    //     re-sends the identical tuple and is answered idempotently, while a changed re-seal is
+    //     equivocation (`DedupRejectedError`). Pinned as a "Retry semantics" paragraph on both
+    //     `SealBatchRequest` and `GetSealedBatch`.
+    //   * `GetSealedBatchResponse` gains `attester` (12) and `seal_id` (13), so a reader can
+    //     rebuild the handle message from the response alone.
+    //   * An empty `handle_sig` means the certificate is not (yet) available — the batch IS
+    //     sealed; a later `GetSealedBatch` (or a replayed `SealBatch`) may return it. The old
+    //     "expect a retired epoch" explanation is gone: the certificate is made once, at seal
+    //     time, under the live epoch, and read back thereafter.
+    //
     // Re-pinned (2) for the cross-repo seal contract agreed with the BDP
     // (`bank-data-provider/docs/rfc/0015-batch-seal.md`). Contract only — no verification or
     // signing logic lands with it; the checks are sealing plan phases 2 and 3.
@@ -70,7 +90,7 @@ const FROZEN: &[(&str, &str)] = &[
     // v1 is untouched.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "19a04891df28c046cd9f81ceb043017f09c81fe27b2356d8eb0198adeff1b786",
+        "ebc302360e45b961b12bd5718cebb37e032bd65cba4b88d2c68b109b217caa2d",
     ),
 ];
 
