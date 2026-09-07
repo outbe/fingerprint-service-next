@@ -190,11 +190,18 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   store, and the committee threshold-signs the resulting handle — under the
   **same epoch key it already holds as shares**, separated from the fingerprint
   evaluation by a seal-specific hash-to-curve tag, so there is no second key and
-  no second ceremony. The signature covers the committee's own epoch and day, so
-  a consumer certifies what the committee stated rather than what a host put in
-  the response, and the key and the tag are delivered with every seal so no
-  consumer configures a committee. A lost response is recoverable in full —
-  certificate included — by reading finalized state back.
+  no second ceremony. The signature covers the batch's own count and fold as
+  well as the committee's epoch and day, so a certificate states *what* was
+  sealed rather than merely that something was; the key and the tag are
+  delivered with every seal, so no consumer configures a committee.
+- **The certificate is finalized state, made once.** It is gathered at seal time
+  under the epoch the committee is signing with then, agreed through consensus —
+  every replica re-verifies it against the epoch directory before storing it —
+  and served from the record thereafter. So a read never signs, any node answers
+  the identical bytes, a lost response is recoverable in full, and a certificate
+  outlives the shares that made it. A node asked for its part of a signature is
+  handed a cursor, not a message: it signs the handle **its own state**
+  establishes, or it does not answer.
 - **Authenticated sealing.** Only a registered attester can seal a batch. An
   attester is one per infrastructure — the organisation's secp256k1 wallet key,
   named by its Ethereum address, the identity L2's attester registry lists — and
@@ -203,8 +210,8 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   and requires that address to be an active attester and the one the request
   declares, before anything reaches consensus. The verified identity is recorded
   with the seal, so who sealed a batch under which attempt is an established
-  fact, a re-seal under a different one is refused as equivocation, and the read
-  path can rebuild and re-issue the certificate from state alone.
+  fact, a re-seal under a different one is refused as equivocation, and the
+  certificate the committee signs names it.
 - **Proactive resharing.** Committee shares refresh on a schedule while the
   group public key and every fingerprint stay unchanged, with several
   generations live across the crossover so there is no outage.

@@ -43,32 +43,12 @@ const FROZEN: &[(&str, &str)] = &[
         "net/pso/transaction_fingerprinting/fingerprint/v1/external_service.proto",
         "7d883641b2d0a6a2732f13d4f46b199ef3c3ddf8f2d82fc8350348a474fd0ca0",
     ),
-    // Re-pinned (3): the handle contract becomes `v3`, and the retry rule is stated where the
-    // wire states it.
-    //   * `handle_message` gains the finalized record's `count` and `f_fold` and moves to the
-    //     `"bdp-fs-handle-v3"` domain. A certificate that did not commit to the batch's contents
-    //     certified only that SOMETHING was sealed under the cursor; now it is the committee's
-    //     statement of cursor, attempt, count, fold, epoch and day. `fs_epoch` is the committee
-    //     SIGNING epoch (live at certification time), not the claim-pool epoch; `applied_height`
-    //     stays outside the message (consensus-internal).
-    //   * `seal_id` is per BATCH, not per attempt — `SHA-256("bdp-seal-id-v1" ‖ ctx ‖
-    //     u64le(sequence))` over inputs stable until the batch commits — so an honest retry
-    //     re-sends the identical tuple and is answered idempotently, while a changed re-seal is
-    //     equivocation (`DedupRejectedError`). Pinned as a "Retry semantics" paragraph on both
-    //     `SealBatchRequest` and `GetSealedBatch`.
-    //   * `GetSealedBatchResponse` gains `attester` (12) and `seal_id` (13), so a reader can
-    //     rebuild the handle message from the response alone.
-    //   * An empty `handle_sig` means the certificate is not (yet) available — the batch IS
-    //     sealed; a later `GetSealedBatch` (or a replayed `SealBatch`) may return it. The old
-    //     "expect a retired epoch" explanation is gone: the certificate is made once, at seal
-    //     time, under the live epoch, and read back thereafter.
-    //
     // Re-pinned (2) for the cross-repo seal contract agreed with the BDP
     // (`bank-data-provider/docs/rfc/0015-batch-seal.md`). Contract only — no verification or
     // signing logic lands with it; the checks are sealing plan phases 2 and 3.
-    //   * `bdp_sig` → `attester_sig` on both requests (`SealBatchRequest` 11 → 12,
-    //     `ComputeBatchFingerprintRequest` 30 → 32), with the old numbers and the old name
-    //     reserved, plus `attester` (the 20-byte address to look the key up by). A request is
+    //   * the request-signature field is renamed `attester_sig` on both requests
+    //     (`SealBatchRequest` 11 → 12, `ComputeBatchFingerprintRequest` 30 → 32), with the old
+    //     numbers reserved, plus `attester` (the 20-byte address to look the key up by). A request is
     //     authenticated by the ORGANISATION's attester key against the L2 `AttesterRegistry`,
     //     never by a per-enclave key — the rename says what the check actually is.
     //   * `SealBatchRequest.seal_id` (14) — the BDP-supplied id that goes into the signed handle
@@ -77,7 +57,7 @@ const FROZEN: &[(&str, &str)] = &[
     //     `worldwide_day`, `group_key` (committee threshold key, G2 compressed), `dst` (the RFC
     //     9380 tag), `handle_sig` (threshold BLS, G1 compressed). The key and the tag travel with
     //     every seal because the BDP configures no committee; the read surface carries the same
-    //     five so a lost `SealBatch` response is fully recoverable. Returned empty until phase 3.
+    //     five so a lost `SealBatch` response is fully recoverable.
     //
     // Re-pinned (3), comments only — no field, number, name or type changed — for the seal
     // certificate landing (sealing plan phase 3). The five response fields are now PRODUCED:
@@ -86,8 +66,8 @@ const FROZEN: &[(&str, &str)] = &[
     // (`PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_`). The comments now state what a
     // producer must do to get one (send `attester` AND `seal_id`, both validated for length
     // before anything is submitted) and that an empty `handle_sig` is the contracted "no
-    // certificate". (Superseded in part by re-pin (4) below, which makes both fields required
-    // and the read path self-sufficient.)
+    // certificate". (Superseded in part by (4), which makes both fields required, and by (5),
+    // which makes the certificate finalized state that the read serves without signing.)
     //
     // Re-pinned (1), still in force: the v2 seal carries and stores only what the FS can check.
     //   * `SealBatchRequest.f_fold` (field 5) — REQUIRED; the one declared aggregate the FS
@@ -122,6 +102,8 @@ const FROZEN: &[(&str, &str)] = &[
     //     sealed; a later `GetSealedBatch` (or a replayed `SealBatch`) may return it. The
     //     "expect a retired epoch" explanation is gone: the certificate is made once, at seal
     //     time, under the live epoch, and read back thereafter.
+    //   * The old request-signature FIELD NAME is no longer written anywhere, in the proto or
+    //     out of it — only the reserved numbers keep it from returning.
     //
     // Re-pinned (4), comments only — no field, number, name or type changed — for the
     // seal-time attester check (sealing plan phase 2) and the certified read (phase 3):
@@ -134,11 +116,12 @@ const FROZEN: &[(&str, &str)] = &[
     //   * `ComputeBatchFingerprintRequest.attester_sig` stays carried and UNVERIFIED — page
     //     authentication is a separate item and its canonical bytes are still a proposal.
     //   * `GetSealedBatchResponse` now carries the certificate: the record holds the verified
-    //     attester and attempt id, so the read rebuilds the handle message and returns the same
-    //     five fields `SealBatch` did. The "the read path carries no signature" text is gone.
+    //     attester and attempt id, so the read returns the same five fields `SealBatch` did.
+    //     The "the read path carries no signature" text is gone. (How it gets them changed with
+    //     (5): the certificate is stored, and the read serves it rather than re-signing.)
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "eb32083d887353ac5120ed1902aa0fbd180a5b3ee8b836337e30b38eed4036ee",
+        "a9e4b47c1071b6df245bc346f819e8fbbaa48222677ff8140902786db40efc8c",
     ),
 ];
 

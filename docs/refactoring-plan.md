@@ -808,7 +808,7 @@ change** (the gRPC API is frozen, §10.1): the validation is server-side —
 the seal's (ctx, fs_epoch) pool must have an accumulator consistent with its
 indexed claims before a `SealRecord` is cut; any client-supplied material it
 is ever checked against comes from fields the v2 proto *already carries*
-(bdp_sig/page_sig/attestation — today unread; reading them is sealing-phase-2
+(the request signature/page_sig/attestation — today unread; reading them is sealing-phase-2
 work). Bench rule applies (touches the apply path).
 
 Ordering: 1 → 2 are strictly sequential (docs then renames keeps citations

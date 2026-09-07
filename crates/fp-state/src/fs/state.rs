@@ -380,7 +380,18 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     ///    directory's `PK_e`, published by the `Finalize` every replica applied. This is the
     ///    check that makes the stored certificate a *committee* statement: a signature always
     ///    verifies under whatever key travels with it, so without this step any party could
-    ///    mint a key pair, sign the handle, and have consensus record it as the committee's;
+    ///    mint a key pair, sign the handle, and have consensus record it as the committee's.
+    ///
+    ///    **The key comes from the DKG, never from configuration.** The directory's only writer
+    ///    is `FsCommand::Finalize`, which carries the public sharing a DKG or reshare produced;
+    ///    there is no epoch → key list anywhere in this service, and a rotation is just another
+    ///    `Finalize` in the log — no node is reconfigured, and nothing here has to be told about
+    ///    the new epoch. The check is also deterministic by construction rather than by luck:
+    ///    `Certify` and `Finalize` are commands in ONE totally-ordered log, so every replica
+    ///    judges a certificate against exactly the directory the prefix before it produced. An
+    ///    epoch the log has not finalized yet is unknown to every replica alike, so such a
+    ///    certificate is rejected uniformly (and the seal, already applied, simply stays
+    ///    uncertified until a later attempt);
     /// 3. the signature must verify under that key over the handle message rebuilt from the
     ///    RECORD (`attester`, `ctx`, `seal_id`, `count`, `f_fold`, `worldwide_day`) plus the
     ///    certificate's `fs_epoch` — so the certificate can only ever be about facts this state

@@ -231,7 +231,7 @@ fn live_marshal_fs_converges() {
         assert_eq!(sealed.record.seal_id, SEAL_ID, "the signed attempt id");
 
         // Replay: an identical re-seal is an idempotent no-op returning the same record —
-        // INCLUDING the signed epoch/day, so a retried seal re-signs the identical message.
+        // INCLUDING the signed epoch/day, so a retried seal answers over the identical message.
         let replay = fs_handles[0]
             .seal(ctx_10, 1, fold_10, ATTESTER, SEAL_ID)
             .await

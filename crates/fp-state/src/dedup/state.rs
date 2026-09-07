@@ -991,9 +991,10 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
     /// consensus day, and the `attester`/`seal_id` pair the front door established by
     /// recovering the request's signer and finding it in the attester registry (a request that
     /// failed that check never becomes a command). All four are recorded rather than
-    /// recomputed at response time so a replayed `Seal` returns the committee's ORIGINAL
-    /// statement and re-signing reproduces the same certificate byte for byte — and so the
-    /// read path can certify at all.
+    /// recomputed at response time, so a replayed `Seal` returns the committee's ORIGINAL
+    /// statement — and so the certificate a later [`Self::apply_certify`] attaches is about
+    /// exactly those established facts, whichever node produced it and whichever node serves
+    /// it afterwards.
     ///
     /// **Equivocation now keys on the attester pair too.** A re-seal of the same cursor under a
     /// different attester or a different `seal_id` is a `SealConflict`, not a second seal: the
@@ -2531,7 +2532,7 @@ mod tests {
             assert_eq!(handle.record.seal_id, SEAL_ID, "the signed attempt id");
 
             // A replay on a LATER day returns the ORIGINAL statement, so a retried seal
-            // re-signs the identical message rather than dating the batch to the retry.
+            // answers over the identical message rather than dating the batch to the retry.
             let later = 11 * SECS_PER_DAY;
             let replay = s
                 .apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, later, day_at(later))

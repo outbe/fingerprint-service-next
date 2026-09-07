@@ -22,6 +22,12 @@
 //! `ComputeBatchFingerprint`'s `attester_sig`/`page_sig`/`attestation` stay carried and
 //! unverified: page authentication is a separate item whose canonical bytes are not frozen.
 //!
+//! **Every committee signing round on this surface sits behind that check.** Certification runs
+//! only on the seal path, after `authenticate_seal` has passed — including on an idempotent
+//! replay, which re-enters through the same gate — so no unauthenticated request can make this
+//! node gather, hash to the curve, or sign. `GetSealedBatch` needs no attester precisely
+//! because it does none of those things: it is a local read of finalized state.
+//!
 //! ## The certificate, made once and stored
 //!
 //! Both `SealBatch` and `GetSealedBatch` return the **seal certificate** (`fs_epoch`,
@@ -450,8 +456,6 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
             fp_error_to_status(FpError::from(e))
         })?;
         let record = handle.record;
-        // The certificate is best-effort over an already-finalized seal; see
-        // [`Self::seal_certificate`] for why `None` is an answer and not an error.
         // Certify unless the record already carries a certificate. That covers both shapes of
         // a repeat: an honest retry of a certified batch answers with the ORIGINAL bytes and
         // signs nothing, while a retry of a batch whose certification round failed runs it
@@ -1074,13 +1078,20 @@ mod tests {
     // proves who signed, the REGISTRY decides who may. This is the whole ownership check.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_refuses_an_unknown_attester() {
-        let (mock, seals) = MockDedup::with_seal_capture();
+        let mock = MockDedup::new([]);
+        let seals = mock.seals.clone();
+        let certifies = mock.certifies.clone();
         let svc = sealing_service(mock);
         // Correctly signed, self-consistent — and by a party this deployment never heard of.
         let req = signed_seal(&OTHER_SK, CTX, 5, [3; 32]);
         let status = svc.seal_batch(Request::new(req)).await.expect_err("must refuse");
         assert_eq!(status.code(), Code::PermissionDenied);
         assert!(seals.lock().unwrap().is_empty(), "an unknown attester must not reach consensus");
+        // ...and no committee round ran either. The certification path is reachable ONLY
+        // through an authenticated seal, so an unauthenticated caller cannot make this node
+        // gather, hash-to-curve or sign anything — there is no signing lever in front of the
+        // attester check.
+        assert!(certifies.lock().unwrap().is_empty(), "a refused seal must not certify anything");
 
         // ...and with NO registry at all (the `NoAttesters` default) even the honest attester
         // is refused: a node that was never told its attesters fails closed.

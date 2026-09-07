@@ -84,15 +84,14 @@ message ComputeBatchFingerprintRequest {
   // consensus and the response carries the first/duplicate outcome.
   bytes loader_context = 20;
 
-  // Renamed to `attester_sig` (field 32). The old name said "the BDP signed this",
-  // which is not what the check will be: a claim page is authenticated by the
-  // organisation's *attester* key against the L2 `AttesterRegistry`, not by whatever
-  // key the calling process holds. Reserved so neither the number nor the name can
-  // come back meaning something else; a producer still sending 30 is unaffected —
-  // v2 is generated with `keep_unknown_fields`, so the bytes land in the unknown-field
-  // set instead of erroring.
+  // Field 30 held this request's signature under an earlier name that said "the caller's
+  // own process signed this". That is not what the check is: a claim page is authenticated
+  // by the organisation's *attester* key against the L2 `AttesterRegistry`, never by
+  // whatever key the calling process holds — so the field is `attester_sig` (32) and the
+  // old number is reserved, so it cannot come back meaning something else. A producer still
+  // sending 30 is unaffected — v2 is generated with `keep_unknown_fields`, so the bytes land
+  // in the unknown-field set instead of erroring.
   reserved 30;
-  reserved "bdp_sig";
 
   // OPTIONAL per-page signature (identity milestone — carried now, NOT verified yet).
   // Empty ⇒ absent.
@@ -188,12 +187,11 @@ message SealBatchRequest {
   // ComputeBatchFingerprintRequest on why not proto3 `optional`.)
   bytes attestation = 10;
 
-  // Renamed to `attester_sig` (field 12) — see `ComputeBatchFingerprintRequest` for
-  // why the old name was wrong. Reserved so neither the number nor the name can come
-  // back meaning something else; a producer still sending 11 is unaffected
-  // (`keep_unknown_fields`).
+  // Field 11 held this request's signature under the same misleading earlier name — see
+  // `ComputeBatchFingerprintRequest` for why it was wrong. The field is `attester_sig` (12)
+  // and 11 is reserved, so it cannot come back meaning something else; a producer still
+  // sending 11 is unaffected (`keep_unknown_fields`).
   reserved 11;
-  reserved "bdp_sig";
 
   // REQUIRED. The attester's signature over this request — what authorises the seal.
   //
