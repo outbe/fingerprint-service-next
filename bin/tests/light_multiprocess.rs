@@ -58,6 +58,9 @@ const OPTS: ClusterOpts = ClusterOpts {
     log_to_files: true, // the churn assertion reads light0.log
     rust_log: Some(RUST_LOG),
     client_name: "fp-lmp",
+    // The statically provisioned attester list (`attesters.addresses`) — this gate is not
+    // about where the set comes from. The L2 read is exercised by `multiprocess.rs`.
+    l2_rpc_port: None,
 };
 
 /// Compute-only fingerprint of a tx settled at `settle`; `None` if the node isn't answering yet.

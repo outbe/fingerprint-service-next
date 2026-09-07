@@ -25,6 +25,7 @@ mod common;
 use std::time::Duration;
 
 use pilota::{Bytes, FastStr};
+use volo_grpc::Code;
 
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceClient;
@@ -41,6 +42,10 @@ const N: usize = 4;
 const SEED: u64 = 7;
 const BASE_PORT: u16 = 29_000; // ONE identity per host: node i → +i (light slot i would be +N+i)
 const GRPC_BASE: u16 = 53_000; // node i's gRPC → +i
+/// The port this gate's stand-in L2 attester registry binds — every node of THIS cluster
+/// takes its attester set from it (`l2 { rpc_url = "http://127.0.0.1:47546" }`), so the
+/// seal assertions below run through the production L2 read rather than a config list.
+const L2_RPC_PORT: u16 = 47_546;
 
 const OPTS: ClusterOpts = ClusterOpts {
     n: N,
@@ -61,6 +66,11 @@ const OPTS: ClusterOpts = ClusterOpts {
     log_to_files: false,
     rust_log: None,
     client_name: "fp-mp",
+    // THIS gate takes the attester set from L2: every node polls the stub registry on
+    // `L2_RPC_PORT`, so the seal path below is authenticated exactly as a production sealing
+    // node authenticates it. The rollover gate below (and every other e2e) keeps the static
+    // list, so both sources stay covered.
+    l2_rpc_port: Some(L2_RPC_PORT),
 };
 
 fn fp_data(units: u64, settle: u64) -> pb::TransactionFingerprintData {
@@ -185,6 +195,32 @@ async fn seal_once_with(
     }
 }
 
+/// Retry `SealBatch` until it is REFUSED, and return the refusal's status.
+///
+/// The refusal this gate waits for is an L2 revocation, which every node sees at its own
+/// next poll (`poll_secs = 1`), so the first attempt after the flip may still be admitted.
+/// A seal that keeps succeeding for the whole budget fails the test.
+async fn seal_refused_until(
+    client: &FingerprintServiceClientV2,
+    ctx: [u8; 32],
+    count: u64,
+    f_fold: [u8; 32],
+    label: &str,
+) -> volo_grpc::Status {
+    for _ in 0..40 {
+        match tokio::time::timeout(
+            Duration::from_secs(25),
+            client.seal_batch(seal_req(ctx, count, f_fold)),
+        )
+        .await
+        {
+            Ok(Err(status)) => return status,
+            _ => tokio::time::sleep(Duration::from_millis(250)).await,
+        }
+    }
+    panic!("{label}: the seal was never refused");
+}
+
 async fn seal_until(
     client: &FingerprintServiceClientV2,
     ctx: [u8; 32],
@@ -245,6 +281,10 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // instant — the cluster boots at day 0 and every settlement below derives from it.
     let genesis = common::now_secs();
     let opts = ClusterOpts { genesis_secs: genesis, ..OPTS };
+    // The stand-in L2 attester registry, up BEFORE the nodes: each node's phase 8 waits for
+    // its first `attesters_snapshot` and refuses to start without one, so a cluster spawned
+    // against a dead port would never serve at all.
+    let l2 = common::StubL2Registry::spawn(L2_RPC_PORT).await;
     let _cluster = common::spawn_cluster(&dir, &opts);
 
     let c0 = opts.client(0);
@@ -456,6 +496,32 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     let unsealed = get_sealed_once(&c1v2, [0xEE_u8; 32]).await.expect("read");
     assert!(!unsealed.sealed, "an unsealed cursor reads back sealed=false");
 
+    // THE L2 REVOCATION, over real processes. Everything above was authenticated against the
+    // stub registry's finalized snapshot; flip the harness attester to `active: false` and
+    // the SAME request that sealed a moment ago comes back PERMISSION_DENIED with the typed
+    // `AttesterRejectedError`. Nothing moved but the registry — not the bytes, not the
+    // signature, not the cursor — which is what the L2 source buys over a config list.
+    l2.set_active(false);
+    let status = seal_refused_until(&c0v2, ctx_a, 1, f_fold, "revoked@node0").await;
+    assert_eq!(status.code(), Code::PermissionDenied, "a revoked attester may not seal");
+    assert!(
+        status.message().contains("not an active attester"),
+        "the refusal must name the registry verdict, got: {}",
+        status.message()
+    );
+    assert!(
+        String::from_utf8_lossy(status.details()).contains("AttesterRejectedError"),
+        "the typed detail must survive the wire"
+    );
+    // Every node polls for itself, so the revocation is not one process's opinion.
+    let status = seal_refused_until(&c1v2, ctx_a, 1, f_fold, "revoked@node1").await;
+    assert_eq!(status.code(), Code::PermissionDenied, "and on a different node too");
+    // The READ is not gated on the attester registry — a sealed batch stays recoverable.
+    assert!(
+        get_sealed_once(&c1v2, ctx_a).await.expect("read").sealed,
+        "a revocation must not unseal what was sealed while the attester was active"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -494,6 +560,10 @@ const RO_OPTS: ClusterOpts = ClusterOpts {
     log_to_files: false,
     rust_log: None,
     client_name: "fp-ro",
+    // The statically provisioned attester list — this gate is about epoch rollover, not
+    // about where the attester set comes from (`multiprocess_dkg_and_cross_node_dedup`
+    // covers the L2 read).
+    l2_rpc_port: None,
 };
 
 /// Fingerprint a settlement instant via v1 compute, retrying until it succeeds (`Some`) or

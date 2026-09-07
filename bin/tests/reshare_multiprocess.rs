@@ -91,6 +91,9 @@ const OPTS: ClusterOpts = ClusterOpts {
     // persist and the resume seed, so its lines are the observability of both.
     rust_log: Some("warn,node_full=info,fp_bin=info,fp_consensus=info,fp_p2p=info"),
     client_name: "fp-reshare",
+    // The statically provisioned attester list (`attesters.addresses`) — this gate is not
+    // about where the set comes from. The L2 read is exercised by `multiprocess.rs`.
+    l2_rpc_port: None,
 };
 
 /// The driver's per-completed-reshare line (one per `(epoch, generation)` per node) — logged

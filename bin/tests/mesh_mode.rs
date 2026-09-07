@@ -70,6 +70,9 @@ const OPTS: ClusterOpts = ClusterOpts {
     log_to_files: false,
     rust_log: None,
     client_name: "fp-mesh",
+    // The statically provisioned attester list (`attesters.addresses`) — this gate is not
+    // about where the set comes from. The L2 read is exercised by `multiprocess.rs`.
+    l2_rpc_port: None,
 };
 
 /// Compute-only fingerprint of a tx settled at `settle`; `None` if the node isn't answering yet.
