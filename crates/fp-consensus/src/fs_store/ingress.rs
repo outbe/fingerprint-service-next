@@ -85,6 +85,10 @@ pub enum FsStoreMessage<S: FpSuite> {
     Claim { command: FsCommand<S>, response: oneshot::Sender<Result<Vec<ClaimOutcome>, FsSubmitError>> },
     /// Synchronously seal a batch: submit, then reply with the sealed handle once finalized.
     Seal { command: FsCommand<S>, response: oneshot::Sender<Result<SealHandle, FsSubmitError>> },
+    /// Synchronously certify a sealed batch: submit and reply once the certificate is applied.
+    /// Shares the seal waiter map — the apply yields the same `Sealed` outcome, now carrying
+    /// the certificate.
+    Certify { command: FsCommand<S>, response: oneshot::Sender<Result<SealHandle, FsSubmitError>> },
     /// The canonical qualified-dealer-log set agreed for a DKG round (the `DkgAgreement`
     /// seam polls this).
     DkgQualified { round: u64, response: oneshot::Sender<Option<QualifiedLogs<S>>> },
@@ -187,6 +191,29 @@ impl<S: FpSuite> FsMailbox<S> {
         let command = FsCommand::Seal { ctx, count, f_fold, attester, seal_id };
         let (response, rx) = oneshot::channel();
         self.sender.send_lossy(FsStoreMessage::Seal { command, response });
+        rx.await.unwrap_or(Err(FsSubmitError::Closed))
+    }
+
+    /// Synchronously certify a sealed batch: submit `Certify` and **await its apply**, exactly
+    /// as [`Self::seal`] awaits the seal's. Returns the record as replicated state now holds
+    /// it, so the caller answers from the stored certificate rather than from the signature it
+    /// happens to have in hand.
+    ///
+    /// The apply is validated on every replica (`FsState::apply`): the cursor must be sealed,
+    /// `group_key` must be the one the finalized directory holds for `fs_epoch`, and the
+    /// signature must verify over the handle message rebuilt from the record. A certificate
+    /// this node cannot get past that check comes back [`FsSubmitError::Rejected`] — and a
+    /// record that is already certified is an idempotent no-op returning the original.
+    pub async fn certify(
+        &self,
+        ctx: LoaderContext,
+        fs_epoch: u32,
+        group_key: [u8; 96],
+        signature: [u8; 48],
+    ) -> Result<SealHandle, FsSubmitError> {
+        let command = FsCommand::Certify { ctx, fs_epoch, group_key, signature };
+        let (response, rx) = oneshot::channel();
+        self.sender.send_lossy(FsStoreMessage::Certify { command, response });
         rx.await.unwrap_or(Err(FsSubmitError::Closed))
     }
 
