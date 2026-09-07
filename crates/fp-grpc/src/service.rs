@@ -984,6 +984,62 @@ mod tests {
         assert!(certifies.lock().unwrap().is_empty(), "the read path signs nothing");
     }
 
+    /// A committee that can no longer sign anything: every share it held has been erased (S4
+    /// forward secrecy), so it serves no epoch. The read path must not care.
+    struct ErasedCommittee;
+    impl OprfBackend for ErasedCommittee {
+        async fn fingerprint_batch(
+            &self,
+            epoch: u32,
+            _preimages: Vec<Vec<u8>>,
+        ) -> Result<Vec<ark_bn254::Fr>, crate::oprf_backend::OprfBackendError> {
+            Err(crate::oprf_backend::OprfBackendError::UnknownEpoch { epoch })
+        }
+        async fn signing_epoch(&self) -> Option<u32> {
+            None
+        }
+        async fn sign_seal_handle(
+            &self,
+            _fs_epoch: u32,
+            _ctx: [u8; 32],
+            _message: Vec<u8>,
+        ) -> Result<crate::oprf_backend::HandleCertificate, crate::oprf_backend::OprfBackendError> {
+            Err(crate::oprf_backend::OprfBackendError::Failed("every share is erased".into()))
+        }
+    }
+
+    // The certificate outlives the key that made it. This node holds NO shares at all — the
+    // signing epoch's are erased — and the read still answers with the stored certificate,
+    // because reading is not signing. A read that re-derived the signature could not do this,
+    // which is the concrete reason the certificate lives in replicated state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_a_certificate_survives_the_erasure_of_its_signing_epoch() {
+        let certificate = SealCertificate { fs_epoch: 12, group_key: [0x6B; 96], signature: [0x51; 48] };
+        let record = SealRecord {
+            f_fold: [1; 32],
+            count: 9,
+            applied_height: 42,
+            fs_epoch: EPOCH_V1,
+            worldwide_day: SEAL_DAY,
+            attester: ATTESTER,
+            seal_id: SEAL_ID,
+            certificate: Some(certificate),
+        };
+        let svc = FingerprintService::new(ErasedCommittee, MockDedup::with_stored_seal(record));
+        let resp = svc
+            .get_sealed_batch(Request::new(pb::GetSealedBatchRequest {
+                loader_context: Bytes::copy_from_slice(&[0x33; 32]),
+                _unknown_fields: Default::default(),
+            }))
+            .await
+            .expect("read")
+            .into_inner();
+        assert!(resp.sealed);
+        assert_eq!(resp.fs_epoch, 12, "the certificate's own epoch, long retired");
+        assert_eq!(resp.group_key.as_ref(), &[0x6B; 96]);
+        assert_eq!(resp.handle_sig.as_ref(), &[0x51; 48], "served whole, with nothing re-signed");
+    }
+
     // A sealed record with no certificate reads back as sealed with an empty `handle_sig` —
     // "no certificate available", never a re-signing attempt.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
