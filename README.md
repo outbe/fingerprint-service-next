@@ -105,6 +105,8 @@ is a startup error, never a silently defaulted one.
 | `committee` | `combine_timeout_ms`, DKG/reshare phase and agreement deadlines (no mesh-warmup knob: gen-0 boot DKGs are height-anchored, fail-safe keyring-driver rounds) |
 | `dedup` | `enabled`, `genesis_secs`, `block_interval_secs`, `blocks_per_epoch`, `reshare_interval_blocks` (`0` disables proactive resharing), `rollover_lead_days` (days of DKG lead before each new week opens; default `2`, `0` = **kill switch** back to single-epoch behavior), `active_generations` |
 | `fingerprint` | `financial_institution_id_schemes` — the accepted `{scheme}:{value}` identifier schemes, default `["dbc", "aba"]` |
+| `attesters` | `addresses` — a statically provisioned attester set, for compute-only and dev deployments; empty (the default) accepts no seals |
+| `l2` | `rpc_url` (required when present), `poll_secs` (5), `max_stale_secs` (600), `boot_wait_secs` (30) — the attester set read from the co-located L2 node. **Presence selects it**, and it is mutually exclusive with a non-empty `attesters.addresses` |
 | `grpc` | `listen` |
 | `log` | `level` (`RUST_LOG` overrides) |
 
@@ -122,6 +124,27 @@ Whichever mode, every node must agree on `epoch` and on
 so a mismatch splits one institution across dedup buckets instead of failing
 loudly), plus — in mesh mode — a byte-identical `committee_peers` block, whose
 text each host stringifies into the generation-0 directory.
+
+**Who may seal, and where that set comes from.** A `SealBatch` is authenticated by
+recovering the signer of its `attester_sig` and requiring that address to be an
+active attester — the check never changes; only the source does. A **sealing
+node** configures `l2 { rpc_url = "http://127.0.0.1:8546" }` and reads the
+finalized `AttesterRegistry` from the co-located PSO L2 node
+(`attesters_snapshot`, polled every `poll_secs`), which is the only source that
+carries suspension: a revocation on L2 is refused here one poll later, with no
+file edit and no restart. A **compute-only or dev** deployment writes the set
+down in `attesters.addresses` instead. Configuring both is a startup error
+naming both keys, and configuring neither accepts no seals at all.
+
+The L2 read **fails closed, twice**: with no snapshot, or one older than
+`max_stale_secs`, the node admits nobody — including addresses the last snapshot
+listed — and says so in a rate-limited warning naming the stuck height and age.
+At boot it waits up to `boot_wait_secs` for its first snapshot and **refuses to
+start** without one, rather than coming up healthy and answering
+`PERMISSION_DENIED` to every seal. Nodes poll independently and may briefly
+disagree about one address; that is fine, because this is *admission*, not
+consensus — each node decides alone about the request in its hands, and the seal
+consensus replicates carries the attester the admitting node verified.
 
 `node-light` is a storage-less front-end: it joins the mesh, fetches the epoch
 directory from a full node, and combines against the committee, serving the
@@ -144,6 +167,7 @@ an authenticated link forms only if both sides carry the other's entry.
 | `fp-consensus` | The always-on unified log: Simplex plus marshal, the DKG-agreement seam, and the proactive-reshare driver |
 | `fp-p2p` | Authenticated transport, one p2p identity per host: the merged Evaluate actor (answers peers' shard requests, routes replies, serves a remote combine, and gathers its own rounds — contributing its own shard in-process), DKG and reshare, and epoch-directory serve/fetch |
 | `fp-grpc` / `fp-client` | The client-facing service (v1 compute-only, v2 dedup and seal) and a typed client for it |
+| `fp-l2` | The L2 read behind the service's attester seam: a JSON-RPC poll of the co-located node's finalized `AttesterRegistry`, answered from a fail-closed snapshot |
 | `fp-config` / `fp-types` | HOCON config types; shared p2p namespaces, channel IDs, and suite aliases |
 | `bin/` | The `node-full`, `node-light`, and `cli` binaries plus their boot wiring |
 | `deploy/` | The node container image — build and publishing, config supplied at run time |

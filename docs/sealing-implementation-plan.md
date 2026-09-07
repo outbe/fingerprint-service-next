@@ -205,15 +205,51 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
 
    **The registry seam.** `trait AttesterRegistry { fn is_active(&self, address: &[u8; 20]) ->
    bool }` in `fp-grpc` (beside `OprfBackend`/`DedupBackend`), with `ConfigAttesterRegistry`
-   over a new `attesters { addresses = ["0x…", …] }` section in `fp-config` (hex with or
+   over an `attesters { addresses = ["0x…", …] }` section in `fp-config` (hex with or
    without `0x`, case-insensitive, 20 bytes, duplicates refused, validated at startup) and a
    `NoAttesters` stub that refuses every seal. `NoAttesters` is the **default**: a node that
    was never told its attesters accepts no seals, because failing open on a missing allowlist
-   silently turns an authenticated surface into an unauthenticated one. The L2
-   `AttesterRegistry` read replaces the *source* behind this trait later, not the check —
-   which is why the trait is a synchronous membership predicate: an on-chain allowlist is
-   read from a background-maintained snapshot in practice, and a registry that could fail
-   would have to fail closed anyway.
+   silently turns an authenticated surface into an unauthenticated one. The trait is a
+   synchronous membership predicate on purpose: an on-chain allowlist is read from a
+   background-maintained snapshot in practice, and a registry that could fail would have to
+   fail closed anyway.
+
+   **The L2 read: ✅ landed** (`fp-l2`, `L2AttesterRegistry`). It replaced the *source* behind
+   the trait and nothing else — not the check, not the wire, not the error surface. Three
+   sources now sit behind one seam, selected by config and mutually exclusive: `l2 { }` (a
+   sealing node), `attesters.addresses` (compute-only / dev), neither (`NoAttesters`).
+
+   *What the snapshot is.* The co-located PSO L2 node exposes its finalized attester registry
+   on its attester JSON-RPC port (default `http://127.0.0.1:8546`) as
+   `attesters_snapshot` → `{ finalizedHeight, attesters: [{ address, active, permissionMask,
+   registeredAt, rotationCandidate }] }`, addresses lowercase `0x`-hex, sorted. A background
+   task polls it every `l2.poll_secs` and swaps in `{ finalized_height, fetched_at,
+   active: HashSet<[u8;20]> }`; `is_active` is a lookup in that set. Only `address` and
+   `active` are decoded — the check is a membership test — and unknown fields are ignored so
+   the node repo can add one without taking every FS node's registry down. A poll that fails
+   (transport, HTTP status, or the node's `-32000 … not ready` while its index builds) keeps
+   the installed snapshot: one blip must not revoke every attester. `attesters_isActive` is
+   deliberately unused — a per-seal round trip would put the front door's error surface behind
+   the L2 node's availability.
+
+   *Staleness, and fail-closed.* No snapshot ⇒ nobody may seal. A snapshot older than
+   `l2.max_stale_secs` ⇒ nobody may seal, including the addresses it lists, with a
+   rate-limited `warn` naming the stuck height and the age. The rule is deliberately not
+   "answer from whatever we last saw": a registry that keeps honouring an attester L2 revoked
+   an hour ago is worse than one that admits nobody, because the revocation is the urgent half
+   of the set. At boot the node **waits** up to `l2.boot_wait_secs` for the first snapshot and
+   **refuses to start** without one — a sealing node that comes up registry-less passes its
+   health check and answers `PERMISSION_DENIED` to every seal, which reads as an authorisation
+   bug to whoever is holding the batch. The startup log names the installed source (`l2 <url>`
+   with the finalized height and active count, `config list (N)`, or `none`).
+
+   *Why per-node skew is acceptable.* Two nodes poll at different instants and may briefly
+   disagree about one address. Nothing here is decided by majority: **this is admission, not
+   consensus.** Each node decides alone whether to accept the request in its hands, and what
+   consensus then replicates is the seal, carrying the attester address the *admitting* node
+   verified. A lagging node either refuses (fail closed) or admits a seal its peers would have
+   admitted a moment earlier — never a fork. That is also why the poll cadence, not a
+   consensus round, is the unit of revocation latency.
 
    **What the check establishes, and where it is recorded.** Once verified, the attester
    address and the seal id are **established facts**, so they travel with the command
@@ -228,10 +264,11 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    [item_id ‖ …]` — which fields, what framing, is not frozen). Freezing it with the BDP and
    verifying it is its own item; when it lands the identity rule above applies unchanged.
 
-   **Still open — the L2 source.** The address set is config-provisioned. Swapping it for the
-   L2 read changes where the set comes from and nothing about the check, the wire, or the
-   error surface. Suspension/liveness state, which the config has no way to express, arrives
-   with it.
+   **Settled — the L2 source.** Landed as described above. Suspension/liveness state, which a
+   config list has no way to express, arrived with it: a revocation is visible to every node
+   within one `l2.poll_secs`, with no file edit and no restart. `permissionMask` is carried by
+   the snapshot and **not** interpreted here — a per-permission seal policy would be a new
+   product decision, not a source swap.
 
    Dedup semantics stay global — ownership gates writes, never the `Duplicate` verdict. The
    full measurement→vendor-CA chain (the enclave's `attestation` quote) remains later work
