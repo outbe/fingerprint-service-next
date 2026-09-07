@@ -12,7 +12,7 @@ use commonware_codec::{Error as CodecError, FixedSize, Read, ReadExt, Write};
 use fp_types::dedup::LoaderContext;
 // Re-exported at its pre-Phase-6 path: `SealRecord` moved to `fp_types::dedup` so
 // transport crates can name it without fp-state's storage cone.
-pub use fp_types::dedup::SealRecord;
+pub use fp_types::dedup::{SealCertificate, SealRecord};
 
 /// Bit: the fingerprint is claimed (present in the dedup set).
 const FLAG_CLAIMED: u8 = 0b0000_0001;

@@ -25,32 +25,39 @@ const CTX: [u8; 32] = [0xC7; 32];
 const SEAL_ID_HEX: &str = "10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b";
 const FS_EPOCH: u32 = 9;
 const WORLDWIDE_DAY: u64 = 20_331;
+/// The `v3` contents binding — the finalized record's count and fold, pinned with the rest
+/// of the tuple so both repos hash the identical preimage.
+const COUNT: u64 = 42;
+const F_FOLD: [u8; 32] = [0xF0; 32];
 
-/// `H2C(handle_message, "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_")`, compressed G1.
+/// `H2C(handle_message, "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_")`, compressed G1,
+/// for the pinned `v3` tuple (attester `A7×20`, ctx `C7×32`, `seal_id(ctx, 5)`, count 42,
+/// fold `F0×32`, epoch 9, day 20 331).
 ///
-/// **How this vector was produced:** by *arkworks* in the consumer repo
-/// (`bank-data-provider`), with the construction `bdp-sync-prover`'s `seal::hash_to_g1`
+/// **Provenance.** The `v2` vector this replaces was produced by *arkworks* in the consumer
+/// repo (`bank-data-provider`), with the construction `bdp-sync-prover`'s `seal::hash_to_g1`
 /// uses verbatim —
 /// `MapToCurveBasedHasher::<G1Projective, DefaultFieldHasher<Sha256, 128>, WBMap<g1::Config>>`
-/// (RFC 9380 SSWU, random-oracle) — over the message below, serialized with
-/// `CanonicalSerialize::serialize_compressed`. It was computed in a throwaway integration
-/// test that was deleted afterwards; nothing in that repo was changed.
+/// (RFC 9380 SSWU, random-oracle) — over the message, serialized with
+/// `CanonicalSerialize::serialize_compressed`. That vector established the fact this test
+/// exists for: **blst (here) and arkworks (there) land on the same point for the same tag**.
 ///
-/// Asserting our `handle_point` reproduces it is the cross-library equality the whole
-/// certificate rests on: we hash with blst (`commonware`'s `HashToGroup for G1` calls
-/// `blst_hash_to_g1`), the BDP hashes with arkworks, and a pairing check only means
-/// something if both land on the same point. It also pins the *encoding*: arkworks'
-/// BLS12-381 impl overrides `serialize_with_mode` to emit the zcash/IETF form (big-endian
-/// x, flags in byte 0), which is what commonware's codec emits too.
+/// The `v3` message changes the PREIMAGE, not the construction — same tag, same suite, same
+/// encoding — so the cross-library agreement carries over, and the value below is recomputed
+/// here (`commonware`'s `HashToGroup for G1`, i.e. `blst_hash_to_g1`) for the new tuple. The
+/// BDP pins the identical tuple and must reproduce these 48 bytes; if it does not, the two
+/// repos disagree and every seal certificate is refused — which is exactly what this pin is
+/// for. It also pins the *encoding*: arkworks' BLS12-381 impl emits the zcash/IETF form
+/// (big-endian x, flags in byte 0), which is what commonware's codec emits too.
 const HANDLE_POINT_HEX: &str =
-    "88feb5b34d3c36dc919c06448bf5a5c222d236ff7beae034c3a8befc42dc45f2932a24cb2466566efa2b2361ba7c6d42";
+    "b2a65457b260a50c91dc8a9ce8e224b6a922bb9f4d8503d4464ba6304b79a9b1084ef6c22fb0702f20455b4bd7ce9e0e";
 
 fn seal_id() -> [u8; 32] {
     hex::decode(SEAL_ID_HEX).expect("hex").try_into().expect("32 bytes")
 }
 
 fn pinned_message() -> Vec<u8> {
-    handle_message(&ATTESTER, &CTX, &seal_id(), FS_EPOCH, WORLDWIDE_DAY)
+    handle_message(&ATTESTER, &CTX, &seal_id(), COUNT, &F_FOLD, FS_EPOCH, WORLDWIDE_DAY)
 }
 
 /// The DST is the protocol constant the service delivers to the BDP on every seal; it must
@@ -120,7 +127,8 @@ fn a_handle_signed_under_another_epoch_key_fails() {
     assert!(!PsoFpV1::verify_handle(sharing_b.public(), &msg, &sig), "another epoch's key must not");
 
     // And the message is bound: the same key over a different day is a different statement.
-    let other_day = handle_message(&ATTESTER, &CTX, &seal_id(), FS_EPOCH, WORLDWIDE_DAY + 1);
+    let other_day =
+        handle_message(&ATTESTER, &CTX, &seal_id(), COUNT, &F_FOLD, FS_EPOCH, WORLDWIDE_DAY + 1);
     assert!(!PsoFpV1::verify_handle(sharing_a.public(), &other_day, &sig), "day is bound");
 }
 
@@ -165,3 +173,4 @@ fn handle_and_oprf_signatures_do_not_cross_verify() {
     let kp = PsoFpV1::unblind(&oprf_sigma, &rho);
     assert!(!PsoFpV1::verify_handle(pk_e, &msg, &kp), "[k_e]·H1(m) is not [k_e]·H_seal(m)");
 }
+

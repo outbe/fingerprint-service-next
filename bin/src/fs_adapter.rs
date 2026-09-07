@@ -1,11 +1,17 @@
 //! Adapts the unified [`FsMailbox`] to the gRPC [`fp_grpc::DedupBackend`] seam — forwards
-//! `claim`/`seal` to this node's always-on FS mailbox (the FS engine subsumes the dedup
-//! plane), keeping `fp-grpc` free of a consensus dependency.
+//! `claim`/`seal`/`certify` to this node's always-on FS mailbox (the FS engine subsumes the
+//! dedup plane), keeping `fp-grpc` free of a consensus dependency.
+//!
+//! The same mailbox backs [`SealReader`], the fp-p2p `SealLookup` seam: the Evaluate actor
+//! answers a `"H"` frame only from finalized seal state, and this is the read it uses — the
+//! very one `GetSealedBatch` serves, so a signer and a reader can never disagree about what
+//! this node's state says.
 
 use fp_consensus::{FsMailbox, FsSubmitError};
 use fp_core::PsoFpV1;
 use fp_grpc::{DedupBackend, DedupBackendError};
 use fp_state::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord};
+use futures::future::BoxFuture;
 
 /// A [`DedupBackend`] backed by this node's [`FsMailbox`]. `[dedup] enabled = false` gates the
 /// client-facing claim/seal calls here (mirroring [`fp_grpc::NoDedup`]'s compute-only behavior)
@@ -66,11 +72,48 @@ impl DedupBackend for FsBackendAdapter {
         self.handle.seal(ctx, count, f_fold, attester, seal_id).await.map_err(to_backend_error)
     }
 
+    async fn certify(
+        &self,
+        ctx: LoaderContext,
+        fs_epoch: u32,
+        group_key: [u8; 96],
+        signature: [u8; 48],
+    ) -> Result<SealHandle, DedupBackendError> {
+        if !self.enabled {
+            return Err(DedupBackendError::NotConfigured);
+        }
+        self.handle.certify(ctx, fs_epoch, group_key, signature).await.map_err(to_backend_error)
+    }
+
     async fn get_sealed_batch(&self, ctx: LoaderContext) -> Result<Option<SealRecord>, DedupBackendError> {
         if !self.enabled {
             return Err(DedupBackendError::NotConfigured);
         }
         // A pure read of finalized state via the FS handle — no consensus submission.
         Ok(self.handle.seal_of(ctx).await)
+    }
+}
+
+/// The Evaluate actor's read side of finalized seal state ([`fp_p2p::SealLookup`]), over the
+/// same FS mailbox the dedup seam uses.
+///
+/// A newtype rather than an impl on `FsMailbox` because both the trait and the type are
+/// foreign to this crate — the same reason [`FsBackendAdapter`] exists. It is deliberately NOT
+/// gated on `dedup.enabled`: that flag governs the client-facing surface, while this is the
+/// node's own signing rule, and a node that answered `"H"` from an empty view would be
+/// declining to sign a batch its state does in fact establish.
+#[derive(Clone)]
+pub struct SealReader(FsMailbox<PsoFpV1>);
+
+impl SealReader {
+    /// Wrap a node's FS mailbox as the seal-state read the `"H"` path signs from.
+    pub fn new(handle: FsMailbox<PsoFpV1>) -> Self {
+        Self(handle)
+    }
+}
+
+impl fp_p2p::SealLookup for SealReader {
+    fn seal_of(&self, ctx: LoaderContext) -> BoxFuture<'_, Option<SealRecord>> {
+        Box::pin(self.0.seal_of(ctx))
     }
 }

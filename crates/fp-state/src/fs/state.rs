@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use fp_core::{EpochStatus, FpSuite};
 use crate::dedup::{
     ApplyError, ApplyResult, DedupConfig, DedupError, DedupState, DedupValue, LoaderContext,
-    PoolSum, SealRecord, SidecarRecord, StoreContext, MGMT_SNAPSHOT_SIDECAR,
+    PoolSum, SealCertificate, SealRecord, SidecarRecord, StoreContext, MGMT_SNAPSHOT_SIDECAR,
 };
 use crate::management::{
     Changed, Command, CommitteeError, EpochDirectory, ManagementState, MgmtSnapshot,
@@ -66,6 +66,11 @@ pub struct FsState<S: FpSuite, E: StoreContext> {
 }
 
 /// A successful `apply`, tagged by which half handled it.
+///
+/// Size-asymmetric by construction — see the note on [`ApplyResult`]: the dedup arm carries a
+/// fixed-width seal record, the committee arm carries nothing, and boxing either would put an
+/// allocation on the apply path to shrink a value that is moved twice.
+#[allow(clippy::large_enum_variant)]
 pub enum FsOutcome {
     /// A dedup mutation's per-command result.
     Dedup(ApplyResult),
@@ -343,6 +348,9 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
+            FsCommand::Certify { ctx, fs_epoch, group_key, signature } => {
+                self.apply_certify(ctx, fs_epoch, group_key, signature, height).await
+            }
             FsCommand::Evict { fs_epoch } => self
                 .dedup
                 .apply_evict(fs_epoch, height, day)
@@ -358,6 +366,83 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                 self.apply_mgmt(Command::AgreeQualifiedLogs { round, qualified })
             }
         }
+    }
+
+    /// Apply a `Certify`: attach the committee's signature over a sealed batch's handle to the
+    /// record, after checking it — **the one command whose apply spans both halves**, which is
+    /// why it lives here rather than inside `DedupState`.
+    ///
+    /// The rule, run identically by every replica so the outcome is a value and not a fork:
+    ///
+    /// 1. the cursor must be sealed, and the record must not already carry a certificate (both
+    ///    owned by [`DedupState::apply_certify`]; a duplicate is an idempotent no-op);
+    /// 2. `group_key` must be **the key replicated state knows for `fs_epoch`** — the finalized
+    ///    directory's `PK_e`, published by the `Finalize` every replica applied. This is the
+    ///    check that makes the stored certificate a *committee* statement: a signature always
+    ///    verifies under whatever key travels with it, so without this step any party could
+    ///    mint a key pair, sign the handle, and have consensus record it as the committee's;
+    /// 3. the signature must verify under that key over the handle message rebuilt from the
+    ///    RECORD (`attester`, `ctx`, `seal_id`, `count`, `f_fold`, `worldwide_day`) plus the
+    ///    certificate's `fs_epoch` — so the certificate can only ever be about facts this state
+    ///    machine established, never about what a submitter said they were.
+    ///
+    /// Note the epoch axis: `fs_epoch` is the SIGNING epoch (the one live when the round ran),
+    /// while `record.fs_epoch` is the epoch the batch's claims were pooled under. They differ
+    /// whenever a batch is sealed across a rollover, and it is the signing one that is bound
+    /// into the message and stored with the certificate.
+    ///
+    /// The pairing check costs ~1 ms and runs on every replica for every certified seal. That
+    /// is the price of the certificate being replicated state rather than a serving node's
+    /// private artefact — and it is what lets any replica serve it later, including after the
+    /// signing epoch's shares are erased.
+    async fn apply_certify(
+        &mut self,
+        ctx: LoaderContext,
+        fs_epoch: u32,
+        group_key: [u8; 96],
+        signature: [u8; 48],
+        height: u64,
+    ) -> Result<FsOutcome, FsApplyError> {
+        let reject = |e: DedupError| FsApplyError::Rejected(FsRejection::Dedup(e));
+        let Some(record) = self.dedup.seal_of(&ctx).await.map_err(FsApplyError::from)? else {
+            return Err(reject(DedupError::CertifyUnsealed { ctx }));
+        };
+        // Already certified: first write wins, and a second valid certificate is a no-op. Taken
+        // BEFORE the key/signature checks so a duplicate stays a no-op even once the signing
+        // epoch has aged out of the directory (an honest retry must not turn into a rejection).
+        if record.certificate.is_some() {
+            return self
+                .dedup
+                .apply_certify(ctx, SealCertificate { fs_epoch, group_key, signature }, height)
+                .await
+                .map(FsOutcome::Dedup)
+                .map_err(FsApplyError::from);
+        }
+        let known = self
+            .mgmt
+            .directory()
+            .pk_e(fs_epoch)
+            .ok_or_else(|| reject(DedupError::CertifyKeyMismatch { ctx, fs_epoch }))?;
+        if S::compress_key(&known) != group_key {
+            return Err(reject(DedupError::CertifyKeyMismatch { ctx, fs_epoch }));
+        }
+        let message = fp_core::handle_message(
+            &record.attester,
+            ctx.as_bytes(),
+            &record.seal_id,
+            record.count,
+            &record.f_fold,
+            fs_epoch,
+            record.worldwide_day,
+        );
+        if !S::verify_handle_bytes(&group_key, &message, &signature) {
+            return Err(reject(DedupError::CertifyInvalidSignature { ctx, fs_epoch }));
+        }
+        self.dedup
+            .apply_certify(ctx, SealCertificate { fs_epoch, group_key, signature }, height)
+            .await
+            .map(FsOutcome::Dedup)
+            .map_err(FsApplyError::from)
     }
 
     /// The management half's transition, recording whether it actually MOVED so the next
@@ -552,6 +637,180 @@ mod tests {
     }
     fn claim(f: u8) -> FsCommand<PsoFpV1> {
         FsCommand::ClaimBatch { fs_epoch: 0, claims: vec![ClaimEntry::new([f; 32], ctx(9))] }
+    }
+
+    /// A committee signature over `ctx`'s sealed record under `d`'s key, with `t` shares — the
+    /// artefact the serving node gathers over the wire, produced directly here.
+    fn certificate_for(
+        d: &DealtKey<PsoFpV1>,
+        record: &SealRecord,
+        ctx: &LoaderContext,
+        fs_epoch: u32,
+    ) -> ([u8; 96], [u8; 48]) {
+        let message = fp_core::handle_message(
+            &record.attester,
+            ctx.as_bytes(),
+            &record.seal_id,
+            record.count,
+            &record.f_fold,
+            fs_epoch,
+            record.worldwide_day,
+        );
+        let need = d.sharing.required::<commonware_utils::N3f1>() as usize;
+        let parts: Vec<_> =
+            d.shares[..need].iter().map(|sh| PsoFpV1::sign_handle_partial(sh, &message)).collect();
+        let sig = PsoFpV1::combine_handle(&d.sharing, &parts).expect("combine");
+        (
+            PsoFpV1::compress_key(d.sharing.public()).try_into().expect("96-byte G2"),
+            PsoFpV1::compress(&sig).try_into().expect("48-byte G1"),
+        )
+    }
+
+    /// Seal `ctx(9)` after one claim and return its record — the fixture every `Certify` case
+    /// starts from.
+    async fn sealed(s: &mut St, d: &DealtKey<PsoFpV1>) -> SealRecord {
+        s.apply(finalize(d), 1, day_at(1)).await.unwrap();
+        s.apply(claim(1), 1, day_at(1)).await.unwrap();
+        let fold = s.pool_sum(&ctx(9), 0).expect("the claimed pool").sum;
+        let cmd = FsCommand::Seal { ctx: ctx(9), count: 1, f_fold: fold, attester: ATTESTER, seal_id: SEAL_ID };
+        match s.apply(cmd, 2, day_at(2)).await {
+            Ok(FsOutcome::Dedup(ApplyResult::Sealed(h))) => h.record,
+            other => panic!("expected a sealed record, got {:?}", other.is_ok()),
+        }
+    }
+
+    /// The happy path: a valid certificate lands ON THE RECORD, so any replica's read serves
+    /// it — and a second valid one is an idempotent no-op (first write wins), not an error.
+    #[test]
+    fn certify_stores_the_committee_statement_and_is_idempotent() {
+        deterministic::Runner::default().start(|context| async move {
+            let d = dealt(0xA1);
+            let mut s = open(context.child("c1"), "c1").await;
+            let record = sealed(&mut s, &d).await;
+            assert!(record.certificate.is_none(), "a fresh seal carries no certificate");
+
+            let (group_key, signature) = certificate_for(&d, &record, &ctx(9), 0);
+            let cmd = FsCommand::Certify { ctx: ctx(9), fs_epoch: 0, group_key, signature };
+            assert!(matches!(
+                s.apply(cmd.clone(), 3, day_at(3)).await,
+                Ok(FsOutcome::Dedup(ApplyResult::Sealed(_)))
+            ));
+
+            let stored = s.seal_of(&ctx(9)).await.unwrap().expect("sealed").certificate.expect("certified");
+            assert_eq!(stored.fs_epoch, 0);
+            assert_eq!(stored.group_key, group_key);
+            assert_eq!(stored.signature, signature);
+
+            // The replay a lost `SealBatch` response provokes: applied again, changing nothing.
+            s.apply(cmd, 4, day_at(4)).await.expect("a duplicate certificate is a no-op");
+            assert_eq!(
+                s.seal_of(&ctx(9)).await.unwrap().unwrap().certificate.unwrap().signature,
+                signature,
+                "the record keeps its ORIGINAL certificate"
+            );
+        });
+    }
+
+    /// The three ways a `Certify` is refused, each a deterministic rejection value: an unsealed
+    /// cursor, a signature that does not verify, and a `group_key` that is not the committee's
+    /// for the declared epoch. The last is the load-bearing one — a signature verifies under
+    /// whatever key is offered with it, so without the directory check any party could sign the
+    /// handle under a key of its own and have consensus store it as the committee's.
+    #[test]
+    fn certify_refuses_an_unsealed_cursor_a_bad_signature_and_a_foreign_key() {
+        deterministic::Runner::default().start(|context| async move {
+            let d = dealt(0xA1);
+            let mut s = open(context.child("c2"), "c2").await;
+            let record = sealed(&mut s, &d).await;
+            let (group_key, signature) = certificate_for(&d, &record, &ctx(9), 0);
+
+            let unsealed = FsCommand::Certify { ctx: ctx(8), fs_epoch: 0, group_key, signature };
+            assert!(
+                matches!(
+                    s.apply(unsealed, 3, day_at(3)).await,
+                    Err(FsApplyError::Rejected(FsRejection::Dedup(DedupError::CertifyUnsealed { .. })))
+                ),
+                "an unsealed cursor has no handle message to have been signed"
+            );
+
+            // A signature over a DIFFERENT batch's contents: the same committee, the same
+            // cursor, the same epoch — only the count the message binds differs. It must fail,
+            // which is the whole point of `v3` binding the record's contents.
+            let other = SealRecord { count: record.count + 1, ..record };
+            let (_, wrong_contents) = certificate_for(&d, &other, &ctx(9), 0);
+            let bad = FsCommand::Certify { ctx: ctx(9), fs_epoch: 0, group_key, signature: wrong_contents };
+            assert!(
+                matches!(
+                    s.apply(bad, 3, day_at(3)).await,
+                    Err(FsApplyError::Rejected(FsRejection::Dedup(
+                        DedupError::CertifyInvalidSignature { .. }
+                    )))
+                ),
+                "a signature over other contents must not certify this record"
+            );
+
+            // A well-formed certificate under a committee consensus never finalized.
+            let foreign = dealt(0xB2);
+            let (foreign_key, foreign_sig) = certificate_for(&foreign, &record, &ctx(9), 0);
+            let usurper = FsCommand::Certify {
+                ctx: ctx(9),
+                fs_epoch: 0,
+                group_key: foreign_key,
+                signature: foreign_sig,
+            };
+            assert!(
+                matches!(
+                    s.apply(usurper, 3, day_at(3)).await,
+                    Err(FsApplyError::Rejected(FsRejection::Dedup(DedupError::CertifyKeyMismatch { .. })))
+                ),
+                "only the key the directory holds for the epoch may certify"
+            );
+
+            // An epoch the directory has no record of at all lands in the same rejection.
+            let unknown = FsCommand::Certify { ctx: ctx(9), fs_epoch: 7, group_key, signature };
+            assert!(matches!(
+                s.apply(unknown, 3, day_at(3)).await,
+                Err(FsApplyError::Rejected(FsRejection::Dedup(DedupError::CertifyKeyMismatch { .. })))
+            ));
+
+            assert!(
+                s.seal_of(&ctx(9)).await.unwrap().unwrap().certificate.is_none(),
+                "no rejected certificate touched the record"
+            );
+        });
+    }
+
+    /// The certificate's epoch is the SIGNING epoch, and it need not be the record's claim-pool
+    /// epoch: a batch pooled under epoch 0 but certified after a rollover to epoch 1 verifies
+    /// under epoch 1's key, and that is what the record stores.
+    #[test]
+    fn certify_binds_the_signing_epoch_not_the_pool_epoch() {
+        deterministic::Runner::default().start(|context| async move {
+            let pool_committee = dealt(0xA1);
+            let live_committee = dealt(0xC3);
+            let mut s = open(context.child("c3"), "c3").await;
+            let record = sealed(&mut s, &pool_committee).await;
+            assert_eq!(record.fs_epoch, 0, "the claims were pooled under epoch 0");
+
+            // Epoch 1 is finalized with a DIFFERENT key — the rollover the seal outlived.
+            let rollover = FsCommand::Finalize {
+                epoch: 1,
+                generation: 0,
+                opens_day: 0,
+                expires_day: 27,
+                sharing: live_committee.sharing.clone(),
+                members: members_of(&live_committee),
+            };
+            s.apply(rollover, 3, day_at(3)).await.unwrap();
+
+            let (group_key, signature) = certificate_for(&live_committee, &record, &ctx(9), 1);
+            let cmd = FsCommand::Certify { ctx: ctx(9), fs_epoch: 1, group_key, signature };
+            s.apply(cmd, 4, day_at(4)).await.expect("the live epoch certifies a batch pooled earlier");
+
+            let stored = s.seal_of(&ctx(9)).await.unwrap().unwrap();
+            assert_eq!(stored.fs_epoch, 0, "the record still names the pool epoch");
+            assert_eq!(stored.certificate.unwrap().fs_epoch, 1, "the certificate names the signing epoch");
+        });
     }
 
     /// A mixed log mutates BOTH halves and returns the right outcome per command.

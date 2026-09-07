@@ -36,7 +36,7 @@ use super::decision::{
     claim_decision, seal_count_binding, seal_fold_binding, seal_sum_binding, BucketSums, PoolSum,
 };
 use super::error::DedupError;
-use super::value::{DedupValue, SealRecord};
+use super::value::{DedupValue, SealCertificate, SealRecord};
 use super::window::{epoch_of_day, is_expired};
 
 /// The runtime context the store needs: storage + clock + metrics + a buffer pool
@@ -448,6 +448,14 @@ impl DedupConfig {
 pub use fp_types::dedup::{ClaimOutcome, ClaimStatus, SealHandle};
 
 /// What a successfully-applied command produced.
+///
+/// `Sealed` is the big variant (a `SealRecord` is fixed-width and now carries the 148-byte
+/// certificate slot), which `clippy::large_enum_variant` notices. Boxing it is refused
+/// deliberately: this value is produced once per applied command and moved a couple of times
+/// into a waiter's oneshot, so the box would buy a smaller discriminant at the cost of an
+/// allocation on the apply path — and it would make `SealHandle`, a plain `Copy` record, into
+/// something callers have to dereference.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyResult {
     /// Per-entry outcomes for a `ClaimBatch`.
@@ -1053,6 +1061,10 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
                     worldwide_day: current_day,
                     attester,
                     seal_id,
+                    // No certificate yet, and none is possible here: the committee signs a
+                    // message that binds this very record's count, fold and day, so the
+                    // signature can only be gathered after this apply. `Certify` attaches it.
+                    certificate: None,
                 };
                 let seal_epoch = epoch_of_day(current_day);
                 self.open_seal_bucket(seal_epoch).await?;
@@ -1068,6 +1080,52 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         };
         self.advance_height(height);
         Ok(result)
+    }
+
+    /// Attach a committee `certificate` to the sealed cursor `ctx` — the write half of
+    /// `FsCommand::Certify`, applied identically on every replica.
+    ///
+    /// **The certificate is validated by the caller, not here.** `FsState::apply` checks it
+    /// against the epoch directory and the record before calling this, because the group key
+    /// for an epoch lives in the management half; this method owns only the record I/O and the
+    /// two rules that are about the record itself:
+    ///
+    /// * the cursor must be sealed — [`DedupError::CertifyUnsealed`] otherwise, since there is
+    ///   no record to certify and no handle message to have signed;
+    /// * **first write wins** — a record already holding a certificate is left exactly as it
+    ///   is, and this is an idempotent no-op rather than an error (two nodes may certify the
+    ///   same seal concurrently, and a replayed `SealBatch` re-runs certification; neither is
+    ///   misbehaviour). A cursor therefore never trades one committee statement for another.
+    ///
+    /// Returns the record as it now stands — the freshly-certified one, or the existing one on
+    /// the no-op arm — so a waiting `SealBatch` gets the certificate it will answer with.
+    pub async fn apply_certify(
+        &mut self,
+        ctx: LoaderContext,
+        certificate: SealCertificate,
+        height: u64,
+    ) -> Result<ApplyResult, ApplyError> {
+        let record = self.seal_lookup(&ctx).await?.ok_or(DedupError::CertifyUnsealed { ctx })?;
+        if record.certificate.is_none() {
+            let certified = SealRecord { certificate: Some(certificate), ..record };
+            // Into the bucket that HOLDS the record — keyed by the record's own day, not by the
+            // day this block applies on. A certification that crossed a bucket boundary would
+            // otherwise write a second copy into a newer bucket and leave the first behind.
+            let seal_epoch = epoch_of_day(record.worldwide_day);
+            let key = FixedBytes::new(*ctx.as_bytes());
+            self.seal_buckets
+                .get_mut(&seal_epoch)
+                .ok_or_else(|| {
+                    ApplyError::Storage(format!("certify: seal bucket {seal_epoch} is not open"))
+                })?
+                .put(key, certified)
+                .await
+                .map_err(store_err)?;
+            self.advance_height(height);
+            return Ok(ApplyResult::Sealed(SealHandle { ctx, record: certified }));
+        }
+        self.advance_height(height);
+        Ok(ApplyResult::Sealed(SealHandle { ctx, record }))
     }
 
     /// Apply a consensus-ordered `Evict` (`FsCommand::Evict`) at finalized `height`: drop a

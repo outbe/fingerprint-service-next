@@ -372,8 +372,18 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         PsoFpV1::DST_SEAL,
         "the seal DST is delivered so the BDP hardcodes nothing"
     );
-    let handle_msg =
-        handle_message(&e2e_attester(), &ctx_a, &E2E_SEAL_ID, sealed.fs_epoch, sealed.worldwide_day);
+    // The `v3` message: the committee's statement of this batch's cursor, attempt, COUNT and
+    // FOLD, plus the epoch it signed under and the day it dated the batch to. Rebuilt here from
+    // what this caller sent and what the response states — exactly what the enclave does.
+    let handle_msg = handle_message(
+        &e2e_attester(),
+        &ctx_a,
+        &E2E_SEAL_ID,
+        1,
+        &f_fold,
+        sealed.fs_epoch,
+        sealed.worldwide_day,
+    );
     assert!(
         PsoFpV1::verify_handle_bytes(sealed.group_key.as_ref(), &handle_msg, sealed.handle_sig.as_ref()),
         "the committee's seal certificate must verify under the delivered PK_e"
@@ -383,12 +393,30 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         &e2e_attester(),
         &ctx_a,
         &E2E_SEAL_ID,
+        1,
+        &f_fold,
         sealed.fs_epoch,
         sealed.worldwide_day + 1,
     );
     assert!(
         !PsoFpV1::verify_handle_bytes(sealed.group_key.as_ref(), &redated, sealed.handle_sig.as_ref()),
         "a re-dated handle must not verify"
+    );
+    // Nor do other CONTENTS: the same cursor and attempt, one record more. This is what the
+    // `v3` binding buys — a certificate that could not commit to the batch said only that
+    // something was sealed here.
+    let restated = handle_message(
+        &e2e_attester(),
+        &ctx_a,
+        &E2E_SEAL_ID,
+        2,
+        &f_fold,
+        sealed.fs_epoch,
+        sealed.worldwide_day,
+    );
+    assert!(
+        !PsoFpV1::verify_handle_bytes(sealed.group_key.as_ref(), &restated, sealed.handle_sig.as_ref()),
+        "a re-stated count must not verify"
     );
 
     let got = get_sealed_until(&c1v2, ctx_a, "get-sealed@node1").await;
@@ -398,20 +426,31 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // caller derived independently from its own won records. Everything the record holds is a
     // fact the FS established; the unverifiable pre-plan aggregates are gone from the wire entirely.
     assert_eq!(got.f_fold.as_ref(), &f_fold[..], "recovered fold matches the independently computed one");
-    // The committee's epoch and day are recoverable too — and so is the CERTIFICATE: the seal
-    // record holds the attester and the attempt id this node verified at seal time, so a
-    // DIFFERENT node rebuilds the same handle message and re-signs it deterministically. The
-    // five fields come back byte-identical to the seal response, which is what makes a lost
-    // `SealBatch` answer fully recoverable.
+    // **The certificate is recoverable too, byte for byte, from a DIFFERENT node.** That is
+    // the point of storing it in replicated state: node 1 never gathered this signature and
+    // cannot re-derive it — it reads what consensus recorded.
     assert_eq!(got.fs_epoch, sealed.fs_epoch, "recovered signing epoch matches");
     assert_eq!(got.worldwide_day, sealed.worldwide_day, "recovered committee day matches");
     assert_eq!(got.group_key, sealed.group_key, "the same committee key");
     assert_eq!(got.dst, sealed.dst, "the same hash-to-curve tag");
     assert_eq!(got.handle_sig, sealed.handle_sig, "byte-identical certificate on the read path");
     assert!(!got.handle_sig.is_empty(), "and it is a real certificate, not two empties");
+    // The read is self-sufficient: the two remaining inputs of the signed message come back
+    // with it, so this verification uses nothing but the response.
+    assert_eq!(got.attester.as_ref(), &e2e_attester()[..], "the attester the seal was recorded under");
+    assert_eq!(got.seal_id.as_ref(), &E2E_SEAL_ID[..], "and the attempt id");
+    let from_read = handle_message(
+        &got.attester.as_ref().try_into().expect("20-byte attester"),
+        &ctx_a,
+        got.seal_id.as_ref(),
+        got.count,
+        &got.f_fold.as_ref().try_into().expect("32-byte fold"),
+        got.fs_epoch,
+        got.worldwide_day,
+    );
     assert!(
-        PsoFpV1::verify_handle_bytes(got.group_key.as_ref(), &handle_msg, got.handle_sig.as_ref()),
-        "the read-back certificate must verify under the delivered PK_e"
+        PsoFpV1::verify_handle_bytes(got.group_key.as_ref(), &from_read, got.handle_sig.as_ref()),
+        "the handle message rebuilt from the READ ALONE must verify"
     );
 
     let unsealed = get_sealed_once(&c1v2, [0xEE_u8; 32]).await.expect("read");

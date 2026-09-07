@@ -66,4 +66,4 @@ pub use state::{
     ApplyError, ApplyResult, ClaimOutcome, ClaimStatus, DedupConfig, DedupState, SealHandle,
     SidecarRecord, StoreContext, MGMT_SNAPSHOT_SIDECAR,
 };
-pub use value::{DedupValue, SealRecord};
+pub use value::{DedupValue, SealCertificate, SealRecord};

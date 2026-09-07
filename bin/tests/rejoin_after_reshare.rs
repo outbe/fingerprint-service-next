@@ -242,6 +242,7 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
                         need,
                         timeout: Duration::from_secs(5),
                         active_generations: KEEP,
+                        seals: None, // no seal state in this gate; no `"H"` is answered
                     },
                 );
                 // The restored generation, NOT 0 — the gather must pin the reshared view.

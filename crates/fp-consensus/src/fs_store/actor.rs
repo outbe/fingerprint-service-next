@@ -216,7 +216,13 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
                             self.pending_claims.entry(id).or_default().push(response);
                         }
                     }
-                    FsStoreMessage::Seal { command, response } => {
+                    // `Seal` and `Certify` are the same shape — submit, park a waiter on the
+                    // command id, reply when the apply reports — because the certificate's
+                    // apply produces the same `Sealed` outcome the seal's does. Sharing the
+                    // waiter map is what makes "await the certificate the same way you await
+                    // the seal" literal rather than a second mechanism.
+                    FsStoreMessage::Seal { command, response }
+                    | FsStoreMessage::Certify { command, response } => {
                         if self.pending.len() >= MAX_PENDING_COMMANDS {
                             response.send_lossy(Err(FsSubmitError::Busy));
                         } else {

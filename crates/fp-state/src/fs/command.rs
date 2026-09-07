@@ -4,13 +4,14 @@
 //! mutations (Claim/Seal/Evict) into one enum carried inline in each block — the ONE
 //! ordered-log wire codec (the parallel `DedupCommand` enum it superseded is deleted).
 //!
-//! Wire tags are a single flat space `0..=5`: the dedup variants keep `0/1/2` (their
+//! Wire tags are a single flat space `0..=6`: the dedup variants keep `0/1/2` (their
 //! encoding is unchanged from the pre-unification dedup codec, now pinned by this module's
 //! **golden vectors** — the sole byte anchor) and the management variants are **renumbered**
 //! `0/1/2 → 3/4/5`. This is a fresh codec (not a verbatim reuse of the mgmt codec) — safe
 //! because the transient mgmt plane persists no log, so no old frame can mis-decode.
 //! `Finalize` gains a `generation` field for the proactive-reshare model (same `PK_e`,
-//! refreshed shares → new per-node `Y_i`).
+//! refreshed shares → new per-node `Y_i`). `Certify` (tag `6`) is appended after them — a new
+//! tag rather than a change to `Seal`, since the certificate is agreed after the seal applies.
 
 use std::num::NonZeroU32;
 
@@ -31,6 +32,7 @@ const TAG_EVICT: u8 = 2;
 const TAG_FINALIZE: u8 = 3;
 const TAG_DESTRUCTION_ACK: u8 = 4;
 const TAG_AGREE_QUALIFIED: u8 = 5;
+const TAG_CERTIFY: u8 = 6;
 
 /// A single mutation the FS Simplex totally-orders — the union of the committee/key
 /// lifecycle (from the mgmt `Command`) and the dedup mutations (Claim/Seal/Evict, applied
@@ -69,6 +71,29 @@ pub enum FsCommand<S: FpSuite> {
         /// The BDP-supplied 32-byte per-attempt seal id the attester signed over, carried into
         /// state for the same reason: it is an input to the handle message the committee signs.
         seal_id: [u8; 32],
+    },
+    /// Attach the committee's certificate to an already-sealed cursor's record.
+    ///
+    /// A **separate command** rather than a field on `Seal`, because the signature can only be
+    /// gathered once the seal is finalized: the message binds the record's count, fold and day,
+    /// which are the apply's output, not the request's input. The serving node runs the round
+    /// and submits this; every replica then applies the same verified certificate, so a later
+    /// `GetSealedBatch` on any node returns the identical bytes without signing anything.
+    ///
+    /// The apply is deterministic and self-contained (see `FsState::apply`): the cursor must be
+    /// sealed, the record must not already carry a certificate (first write wins; a duplicate is
+    /// a no-op), `group_key` must be the key replicated state knows for `fs_epoch`, and the
+    /// signature must verify over the handle message rebuilt from the record.
+    Certify {
+        /// The sealed batch cursor being certified.
+        ctx: LoaderContext,
+        /// The committee **signing** epoch — the epoch whose key made the signature, which is
+        /// the one live at certification time (not necessarily the record's claim-pool epoch).
+        fs_epoch: u32,
+        /// That epoch's threshold public key: BLS12-381 G2, compressed.
+        group_key: [u8; 96],
+        /// The threshold BLS signature over the handle message: BLS12-381 G1, compressed.
+        signature: [u8; 48],
     },
     /// Drop a whole fs-epoch bucket past its retention window.
     Evict {
@@ -124,6 +149,12 @@ impl<S: FpSuite> Clone for FsCommand<S> {
                 attester: *attester,
                 seal_id: *seal_id,
             },
+            FsCommand::Certify { ctx, fs_epoch, group_key, signature } => FsCommand::Certify {
+                ctx: *ctx,
+                fs_epoch: *fs_epoch,
+                group_key: *group_key,
+                signature: *signature,
+            },
             FsCommand::Evict { fs_epoch } => FsCommand::Evict { fs_epoch: *fs_epoch },
             FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
                 FsCommand::Finalize {
@@ -161,6 +192,13 @@ impl<S: FpSuite> Write for FsCommand<S> {
                 attester.write(buf);
                 seal_id.write(buf);
             }
+            FsCommand::Certify { ctx, fs_epoch, group_key, signature } => {
+                TAG_CERTIFY.write(buf);
+                ctx.write(buf);
+                fs_epoch.write(buf);
+                group_key.write(buf);
+                signature.write(buf);
+            }
             FsCommand::Evict { fs_epoch } => {
                 TAG_EVICT.write(buf);
                 fs_epoch.write(buf);
@@ -193,6 +231,7 @@ impl<S: FpSuite> EncodeSize for FsCommand<S> {
         1 + match self {
             FsCommand::ClaimBatch { claims, .. } => 4 + claims.encode_size(),
             FsCommand::Seal { .. } => LoaderContext::SIZE + 8 + 32 + 20 + 32,
+            FsCommand::Certify { .. } => LoaderContext::SIZE + 4 + 96 + 48,
             FsCommand::Evict { .. } => 4,
             FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
                 epoch.encode_size()
@@ -225,6 +264,13 @@ impl<S: FpSuite> Read for FsCommand<S> {
                 let attester = <[u8; 20]>::read(buf)?;
                 let seal_id = <[u8; 32]>::read(buf)?;
                 Ok(FsCommand::Seal { ctx, count, f_fold, attester, seal_id })
+            }
+            TAG_CERTIFY => {
+                let ctx = LoaderContext::read(buf)?;
+                let fs_epoch = u32::read(buf)?;
+                let group_key = <[u8; 96]>::read(buf)?;
+                let signature = <[u8; 48]>::read(buf)?;
+                Ok(FsCommand::Certify { ctx, fs_epoch, group_key, signature })
             }
             TAG_EVICT => {
                 let fs_epoch = u32::read(buf)?;
@@ -317,6 +363,12 @@ mod tests {
             seal_id: [0x5D; 32],
         });
         assert_roundtrip(&Cmd::Evict { fs_epoch: 99 });
+        assert_roundtrip(&Cmd::Certify {
+            ctx: ctx(3),
+            fs_epoch: 12,
+            group_key: [0x6B; 96],
+            signature: [0x51; 48],
+        });
     }
 
     #[test]
@@ -344,9 +396,9 @@ mod tests {
     }
 
     #[test]
-    fn tags_are_zero_through_five() {
+    fn tags_are_zero_through_six() {
         let d = dealt();
-        let cases: [(Cmd, u8); 6] = [
+        let cases: [(Cmd, u8); 7] = [
             (Cmd::ClaimBatch { fs_epoch: 1, claims: vec![] }, 0),
             (
                 Cmd::Seal {
@@ -372,6 +424,7 @@ mod tests {
             ),
             (Cmd::DestructionAck { epoch: 1, node_id: 1 }, 4),
             (Cmd::AgreeQualifiedLogs { round: 1, qualified: qualified_of(&d) }, 5),
+            (Cmd::Certify { ctx: ctx(1), fs_epoch: 1, group_key: [0; 96], signature: [0; 48] }, 6),
         ];
         for (cmd, tag) in &cases {
             assert_eq!(cmd.encode()[0], *tag, "wrong wire tag");
@@ -380,8 +433,8 @@ mod tests {
 
     #[test]
     fn unknown_tag_is_rejected() {
-        // Tag 6 is past the last (AgreeQualifiedLogs = 5).
-        assert!(Cmd::decode(bytes::Bytes::from_static(&[0x06, 0x00])).is_err());
+        // Tag 7 is past the last (Certify = 6).
+        assert!(Cmd::decode(bytes::Bytes::from_static(&[0x07, 0x00])).is_err());
     }
 
     /// **Golden vectors — the sole byte anchor of the ordered-log codec.** Captured from the
@@ -397,7 +450,16 @@ mod tests {
         fn hex(b: &[u8]) -> String {
             b.iter().map(|x| format!("{x:02x}")).collect()
         }
-        let cases: [(Cmd, &str, &str); 5] = [
+        // The 96/48-byte key and signature are repeats, so the vector is built rather than
+        // typed out; the fixed prefix (tag, ctx, epoch) is literal.
+        let certify_vector = format!(
+            "06\
+             0303030303030303030303030303030303030303030303030303030303030303\
+             0000000c{}{}",
+            "6b".repeat(96),
+            "51".repeat(48)
+        );
+        let cases: [(Cmd, &str, &str); 6] = [
             (
                 Cmd::ClaimBatch {
                     fs_epoch: 42,
@@ -437,6 +499,11 @@ mod tests {
             ),
             (Cmd::Evict { fs_epoch: 99 }, "0200000063", "Evict: tag 02, epoch 99 BE u32"),
             (
+                Cmd::Certify { ctx: ctx(3), fs_epoch: 12, group_key: [0x6B; 96], signature: [0x51; 48] },
+                &certify_vector,
+                "Certify: tag 06, ctx, fs_epoch 12 BE u32, group_key (96B G2), signature (48B G1)",
+            ),
+            (
                 Cmd::DestructionAck { epoch: 7, node_id: 3 },
                 "040000000700000003",
                 "DestructionAck: tag 04, epoch 7, node_id 3 (both BE u32)",
@@ -448,7 +515,7 @@ mod tests {
         }
         // `Finalize`/`AgreeQualifiedLogs` carry crypto payloads whose bytes come from the
         // committee fixture, not from this codec — their tag bytes are pinned by
-        // `tags_are_zero_through_five` and their layout by the byte-stable round-trips above;
+        // `tags_are_zero_through_six` and their layout by the byte-stable round-trips above;
         // pin the fixed-width `Finalize` header here so a field reorder/width change is
         // caught without tying the vector to the crypto fixture.
         let d = dealt();

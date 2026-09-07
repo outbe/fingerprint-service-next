@@ -23,7 +23,8 @@ use crate::frame::{
 use crate::gather::{GatherRound, Membership, RequestKind};
 use crate::{Suite, Var};
 
-use super::ingress::{CombineHandle, EvalConfig, EvalMailbox, EvalMessage, RoundStart};
+use super::ingress::{CombineHandle, EvalConfig, EvalMailbox, EvalMessage, RoundStart, SealLookup};
+use fp_state::dedup::LoaderContext;
 
 /// One reshare generation's public view: its `sharing` (`PK_e` + each `Y_{e,i}`) and the
 /// committee's authenticated `membership` (share index + endpoint per node PK).
@@ -56,6 +57,9 @@ pub struct EvalActor<S, R, E> {
     timeout: Duration,
     active_generations: usize,
     erased_tx: mpsc::UnboundedSender<(u32, u32)>,
+    /// This host's finalized seal state — the only thing a `"H"` may be answered from.
+    /// `None` on a host that holds none, which then answers no `"H"`.
+    seals: Option<Arc<dyn SealLookup>>,
 }
 
 /// One remote-`"C"` round's state and wiring, packed for the hand-off from the actor loop to
@@ -150,8 +154,19 @@ where
         context: E,
         config: EvalConfig<S, R>,
     ) -> (EvalMailbox, CombineHandle<S, E>, mpsc::UnboundedReceiver<(u32, u32)>) {
-        let EvalConfig { sender, receiver, me, node, epoch, sharing, members, need, timeout, active_generations } =
-            config;
+        let EvalConfig {
+            sender,
+            receiver,
+            me,
+            node,
+            epoch,
+            sharing,
+            members,
+            need,
+            timeout,
+            active_generations,
+            seals,
+        } = config;
         let views = BTreeMap::from([(epoch, BTreeMap::from([(0u32, GenView::new(sharing, &members))]))]);
         // Erased-share feed — UNBOUNDED by contract: it carries at most ONE event per
         // (epoch, node) per process life (a share is erased exactly once), so depth is bounded
@@ -190,6 +205,7 @@ where
                 timeout,
                 active_generations: active_generations.max(1),
                 erased_tx,
+                seals,
             }
             .run()
         }));
@@ -220,6 +236,7 @@ where
             timeout,
             active_generations,
             erased_tx,
+            seals,
         } = self;
         // Fuse the STREAM, not the per-iteration future: once `control` closes, a fused stream
         // reports `is_terminated()`, so `select_biased!` skips the branch entirely. Fusing only
@@ -271,6 +288,13 @@ where
                     }
                     Some(EvalMessage::RetireEpoch { epoch }) => {
                         views.remove(&epoch);
+                    }
+                    // The newest epoch this host could sign a seal handle under: a Live share
+                    // AND a view to gather against. Answered here because the actor owns both
+                    // maps; O(#epochs) over a map with a handful of entries.
+                    Some(EvalMessage::SigningEpoch { reply }) => {
+                        let live = views.keys().rev().copied().find(|e| node.is_live(*e));
+                        let _ = reply.send(live);
                     }
                     // NOT `break`. A closed control channel means every mailbox handle was
                     // dropped — it does NOT mean this host has stopped serving `Evaluate`.
@@ -329,12 +353,15 @@ where
                                 }
                             }));
                         }
-                        // A peer asking US to sign a seal handle. Same shape as `"Q"` — resolve
-                        // the share on the loop, run the BLS off it — with ONE difference that
-                        // is the point of the frame: the node hashes the MESSAGE itself, under
-                        // `DST_SEAL`, instead of multiplying its share into a point the caller
-                        // chose. So this path can only ever produce `[s_i]·H_seal(m)`, never a
-                        // shard over an attacker-picked group element.
+                        // A peer asking US to sign a seal handle. Same shape as `"Q"` —
+                        // resolve the share on the loop, run the BLS off it — with the one
+                        // difference that is the point of the frame: what arrives is a CURSOR,
+                        // and the message this node signs is the one IT rebuilds from its own
+                        // finalized seal record. So this path can only ever produce
+                        // `[s_i]·H_seal(m)` for an `m` this node's state establishes: never a
+                        // shard over an attacker-picked group element, and never a committee
+                        // signature over a batch that was not sealed here, or was sealed with
+                        // other contents.
                         Some((TAG_SIGN_HANDLE, rid)) => {
                             let Some((epoch, generation)) = peek_eval_header(bytes.as_ref()) else { continue };
                             let share = match node.live_share_cloned(epoch, generation) {
@@ -346,17 +373,59 @@ where
                                     continue;
                                 }
                             };
+                            // A host with no seal state answers no `"H"` at all — the same
+                            // silence as a missing share, and for the same reason: it has
+                            // nothing to sign, not a different thing to sign.
+                            let Some(seals) = seals.clone() else {
+                                tracing::debug!(rid, epoch, "node SignHandle: no seal state on this host, not replying");
+                                continue;
+                            };
                             let mut reply_to = sender.clone();
                             // `.shared(true)` for the same reason as `"Q"`: hash-to-curve plus a
-                            // scalar mult is CPU-bound and must not run on the routing loop.
+                            // scalar mult is CPU-bound and must not run on the routing loop. The
+                            // state read runs there too — it is a freezer lookup behind a
+                            // mailbox, which must never sit on the routing loop.
                             drop(context.child("sign_handle").shared(true).spawn(move |_| async move {
-                                let Ok(Frame::SignHandle { message, .. }) = Frame::decode(bytes.as_ref()) else { return };
+                                let Ok(Frame::SignHandle { ctx, .. }) = Frame::decode(bytes.as_ref()) else { return };
+                                let ctx = LoaderContext::new(ctx);
+                                // THE rule: sign what our own state says, or say nothing.
+                                let Some(record) = seals.seal_of(ctx).await else {
+                                    tracing::debug!(rid, epoch, "node SignHandle: no sealed record for this cursor, not replying");
+                                    return;
+                                };
+                                // A record already certified under ANOTHER epoch is settled: its
+                                // certificate is the committee's one statement about this batch,
+                                // and signing a second handle under a second epoch would create a
+                                // rival one. (The same epoch is harmless — threshold BLS has no
+                                // nonce, so it reproduces the very bytes already stored — and is
+                                // the path a lost reply heals on.)
+                                if let Some(existing) = record.certificate {
+                                    if existing.fs_epoch != epoch {
+                                        tracing::debug!(
+                                            rid, epoch, certified_under = existing.fs_epoch,
+                                            "node SignHandle: the record is already certified under another epoch, not replying"
+                                        );
+                                        return;
+                                    }
+                                }
+                                // The epoch signed into the message is the frame's — which is
+                                // the epoch whose share is about to make the signature, so the
+                                // message can never name an epoch other than the signer's.
+                                let message = fp_core::handle_message(
+                                    &record.attester,
+                                    ctx.as_bytes(),
+                                    &record.seal_id,
+                                    record.count,
+                                    &record.f_fold,
+                                    epoch,
+                                    record.worldwide_day,
+                                );
                                 let sign_t0 = Instant::now();
                                 let partial = Suite::sign_handle_partial(&share, &message);
                                 tracing::debug!(
                                     rid, epoch, generation, msg_len = message.len(),
                                     sign_ms = sign_t0.elapsed().as_millis() as u64,
-                                    "node SignHandle: signed seal handle shard"
+                                    "node SignHandle: signed the seal handle its own state establishes"
                                 );
                                 // Answered as an ordinary one-shard `"S"`: it is a shard on the
                                 // pinned polynomial and is verified as one by the gatherer.

@@ -313,6 +313,8 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                 need: N,
                 timeout: COMBINE_TIMEOUT,
                 active_generations: 3, // default; aligned with the FS directory above
+                // These live-consensus gates exercise the OPRF/keyring paths, not sealing.
+                seals: None,
             },
         );
         if idx == 0 {
