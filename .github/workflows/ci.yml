@@ -361,7 +361,11 @@ jobs:
       # binary from a PR without a tag). release.yml does NOT consume it: cog's bump commit
       # is created after this run, so the tag points at a commit that has no artifact here,
       # and its Cargo.toml/lock carry a version this build never saw.
+      # Kept for main only: a PR's binaries have no consumer, and 30 MB per push
+      # held a week adds up. On main the artifact is the binary of the merged
+      # commit for anyone who wants it before the tag is cut.
       - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main'
         with:
           name: release-binaries-${{ github.sha }}
           path: |
