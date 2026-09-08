@@ -12,6 +12,7 @@ name: Release
 #                      build                              publish
 #   resolve -+-> release-binaries ------------------------------------+-> github-release
 #            +-> image (amd64 + arm64) ----+-> image-merge -----------+
+#            +-> push-protos (BSR, independent of the artifact paths)
 #
 # What a release publishes (PL-251 + the binaries/notes half):
 #   * the FS node image on GHCR — bundles node-full / node-light / cli (entrypoint
@@ -23,6 +24,8 @@ name: Release
 #   * the three Linux `x86-64-v3` release binaries + `SHA256SUMS`.
 #   * the GitHub release: this version's CHANGELOG section, the asset table, the image
 #     tags, and how to run it — with the binaries attached.
+#   * the gRPC IDL on the Buf Schema Registry (buf.build/psonet/fingerprint-service-next),
+#     labeled with the release tag.
 #
 # `github-release` is deliberately the JOIN of both artifact paths, not a sibling: its
 # notes attach the binaries AND advertise the image tags, so announcing it before they
@@ -72,6 +75,45 @@ jobs:
             echo "release tag must be vX.Y.Z[-prerelease] (got '$TAG')"; exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  # The gRPC IDL to the BSR (module named in buf.yaml), labeled with the tag, so
+  # consumers pin released labels. PREREQUISITE: a BUF_TOKEN repo secret with push
+  # access to buf.build/psonet.
+  push-protos:
+    name: Push protos to the BSR
+    runs-on: ubuntu-latest
+    needs: [resolve]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+          persist-credentials: false
+
+      # buf is pinned in mise.toml alongside rust, so local and CI agree.
+      - uses: jdx/mise-action@v2
+        with:
+          # Pinned: without it the action installs whatever mise.jdx.dev/VERSION names,
+          # and that endpoint has advertised a release before its GitHub assets existed
+          # (2026.9.2 → 404 on every job). Bump deliberately.
+          version: 2026.9.2
+          install: true
+          cache: true
+
+      - name: buf push
+        env:
+          BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # A re-dispatched pre-buf tag has no buf.yaml — nothing to push.
+          if [ ! -f buf.yaml ]; then
+            echo "::notice::no buf.yaml at ${RELEASE_TAG} — skipping the schema push"
+            exit 0
+          fi
+          # --create: the first push creates the module; public like the repo itself,
+          # and the consumer's drift gate reads it anonymously.
+          buf push --create --create-visibility public --label "$RELEASE_TAG"
 
   # ------------------------------------------------------------------ #
   # The downloadable binaries. Built on a GitHub-hosted ubuntu-latest

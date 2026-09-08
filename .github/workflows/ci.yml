@@ -161,6 +161,10 @@ jobs:
           cache: true
       # clippy: the lint; rustfmt: fp-grpc's volo-build protobuf codegen runs it.
       - run: rustup component add clippy rustfmt
+      # The gRPC IDL, before the Rust build: buf.yaml names the module the release
+      # pipeline pushes to the BSR, so a commit that cannot lint must stop here.
+      - name: buf lint (gRPC IDL)
+        run: buf lint
       # Deliberately its own entry, NOT shared with `test`. The two walk the same dependency
       # graph, but `cargo clippy` is a check: it stores dependencies as `.rmeta` only, while
       # `cargo test` needs their full `.rlib` codegen. Sharing one key was measured and reverted
