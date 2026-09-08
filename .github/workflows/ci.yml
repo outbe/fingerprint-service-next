@@ -46,7 +46,13 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push on the same ref cancels the run in progress — except when that push
+  # is cog's own `chore(version):` commit. The `tag` job pushes it from INSIDE the main
+  # run, so with a plain `true` the bump would queue a run that cancels the job about
+  # to dispatch the release (it only ever won that race by seconds), and a manual
+  # `cog bump` from a laptop cancels whatever main run is in flight. That run is
+  # skipped at its first stage anyway, so letting it queue costs nothing.
+  cancel-in-progress: ${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(version):')) }}
 
 permissions:
   contents: read
