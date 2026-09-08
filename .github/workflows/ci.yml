@@ -433,7 +433,9 @@ jobs:
           fi
           tag="$(git tag --points-at HEAD | grep '^v' | head -n1 || true)"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          [ -n "$tag" ] && echo "::notice::cut ${tag}" || true
+          if [ -n "$tag" ]; then
+            echo "::notice::cut ${tag}"
+          fi
       - name: Trigger release (release.yml)
         if: steps.bump.outputs.tag != ''
         env:
