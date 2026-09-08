@@ -113,12 +113,29 @@ jobs:
 
       # The version preview (PR only): what `cog bump --auto` would cut if this merged.
       # Informational — it must never block a PR.
-      - uses: cocogitto/cocogitto-action@v4
-        if: github.event_name == 'pull_request'
-        # Installs cog; `check` over pre-baseline (non-conventional) history must not block a PR.
-        continue-on-error: true
-        with:
-          command: check
+      - name: Install cog
+        # Pinned release + checksum, not cocogitto-action: the action always runs a
+        # `cog check` over the WHOLE history (which predates conventional commits here),
+        # so it failed on every run and had to be masked with continue-on-error — a red
+        # step that never meant anything. Installing cog ourselves keeps the check below
+        # honest.
+        env:
+          COG_VERSION: 6.4.0
+          COG_SHA256: f55a2e6b2184bb41be57e87ca51f9b77cbd314bc1db63ab6581dada4bef3750c
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/cog.tgz" \
+            "https://github.com/cocogitto/cocogitto/releases/download/${COG_VERSION}/cocogitto-${COG_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          echo "${COG_SHA256}  ${RUNNER_TEMP}/cog.tgz" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/cog-bin"
+          tar -xzf "${RUNNER_TEMP}/cog.tgz" -C "${RUNNER_TEMP}/cog-bin" --strip-components=1 x86_64-unknown-linux-musl/cog
+          echo "${RUNNER_TEMP}/cog-bin" >> "$GITHUB_PATH"
+          "${RUNNER_TEMP}/cog-bin/cog" --version
+      - name: Conventional commits since the latest tag
+        # A real gate: every commit that will feed the next `cog bump --auto` must parse.
+        # `--from-latest-tag` scopes it to this release cycle (cog.toml ignores merges),
+        # so the pre-conventional history is not re-litigated on every push.
+        run: cog check --from-latest-tag
       - name: Preview bump
         if: github.event_name == 'pull_request'
         run: |
@@ -413,10 +430,24 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-      - uses: cocogitto/cocogitto-action@v4
-        continue-on-error: true # installs cog; the real bump runs below
-        with:
-          command: check
+      - name: Install cog
+        # Pinned release + checksum, not cocogitto-action: the action always runs a
+        # `cog check` over the WHOLE history (which predates conventional commits here),
+        # so it failed on every run and had to be masked with continue-on-error — a red
+        # step that never meant anything. Installing cog ourselves keeps the check below
+        # honest.
+        env:
+          COG_VERSION: 6.4.0
+          COG_SHA256: f55a2e6b2184bb41be57e87ca51f9b77cbd314bc1db63ab6581dada4bef3750c
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/cog.tgz" \
+            "https://github.com/cocogitto/cocogitto/releases/download/${COG_VERSION}/cocogitto-${COG_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          echo "${COG_SHA256}  ${RUNNER_TEMP}/cog.tgz" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/cog-bin"
+          tar -xzf "${RUNNER_TEMP}/cog.tgz" -C "${RUNNER_TEMP}/cog-bin" --strip-components=1 x86_64-unknown-linux-musl/cog
+          echo "${RUNNER_TEMP}/cog-bin" >> "$GITHUB_PATH"
+          "${RUNNER_TEMP}/cog-bin/cog" --version
       - name: Cocogitto bump
         id: bump
         # The pre_bump `cargo update --workspace` uses the runner's preinstalled cargo (it
