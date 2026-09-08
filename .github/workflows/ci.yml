@@ -54,6 +54,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
+          # Pinned: without it the action installs whatever mise.jdx.dev/VERSION names,
+          # and that endpoint has advertised a release before its GitHub assets existed
+          # (2026.9.2 → 404 on every job). Bump deliberately.
+          version: 2026.9.2
           install: true
           cache: true
       # clippy: the lint; rustfmt: fp-grpc's volo-build protobuf codegen runs it.
@@ -75,6 +79,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
+          # Pinned: without it the action installs whatever mise.jdx.dev/VERSION names,
+          # and that endpoint has advertised a release before its GitHub assets existed
+          # (2026.9.2 → 404 on every job). Bump deliberately.
+          version: 2026.9.2
           install: true
           cache: true
       - run: rustup component add rustfmt
@@ -94,6 +102,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
+          # Pinned: without it the action installs whatever mise.jdx.dev/VERSION names,
+          # and that endpoint has advertised a release before its GitHub assets existed
+          # (2026.9.2 → 404 on every job). Bump deliberately.
+          version: 2026.9.2
           install: true
           cache: true
       - run: rustup component add rustfmt
@@ -127,6 +139,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
+          # Pinned: without it the action installs whatever mise.jdx.dev/VERSION names,
+          # and that endpoint has advertised a release before its GitHub assets existed
+          # (2026.9.2 → 404 on every job). Bump deliberately.
+          version: 2026.9.2
           install: true
           cache: true
       - run: rustup component add rustfmt
@@ -151,6 +167,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
+          # Pinned: without it the action installs whatever mise.jdx.dev/VERSION names,
+          # and that endpoint has advertised a release before its GitHub assets existed
+          # (2026.9.2 → 404 on every job). Bump deliberately.
+          version: 2026.9.2
           install: true
           cache: true
       - run: rustup component add rustfmt
@@ -174,6 +194,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
+          # Pinned: without it the action installs whatever mise.jdx.dev/VERSION names,
+          # and that endpoint has advertised a release before its GitHub assets existed
+          # (2026.9.2 → 404 on every job). Bump deliberately.
+          version: 2026.9.2
           install: true
           cache: true
       - run: rustup component add rustfmt
