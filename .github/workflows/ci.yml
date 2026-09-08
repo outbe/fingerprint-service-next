@@ -82,7 +82,14 @@ jobs:
   # ------------------------------------------------------------------ #
   check:
     name: check (clippy, actionlint, version preview)
-    if: github.event.action != 'closed'
+    # Also skipped on the push of cog's own `chore(version): vX.Y.Z` commit: that commit
+    # is the just-tested main head plus a version string, the release workflow builds it
+    # at the tag anyway, and the `tag` job already refuses to bump on it. Skipping the
+    # first stage skips every stage behind it (they `need` this one), so the whole
+    # pipeline costs nothing on that push.
+    if: >-
+      github.event.action != 'closed' &&
+      !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(version):'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
