@@ -1,17 +1,45 @@
 name: CI
 
+# THE pipeline for a change: check -> test -> gates -> build -> tag. One workflow, one run
+# per push, each stage gated on the previous one with `needs:`.
+#
+#   check ──> test ──> ┌─ I0 e2e gate ─┐ ──> build ──> tag (push to main only)
+#                      └─ mesh gates ──┘
+#
+#   pull_request closed ──> cleanup (and nothing else)
+#
+# Why staged rather than everything at once: the four checks used to start together, so a
+# clippy failure still paid for a 45-minute e2e runner and a mesh runner that were doomed
+# from the first line of output. Chained, a broken commit stops at the first stage that
+# catches it and the runners behind it are never dispatched. The price is wall-clock on a
+# GREEN run — it is now roughly the sum of the stages (~30-40 min) instead of the slowest one
+# (~15 min) — and that is the intended trade: red runs are the common case during iteration,
+# and runner minutes are the scarce resource, not calendar time on a PR that is about to be
+# approved anyway. The one parallelism kept is inside `gates`: the e2e and mesh gates are
+# independent ~6-minute jobs, so serializing them would buy nothing.
+#
 # The milestone-I0 exit gate (PL-271): every PR into `main` must pass the standard suite
 # AND the multi-node claim -> seal -> replay + TP-compute e2e, so the "new FS serves the
 # TP's fingerprint call as a drop-in, with hardened seal accounting" property is proven
-# continuously. The `lint`, `standard suite`, and `I0 e2e gate` checks are required in
+# continuously. The `check`, `standard suite`, and `I0 e2e gate` checks are required in
 # branch protection for `main` (see .github/CI.md).
+#
+# This workflow absorbed two others (both deleted): `version.yml` — its PR version preview is
+# a step of `check`, its bump/tag job is the `tag` stage — and `cleanup-pr-caches.yml`, now
+# the `cleanup` job. A push therefore starts exactly one workflow run, and a closing PR
+# starts one that does nothing but reclaim the cache.
 #
 # Org conventions (cf. psonet/pso-chain-next): toolchain pinned via `mise` (mise.toml);
 # the cross-repo `pso-poseidon` dep is a git dependency in Cargo.toml (the committed
 # Cargo.lock pins the exact commit), so cargo resolves it with no sibling checkout.
 
 on:
+  # `closed` is here for the `cleanup` job only. Every other job carries
+  # `if: github.event.action != 'closed'` so a PR closing does not re-run the pipeline
+  # (`github.event.action` is null on `push` and `workflow_dispatch`, so the guard is a
+  # no-op there).
   pull_request:
+    types: [opened, synchronize, reopened, closed]
   push:
     branches: [main]
   workflow_dispatch:
@@ -33,25 +61,96 @@ env:
 
 # Cache policy. The repo shares one 10GB Actions cache budget across every ref, and eviction is
 # repo-wide LRU — so a PR that stores its own entries stops restoring main's, main's entry goes
-# cold, and the next cold run rebuilds from scratch. Two things keep PR caching without that cost:
+# cold, and the next cold run rebuilds from scratch. Three things keep PR caching without that cost:
 #
 #   1. Jobs whose artifacts are interchangeable share one entry. The three `[profile.ci]` gates
 #      all run `cargo test --profile ci` over the same dependency graph, so they share
 #      `ci-profile` rather than storing it once per job — a PR's footprint is three entries, not
-#      four. `lint` and `test` deliberately do NOT share: same graph, but clippy stores
+#      four. `check` and `test` deliberately do NOT share: same graph, but clippy stores
 #      dependencies as check-mode `.rmeta` and a test build needs their `.rlib`. Sharing a key
 #      means whichever finishes first defines the entry, and a clippy entry cannot serve a link.
-#   2. `cleanup-pr-caches.yml` deletes a PR's entries when it closes, so the space comes back at
-#      merge rather than waiting to be evicted — and what it evicted would have been main's.
-#
-# `throughput` is the exception: it is `workflow_dispatch`-only and the sole `release` build, so
-# no PR ever restores it and there is nothing to gain from letting one store it.
+#   2. The `release`-profile entries are restore-only off main (`build`, `throughput`, and
+#      release.yml's `release-binaries`). Their RUSTFLAGS differ from every other job's, so a PR
+#      that stored one would add ~1GB that only a later release build could ever restore.
+#   3. The `cleanup` job deletes a PR's entries when it closes, so the space comes back at merge
+#      rather than waiting to be evicted — and what it evicted would have been main's.
 jobs:
-  lint:
-    name: lint (clippy)
+  # ------------------------------------------------------------------ #
+  # Stage 1 — check. Everything that can reject a commit without
+  # compiling the test graph: workflow lint, shell lint, the clippy
+  # pass, and (on a PR) the version cog would cut for it.
+  # ------------------------------------------------------------------ #
+  check:
+    name: check (clippy, actionlint, version preview)
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # cog reads the full history + tags
+          persist-credentials: false
+
+      # Cheapest first: a malformed workflow or a broken `run:` block is caught in seconds,
+      # before the job spends ten minutes on a Rust build to say the same thing.
+      - name: actionlint (workflow syntax + embedded shell)
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            | tar -xzC "${RUNNER_TEMP}" actionlint
+          # ubuntu-latest ships shellcheck, so actionlint also lints every `run:` block in
+          # the workflows. (Do not start this comment with the tool's name — shellcheck
+          # would parse the line as one of its own directives.)
+          "${RUNNER_TEMP}/actionlint" -color
+
+      # actionlint's shellcheck pass only reaches shell that lives INSIDE a workflow. The
+      # release build+smoke was factored out to scripts/ci/ so ci.yml and release.yml run one
+      # copy, which moved it out of that coverage — this puts it back.
+      - name: shellcheck (scripts/ci)
+        run: shellcheck scripts/ci/*.sh
+
+      # The version preview (PR only): what `cog bump --auto` would cut if this merged.
+      # Informational — it must never block a PR.
+      - name: Install cog
+        # Pinned release + checksum, not cocogitto-action: the action always runs a
+        # `cog check` over the WHOLE history (which predates conventional commits here),
+        # so it failed on every run and had to be masked with continue-on-error — a red
+        # step that never meant anything. Installing cog ourselves keeps the check below
+        # honest.
+        env:
+          COG_VERSION: 6.4.0
+          COG_SHA256: f55a2e6b2184bb41be57e87ca51f9b77cbd314bc1db63ab6581dada4bef3750c
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/cog.tgz" \
+            "https://github.com/cocogitto/cocogitto/releases/download/${COG_VERSION}/cocogitto-${COG_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          echo "${COG_SHA256}  ${RUNNER_TEMP}/cog.tgz" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/cog-bin"
+          tar -xzf "${RUNNER_TEMP}/cog.tgz" -C "${RUNNER_TEMP}/cog-bin" --strip-components=1 x86_64-unknown-linux-musl/cog
+          echo "${RUNNER_TEMP}/cog-bin" >> "$GITHUB_PATH"
+          "${RUNNER_TEMP}/cog-bin/cog" --version
+      - name: Conventional commits since the latest tag
+        # A real gate: every commit that will feed the next `cog bump --auto` must parse.
+        # `--from-latest-tag` scopes it to this release cycle (cog.toml ignores merges),
+        # so the pre-conventional history is not re-litigated on every push.
+        run: cog check --from-latest-tag
+      - name: Preview bump
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          # Neutralise cog.toml's branch_whitelist for this read-only preview (a PR ref is
+          # not `main`); nothing is committed/tagged/pushed.
+          cfg="$(mktemp -d)/cog.toml"
+          sed 's/^branch_whitelist.*/branch_whitelist = []/' cog.toml > "$cfg"
+          if out="$(cog --config "$cfg" bump --auto --dry-run --skip-untracked 2>/dev/null)"; then
+            tag="$(printf '%s\n' "$out" | grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*' | tail -n1 || true)"
+            echo "::notice::next release would be: ${tag:-<no bump warranted>}"
+          else
+            echo "::notice::no bump warranted"
+          fi
+
       - uses: jdx/mise-action@v2
         with:
           # Pinned: without it the action installs whatever mise.jdx.dev/VERSION names,
@@ -71,8 +170,14 @@ jobs:
       - name: clippy (all targets, warnings = errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+  # ------------------------------------------------------------------ #
+  # Stage 2 — test. The fast suite, gated on `check`: no point compiling
+  # the test graph for a commit clippy already rejected.
+  # ------------------------------------------------------------------ #
   test:
     name: standard suite
+    needs: [check]
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -86,7 +191,7 @@ jobs:
           install: true
           cache: true
       - run: rustup component add rustfmt
-      # Own entry — see the note in `lint`: a clippy cache cannot serve a test build.
+      # Own entry — see the note in `check`: a clippy cache cannot serve a test build.
       - uses: Swatinem/rust-cache@v2
       # The workspace unit/integration suite. Includes the deterministic live-consensus
       # test (fp-consensus `marshal_live`: claim -> seal -> replay -> ClaimAfterSeal freeze
@@ -94,8 +199,17 @@ jobs:
       - name: cargo test --workspace
         run: cargo test --workspace --locked
 
+  # ------------------------------------------------------------------ #
+  # Stage 3 — gates. The cluster e2e gates, gated on `test`. The two
+  # automatic ones run side by side: they are independent ~6-minute jobs
+  # on separate runners, so chaining them would add six minutes and
+  # prevent nothing. The other two are dispatch-only measurements that
+  # still belong after the suite that would explain their failure.
+  # ------------------------------------------------------------------ #
   e2e-gate:
     name: I0 e2e gate (multi-node claim -> seal -> replay + TP compute)
+    needs: [test]
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -133,6 +247,8 @@ jobs:
   # one-off measurement that introduced it.
   mesh-gate:
     name: mesh gates (declared committee, IP + DNS)
+    needs: [test]
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -160,6 +276,7 @@ jobs:
   # the profile real deployments use, so it must exist; it just has no business on every PR.
   recommended-profile:
     name: production handshake profile (manual)
+    needs: [test]
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -185,6 +302,7 @@ jobs:
   # Actions tab.
   throughput:
     name: throughput (manual)
+    needs: [test]
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -203,11 +321,202 @@ jobs:
       - run: rustup component add rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          # Stays on its own entry: this is the one job still building `release`, so it shares
-          # no artifacts with the `ci`-profile gates. It is also the one entry PRs never write —
+          # Stays on its own entry: this is the one gate still building `release`, so it shares
+          # no artifacts with the `ci`-profile gates. It is also an entry PRs never write —
           # a manual measurement dispatched from a branch would store ~1GB that no other run can
           # restore, which is exactly the budget pressure the rest of this policy removes.
           shared-key: release-profile
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: throughput e2e (--ignored, release)
         run: cargo test -p fp-bin --test throughput --release --locked -- --ignored --nocapture
+
+  # ------------------------------------------------------------------ #
+  # Stage 4 — build. The release-profile build of the three shipped
+  # binaries, with the x86-64-v3 baseline release.yml publishes. It runs
+  # here so a merge to main cannot cut a tag whose release build then
+  # fails: `release` is a different profile with different RUSTFLAGS
+  # from anything the gates compiled, and `-D warnings` under
+  # target-cpu=x86-64-v3 is its own compile.
+  # ------------------------------------------------------------------ #
+  build:
+    name: release build (linux x86-64-v3)
+    needs: [e2e-gate, mesh-gate]
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Identical to release.yml's `release-binaries`: aws-lc-sys and blst both compile C/asm
+      # through `cc`/`cmake`, and leaving them at the default -march would ship a binary whose
+      # Rust half assumes AVX2 and whose crypto half does not.
+      RUSTFLAGS: "-D warnings -C target-cpu=x86-64-v3"
+      CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64-v3"
+      CXXFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64-v3"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v2
+        with:
+          # Pinned: without it the action installs whatever mise.jdx.dev/VERSION names,
+          # and that endpoint has advertised a release before its GitHub assets existed
+          # (2026.9.2 → 404 on every job). Bump deliberately.
+          version: 2026.9.2
+          install: true
+          cache: true
+      - run: rustup component add rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Shared with release.yml's `release-binaries` — same profile, same RUSTFLAGS, same
+          # graph, so the tag build restores what main's last pipeline built. Saved only from
+          # main: a PR storing ~1GB of `release` artifacts is the budget pressure the cache
+          # policy above exists to avoid.
+          shared-key: release-binaries
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build release binaries + smoke
+        run: ./scripts/ci/build-release-binaries.sh
+      # Kept for 7 days as the build evidence for this commit (and to hand a maintainer a
+      # binary from a PR without a tag). release.yml does NOT consume it: cog's bump commit
+      # is created after this run, so the tag points at a commit that has no artifact here,
+      # and its Cargo.toml/lock carry a version this build never saw.
+      # Kept for main only: a PR's binaries have no consumer, and 30 MB per push
+      # held a week adds up. On main the artifact is the binary of the merged
+      # commit for anyone who wants it before the tag is cut.
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: release-binaries-${{ github.sha }}
+          path: |
+            target/release/node-full
+            target/release/node-light
+            target/release/cli
+          if-no-files-found: error
+          retention-days: 7
+
+  # ------------------------------------------------------------------ #
+  # Stage 5 — tag. main only: bump + tag, then dispatch release.yml.
+  # Gated on `build`, so a version is only ever cut for a commit whose
+  # release binaries are known to compile and exec.
+  #
+  # Automatic versioning via cocogitto (org convention, cf.
+  # psonet/pso-chain-next). Conventional commits drive the bump:
+  # `cog bump --auto` computes the next vX.Y.Z from history, rewrites
+  # the workspace version + syncs Cargo.lock (cog.toml hooks), commits
+  # + tags, and dispatches release.yml to publish the image.
+  #
+  # ACTIVATION PREREQUISITES (one-time, by a maintainer):
+  #   1. Baseline tag — create an initial `v0.0.1` on main so cog computes bumps from a clean
+  #      baseline (the repo's initial commit predates Conventional Commits):
+  #        git tag v0.0.1 <initial-commit> && git push origin v0.0.1
+  #   2. Branch protection — allow the github-actions bot to push the bump commit to `main`
+  #      (the required-status-checks rule otherwise blocks the direct push). Add a ruleset
+  #      bypass for the GitHub Actions app, or have the bump push via an admin PAT secret.
+  # Until both are in place this job is a safe no-op (nothing to bump / push blocked).
+  # ------------------------------------------------------------------ #
+  tag:
+    name: Bump version & tag
+    needs: [build]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !startsWith(github.event.head_commit.message, 'chore(version):')
+    permissions:
+      contents: write # cog's post-bump hooks push the bump commit + tag
+      actions: write # dispatch release.yml for the new tag
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # GITHUB_TOKEN has contents:write, so cog's post-bump `git push` works.
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Install cog
+        # Pinned release + checksum, not cocogitto-action: the action always runs a
+        # `cog check` over the WHOLE history (which predates conventional commits here),
+        # so it failed on every run and had to be masked with continue-on-error — a red
+        # step that never meant anything. Installing cog ourselves keeps the check below
+        # honest.
+        env:
+          COG_VERSION: 6.4.0
+          COG_SHA256: f55a2e6b2184bb41be57e87ca51f9b77cbd314bc1db63ab6581dada4bef3750c
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/cog.tgz" \
+            "https://github.com/cocogitto/cocogitto/releases/download/${COG_VERSION}/cocogitto-${COG_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          echo "${COG_SHA256}  ${RUNNER_TEMP}/cog.tgz" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/cog-bin"
+          tar -xzf "${RUNNER_TEMP}/cog.tgz" -C "${RUNNER_TEMP}/cog-bin" --strip-components=1 x86_64-unknown-linux-musl/cog
+          echo "${RUNNER_TEMP}/cog-bin" >> "$GITHUB_PATH"
+          "${RUNNER_TEMP}/cog-bin/cog" --version
+      - name: Cocogitto bump
+        id: bump
+        # The pre_bump `cargo update --workspace` uses the runner's preinstalled cargo (it
+        # only rewrites the lock's workspace-member versions — no toolchain pin needed).
+        run: |
+          set -euo pipefail
+          # Neutralise branch_whitelist (the CI checkout ref isn't seen as `main`); the
+          # job-level `if:` already restricts this to a push on main.
+          cfg="$(mktemp -d)/cog.toml"
+          sed 's/^branch_whitelist.*/branch_whitelist = []/' cog.toml > "$cfg"
+          if ! cog --config "$cfg" bump --auto; then
+            echo "::notice::no bump warranted on this push"
+            exit 0
+          fi
+          tag="$(git tag --points-at HEAD | grep '^v' | head -n1 || true)"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          if [ -n "$tag" ]; then
+            echo "::notice::cut ${tag}"
+          fi
+      - name: Trigger release (release.yml)
+        if: steps.bump.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh workflow run release.yml --repo "$REPO" --ref "$TAG" -f tag="$TAG"
+          echo "::notice::dispatched release.yml for ${TAG}"
+
+  # ------------------------------------------------------------------ #
+  # Out of band — cleanup. The ONLY job that runs on a closing PR.
+  #
+  # Reclaim a PR's Actions cache entries the moment it closes. The repo has one 10GB cache
+  # budget shared by every ref, and eviction is repo-wide LRU. A PR's entries are scoped to
+  # `refs/pull/<n>/merge` and are unreachable from any other ref the moment the PR is gone —
+  # but they keep occupying the budget until something evicts them, and the least-recently-used
+  # entry is usually main's (a merged PR's cache was touched minutes ago; main's `ci-profile`
+  # entry was last restored on the previous push). That is the eviction that hurts: it costs
+  # the next main run an 11-minute cold build.
+  #
+  # Deleting on close means PR caching is paid for out of the PR's own lifetime. See the cache
+  # policy comment above for the other half (sharing one entry per dependency graph).
+  # ------------------------------------------------------------------ #
+  cleanup:
+    name: cleanup PR caches
+    # Fork PRs run with a read-only token, so they never wrote a cache and this could not delete
+    # one anyway. Skipping keeps the job from failing on every external contribution.
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: delete cache entries scoped to this PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          # The merge ref is the scope Actions files a `pull_request` run's caches under.
+          PR_REF: refs/pull/${{ github.event.pull_request.number }}/merge
+        run: |
+          set -euo pipefail
+          ids="$(gh cache list --ref "$PR_REF" --limit 100 --json id --jq '.[].id')"
+          if [ -z "$ids" ]; then
+            echo "no cache entries for $PR_REF"
+            exit 0
+          fi
+          # `gh cache delete` exits non-zero if an entry vanished between list and delete (a
+          # concurrent run, or a second close event). That is the desired end state, not a
+          # failure, so a miss must not fail the job.
+          echo "$ids" | while read -r id; do
+            gh cache delete "$id" || echo "already gone: $id"
+          done

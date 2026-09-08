@@ -1,15 +1,17 @@
 name: Release
 
-# The release half of the pipeline. `version.yml` bumps on a merge to `main` (cog
-# `bump --auto`), pushes `chore(version): vX.Y.Z` + the tag, and dispatches this workflow
-# with that tag; a maintainer can also re-run it by hand for any existing tag.
+# The release half of the pipeline, staged resolve -> build -> publish. ci.yml's `tag` stage
+# bumps on a merge to `main` (cog `bump --auto`), pushes `chore(version): vX.Y.Z` + the tag,
+# and dispatches this workflow with that tag; a maintainer can also re-run it by hand for any
+# existing tag.
 #
-#   merge to main -> version.yml (cog bump: commit + tag) -> dispatch
-#                                                              |
-#   push: tags v* --------------------------------------------+-> resolve
+#   merge to main -> ci.yml (check -> test -> gates -> build -> tag: cog bump) -> dispatch
+#                                                                                   |
+#   push: tags v* -------------------------------------------------------------------+-> resolve
 #
-#   resolve -+-> release-binaries ---------------------------+-> github-release
-#            +-> image (amd64 + arm64) -> image-merge -------+
+#                      build                              publish
+#   resolve -+-> release-binaries ------------------------------------+-> github-release
+#            +-> image (amd64 + arm64) ----+-> image-merge -----------+
 #
 # What a release publishes (PL-251 + the binaries/notes half):
 #   * the FS node image on GHCR — bundles node-full / node-light / cli (entrypoint
@@ -26,7 +28,13 @@ name: Release
 # notes attach the binaries AND advertise the image tags, so announcing it before they
 # exist would publish a release pointing at things that are not there.
 #
-# No tests here — the commit the tag points at already passed ci.yml.
+# No tests here — the commit the tag points at already passed ci.yml, whose `build` stage ran
+# this exact release build (scripts/ci/build-release-binaries.sh) on the commit that was
+# merged. The binaries are nevertheless rebuilt AT THE TAG rather than downloaded from that
+# run: cog creates the `chore(version):` commit after ci.yml finishes, so the tag points at a
+# commit no CI run ever built, carrying a Cargo.toml/Cargo.lock version those artifacts do not
+# have. The two builds share a rust-cache entry (`release-binaries`), so the rebuild starts
+# warm from what main's pipeline compiled.
 
 on:
   push:
@@ -107,40 +115,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          # Restore-only: this build is tag-scoped and uses release RUSTFLAGS no other job
-          # shares, so an entry saved here could never be restored by anything else — it
-          # would only consume the repo-wide cache budget ci.yml's policy is protecting.
+          # Shared with ci.yml's `build` stage — same profile, same RUSTFLAGS, same dependency
+          # graph — so this restores what main's last pipeline compiled instead of starting
+          # cold. Restore-only: the entry is written from main by that job, and a tag-scoped
+          # save here would only consume the repo-wide cache budget ci.yml's policy protects.
+          shared-key: release-binaries
           save-if: "false"
 
-      # --locked: the tag's Cargo.lock is authoritative. cog's pre-bump hook runs
-      # `cargo update --workspace` in the same commit as the version bump, so the lock is
-      # in step at the tag and the binaries are built from exactly the resolution CI
-      # tested — the same guarantee deploy/Dockerfile's `--locked` build gives the image.
-      - name: Build release binaries
-        run: cargo build --release --locked -p fp-bin --bin node-full --bin node-light --bin cli
-
-      # Proves each binary execs and dynamically links before it becomes a release asset.
-      # None of the three has `--version`/`--help`: the nodes take a HOCON config path and
-      # answer `--print-default-config` (the one no-config, exit-0 mode they have), and
-      # `cli` prints usage and exits 2 when given no subcommand. Both run the full
-      # dynamic-link step, which is what this gate is for.
-      - name: Smoke test (exec + dynamic linkage)
-        run: |
-          set -euo pipefail
-          # Redirect to a file rather than piping into grep: under `pipefail` a `grep -q`
-          # that exits on the first match can SIGPIPE the writer and fail the step.
-          for bin in node-full node-light; do
-            "target/release/${bin}" --print-default-config > "${RUNNER_TEMP}/${bin}.conf"
-            grep -q '^node {' "${RUNNER_TEMP}/${bin}.conf" \
-              || { echo "::error::${bin} --print-default-config did not print the reference config"; exit 1; }
-          done
-          rc=0
-          out="$(target/release/cli 2>&1)" || rc=$?
-          [ "$rc" -eq 2 ] || { echo "::error::cli with no subcommand: expected exit 2, got ${rc}"; exit 1; }
-          case "$out" in
-            usage:*) ;;
-            *) echo "::error::cli with no subcommand did not print usage"; exit 1 ;;
-          esac
+      # The build (`--locked`) and the exec/dynamic-linkage smoke, from the one copy ci.yml's
+      # `build` stage also runs — the release assets and their pre-tag proof must not drift.
+      # The x86-64-v3 RUSTFLAGS/C flags come from this job's `env:` above.
+      - name: Build release binaries + smoke
+        run: ./scripts/ci/build-release-binaries.sh
 
       # Asset names are prefixed `fingerprint-` after the published image
       # (ghcr.io/psonet/fingerprint-service-next) rather than carrying the in-repo binary
