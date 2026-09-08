@@ -1,14 +1,32 @@
 name: Release
 
-# Publish the FS node image to GHCR on a release tag (PL-251). The image bundles
-# node-full / node-light / cli (entrypoint node-full); an operator supplies the config +
-# genesis at run time — none of that lives in this repo.
+# The release half of the pipeline. `version.yml` bumps on a merge to `main` (cog
+# `bump --auto`), pushes `chore(version): vX.Y.Z` + the tag, and dispatches this workflow
+# with that tag; a maintainer can also re-run it by hand for any existing tag.
 #
-# Multi-arch, built natively per arch (amd64 on ubuntu-latest, arm64 on the org's
-# ubuntu-24.04-arm hosted runner — no QEMU), pushed by digest, then merged into
-# semver tags. Mirrors psonet/pso-chain-next's dev-image / dev-image-merge flow.
+#   merge to main -> version.yml (cog bump: commit + tag) -> dispatch
+#                                                              |
+#   push: tags v* --------------------------------------------+-> resolve
 #
-# Tags published for `vX.Y.Z`: ghcr.io/psonet/fingerprint-service-next:{X.Y.Z, X.Y, latest}.
+#   resolve -+-> release-binaries ---------------------------+-> github-release
+#            +-> image (amd64 + arm64) -> image-merge -------+
+#
+# What a release publishes (PL-251 + the binaries/notes half):
+#   * the FS node image on GHCR — bundles node-full / node-light / cli (entrypoint
+#     node-full); an operator supplies the config + genesis at run time, none of that
+#     lives in this repo. Multi-arch, built natively per arch (amd64 on ubuntu-latest,
+#     arm64 on the org's ubuntu-24.04-arm hosted runner — no QEMU), pushed by digest,
+#     then merged into semver tags. Mirrors psonet/pso-chain-next's image flow.
+#     Tags for `vX.Y.Z`: ghcr.io/psonet/fingerprint-service-next:{X.Y.Z, X.Y, latest}.
+#   * the three Linux `x86-64-v3` release binaries + `SHA256SUMS`.
+#   * the GitHub release: this version's CHANGELOG section, the asset table, the image
+#     tags, and how to run it — with the binaries attached.
+#
+# `github-release` is deliberately the JOIN of both artifact paths, not a sibling: its
+# notes attach the binaries AND advertise the image tags, so announcing it before they
+# exist would publish a release pointing at things that are not there.
+#
+# No tests here — the commit the tag points at already passed ci.yml.
 
 on:
   push:
@@ -46,6 +64,107 @@ jobs:
             echo "release tag must be vX.Y.Z[-prerelease] (got '$TAG')"; exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  # ------------------------------------------------------------------ #
+  # The downloadable binaries. Built on a GitHub-hosted ubuntu-latest
+  # (a clean, known x86-64 environment) rather than in the image, so the
+  # baseline is explicit: x86-64-v3 (Haswell+ / Zen 2+), with the C/C++
+  # flags matching it — aws-lc-sys and blst both compile C/asm through
+  # `cc`/`cmake`, and leaving them at the default -march would ship a
+  # binary whose Rust half assumes AVX2 and whose crypto half does not.
+  # ------------------------------------------------------------------ #
+  release-binaries:
+    name: Release binaries (linux x86-64-v3)
+    runs-on: ubuntu-latest
+    needs: [resolve]
+    timeout-minutes: 60
+    env:
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      RUSTFLAGS: "-D warnings -C target-cpu=x86-64-v3"
+      CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64-v3"
+      CXXFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64-v3"
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+          persist-credentials: false
+
+      # Toolchain exactly as ci.yml installs it: pinned by mise.toml, plus rustfmt —
+      # fp-grpc's volo-build protobuf codegen shells out to it. (cmake + clang, which
+      # aws-lc-sys needs, are preinstalled on ubuntu-latest; only the slim rust image in
+      # deploy/Dockerfile has to apt-get them.)
+      - uses: jdx/mise-action@v2
+        with:
+          # Pinned: without it the action installs whatever mise.jdx.dev/VERSION names,
+          # and that endpoint has advertised a release before its GitHub assets existed
+          # (2026.9.2 → 404 on every job). Bump deliberately.
+          version: 2026.9.2
+          install: true
+          cache: true
+      - run: rustup component add rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Restore-only: this build is tag-scoped and uses release RUSTFLAGS no other job
+          # shares, so an entry saved here could never be restored by anything else — it
+          # would only consume the repo-wide cache budget ci.yml's policy is protecting.
+          save-if: "false"
+
+      # --locked: the tag's Cargo.lock is authoritative. cog's pre-bump hook runs
+      # `cargo update --workspace` in the same commit as the version bump, so the lock is
+      # in step at the tag and the binaries are built from exactly the resolution CI
+      # tested — the same guarantee deploy/Dockerfile's `--locked` build gives the image.
+      - name: Build release binaries
+        run: cargo build --release --locked -p fp-bin --bin node-full --bin node-light --bin cli
+
+      # Proves each binary execs and dynamically links before it becomes a release asset.
+      # None of the three has `--version`/`--help`: the nodes take a HOCON config path and
+      # answer `--print-default-config` (the one no-config, exit-0 mode they have), and
+      # `cli` prints usage and exits 2 when given no subcommand. Both run the full
+      # dynamic-link step, which is what this gate is for.
+      - name: Smoke test (exec + dynamic linkage)
+        run: |
+          set -euo pipefail
+          # Redirect to a file rather than piping into grep: under `pipefail` a `grep -q`
+          # that exits on the first match can SIGPIPE the writer and fail the step.
+          for bin in node-full node-light; do
+            "target/release/${bin}" --print-default-config > "${RUNNER_TEMP}/${bin}.conf"
+            grep -q '^node {' "${RUNNER_TEMP}/${bin}.conf" \
+              || { echo "::error::${bin} --print-default-config did not print the reference config"; exit 1; }
+          done
+          rc=0
+          out="$(target/release/cli 2>&1)" || rc=$?
+          [ "$rc" -eq 2 ] || { echo "::error::cli with no subcommand: expected exit 2, got ${rc}"; exit 1; }
+          case "$out" in
+            usage:*) ;;
+            *) echo "::error::cli with no subcommand did not print usage"; exit 1 ;;
+          esac
+
+      # Asset names are prefixed `fingerprint-` after the published image
+      # (ghcr.io/psonet/fingerprint-service-next) rather than carrying the in-repo binary
+      # names bare: `cli` and `node-full` are meaningless once downloaded out of the repo.
+      - name: Stage artifacts
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          mkdir -p dist
+          for bin in node-full node-light cli; do
+            cp "target/release/${bin}" "dist/fingerprint-${bin}-${version}-linux-x86_64-v3"
+          done
+          # `*` is expanded before the redirection creates SHA256SUMS, so the file does
+          # not checksum itself.
+          ( cd dist && sha256sum -- * > SHA256SUMS )
+          ls -lh dist/
+          cat dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
 
   image:
     name: Build image (${{ matrix.platform }})
@@ -175,3 +294,153 @@ jobs:
 
       - name: Inspect
         run: docker buildx imagetools inspect "${{ steps.tags.outputs.first }}"
+
+  # ------------------------------------------------------------------ #
+  # The GitHub release: the last thing published, gated on everything it
+  # advertises — the binaries it attaches AND the multi-arch image its
+  # notes tell people to pull. A release whose "Container image" section
+  # points at tags that were never pushed is worse than a late one.
+  #
+  # Idempotent: softprops/action-gh-release looks the tag's release up
+  # first and PATCHes it when it exists (assets with the same name are
+  # replaced — `overwrite_files` defaults to true), so re-dispatching
+  # this workflow for an already-released tag refreshes the notes and
+  # the assets instead of failing.
+  # ------------------------------------------------------------------ #
+  github-release:
+    name: GitHub release
+    runs-on: ubuntu-latest
+    needs: [resolve, release-binaries, image-merge]
+    permissions:
+      contents: write # create/update the release + upload its assets
+    steps:
+      # Only CHANGELOG.md is read here, but it must be the one AT THE TAG.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-binaries
+          path: dist
+
+      - name: Compose release notes
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          IMAGE: ghcr.io/${{ github.repository }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+
+          # 1. This version's CHANGELOG section, verbatim. cog writes one
+          #    `## vX.Y.Z - <date>` heading per version and separates versions with a
+          #    `- - -` rule, so the section is everything between this heading and the
+          #    next rule (or heading, if the format ever loses the rule).
+          awk -v tag="$RELEASE_TAG" '
+            !inside && ($0 == "## " tag || index($0, "## " tag " ") == 1) { inside = 1; next }
+            inside && (/^- - -/ || /^## /) { exit }
+            inside { print }
+          ' CHANGELOG.md > section.raw
+          # Trim leading and trailing blank lines (the sed deletes a run of blanks at the
+          # head; the tac sandwich does the same to the tail).
+          sed -e '/./,$!d' section.raw | tac | sed -e '/./,$!d' | tac > section.md
+          if [ ! -s section.md ]; then
+            # A hand-cut tag, or a bump whose changelog entry landed elsewhere.
+            printf 'No changelog entry for **%s** at this tag — see [CHANGELOG.md](%s/blob/%s/CHANGELOG.md).\n' \
+              "$RELEASE_TAG" "$REPO_URL" "$RELEASE_TAG" > section.md
+          fi
+
+          # 2. The image tags `image-merge` published, recomputed with ITS rule: always
+          #    the exact version, and :X.Y + :latest only for a stable release. Keep the
+          #    two in step — notes advertising a tag the merge job did not push are a
+          #    broken release.
+          tags_md="\`${IMAGE}:${version}\`"
+          if printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            majmin="$(printf '%s' "$version" | cut -d. -f1-2)"
+            tags_md="${tags_md}, \`${IMAGE}:${majmin}\`, \`${IMAGE}:latest\`"
+          fi
+
+          # 3. Assemble. Literal heredocs (backticks and ${...} in the markdown must
+          #    survive the shell), then one sed pass for the @@…@@ placeholders.
+          {
+            cat <<'EOF'
+          ## fingerprint-service-next @@TAG@@
+
+          The Fingerprint Service node — `node-full` (committee member), `node-light`
+          (client-facing, compute-only) and `cli` (operator tool) — as Linux binaries and
+          as a multi-arch container image.
+
+          ### Changes
+
+          EOF
+            cat section.md
+            cat <<'EOF'
+
+          ### Binaries (attached below)
+
+          Linux `x86_64`, built for the **`x86-64-v3`** baseline (Haswell / Zen 2 and
+          newer — AVX2, BMI2, FMA).
+
+          | file | what |
+          | --- | --- |
+          | `fingerprint-node-full-@@VERSION@@-linux-x86_64-v3` | full node — committee member: DKG, consensus, the dedup/seal plane, and the gRPC front door |
+          | `fingerprint-node-light-@@VERSION@@-linux-x86_64-v3` | light node — client-facing compute-only front end (serves fingerprints, not a committee member) |
+          | `fingerprint-cli-@@VERSION@@-linux-x86_64-v3` | operator CLI — `compute` / `batch` probes and `keygen` for a declared mesh |
+          | `SHA256SUMS` | sha256 of each file above |
+
+          ```bash
+          sha256sum -c SHA256SUMS   # run in the directory you downloaded them into
+          ```
+
+          ### Container image — GHCR, multi-arch (amd64 + arm64)
+
+          Bundles all three binaries; `node-full` is the entrypoint (override it for the
+          others). The operator supplies the config at run time — nothing is baked in.
+
+          ```bash
+          docker pull @@IMAGE@@:@@VERSION@@
+          ```
+          EOF
+            printf '\nTags published for this release: %s\n' "$tags_md"
+            cat <<'EOF'
+
+          ### Run it
+
+          ```bash
+          chmod +x fingerprint-node-full-@@VERSION@@-linux-x86_64-v3
+          # The complete effective baseline — every field, defaults active, required
+          # fields marked. Write your overrides against it.
+          ./fingerprint-node-full-@@VERSION@@-linux-x86_64-v3 --print-default-config
+          ./fingerprint-node-full-@@VERSION@@-linux-x86_64-v3 node0.conf
+          ```
+
+          A committee is `n` identical `node-full` processes (`n >= 3f+1`, so 4 is the
+          smallest), each given one HOCON config path.
+          [README](@@REPO_URL@@/blob/@@TAG@@/README.md#how-to-run) has a runnable
+          four-node example; [deploy/README](@@REPO_URL@@/blob/@@TAG@@/deploy/README.md)
+          covers the container deployment — config layout, ports and volumes.
+          EOF
+          } > RELEASE_BODY.md
+
+          sed -i \
+            -e "s|@@TAG@@|${RELEASE_TAG}|g" \
+            -e "s|@@VERSION@@|${version}|g" \
+            -e "s|@@IMAGE@@|${IMAGE}|g" \
+            -e "s|@@REPO_URL@@|${REPO_URL}|g" \
+            RELEASE_BODY.md
+          echo "----- RELEASE_BODY.md -----"; cat RELEASE_BODY.md
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          name: ${{ needs.resolve.outputs.tag }}
+          body_path: RELEASE_BODY.md
+          files: dist/*
+          fail_on_unmatched_files: true
+          # A pre-release (vX.Y.Z-rc1) is flagged as one and must NOT become the latest
+          # release — the same rule image-merge applies to :latest. GitHub rejects
+          # make_latest on a prerelease, so the two are computed from the one condition.
+          prerelease: ${{ contains(needs.resolve.outputs.tag, '-') }}
+          make_latest: ${{ !contains(needs.resolve.outputs.tag, '-') }}

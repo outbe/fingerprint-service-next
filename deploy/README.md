@@ -8,7 +8,7 @@ deployment topology, which are environment-specific).
 | File | Purpose |
 |---|---|
 | `Dockerfile` | Multi-stage build of `node-full` / `node-light` / `cli` (entrypoint `node-full`). The `pso-poseidon` dep is a git dependency pinned in `Cargo.lock`, so `cargo` fetches it — self-contained. |
-| `../.github/workflows/release.yml` | On a `vX.Y.Z` tag, builds the image multi-arch (amd64 + arm64, native runners) and publishes it to GHCR. |
+| `../.github/workflows/release.yml` | On a `vX.Y.Z` tag (cut automatically by `version.yml` on merge to `main`), builds the image multi-arch (amd64 + arm64, native runners) and publishes it to GHCR, builds the `x86-64-v3` Linux binaries (`node-full`, `node-light`, `cli`) with a `SHA256SUMS`, and creates the GitHub release with the changelog section, the assets and the image tags. |
 
 ## The published image
 
