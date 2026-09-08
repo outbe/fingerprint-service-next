@@ -51,6 +51,42 @@ pub enum DedupError {
         ctx: LoaderContext,
     },
 
+    /// A `Certify` named a cursor that is not sealed. There is no record to attach the
+    /// committee's statement to, and no handle message it could have been made over: the
+    /// message binds the record's count, fold and day. Deterministic on every node — the same
+    /// ordered log yields the same seal store — so it is a rejection, not a fault.
+    #[error("loader_context {ctx:?}: certify rejected — the batch is not sealed")]
+    CertifyUnsealed {
+        /// The unsealed cursor a certificate named.
+        ctx: LoaderContext,
+    },
+
+    /// A `Certify` carried a `group_key` that is not the one replicated state knows for its
+    /// `fs_epoch` (or named an epoch the finalized directory has no record of). Refused
+    /// **before** the signature is checked: a signature verifies against whatever key is
+    /// offered with it, so accepting a caller's key would let any party mint a certificate
+    /// under a key of its own and have every replica store it as the committee's.
+    #[error("loader_context {ctx:?}: certify rejected — group_key is not the committee's for epoch {fs_epoch}")]
+    CertifyKeyMismatch {
+        /// The cursor being certified.
+        ctx: LoaderContext,
+        /// The signing epoch the certificate declared.
+        fs_epoch: u32,
+    },
+
+    /// A `Certify`'s signature did not verify under the epoch's group key over the handle
+    /// message rebuilt from the record. Every replica rebuilds the same bytes from the same
+    /// finalized record and runs the same pairing, so this is a deterministic rejection — and
+    /// it is the check that makes the stored certificate mean something: state never holds a
+    /// signature it has not verified.
+    #[error("loader_context {ctx:?}: certify rejected — signature does not verify under epoch {fs_epoch}'s key")]
+    CertifyInvalidSignature {
+        /// The cursor being certified.
+        ctx: LoaderContext,
+        /// The signing epoch the certificate declared.
+        fs_epoch: u32,
+    },
+
     /// A **new** first-claim was attempted under a `ctx` that is already `SEALED` — the
     /// post-seal claim freeze (`ClaimAfterSeal`). A sealed batch's claim set is immutable,
     /// so growing it post-seal is refused; the whole `ClaimBatch` is rejected (leaving

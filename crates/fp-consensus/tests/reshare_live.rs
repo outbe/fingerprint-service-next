@@ -292,6 +292,8 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
                 need: N,
                 timeout: COMBINE_TIMEOUT,
                 active_generations: keep as usize,
+                // These live-consensus gates exercise the OPRF/keyring paths, not sealing.
+                seals: None,
             },
         );
         mailboxes.push(mailbox);

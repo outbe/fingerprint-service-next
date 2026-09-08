@@ -280,6 +280,18 @@ impl<S: FpSuite> EpochDirectory<S> {
         Some(Self::info(epoch, generation, rec, current_day))
     }
 
+    /// The epoch's group public key `PK_e`, if the epoch has been finalized — **generation-
+    /// invariant** (a reshare refreshes each `Y_i` under the same `PK_e`), so it is read off
+    /// whichever generation is retained.
+    ///
+    /// Day-independent on purpose, unlike [`Self::get`]: the caller is asking what key this
+    /// epoch's committee holds, not whether the epoch is currently serving. The `Certify`
+    /// apply is that caller — it must judge a certificate's declared key against the one
+    /// consensus finalized, on every replica, with no clock in the decision.
+    pub fn pk_e(&self, epoch: u32) -> Option<GroupKey<S>> {
+        self.epochs.get(&epoch)?.values().next_back().map(|rec| rec.pk_e)
+    }
+
     /// The newest finalized generation of `epoch`, if any.
     pub fn latest_generation(&self, epoch: u32) -> Option<u32> {
         self.epochs.get(&epoch)?.keys().next_back().copied()

@@ -4,8 +4,8 @@
 //! top-level `Config` (`node { }` identity, `committee { }` timing, plus the sections
 //! defined here: `dedup { }`, `fingerprint { }`, `grpc { }`, `log { }`). Everything
 //! reusable (the dedup / FS-consensus knobs, the accepted financial-institution identifier schemes, the
-//! gRPC listener, the log level) lives in this crate, and both binaries load via
-//! [`load`] (HOCON, not TOML).
+//! attester source — `attesters { }` or `l2 { }` — the gRPC listener, the log level) lives in this
+//! crate, and both binaries load via [`load`] (HOCON, not TOML).
 
 use std::net::SocketAddr;
 
@@ -139,6 +139,157 @@ impl FingerprintConfig {
     }
 }
 
+/// A statically provisioned attester set (`attesters { addresses = [...] }`) — for
+/// **compute-only and dev deployments**; a sealing node reads L2 ([`L2Config`]).
+///
+/// An attester is one per SRA infrastructure: the organisation's secp256k1 wallet key, named
+/// by its **Ethereum address**. The set of record is L2's `AttesterRegistry`, and a node that
+/// configures `l2 { }` reads it there; this list is the same set written down by hand, which
+/// changes only where it comes from — never the check the front door performs (recover the
+/// signer of a seal request, require the recovered address to be listed and to equal the one
+/// the request declares). What it cannot express is **suspension**: a list has no way to say
+/// "registered, but not right now", so a revocation here is an edit plus a restart.
+///
+/// **Mutually exclusive with `l2 { }`** — one node cannot have two answers to who may seal.
+///
+/// **Empty (the default) means no seals are accepted at all.** A node that was never told its
+/// attesters cannot authenticate one, and failing open on a missing section would silently turn
+/// an authenticated surface into an unauthenticated one. A compute-only deployment wants
+/// exactly this; a sealing node configures `l2 { }` (or, off-chain, lists its attesters here).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttestersConfig {
+    /// The accepted attester addresses, as 20-byte hex — with or without the `0x` prefix, in
+    /// any case (they are compared as bytes; EIP-55 checksums are neither required nor
+    /// verified). Every node of a network should carry the same list.
+    #[serde(default)]
+    pub addresses: Vec<String>,
+}
+
+impl AttestersConfig {
+    /// The parsed 20-byte addresses, or an error naming the offending entry.
+    ///
+    /// Validated at startup so a mistyped address is a boot failure rather than a seal that is
+    /// refused in production for a reason nobody can see. Duplicates are refused too: a list
+    /// that names one attester twice is a config someone edited without reading, and silently
+    /// deduplicating it would hide that.
+    pub fn addresses(&self) -> anyhow::Result<Vec<[u8; 20]>> {
+        let mut out = Vec::with_capacity(self.addresses.len());
+        for entry in &self.addresses {
+            let hex = entry.strip_prefix("0x").or_else(|| entry.strip_prefix("0X")).unwrap_or(entry);
+            let bytes = hex::decode(hex).map_err(|e| {
+                anyhow::anyhow!("attesters.addresses: `{entry}` is not hex ({e})")
+            })?;
+            let address: [u8; 20] = bytes.try_into().map_err(|_| {
+                anyhow::anyhow!("attesters.addresses: `{entry}` is not a 20-byte address")
+            })?;
+            if out.contains(&address) {
+                anyhow::bail!("attesters.addresses: `{entry}` is listed twice");
+            }
+            out.push(address);
+        }
+        Ok(out)
+    }
+}
+
+/// The L2 attester-registry read (`l2 { rpc_url = "…", … }`) — **the** source of the
+/// attester set for a sealing node.
+///
+/// The co-located PSO L2 node exposes its finalized `AttesterRegistry` over JSON-RPC on its
+/// attester port (`attesters_snapshot`); this node polls it, keeps a snapshot, and answers
+/// the seal path's membership test from that (`fp_l2::L2AttesterRegistry`).
+///
+/// **The presence of this section selects the L2 source**, and it is mutually exclusive with
+/// a non-empty [`AttestersConfig::addresses`] — one node cannot have two answers to "who may
+/// seal here". The binary rejects a config carrying both, naming both keys.
+///
+/// Every value is validated at load ([`Self::validate`]), so a typo is a boot failure and
+/// never a production seal refused for a reason invisible from the config file.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct L2Config {
+    /// REQUIRED. The L2 node's attester JSON-RPC endpoint — `http://127.0.0.1:8546` for the
+    /// co-located node. Must be an `http`/`https` URL with a host.
+    pub rpc_url: String,
+    /// How often to call `attesters_snapshot`, in seconds (default 5, minimum 1). This is
+    /// the worst-case lag between an L2 revocation and this node refusing that attester.
+    #[serde(default = "L2Config::default_poll_secs")]
+    pub poll_secs: u64,
+    /// How old the installed snapshot may be and still admit anyone, in seconds (default
+    /// 600). Past it the node **admits nobody** — a registry that keeps honouring an
+    /// attester L2 revoked ten minutes ago is worse than one that refuses everyone, because
+    /// the revocation is the urgent half of the set. Must be greater than `poll_secs`, so a
+    /// single slow poll cannot age the snapshot out.
+    #[serde(default = "L2Config::default_max_stale_secs")]
+    pub max_stale_secs: u64,
+    /// How long the boot waits for the FIRST snapshot, in seconds (default 30). None in that
+    /// window ⇒ the node refuses to start, rather than coming up healthy and answering
+    /// `PERMISSION_DENIED` to every seal. `0` means "do not wait at all", which only makes
+    /// sense against an L2 node that is already serving.
+    #[serde(default = "L2Config::default_boot_wait_secs")]
+    pub boot_wait_secs: u64,
+}
+
+impl L2Config {
+    /// Poll cadence in seconds (default `5`).
+    fn default_poll_secs() -> u64 {
+        5
+    }
+    /// Staleness horizon in seconds (default `600`).
+    fn default_max_stale_secs() -> u64 {
+        600
+    }
+    /// Boot wait for the first snapshot in seconds (default `30`).
+    fn default_boot_wait_secs() -> u64 {
+        30
+    }
+
+    /// Reject an unusable section at load — an `rpc_url` that is not an http(s) URL, a poll
+    /// cadence of zero (a hot loop against the L2 node), or a staleness horizon at or below
+    /// the cadence (one slow poll would then age the snapshot out and stop every seal).
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let url = url::Url::parse(&self.rpc_url)
+            .map_err(|e| anyhow::anyhow!("l2.rpc_url: `{}` is not a URL ({e})", self.rpc_url))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            anyhow::bail!(
+                "l2.rpc_url: `{}` must be an http or https URL (got scheme `{}`)",
+                self.rpc_url,
+                url.scheme()
+            );
+        }
+        if url.host().is_none() {
+            anyhow::bail!("l2.rpc_url: `{}` has no host", self.rpc_url);
+        }
+        if self.poll_secs < 1 {
+            anyhow::bail!("l2.poll_secs must be at least 1 (got {})", self.poll_secs);
+        }
+        if self.max_stale_secs <= self.poll_secs {
+            anyhow::bail!(
+                "l2.max_stale_secs ({}) must be greater than l2.poll_secs ({}) — otherwise one \
+                 slow poll ages the snapshot out and every seal is refused",
+                self.max_stale_secs,
+                self.poll_secs
+            );
+        }
+        Ok(())
+    }
+
+    /// The poll cadence.
+    pub fn poll(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.poll_secs)
+    }
+
+    /// The staleness horizon.
+    pub fn max_stale(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.max_stale_secs)
+    }
+
+    /// The boot wait for the first snapshot.
+    pub fn boot_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.boot_wait_secs)
+    }
+}
+
 /// The gRPC front-door listener.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -240,6 +391,10 @@ mod tests {
         dedup: DedupConfig,
         #[serde(default)]
         fingerprint: FingerprintConfig,
+        #[serde(default)]
+        attesters: AttestersConfig,
+        #[serde(default)]
+        l2: Option<L2Config>,
         grpc: GrpcConfig,
         #[serde(default)]
         log: LogConfig,
@@ -291,6 +446,120 @@ mod tests {
         assert!(err.contains("fingerprint.financial_institution_id_schemes"), "error should name the key, got: {err}");
     }
 
+    /// `attesters { addresses = [...] }` parses hex with or without `0x`, in any case, and an
+    /// omitted section means NO attesters — a node that cannot name its attesters accepts no
+    /// seals rather than accepting everyone.
+    #[test]
+    fn hocon_attester_addresses() {
+        let src = r#"
+            grpc { listen = "0.0.0.0:1" }
+            attesters { addresses = [
+              "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf",
+              "2B5AD5C4795C026514F8317C7A215E218DCCD6CF",
+            ] }
+        "#;
+        let s: Sample = load_str(src).unwrap();
+        let parsed = s.attesters.addresses().expect("valid addresses");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(hex::encode(parsed[0]), "7e5f4552091a69125d5dfcb7b8c2659029395bdf", "0x stripped");
+        assert_eq!(hex::encode(parsed[1]), "2b5ad5c4795c026514f8317c7a215e218dccd6cf", "case-insensitive");
+
+        let none: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap();
+        assert!(none.attesters.addresses.is_empty(), "no section ⇒ no attesters");
+        assert!(none.attesters.addresses().unwrap().is_empty());
+    }
+
+    /// A malformed or repeated address is a config error naming the offending entry — at
+    /// startup, not at the first refused seal.
+    #[test]
+    fn bad_attester_addresses_are_errors() {
+        let cases = [
+            (r#"["0xzz5f4552091a69125d5dfcb7b8c2659029395bdf"]"#, "not hex"),
+            (r#"["0x7e5f4552091a69125d5dfcb7b8c2659029395b"]"#, "not a 20-byte address"),
+            (r#"["0x7e5f4552091a69125d5dfcb7b8c2659029395bdfaa"]"#, "not a 20-byte address"),
+            (
+                r#"["0x7e5f4552091a69125d5dfcb7b8c2659029395bdf", "7E5F4552091A69125D5DFCB7B8C2659029395BDF"]"#,
+                "listed twice",
+            ),
+        ];
+        for (addresses, expected) in cases {
+            let src = format!(r#"grpc {{ listen = "0.0.0.0:1" }}, attesters {{ addresses = {addresses} }}"#);
+            let s: Sample = load_str(&src).unwrap();
+            let err = s.attesters.addresses().expect_err("must reject").to_string();
+            assert!(err.contains("attesters.addresses"), "error should name the key, got: {err}");
+            assert!(err.contains(expected), "error should say `{expected}`, got: {err}");
+        }
+    }
+
+    /// `l2 { }` parses, defaults every knob but `rpc_url`, and is ABSENT unless written —
+    /// its presence is what selects the L2 attester source.
+    #[test]
+    fn hocon_l2_section() {
+        let s: Sample = load_str(
+            r#"grpc { listen = "0.0.0.0:1" }, l2 { rpc_url = "http://127.0.0.1:8546" }"#,
+        )
+        .unwrap();
+        let l2 = s.l2.expect("the section is present");
+        assert_eq!(l2.rpc_url, "http://127.0.0.1:8546");
+        assert_eq!(l2.poll_secs, 5);
+        assert_eq!(l2.max_stale_secs, 600);
+        assert_eq!(l2.boot_wait_secs, 30);
+        assert_eq!(l2.poll(), std::time::Duration::from_secs(5));
+        assert_eq!(l2.max_stale(), std::time::Duration::from_secs(600));
+        assert_eq!(l2.boot_wait(), std::time::Duration::from_secs(30));
+        l2.validate().expect("the default shape is valid");
+
+        let overridden: Sample = load_str(
+            r#"grpc { listen = "0.0.0.0:1" }
+               l2 { rpc_url = "https://l2.example.net/rpc", poll_secs = 2, max_stale_secs = 60, boot_wait_secs = 5 }"#,
+        )
+        .unwrap();
+        let l2 = overridden.l2.expect("present");
+        assert_eq!((l2.poll_secs, l2.max_stale_secs, l2.boot_wait_secs), (2, 60, 5));
+        l2.validate().expect("valid");
+
+        let none: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap();
+        assert!(none.l2.is_none(), "no section ⇒ no L2 source");
+    }
+
+    /// Every rejected `l2 { }` shape names the key it rejected — at load, not at the first
+    /// poll.
+    #[test]
+    fn bad_l2_settings_are_errors() {
+        let cases = [
+            (r#"rpc_url = "ws://127.0.0.1:8546""#, "l2.rpc_url"),
+            (r#"rpc_url = "127.0.0.1:8546""#, "l2.rpc_url"),
+            (r#"rpc_url = "http://""#, "l2.rpc_url"),
+            (r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 0"#, "l2.poll_secs"),
+            (
+                r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 60, max_stale_secs = 60"#,
+                "l2.max_stale_secs",
+            ),
+            (
+                r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 60, max_stale_secs = 30"#,
+                "l2.max_stale_secs",
+            ),
+        ];
+        for (body, expected) in cases {
+            let src = format!(r#"grpc {{ listen = "0.0.0.0:1" }}, l2 {{ {body} }}"#);
+            let s: Sample = load_str(&src).unwrap_or_else(|e| panic!("{body} should parse: {e}"));
+            let err = s.l2.expect("present").validate().expect_err("must reject").to_string();
+            assert!(err.contains(expected), "error should name `{expected}`, got: {err}");
+        }
+    }
+
+    /// An unknown key inside `l2 { }` is refused (`deny_unknown_fields`) — a mistyped knob
+    /// must not silently keep its default.
+    #[test]
+    fn an_unknown_l2_key_is_refused() {
+        let err = load_str::<Sample>(
+            r#"grpc { listen = "0.0.0.0:1" }, l2 { rpc_url = "http://127.0.0.1:8546", pol_secs = 2 }"#,
+        )
+        .expect_err("must reject")
+        .to_string();
+        assert!(err.contains("pol_secs"), "the error names the offending key, got: {err}");
+    }
+
     /// Every default VALUE pinned on a default-constructed section — the config-default
     /// packing (free fns → associated fns) must not move a single number.
     #[test]
@@ -304,6 +573,7 @@ mod tests {
         assert_eq!(dedup.rollover_lead_days, 2);
         assert_eq!(dedup.active_generations, 3);
         assert_eq!(FingerprintConfig::default().financial_institution_id_schemes, ["dbc", "aba"]);
+        assert!(AttestersConfig::default().addresses.is_empty(), "no attesters unless configured");
         assert_eq!(LogConfig::default().level, "info");
     }
 

@@ -6,6 +6,8 @@
 //! the fault model, and the `H2` finalizer, and supplies the OPRF formulas as
 //! overridable defaults.
 //!
+//! - [`attester`] — the attester identity: the organisation's secp256k1 wallet key,
+//!   named by its Ethereum address, recovered from a seal request's signature.
 //! - [`primitive`] — the swappable field-hash trait + instance (the BLS variant
 //!   is commonware's own `Variant`).
 //! - [`suite`] — the [`FpSuite`] trait + default formulas. The production
@@ -21,17 +23,21 @@
 //!   client:      [k_e]P  = unblind(sigma, rho);  F = finalize([k_e]P)
 //! ```
 
+pub mod attester;
 pub mod epoch;
 pub mod error;
 pub mod field;
 pub mod primitive;
 pub mod rng;
+pub mod seal;
 pub mod suite;
 
+pub use attester::{recover_attester, AttesterSigError, ATTESTER_ADDRESS_LEN, ATTESTER_SIG_LEN};
 pub use epoch::EpochStatus;
 pub use error::Error;
 pub use field::{fr_from_be32, fr_to_be32};
 pub use rng::{csprng, try_csprng, ChaCha20Rng, CryptoRng};
+pub use seal::{handle_message, seal_request_message, HANDLE_DOMAIN, SEAL_REQUEST_DOMAIN};
 pub use suite::{FpSuite, GroupKey, IdentityPublic, Point};
 
 // Re-export the commonware spine types that appear in the public OPRF surface,
@@ -85,4 +91,8 @@ impl FpSuite for PsoFpV1 {
 
     const DST_H2C: &'static [u8] = b"PSO-FP-v1-H2C_BLS12381G1_XMD:SHA-256_SSWU_RO_";
     const DST_F: &'static [u8] = b"PSO-FP-v1-F";
+    // The seal-handle tag: the same RFC 9380 suite string as `DST_H2C`, with `SEAL` in place
+    // of `H2C`. Delivered to the BDP with every seal (it hardcodes no committee constant),
+    // and the ONLY thing separating a handle signature from an OPRF evaluation under `k_e`.
+    const DST_SEAL: &'static [u8] = b"PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_";
 }

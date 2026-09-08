@@ -132,6 +132,7 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
                     need,
                     timeout: Duration::from_secs(5),
                     active_generations: 1,
+                    seals: None, // no seal state in this gate; no `"H"` is answered
                 },
             );
             node_mailboxes.push(mailbox); // held for the test's lifetime
@@ -189,6 +190,7 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
                 need: fetched_need,
                 timeout: Duration::from_secs(5),
                 active_generations: 1,
+                seals: None, // no seal state in this gate; no `"H"` is answered
             },
         );
         let backend = DirectGateway::new(combine);
@@ -296,6 +298,7 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
                     need,
                     timeout: Duration::from_secs(5),
                     active_generations: 1,
+                    seals: None, // no seal state in this gate; no `"H"` is answered
                 },
             );
             node_mailboxes.push(mailbox); // held for the test's lifetime
@@ -356,6 +359,7 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
                 need,
                 timeout: Duration::from_secs(5),
                 active_generations: 3,
+                seals: None, // no seal state in this gate; no `"H"` is answered
             },
         );
         for (e, d) in dealt.iter().enumerate().take(3) {

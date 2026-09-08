@@ -17,6 +17,17 @@
 //! against the epoch's finalized `PK_e` **before** returning (the aggregator is
 //! untrusted; a shard it cannot verify is an error, never a wrong `F`).
 //!
+//! ## The seal certificate
+//!
+//! [`OprfBackend::sign_seal_handle`] is the same committee, the same epoch key and the same
+//! gather round — a seal handle is threshold-signed under `PK_e` with a seal-specific
+//! hash-to-curve domain ([`FpSuite::DST_SEAL`](fp_core::FpSuite::DST_SEAL)), so no separate
+//! signing key exists. It signs under the epoch [`OprfBackend::signing_epoch`] reports —
+//! whichever one this node's shares serve now — not under the sealed batch's own epoch. Like `fingerprint_batch`, the backend **must verify its own result**
+//! before returning it (`FpSuite::verify_handle`): a certificate this service cannot verify
+//! is one the BDP enclave would refuse a network hop later, and there is nothing to gain by
+//! discovering that there. The service re-checks the wire bytes on top of that.
+//!
 //! ## Error mapping (the BDP pattern, see [`crate::error`])
 //!
 //! [`OprfBackendError`] is **typed** so the central [`FpError`](crate::error::FpError)
@@ -53,6 +64,28 @@ pub enum OprfBackendError {
     Failed(String),
 }
 
+/// A committee signature over a seal handle, in the exact form the seal response carries it
+/// — the three values the BDP enclave verifies under and then discloses on the wire, bound
+/// into its own signature (`bank-data-provider`, `docs/rfc/0015-batch-seal.md`).
+///
+/// The key and the tag travel per seal because the BDP configures no committee: it pins no
+/// group key, no committee id and no tag, and verifies under exactly what it was handed.
+/// Whether that key is the committee's real key for the epoch is L2's question, answered
+/// against the on-chain epoch directory.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HandleCertificate {
+    /// The committee's threshold public key for the signing epoch: BLS12-381 **G2,
+    /// compressed, 96 bytes**.
+    pub group_key: Vec<u8>,
+    /// The RFC 9380 hash-to-curve domain separation tag the signature verifies under —
+    /// non-empty ASCII, the service's own protocol constant, delivered so the BDP hardcodes
+    /// nothing.
+    pub dst: String,
+    /// The threshold BLS signature over the handle message: BLS12-381 **G1, compressed,
+    /// 48 bytes**.
+    pub signature: Vec<u8>,
+}
+
 /// The async OPRF seam the front door drives: evaluate a batch of canonical
 /// preimages (all in one epoch) to their fingerprints `F`. Implemented over the
 /// in-process committee and the distributed gateway by the binary's wiring (and by
@@ -66,4 +99,36 @@ pub trait OprfBackend: Send + Sync + 'static {
         epoch: u32,
         preimages: Vec<Vec<u8>>,
     ) -> impl Future<Output = Result<Vec<Fr>, OprfBackendError>> + Send;
+
+    /// The committee signing epoch this node would sign under **right now** — the newest
+    /// epoch whose share it holds Live. `None` when it holds none (a light front door, or a
+    /// node before its first epoch opens), which is a normal "no certificate" answer.
+    ///
+    /// The seal path asks this instead of signing under the sealed batch's own epoch: a batch
+    /// sealed after a rollover must still be certifiable, and by then the shares of the epoch
+    /// its claims were pooled under may be erased. The epoch this returns is bound into the
+    /// signed message, so a certificate always names the key that actually made it.
+    fn signing_epoch(&self) -> impl Future<Output = Option<u32>> + Send;
+
+    /// Threshold-sign the seal handle of the batch `ctx` for `fs_epoch`, returning the
+    /// certificate the seal response carries.
+    ///
+    /// `ctx` is what travels to the committee: each node rebuilds the handle message from its
+    /// own finalized seal record (a node cannot be asked to sign bytes its state does not
+    /// establish). `message` is the CALLER's rendering of those same bytes — the frozen
+    /// `bdp-fs-handle-v3` layout, [`fp_core::seal::handle_message`] — used locally to derive
+    /// the point the gathered shards are verified against, and to check the result. The two
+    /// agree exactly when the caller and the committee agree about the batch, which is the
+    /// property being relied on rather than assumed.
+    ///
+    /// One committee round per seal. The implementation MUST verify the combined signature
+    /// under the epoch's `PK_e` before returning it (see the module docs), so an `Ok` here
+    /// means "this certificate verifies", never "the nodes said so". An epoch the deployment
+    /// does not serve is [`OprfBackendError::UnknownEpoch`].
+    fn sign_seal_handle(
+        &self,
+        fs_epoch: u32,
+        ctx: [u8; 32],
+        message: Vec<u8>,
+    ) -> impl Future<Output = Result<HandleCertificate, OprfBackendError>> + Send;
 }

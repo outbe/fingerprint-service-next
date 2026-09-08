@@ -5,15 +5,19 @@
 //!
 //! - [`EvalActor`] / [`EvalMailbox`] / [`CombineHandle`] — the host's **one** Evaluate actor.
 //!   On its single channel it answers a peer's `"Q"` (computing its shard, S2-validating via
-//!   [`FpNode::evaluate_wire`](fp_node::FpNode::evaluate_wire)), routes inbound `"S"` shards to
-//!   the round that asked for them, serves a peer's remote `"C"`, and gathers this host's own
-//!   rounds — contributing its own shard **in-process**, since a self-addressed p2p send is
+//!   [`FpNode::evaluate_wire`](fp_node::FpNode::evaluate_wire)) and a peer's `"H"` (signing a
+//!   seal handle with the same share, over a point it hashes itself), routes inbound `"S"`
+//!   shards to the round that asked for them, serves a peer's remote `"C"`, and gathers this
+//!   host's own rounds — contributing its own shard **in-process**, since a self-addressed p2p send is
 //!   silently discarded. [`EvalMailbox`] is its lifecycle surface (status verdicts, reshared
 //!   shares, generation rolls); [`CombineHandle`] is the front door's gather seam.
 //! - [`DirectGateway`] — the front door's **in-process** OPRF backend over a
 //!   [`CombineHandle`]: blind → gather+combine → **verify `σ` against `PK_e`** (the trust
 //!   anchor; the aggregator stays untrusted even though it is co-resident with a share holder)
-//!   → unblind → finalize, via its inherent `fingerprint_batch`.
+//!   → unblind → finalize, via its inherent `fingerprint_batch`. It also runs the **seal
+//!   certificate** path (`sign_seal_handle`): the same gather round over a `"H"` fan-out,
+//!   combining to `[k_e]·H_seal(message)` and re-verifying it under `PK_e` before it leaves
+//!   the process.
 //! - [`GatewayClient`] — the **remote** OPRF backend for a host that gathers nothing itself:
 //!   blinds, sends `"C"` to one serving host, verifies the returned `σ` against `PK_e`,
 //!   unblinds, finalizes. Its `fingerprint_batch` mirrors [`DirectGateway`]'s, so the gRPC
@@ -58,7 +62,7 @@ pub use dkg::{
 };
 
 pub mod eval;
-pub use eval::{CombineHandle, EvalActor, EvalConfig, EvalMailbox, EvalMessage};
+pub use eval::{CombineHandle, EvalActor, EvalConfig, EvalMailbox, EvalMessage, SealLookup};
 
 pub use client::{FrontdoorMessage, GatewayClient};
 pub use frame::POINT_LEN;

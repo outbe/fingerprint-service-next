@@ -12,11 +12,32 @@ use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::Sender;
 use commonware_runtime::{Clock, Spawner};
 use futures::channel::{mpsc, oneshot};
-use fp_core::{EpochStatus, GroupKey, Point, Share, Sharing};
+use fp_core::{EpochStatus, FpSuite, GroupKey, Point, Share, Sharing};
 use fp_node::FpNode;
 
-use crate::gather::{GatherRound, Membership};
+use fp_state::dedup::{LoaderContext, SealRecord};
+use futures::future::BoxFuture;
+
+use crate::gather::{GatherRound, Membership, RequestKind};
 use crate::{OprfError, Suite, Var};
+
+/// This host's read side of finalized seal state — the ONLY thing a `"H"` frame may be
+/// answered from.
+///
+/// A node asked to sign a seal handle does not receive the bytes to sign; it receives a
+/// cursor, looks the cursor up here, and rebuilds the message from the record it finds. So
+/// this trait is the boundary that makes "a signer signs only what its own state establishes"
+/// enforceable: no record, no signature.
+///
+/// It is a trait (and not, say, an `FsMailbox`) because fp-p2p must not depend on the
+/// consensus engine — the same seam shape `fp-grpc`'s `DedupBackend` uses, adapted by the
+/// binary at wiring time over exactly the read `GetSealedBatch` serves.
+pub trait SealLookup: Send + Sync + 'static {
+    /// The finalized seal record for `ctx`, or `None` if this node's state does not establish
+    /// one (unsealed, or not yet applied here). Boxed rather than an `async fn` so the actor
+    /// can hold this behind `dyn`.
+    fn seal_of(&self, ctx: LoaderContext) -> BoxFuture<'_, Option<SealRecord>>;
+}
 
 /// Everything [`EvalActor::start`](crate::EvalActor::start) needs besides the runtime
 /// context: the host's single `EVAL` channel pair, its identity and share ring, the seed
@@ -50,6 +71,10 @@ pub struct EvalConfig<S, R> {
     /// The pinned-view retention window, kept **per epoch** (equal to the node ring's and
     /// the directory's). The actor clamps it to ≥ 1.
     pub active_generations: usize,
+    /// This host's finalized seal state, if it has any — the source every `"H"` answer is
+    /// rebuilt from. `None` on a host with no replicated dedup state (a light front door),
+    /// which then answers no `"H"` at all, exactly as a share-less host answers no `"Q"`.
+    pub seals: Option<Arc<dyn SealLookup>>,
 }
 
 /// The actor's protocol: the keyring lifecycle AND the round/view bookkeeping, in one
@@ -84,6 +109,10 @@ pub enum EvalMessage {
     /// [`OprfError::UnknownEpoch`]. The gather half of S4: the node ring erases the share
     /// (via `ApplyStatuses`), this stops the serving.
     RetireEpoch { epoch: u32 },
+    /// Which epoch this host would **sign** under right now: the newest epoch it holds a Live
+    /// share for and has a view of. `None` on a host that holds none (light, pre-boot, or
+    /// mid-rollover). Answered by the actor because it is the owner of both maps.
+    SigningEpoch { reply: oneshot::Sender<Option<u32>> },
 }
 
 /// What one round is pinned to, as decided by the actor (the [`EvalMessage::BeginRound`]
@@ -218,9 +247,91 @@ where
             epoch,
             generation,
             blinded,
+            kind: RequestKind::Oprf,
         }
         .run()
         .await?;
         Ok((combined, pk_e))
+    }
+
+    /// The epoch this host would sign a seal handle under right now — the newest one whose
+    /// share is Live here and whose view it holds. `None` when it holds none.
+    ///
+    /// The seal path needs this because a certificate is signed under the **live** epoch, not
+    /// under the epoch the batch's claims were pooled in: a batch sealed after a rollover must
+    /// still be certifiable, and the shares of the pool's epoch may already be erased.
+    pub async fn signing_epoch(&self) -> Option<u32> {
+        let (reply, rx) = oneshot::channel();
+        self.to_actor.unbounded_send(EvalMessage::SigningEpoch { reply }).ok()?;
+        rx.await.ok().flatten()
+    }
+
+    /// Threshold-sign the **seal handle** of the cursor `ctx` for `epoch`: fan the CURSOR out
+    /// to the committee, gather `need` verified shards of the pinned generation — including
+    /// this host's own, computed in-process — and combine to `[k_e]·H_seal(message)`; returns
+    /// the signature **plus the pinned view's `PK_e`**, the key the caller must publish it
+    /// under.
+    ///
+    /// `message` is this host's own rendering of the handle — rebuilt from the seal record it
+    /// holds — and is used **locally only**: it is the point every gathered shard is verified
+    /// against, and the point this host's own shard is computed over. It never goes on the
+    /// wire. Every other signer rebuilds the message from its own state, so a host whose
+    /// `message` disagrees with the committee's simply gathers nothing that verifies — which
+    /// is the intended outcome, not an error to handle.
+    ///
+    /// The same round as [`combine`](Self::combine) in every respect that matters (one
+    /// `BeginRound` hop, the same fan-out, the same per-shard verify against `Y_{e,i}`, the
+    /// same Lagrange recovery) with the one deliberate difference described on
+    /// [`RequestKind`]: the point being signed is derived by each signer from state, not
+    /// supplied by the caller.
+    ///
+    /// One frame per seal, so this rides the EVAL channel and its existing quota.
+    /// An unknown/retired epoch fails [`OprfError::UnknownEpoch`]; the signature is
+    /// returned unverified against `PK_e`, exactly as `combine` returns σ unverified — the
+    /// caller (the front door) is the trust anchor and re-checks it.
+    pub async fn sign_handle(
+        &self,
+        epoch: u32,
+        ctx: &[u8; 32],
+        message: &[u8],
+    ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
+        // Same unbounded round inbox, same rationale as `combine`.
+        let (tx, mut inbox) = mpsc::unbounded();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.to_actor
+            .unbounded_send(EvalMessage::BeginRound { epoch, inbox: tx.clone(), reply: reply_tx })
+            .map_err(|_| OprfError::Transport("eval actor closed".into()))?;
+        let RoundStart { rid, generation, sharing, membership, local, me } = reply_rx
+            .await
+            .map_err(|_| OprfError::Transport("eval actor closed".into()))?
+            .ok_or(OprfError::UnknownEpoch(epoch))?;
+        let pk_e = *sharing.public();
+        // The verification point, computed HERE the same way every node computes it.
+        let point = [Suite::handle_point(message)];
+        let mut sender = self.sender.clone();
+        let combined = GatherRound {
+            sender: &mut sender,
+            inbox: &mut inbox,
+            inbox_tx: &tx,
+            me: &me,
+            local,
+            m: &membership,
+            sharing: &sharing,
+            need: self.need,
+            clock: &self.clock,
+            timeout: self.timeout,
+            rid,
+            epoch,
+            generation,
+            blinded: &point,
+            kind: RequestKind::Handle(ctx),
+        }
+        .run()
+        .await?;
+        let signature = combined
+            .into_iter()
+            .next()
+            .ok_or_else(|| OprfError::Combine("handle round combined no signature".into()))?;
+        Ok((signature, pk_e))
     }
 }

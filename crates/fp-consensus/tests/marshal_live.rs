@@ -40,6 +40,13 @@ fn fold_of(won: &[([u8; 32], LoaderContext)]) -> [u8; 32] {
 
 const N: u32 = 4;
 
+/// The attester address and per-attempt seal id every `Seal` in this harness carries. The
+/// signature check that establishes them lives at the gRPC front door (`fp-grpc`), which is not
+/// in this test's stack; here they are what the front door would already have verified, and what
+/// the replicated record must carry back unchanged.
+const ATTESTER: [u8; 20] = [0xA7; 20];
+const SEAL_ID: [u8; 32] = [0x5D; 32];
+
 #[test]
 fn live_marshal_fs_converges() {
     let namespace = b"fp-fs".to_vec();
@@ -171,7 +178,7 @@ fn live_marshal_fs_converges() {
 
         // Seal count binding (FR-3 weak form), over the replicated log. Seal-before-claims:
         // a cursor with no finalized first-claims is deterministically rejected.
-        let premature = fs_handles[0].seal(LoaderContext::new([30; 32]), 1, [0; 32]).await;
+        let premature = fs_handles[0].seal(LoaderContext::new([30; 32]), 1, [0; 32], ATTESTER, SEAL_ID).await;
         assert!(
             matches!(
                 premature,
@@ -185,7 +192,7 @@ fn live_marshal_fs_converges() {
         );
 
         // The losing cursor's duplicate never entered its pool — its seal is rejected too.
-        let loser = fs_handles[2].seal(LoaderContext::new([20; 32]), 1, [0; 32]).await;
+        let loser = fs_handles[2].seal(LoaderContext::new([20; 32]), 1, [0; 32], ATTESTER, SEAL_ID).await;
         assert!(
             matches!(
                 loser,
@@ -200,18 +207,49 @@ fn live_marshal_fs_converges() {
 
         // Seal after all claims: cursor 10 won exactly one first-claim; a matching count
         // seals — submitted on a DIFFERENT node than the one that claimed.
+        let ctx_10 = LoaderContext::new([10; 32]);
+        let fold_10 = fold_of(&[([1; 32], ctx_10)]);
         let sealed = fs_handles[1]
-            .seal(LoaderContext::new([10; 32]), 1, fold_of(&[([1; 32], LoaderContext::new([10; 32]))]))
+            .seal(ctx_10, 1, fold_10, ATTESTER, SEAL_ID)
             .await
             .expect("seal finalized");
         assert_eq!(sealed.record.count, 1);
+        // The record also carries what the committee will SIGN into the seal handle: the
+        // fs-epoch of the single live pool the sum binding established (the claims above were
+        // made in epoch 0 — never a declared value, the `Seal` command carries no epoch), and
+        // the consensus day of the applying block. Both are FS-established facts, which is
+        // what lets the enclave certify a day the committee stated.
+        assert_eq!(sealed.record.fs_epoch, 0, "the pool epoch the claims were made under");
+        // Day 0: the deterministic runtime's clock starts at the Unix epoch and this harness
+        // runs on `Calendar::production(0)`, so every block in it stamps day 0. The value is
+        // the BLOCK's, not the caller's — nothing in the `Seal` command carries a day.
+        assert_eq!(sealed.record.worldwide_day, 0, "the consensus day of the applying block");
+        // ...and the attester pair the front door established, carried verbatim through
+        // consensus onto every replica's record — the remaining two inputs to the handle
+        // message, and what makes a read-path certificate possible at all.
+        assert_eq!(sealed.record.attester, ATTESTER, "the verified attester address");
+        assert_eq!(sealed.record.seal_id, SEAL_ID, "the signed attempt id");
 
-        // Replay: an identical re-seal is an idempotent no-op returning the same record.
+        // Replay: an identical re-seal is an idempotent no-op returning the same record —
+        // INCLUDING the signed epoch/day, so a retried seal answers over the identical message.
         let replay = fs_handles[0]
-            .seal(LoaderContext::new([10; 32]), 1, fold_of(&[([1; 32], LoaderContext::new([10; 32]))]))
+            .seal(ctx_10, 1, fold_10, ATTESTER, SEAL_ID)
             .await
             .expect("re-seal finalized");
         assert_eq!(replay, sealed, "identical re-seal must return the original record");
+
+        // Equivocation over the replicated log: the SAME cursor, count and fold under a
+        // different attempt id is a `SealConflict` on every node — one sealed cursor may not
+        // carry two certificates naming different attempts. (The identical tuple above stayed
+        // idempotent, so this refusal is about the attester pair and nothing else.)
+        let other_attempt = fs_handles[3].seal(ctx_10, 1, fold_10, ATTESTER, [0x11; 32]).await;
+        assert!(
+            matches!(
+                other_attempt,
+                Err(FsSubmitError::Rejected(FsRejection::Dedup(DedupError::SealConflict { .. })))
+            ),
+            "a re-seal under another seal_id must conflict, got {other_attempt:?}"
+        );
 
         // ClaimAfterSeal freeze (over the replicated log): a NEW claim under the now-SEALED
         // cursor 10 is rejected on every node — submitted on a DIFFERENT node than sealed.
@@ -546,7 +584,8 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         // A mis-declared seal of the recovered pool is rejected DETERMINISTICALLY — the same
         // typed rejection whether submitted through the restarted node or a survivor (the
         // bindings run inside the replicated apply, so every node computes it identically).
-        let wrong = restarted.seal(LoaderContext::new([10; 32]), 5, [0; 32]).await;
+        let wrong =
+            restarted.seal(LoaderContext::new([10; 32]), 5, [0; 32], ATTESTER, SEAL_ID).await;
         assert!(
             matches!(
                 wrong,
@@ -558,7 +597,8 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
             ),
             "a mis-declared seal must be rejected after the restart, got {wrong:?}"
         );
-        let wrong_peer = fs_handles[0].seal(LoaderContext::new([10; 32]), 5, [0; 32]).await;
+        let wrong_peer =
+            fs_handles[0].seal(LoaderContext::new([10; 32]), 5, [0; 32], ATTESTER, SEAL_ID).await;
         assert!(
             matches!(
                 wrong_peer,
@@ -576,7 +616,13 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         // documented loud liveness gap: the pool was not rebuilt on recovery, so this exact
         // seal was rejected `SealCountMismatch { counted: 0 }`.
         let sealed = restarted
-            .seal(LoaderContext::new([10; 32]), 1, fold_of(&[([1; 32], LoaderContext::new([10; 32]))]))
+            .seal(
+                LoaderContext::new([10; 32]),
+                1,
+                fold_of(&[([1; 32], LoaderContext::new([10; 32]))]),
+                ATTESTER,
+                SEAL_ID,
+            )
             .await
             .expect("a post-restart seal of a pre-restart cursor must bind");
         assert_eq!(sealed.record.count, 1);

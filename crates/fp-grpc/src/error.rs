@@ -58,6 +58,12 @@ pub enum FpError {
     /// A claim/seal was rejected or could not be finalized by consensus.
     #[error("dedup rejected: {0}")]
     DedupRejected(String),
+    /// The request did not authenticate as a trusted attester: its signature recovered no
+    /// signer, recovered an address other than the one it declared, or recovered an address
+    /// this deployment does not hold as active. An authorisation failure, not a bad argument —
+    /// the request is well-formed, it simply is not allowed to seal.
+    #[error("attester rejected: {0}")]
+    AttesterRejected(String),
     /// An unexpected internal failure.
     #[error("internal error: {0}")]
     Internal(String),
@@ -144,6 +150,12 @@ pub fn fp_error_to_status(err: FpError) -> Status {
             "DedupRejectedError",
             &errpb::DedupRejectedError { message: m(), _unknown_fields: Default::default() },
         ),
+        FpError::AttesterRejected(_) => build_status(
+            Code::PermissionDenied,
+            &msg,
+            "AttesterRejectedError",
+            &errpb::AttesterRejectedError { reason: m(), _unknown_fields: Default::default() },
+        ),
         FpError::Internal(_) => build_status(
             Code::Internal,
             &msg,
@@ -176,6 +188,7 @@ mod tests {
             (FpError::DedupNotConfigured, Code::FailedPrecondition),
             (FpError::DedupOverloaded, Code::ResourceExhausted),
             (FpError::DedupRejected("x".into()), Code::Aborted),
+            (FpError::AttesterRejected("x".into()), Code::PermissionDenied),
             (FpError::Internal("x".into()), Code::Internal),
         ];
         for (err, code) in cases {

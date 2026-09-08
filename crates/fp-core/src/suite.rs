@@ -18,7 +18,7 @@ use commonware_cryptography::bls12381::primitives::{
     sharing::Sharing,
     variant::{PartialSignature, Variant},
 };
-use commonware_codec::Encode;
+use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::{BatchVerifier, Signer};
 use commonware_math::algebra::{Field, HashToGroup, Space};
 use commonware_parallel::Sequential;
@@ -62,6 +62,18 @@ pub trait FpSuite: 'static {
     const DST_H2C: &'static [u8];
     /// Preimage of the finalization domain tag: `DOMAIN_F = Field(SHA-256(DST_F)[0:31])`.
     const DST_F: &'static [u8];
+    /// RFC 9380 hash-to-curve DST for the **seal handle** (`H2C(handle_message, DST_SEAL)`).
+    ///
+    /// This is what separates a seal-handle signature from an OPRF evaluation even though
+    /// both are made with the SAME epoch key `k_e`: the OPRF multiplies a share into a
+    /// client-supplied blinded point, while a handle is hashed to the group here, under a
+    /// tag that is used for nothing else. A signature made under one tag is not a signature
+    /// under the other (`verify_handle` / `verify_combined` do not cross-accept), so no
+    /// separate signing key and no `PK_att` ceremony is needed.
+    ///
+    /// It is **delivered on the wire** with every seal (`SealBatchResponse.dst`) because the
+    /// BDP configures no committee and must hardcode nothing; see [`crate::seal`].
+    const DST_SEAL: &'static [u8];
 
     // ---- OPRF formulas (override to change a step; defaults are the PSO-FP ones) ----
 
@@ -184,6 +196,14 @@ pub trait FpSuite: 'static {
         p.encode().to_vec()
     }
 
+    /// Compressed encoding of a key-group point (`GroupKey::SIZE` bytes, big-endian — 96
+    /// for MinSig's G2). The wire form of `PK_e` and of each `Y_{e,i}`; the seal certificate
+    /// delivers `PK_e` in exactly these bytes, which is what the BDP's
+    /// `deserialize_compressed` reads.
+    fn compress_key(pk: &GroupKey<Self>) -> Vec<u8> {
+        pk.encode().to_vec()
+    }
+
     /// `DOMAIN_F = Field(SHA-256(DST_F)[0:31])` — the fixed finalization tag.
     fn domain_f() -> Self::Field {
         let digest = Sha256::digest(Self::DST_F);
@@ -199,5 +219,68 @@ pub trait FpSuite: 'static {
         let hi = Self::Field::from_be_bytes_mod_order(&bytes[..mid]);
         let lo = Self::Field::from_be_bytes_mod_order(&bytes[mid..]);
         Self::Hash::hash(&[Self::domain_f(), hi, lo])
+    }
+
+    // ---- Seal-handle formulas (the same epoch key `k_e`, a different hash domain) ----
+    //
+    // The committee signs a sealed batch's handle with the key it already holds as shares.
+    // The math IS the OPRF's — a shard is `[s_i]·P` either way — so every method below is
+    // its OPRF sibling applied to a point the SERVER hashes rather than one the client
+    // supplies. That difference is the whole security argument: an OPRF caller chooses the
+    // point, so if the two used one domain a caller could have the committee evaluate
+    // `H2C(handle_message, DST_H2C)` and mint its own certificate; under [`Self::DST_SEAL`]
+    // the point it would need is unreachable through the OPRF path.
+
+    /// `H_seal(m)` — hash the seal-handle message to the shard group under
+    /// [`DST_SEAL`](FpSuite::DST_SEAL). The point a handle signature is made over, computed
+    /// identically by every signer and by every verifier (never transmitted).
+    fn handle_point(message: &[u8]) -> Point<Self> {
+        <Point<Self> as HashToGroup>::hash_to_group(Self::DST_SEAL, message)
+    }
+
+    /// Node `i`'s handle shard: `sigma_i = [s_i]·H_seal(m)`. Literally
+    /// [`node_eval`](FpSuite::node_eval) over the hashed message, so the shard verifies
+    /// against `Y_{e,i}` with the ordinary [`verify_shard`](FpSuite::verify_shard) — the
+    /// gather path needs no seal-specific verification rule.
+    fn sign_handle_partial(share: &Share, message: &[u8]) -> PartialSignature<Self::Variant> {
+        Self::node_eval(share, &Self::handle_point(message))
+    }
+
+    /// Lagrange-combine `t` handle shards into the threshold signature `[k_e]·H_seal(m)`.
+    /// The same message-agnostic recovery as [`combine`](FpSuite::combine); named separately
+    /// so a seal call site reads as signing rather than as an OPRF round.
+    ///
+    /// The result is **deterministic**: threshold BLS has no nonce, so re-signing the same
+    /// message under the same epoch key reproduces the same 48 bytes regardless of which
+    /// `t`-subset answered.
+    fn combine_handle(
+        sharing: &Sharing<Self::Variant>,
+        partials: &[PartialSignature<Self::Variant>],
+    ) -> Result<Point<Self>, Error> {
+        Self::combine(sharing, partials)
+    }
+
+    /// Verify a combined handle signature under the epoch key: `e(sig, g2) ==
+    /// e(H_seal(m), PK_e)` — byte-for-byte the check the BDP enclave runs on the certificate
+    /// it is handed (`bdp-sync-prover`'s `seal::verify_handle`). The serving node runs it
+    /// before answering, so a certificate that could not verify is never sent.
+    fn verify_handle(pk_e: &GroupKey<Self>, message: &[u8], sig: &Point<Self>) -> bool {
+        Self::verify_combined(pk_e, &Self::handle_point(message), sig)
+    }
+
+    /// Verify a handle certificate **in its wire form**: the compressed `PK_e` and signature
+    /// bytes against `message`. Decoding IS the validation — commonware's `Variant` codec
+    /// rejects non-canonical, off-curve, small-subgroup and infinity encodings (S2) — so this
+    /// is byte-for-byte the check the BDP enclave runs on what it receives
+    /// (`deserialize_compressed` + the pairing). Running it on the serving node, over exactly
+    /// the bytes about to be put on the wire, is what guarantees an unverifiable certificate
+    /// is never emitted.
+    fn verify_handle_bytes(group_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        let (Ok(pk_e), Ok(sig)) =
+            (<GroupKey<Self>>::decode(group_key), <Point<Self>>::decode(signature))
+        else {
+            return false;
+        };
+        Self::verify_handle(&pk_e, message, &sig)
     }
 }

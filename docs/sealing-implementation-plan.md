@@ -25,7 +25,7 @@ into that document.
    foreign epoch's count for its own (and with no `f_fold` recheck until phase 3, `count`
    is the sole binding to the claim set), and a cross-epoch cursor is malformed anyway
    under the settled "an attempt never spans epochs." `ProposeSeal` carries `worldwide_day`
-   under `bdp_sig` in phase 3, naming the epoch, and supersedes this with the exact
+   under `attester_sig` in phase 3, naming the epoch, and supersedes this with the exact
    per-`(ctx, fs_epoch)` lookup (including the rollover overlap I0 conservatively rejects).
    The claimed/clean + nonzero checks are subsumed: only a `Claimed` outcome populates a
    pool (a live pool is always ≥1), so a cursor whose every record lost to another batch
@@ -156,32 +156,284 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
 > cover — a compromised-but-still-quoting enclave settling value over a record set other than the
 > deduplicated one — is now TEE-rooted, bound by the enclave quote rather than by FS consensus.
 > **Consequence for the certificate:** the FS must therefore not threshold-sign `blinded_sum`, or
-> it signs a fact it did not verify. The thin handle should carry `{attester, ctx, seal_id, N}`
-> and `blinded_sum` should move to the quote's `report_data` beside `total`/`currency`/`wwd`.
-> That is a cross-repo change (`PL-239`'s handle, L2's sum-proof check, the BDP's `report_data`
-> layout) and is **not** done here.
+> it signs a fact it did not verify. `blinded_sum` moves to the quote's `report_data` beside
+> `total`/`currency`/`wwd`. That is a cross-repo change (`PL-239`'s handle, L2's sum-proof check,
+> the BDP's `report_data` layout) and is **not** done here. The handle's own shape — which was
+> sketched here as `{attester, ctx, seal_id, N}` — is now settled as the v2 five-field message in
+> phase 3 below: the ephemeral `N` is gone, and the epoch and the day the committee dated the
+> batch to are signed instead.
 
-**Phase 2 — attester ownership + the `AttestationVerifier` seam** (FR-2/FR-3):
+**Phase 2 — attester ownership + the registry seam** (FR-2/FR-3):
 
-4. An attester registry (config-provisioned first; the L2 registry read replaces the
-   *source* later, not the check): `attester → key set + allowlisted
-   measurement/version`. The verifier trait in `fp-grpc` (mirroring
-   `OprfBackend`/`DedupBackend`): `verify_page(attester, ctx, fs, sig)` /
-   `verify_seal(attester, seal_msg, sig)` — the signature check against a registered
-   active key doubles as the **ownership check**. Wire `attester`/`bdp_sig`/`page_sig`
-   through the proto as **optional fields** (wire-compatible during the permissive phase);
-   ship **permissive-then-enforced** (log-only flag first); the `NoAttestation` stub
-   preserves current dev/test behavior; the full measurement→vendor-CA chain comes
-   later. Dedup semantics stay global — ownership gates writes, never the `Duplicate`
-   verdict.
+4. **The seal-side check: ✅ landed.** `SealBatch` is authenticated. `attester` (20 bytes),
+   `seal_id` (32) and `attester_sig` (65) are REQUIRED, and the signature is verified in the
+   gRPC handler **before the seal is submitted to consensus** — a request that fails is
+   `PERMISSION_DENIED` (a new typed `AttesterRejectedError { reason }`) and is never sealed,
+   never replicated, never partially applied. The optional-and-unverified phase for
+   `SealBatch` ends here; there is no permissive/log-only mode, because a fresh-genesis
+   network has no producer to migrate and an authorisation gate that can be left half-on is
+   one nobody can reason about.
+
+   **The identity model (settled, project owner).** An attester — one per SRA infrastructure
+   — is the organisation's **secp256k1 wallet key**, and the attester's name is its
+   **Ethereum address**, `keccak256(uncompressed pubkey without 0x04, 64 bytes)[12..32]`,
+   which is exactly what L2's `AttesterRegistry` lists. That same key signs the BDP's seal
+   requests. The Ed25519 consensus key L2 also lists per attester is that attester's **L2
+   node identity** and is **not** used here. Earlier text in this plan calling `attester_sig`
+   an Ed25519 signature is superseded by this.
+
+   `attester_sig` is a 65-byte recoverable ECDSA signature, `r(32) ‖ s(32) ‖ v(1)` with
+   `v ∈ {27, 28}` (raw `0`/`1` also accepted), low-s only, over `keccak256(canonical bytes)`
+   with **no EIP-191 prefix** (these are protocol bytes, not a wallet-UI message). The check
+   is therefore not a key lookup at all: the service **recovers** the signer's address and
+   requires it to (a) equal the request's `attester` and (b) be an active attester. **No
+   public keys are stored anywhere** — a registry is a set of addresses. Implementation:
+   RustCrypto `k256` (`VerifyingKey::recover_from_prehash`) + `sha3`'s legacy `Keccak256`,
+   in `fp_core::attester` (`recover_attester`, stateless, beside the other pure byte/curve
+   helpers).
+
+   **The canonical bytes are now FROZEN** (`fp_core::seal::seal_request_message`, byte-pinned):
+
+   ```text
+   "pso-fp-seal-request-v1" ‖ loader_context(32) ‖ seal_id(32) ‖ u64le(count) ‖ f_fold(32)
+   ```
+
+   All four values that decide what the seal *is* are inside the signature, so a request
+   altered in flight — a re-pointed cursor, a bumped count, a substituted fold — recovers a
+   different address and is refused. It is an authorisation of one specific batch, not of
+   the sealer.
+
+   **The registry seam.** `trait AttesterRegistry { fn is_active(&self, address: &[u8; 20]) ->
+   bool }` in `fp-grpc` (beside `OprfBackend`/`DedupBackend`), with `ConfigAttesterRegistry`
+   over an `attesters { addresses = ["0x…", …] }` section in `fp-config` (hex with or
+   without `0x`, case-insensitive, 20 bytes, duplicates refused, validated at startup) and a
+   `NoAttesters` stub that refuses every seal. `NoAttesters` is the **default**: a node that
+   was never told its attesters accepts no seals, because failing open on a missing allowlist
+   silently turns an authenticated surface into an unauthenticated one. The trait is a
+   synchronous membership predicate on purpose: an on-chain allowlist is read from a
+   background-maintained snapshot in practice, and a registry that could fail would have to
+   fail closed anyway.
+
+   **The L2 read: ✅ landed** (`fp-l2`, `L2AttesterRegistry`). It replaced the *source* behind
+   the trait and nothing else — not the check, not the wire, not the error surface. Three
+   sources now sit behind one seam, selected by config and mutually exclusive: `l2 { }` (a
+   sealing node), `attesters.addresses` (compute-only / dev), neither (`NoAttesters`).
+
+   *What the snapshot is.* The co-located PSO L2 node exposes its finalized attester registry
+   on its attester JSON-RPC port (default `http://127.0.0.1:8546`) as
+   `attesters_snapshot` → `{ finalizedHeight, attesters: [{ address, active, permissionMask,
+   registeredAt, rotationCandidate }] }`, addresses lowercase `0x`-hex, sorted. A background
+   task polls it every `l2.poll_secs` and swaps in `{ finalized_height, fetched_at,
+   active: HashSet<[u8;20]> }`; `is_active` is a lookup in that set. Only `address` and
+   `active` are decoded — the check is a membership test — and unknown fields are ignored so
+   the node repo can add one without taking every FS node's registry down. A poll that fails
+   (transport, HTTP status, or the node's `-32000 … not ready` while its index builds) keeps
+   the installed snapshot: one blip must not revoke every attester. `attesters_isActive` is
+   deliberately unused — a per-seal round trip would put the front door's error surface behind
+   the L2 node's availability.
+
+   *Staleness, and fail-closed.* No snapshot ⇒ nobody may seal. A snapshot older than
+   `l2.max_stale_secs` ⇒ nobody may seal, including the addresses it lists, with a
+   rate-limited `warn` naming the stuck height and the age. The rule is deliberately not
+   "answer from whatever we last saw": a registry that keeps honouring an attester L2 revoked
+   an hour ago is worse than one that admits nobody, because the revocation is the urgent half
+   of the set. At boot the node **waits** up to `l2.boot_wait_secs` for the first snapshot and
+   **refuses to start** without one — a sealing node that comes up registry-less passes its
+   health check and answers `PERMISSION_DENIED` to every seal, which reads as an authorisation
+   bug to whoever is holding the batch. The startup log names the installed source (`l2 <url>`
+   with the finalized height and active count, `config list (N)`, or `none`).
+
+   *Why per-node skew is acceptable.* Two nodes poll at different instants and may briefly
+   disagree about one address. Nothing here is decided by majority: **this is admission, not
+   consensus.** Each node decides alone whether to accept the request in its hands, and what
+   consensus then replicates is the seal, carrying the attester address the *admitting* node
+   verified. A lagging node either refuses (fail closed) or admits a seal its peers would have
+   admitted a moment earlier — never a fork. That is also why the poll cadence, not a
+   consensus round, is the unit of revocation latency.
+
+   **What the check establishes, and where it is recorded.** Once verified, the attester
+   address and the seal id are **established facts**, so they travel with the command
+   (`FsCommand::Seal`) and are recorded on the `SealRecord`. That is what makes the read path
+   self-sufficient (item 6 below) and what lets equivocation key on them: a re-seal of the
+   same cursor under a different attester or a different `seal_id` is a `SealConflict`, while
+   the identical tuple stays idempotent (the honest retry).
+
+   **Still open — page authentication.** `ComputeBatchFingerprintRequest.attester_sig` stays
+   **carried and unverified**. It is a different statement about a different message, and its
+   canonicalisation is still a proposal (`"pso-fp-claim-page-v1" ‖ loader_context ‖
+   [item_id ‖ …]` — which fields, what framing, is not frozen). Freezing it with the BDP and
+   verifying it is its own item; when it lands the identity rule above applies unchanged.
+
+   **Settled — the L2 source.** Landed as described above. Suspension/liveness state, which a
+   config list has no way to express, arrived with it: a revocation is visible to every node
+   within one `l2.poll_secs`, with no file edit and no restart. `permissionMask` is carried by
+   the snapshot and **not** interpreted here — a per-permission seal policy would be a new
+   product decision, not a source swap.
+
+   Dedup semantics stay global — ownership gates writes, never the `Duplicate` verdict. The
+   full measurement→vendor-CA chain (the enclave's `attestation` quote) remains later work
+   and is a statement about the enclave, never the authenticator of a request.
 
 **Phase 3 — `f_fold` + the two-step seal** (blocked on §3 sign-off):
 
 5. Maintain the commutative F-accumulator per `(ctx, fs_epoch)` at claim time; on
    `ProposeSeal`, compare against the message and finalize the `PROPOSED` record;
-   `ConfirmSeal` command + L2-event verification; release-by-height; `PK_att` ceremony +
-   partial-signature gathering on the serving node. Per-ctx state grows by one
-   accumulator (32 bytes) — still no `C`.
+   `ConfirmSeal` command + L2-event verification; release-by-height. The certificate is
+   **signed under `PK_e` with `DST_SEAL` — implemented**: no `PK_att` ceremony, no second
+   key. Per-ctx state grows by one accumulator (32 bytes) — still no `C`.
+
+   **What landed (the certificate half).** The committee signs the handle with the epoch OPRF
+   key it already holds as shares. The math is the OPRF's — a shard is `[s_i]·P` — so the
+   whole path is the existing Evaluate plane: a new `"H"` frame, the gather verifying each
+   shard against `Y_{e,i}` exactly as an OPRF round does, and the same Lagrange recovery.
+   `DST_SEAL = "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_"` is a protocol constant here
+   and is **delivered** on every seal, so the BDP hardcodes nothing.
+
+   **The `"H"` frame carries the CURSOR, not the message.** A node handed a message to sign
+   would be an oracle: any peer could present bytes shaped like a handle — for a batch that was
+   never sealed, or one sealed with other contents — and collect a partial over them. So `"H"`
+   carries the 32-byte `ctx`, the signing node looks it up in **its own** finalized seal state,
+   rebuilds the handle message from the record it finds plus the epoch in the frame header (the
+   epoch whose share is about to sign), and signs that. No record — or a record already
+   certified under a different epoch — means **no reply**, the same silence as a missing share.
+   A peer can therefore obtain a partial only over a statement the signer's own state
+   establishes. The OPRF, which must let the caller choose the point, keeps its own tag
+   `DST_H2C`.
+
+   **The certificate is made once, at seal time, under the LIVE epoch, and lands in replicated
+   state.** After the seal applies, the serving node builds the message from the finalized
+   record and the epoch it holds a share for **now** — not the record's pool epoch, whose
+   shares may already be erased when a batch is sealed across a rollover — runs one round,
+   verifies the bytes, and submits a `Certify` command; consensus stores it on the record. The
+   response is then answered from the stored certificate.
+
+   - `fp-core`: `FpSuite::{DST_SEAL, handle_point, sign_handle_partial, combine_handle,
+     verify_handle, verify_handle_bytes}` beside the OPRF formulas, and
+     `fp_core::seal::handle_message` — the frozen `bdp-fs-handle-v3` layout (item 6), pinned
+     against the BDP's own offsets and against a compressed-G1 vector for the same tuple. The
+     construction is the one an **arkworks** vector established agreement with; `v3` changes
+     only the preimage.
+   - `fp-p2p`: `CombineHandle::{sign_handle, signing_epoch}` / `DirectGateway::sign_seal_handle`,
+     which re-verifies under `PK_e` before the certificate leaves the process. The eval actor
+     takes a `SealLookup` read of this host's finalized seal state — the same read
+     `GetSealedBatch` serves — and answers `"H"` only from it; a host with none (a light front
+     door) answers no `"H"` at all. One frame per seal, so it rides the EVAL channel and its
+     existing quota.
+   - `fp-state`: `SealRecord` gains `fs_epoch` (the single live `(ctx, fs_epoch)` pool the sum
+     binding establishes — the request declares no epoch) and `worldwide_day` (the applying
+     block's consensus day). Both are FS-established facts, and a replayed `Seal` returns the
+     original pair. Phase 2's verified `attester(20)` and `seal_id(32)` were appended next, and
+     then the `certificate` slot: a flag byte plus a fixed `fs_epoch(4) ‖ group_key(96) ‖
+     signature(48)`, so the record stays fixed-width (48 → 60 → 112 → **261 bytes**).
+     Deliberately unversioned throughout, as the `cfold`/`total_c` removal was: the network
+     deploys from fresh genesis, and an older record fails the freezer checksum loudly rather
+     than decoding into different meanings. Golden vectors re-pinned each time.
+   - `fp-state`: **`FsCommand::Certify { ctx, fs_epoch, group_key, signature }`** (tag 6) — a
+     separate command because the signature covers the record the seal produces (its count,
+     fold and day), so it cannot ride on `Seal`. Its apply spans both halves of `FsState` and
+     is deterministic on every replica: the cursor must be sealed; a record that already holds
+     a certificate is left alone (**first write wins**, and a duplicate is an idempotent no-op,
+     not an error); `group_key` must be **the key replicated state knows for `fs_epoch`** — the
+     finalized directory's `PK_e`, published by the `Finalize` every replica applied — and the
+     signature must verify over the handle message rebuilt from the record. The key check is
+     the load-bearing one: a signature verifies under whatever key travels with it, so without
+     it any party could mint a key pair, sign the handle, and have consensus record the result
+     as the committee's.
+   - `fp-grpc`: `SealBatch` certifies a record that carries no certificate and answers from
+     what the apply stored; a record that already has one is never re-signed. An empty
+     certificate is the contracted "no certificate (yet)" (the BDP's `NotServedYet` path), not
+     an error: the seal is finalized either way, and a replayed `SealBatch` re-runs a round
+     that failed — which is how a failed certification heals.
+
+   **The read is a read.** `GetSealedBatch` returns the stored certificate or nothing and
+   **never signs**, plus the `attester` and `seal_id` a reader needs to rebuild the signed
+   message from the response alone (the only new fields in this contract change). Because the
+   certificate is part of the finalized record, *any* replica answers identically — including
+   one that never served the seal, and one whose shares for the signing epoch have been erased,
+   neither of which could re-derive a signature. That last case is why the certificate is
+   replicated state rather than a re-signing convention: a certificate has to outlive the key
+   that made it.
+
+   An empty `handle_sig` on a read therefore means only that the certification round has not
+   completed yet, not that the batch is unsealed and not that an epoch retired.
+
+6. **The handle contract — settled with the BDP** (consumer side:
+   `bdp-sync-prover`'s `seal::handle_message` / `verify_handle`;
+   `bank-data-provider/docs/rfc/0015-batch-seal.md`). This supersedes the sketch that the
+   handle carries `{attester, ctx, seal_id, N}`: there is **no `N`** (the ephemeral key
+   the earlier plan bound in is not needed), the signature covers the epoch and the day as
+   well, so the enclave certifies a day the *committee* stated rather than one an untrusted
+   host put in the response, and — since `v3` — it covers the batch's **contents**.
+
+   `SealBatchResponse` — and `GetSealedBatchResponse`, so a lost response is **fully**
+   recoverable, certificate included — carry five fields:
+
+   | Field | What it is |
+   |---|---|
+   | `fs_epoch` | the committee **signing** epoch that produced the signature (the live one at certification time, which differs from the claim-pool epoch when a batch is sealed across a rollover) |
+   | `worldwide_day` | the settlement day the committee dates the batch to |
+   | `group_key` | the committee's threshold public key for `fs_epoch`: BLS12-381 **G2, compressed, 96 bytes** |
+   | `dst` | the RFC 9380 hash-to-curve domain separation tag the signature verifies under: non-empty ASCII |
+   | `handle_sig` | the threshold BLS signature over the message below: BLS12-381 **G1, compressed, 48 bytes** |
+
+   ```text
+   handle_message = "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
+                  ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
+   verify: e(handle_sig, G2) == e(H2C(handle_message, dst), group_key)
+   ```
+
+   The certificate is the committee's statement of the batch's **cursor, attempt, count,
+   fold, epoch and day**. `ctx` is the request's `loader_context` and `seal_id` is
+   `SHA-256("bdp-seal-id-v1" ‖ ctx ‖ u64le(sequence))`, **supplied by the BDP** — hence the
+   new `SealBatchRequest.seal_id` (field 14), since today's request carries none. `count`
+   and `f_fold` are the **finalized record's** — what the FS established against the
+   cursor's claim pool, not what the request declared — and they are in the message because
+   a certificate that did not commit to the batch's contents certified only that *something*
+   was sealed under this cursor. `fs_epoch` is the **committee signing epoch that produced
+   the signature** (the epoch live at certification time, which is the claim-pool epoch in
+   the ordinary case and differs when a batch is sealed across a rollover), and
+   `worldwide_day` the record's day. `applied_height` stays **outside** the message:
+   consensus-internal bookkeeping, not a fact about the batch.
+
+   **Retry rule.** The seal id is per **batch**, not per attempt: both its inputs are stable
+   until the batch commits, so every attempt at one batch derives the identical id. An
+   honest retry (the response was lost) therefore re-sends the identical tuple
+   `(ctx, attester, seal_id, count, f_fold)` and is answered idempotently — the original
+   record and the original certificate, byte for byte. A re-seal of a sealed cursor under a
+   different `seal_id`, attester, count or fold is **equivocation** → `DedupRejectedError`
+   (seal conflict). For the proposer this means a retry whose contents changed cannot seal
+   that cursor: it completes uncertified, and the next batch derives a new cursor.
+
+   **Why the key and the tag are delivered per seal.** The BDP configures no committee: no
+   group key, no committee id, no tag, no pin. It is not a place a committee's key set can
+   be kept current, and the enclave's statement is about the key it *actually verified
+   against*. So it verifies under exactly the `group_key`/`dst` delivered with the seal and
+   discloses both on the wire, bound into its own signature; whether that key is the
+   committee's real key for `fs_epoch` is **L2's** check against the committee's epoch
+   directory. The BDP additionally echo-checks `{attester, ctx, seal_id}` against what it
+   sent, so a valid signature over a different tuple unlocks nothing. The **DST is ours to
+   choose** — a protocol constant on this service's existing naming scheme, e.g.
+   `PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_` beside `DST_H2C` — and is delivered so
+   the BDP hardcodes nothing.
+
+   **Status: implemented** (see item 5 above). `SealBatch` returns all five — `attester` and
+   `seal_id` are required and verified, so every input to the signed bytes is always present —
+   and so does `GetSealedBatch`, byte for byte, because the certificate is part of the
+   finalized record. An **empty `handle_sig` means the certificate is not (yet) available** —
+   the BDP's `NotServedYet` path, not an error and not a statement about the seal: the batch is
+   sealed either way. A later `GetSealedBatch` may return it, and a replayed `SealBatch` re-runs
+   a certification round that did not complete.
+
+Phase 2 gates on: the `fp-core` byte-pin of the request message and the recovery unit tests
+(the `0x…01` key's known address, a recovered signature, high-s, bad `v`, another signer), the
+`fp-config` address-parsing tests, the `fp-grpc` handler tests (missing/malformed identity
+fields, unknown attester, address mismatch, each signed field tampered, a signature over another
+cursor or attempt, high-s, the accepted request and its certificate, and the read returning the
+identical five fields), the re-pinned `FsCommand::Seal` golden vector and `SealRecord` layout,
+the state- and log-level equivocation cases, and the multiprocess e2e — where a real cluster
+configured with one attester refuses an unregistered signer and a tampered request (leaving the
+cursor unsealed), then seals honestly and reads the certificate back byte-identical from a
+DIFFERENT node.
 
 Each phase gates on the standard suite + the multiprocess/throughput e2es; phase 1 adds
 `SealCountMismatch` unit + live tests (seal-before-claims must fail;

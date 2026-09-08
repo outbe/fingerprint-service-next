@@ -309,6 +309,8 @@ mod tests {
                     need: 3,
                     timeout: Duration::from_secs(2),
                     active_generations: 3,
+                    // A light host holds no seal state and answers no `"H"`.
+                    seals: None,
                 },
             );
 

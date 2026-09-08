@@ -295,6 +295,8 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
                 need: N,
                 timeout: COMBINE_TIMEOUT,
                 active_generations: 3,
+                // These live-consensus gates exercise the OPRF/keyring paths, not sealing.
+                seals: None,
             },
         );
         if idx == 0 {

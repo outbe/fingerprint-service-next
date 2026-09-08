@@ -99,8 +99,9 @@ async fn batch(addr: SocketAddr, units: u64, ctx_hex: Option<&str>) -> anyhow::R
                     transaction_data: Some(tx_data_v2(units)),
                 }],
                 loader_context: bytes.into(),
-                bdp_sig: Default::default(),
                 page_sig: Default::default(),
+                attester_sig: Default::default(),
+                attester: Default::default(),
                 _unknown_fields: Default::default(),
             };
             let resp = client

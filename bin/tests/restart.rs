@@ -77,6 +77,9 @@ const BASE: ClusterOpts = ClusterOpts {
     log_to_files: true,
     rust_log: Some("warn,node_full=info,fp_bin=info,fp_consensus=info,fp_p2p=info"),
     client_name: "fp-restart",
+    // The statically provisioned attester list (`attesters.addresses`) — this gate is not
+    // about where the set comes from. The L2 read is exercised by `multiprocess.rs`.
+    l2_rpc_port: None,
 };
 
 /// A per-test pair of directories: `cfg` holds the configs + logs, `storage` is `FP_STORAGE_DIR`.
@@ -185,8 +188,9 @@ async fn try_claim(
             transaction_data: Some(fp_data_v2(units, settle)),
         }],
         loader_context: Bytes::copy_from_slice(&ctx),
-        bdp_sig: Bytes::new(),
         page_sig: Bytes::new(),
+        attester_sig: Bytes::new(),
+        attester: Bytes::new(),
         _unknown_fields: Default::default(),
     };
     let resp = tokio::time::timeout(Duration::from_secs(25), client.compute_batch_fingerprint(req))

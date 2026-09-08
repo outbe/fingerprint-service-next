@@ -1,8 +1,19 @@
 //! The **Evaluate-channel actor** — ONE p2p identity per host, one actor on it.
 //!
 //! The actor owns the host's single `EVAL` receiver and serves every role on it: it answers a
-//! peer's `"Q"`, routes inbound `"S"` to the round that asked for them, runs a peer's remote
-//! `"C"`, and gathers this host's own rounds.
+//! peer's `"Q"` and a peer's `"H"` (the seal-handle signature — same share, same channel, same
+//! quota; one message per seal), routes inbound `"S"` to the round that asked for them, runs a
+//! peer's remote `"C"`, and gathers this host's own rounds.
+//!
+//! **`"Q"` vs `"H"`.** They are the same threshold math on the same key: a shard is `[s_i]·P`.
+//! What differs is who picks `P`. The OPRF must let the caller pick it (that is what makes it
+//! oblivious); the seal must not, or the seal path would be an oracle for signatures over
+//! arbitrary points. So `"H"` carries neither a point nor a message but the batch CURSOR: each
+//! node looks it up in its own finalized seal state ([`SealLookup`]), rebuilds the handle
+//! message from the record it finds, and hashes THAT under
+//! [`FpSuite::DST_SEAL`](fp_core::FpSuite::DST_SEAL) — a domain used for nothing else, which
+//! is why one epoch key `k_e` can safely serve both. A peer can therefore obtain a partial
+//! only over a statement this node's own state establishes; no record, no reply.
 //!
 //! **Why one actor is forced, not chosen.** `commonware_p2p::Receiver::recv` takes `&mut self`
 //! and `Receiver` is not `Clone`, while `Sender` is — so a channel has exactly one possible
@@ -42,4 +53,4 @@ pub mod actor;
 pub mod ingress;
 
 pub use actor::EvalActor;
-pub use ingress::{CombineHandle, EvalConfig, EvalMailbox, EvalMessage, RoundStart};
+pub use ingress::{CombineHandle, EvalConfig, EvalMailbox, EvalMessage, RoundStart, SealLookup};

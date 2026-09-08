@@ -2,11 +2,65 @@
 //! two-step seal. Per `ComputeBatchFingerprint` it builds the spec-0001
 //! `canonical(tx)`, drives the OPRF to `F`, and records/deduplicates each `F` in the
 //! batch's `loader_context` through consensus (returning the first/duplicate
-//! outcome); `SealBatch` finalizes the batch, binding its declared `count` and `f_fold`
-//! to the cursor's finalized claim pool. The optional
-//! `bdp_sig`/`page_sig`/`attestation` fields are carried on the wire but not yet
-//! verified (the identity-enforcement milestone). Error handling mirrors the BDP
-//! pattern via `crate::error`.
+//! outcome); `SealBatch` **authenticates the attester that asked for the seal**, then
+//! finalizes the batch, binding its declared `count` and `f_fold` to the cursor's finalized
+//! claim pool. Error handling mirrors the BDP pattern via `crate::error`.
+//!
+//! ## Who may seal
+//!
+//! `SealBatch` requires `attester`, `seal_id` and `attester_sig`, and verifies the signature
+//! **before anything is submitted to consensus**: it rebuilds the canonical request bytes
+//! ([`fp_core::seal_request_message`]), recovers the signer's Ethereum address from the
+//! 65-byte recoverable secp256k1 signature ([`fp_core::recover_attester`]), and requires that
+//! address to equal the request's `attester` AND to be active in this deployment's
+//! [`AttesterRegistry`](crate::AttesterRegistry). A failure is `PERMISSION_DENIED` with an
+//! `AttesterRejectedError` detail and the batch is **not sealed** — the check is an
+//! authorisation gate, not an annotation. The registry's source of truth is L2's
+//! `AttesterRegistry`; this deployment provisions the address set from config until that read
+//! exists, which changes where the set comes from and nothing about the check.
+//!
+//! `ComputeBatchFingerprint`'s `attester_sig`/`page_sig`/`attestation` stay carried and
+//! unverified: page authentication is a separate item whose canonical bytes are not frozen.
+//!
+//! **Every committee signing round on this surface sits behind that check.** Certification runs
+//! only on the seal path, after `authenticate_seal` has passed — including on an idempotent
+//! replay, which re-enters through the same gate — so no unauthenticated request can make this
+//! node gather, hash to the curve, or sign. `GetSealedBatch` needs no attester precisely
+//! because it does none of those things: it is a local read of finalized state.
+//!
+//! ## The certificate, made once and stored
+//!
+//! Both `SealBatch` and `GetSealedBatch` return the **seal certificate** (`fs_epoch`,
+//! `worldwide_day`, `group_key`, `dst`, `handle_sig`): the committee threshold-signs the
+//! batch's handle with the epoch key `PK_e` it already holds as shares, under the
+//! seal-specific hash-to-curve domain [`DST_SEAL`](fp_core::FpSuite::DST_SEAL) — no separate
+//! signing key, no `PK_att` ceremony.
+//!
+//! **It is made once, at seal time, and lands in replicated state.** After the seal applies,
+//! this node builds the `v3` handle message from the finalized record and the **live** signing
+//! epoch (the epoch whose share it holds now — not the record's pool epoch, whose shares may
+//! already be erased when a batch is sealed after a rollover), runs one committee round over
+//! the cursor, verifies the bytes, and submits a `Certify` command; every replica re-verifies
+//! it against the epoch directory and stores it on the record ([`Self::certify_seal`]). The
+//! response is then answered from the **stored** certificate, not from the signature this node
+//! happens to hold.
+//!
+//! Every input to the signed message is a fact the FS established: the count and fold it bound
+//! to the cursor's claim pool, the consensus day the seal applied on, and the attester address
+//! and attempt id the front door verified. Only `fs_epoch` is not the record's — it is the
+//! epoch the committee signed under.
+//!
+//! That is what makes `GetSealedBatch` trivial and honest: it returns the stored certificate
+//! or nothing, and **never signs**. Any replica answers identically — including one that never
+//! served the seal, and one whose shares for the signing epoch are long erased, neither of
+//! which could re-derive a signature — and a retry's answer is identical by construction
+//! rather than by re-deriving a deterministic signature.
+//!
+//! An empty `handle_sig` is the contracted *no certificate (yet)* answer (the BDP's
+//! `NotServedYet` path), never an error and never a statement about the seal: the batch is
+//! sealed either way. It means the certification round or its apply did not complete, and the
+//! reason is logged; a replayed `SealBatch` for a record that carries no certificate runs the
+//! round again, which is how a failed one heals.
 //!
 //! The FS is amount-blind and stays that way: the seal carries no amount aggregate, because
 //! the FS could not check one. `Σ C_j` is computed in the BDP enclave and travels to L2 through
@@ -20,10 +74,11 @@ use tracing::{info, warn};
 use volo_grpc::{Request, Response, Status};
 
 use fp_canonical::{Calendar, SchemePolicy};
-use fp_core::fr_to_be32;
-use fp_types::dedup::{ClaimEntry, ClaimStatus};
+use fp_core::{fr_to_be32, handle_message, recover_attester, seal_request_message, FpSuite, PsoFpV1};
+use fp_types::dedup::{ClaimEntry, ClaimStatus, LoaderContext, SealCertificate, SealRecord};
 
-use crate::convert::{fingerprint_parts, fixed32, preimage_from, require_loader_context};
+use crate::attester::{AttesterRegistry, NoAttesters};
+use crate::convert::{fingerprint_parts, fixed, fixed32, preimage_from, require_loader_context};
 use crate::dedup::DedupBackend;
 use crate::error::{fp_error_to_status, invalid_argument, FpError};
 use crate::oprf_backend::OprfBackend;
@@ -39,6 +94,10 @@ pub struct FingerprintService<B, D> {
     /// The deployment calendar (`dedup.genesis_secs` + `dedup.epoch_len_secs`) — the
     /// settlement-timestamp → key-epoch mapping.
     calendar: Calendar,
+    /// Who may seal here. Defaults to [`NoAttesters`] — a service that was never told its
+    /// attesters cannot authenticate one, and failing closed is the only safe reading of a
+    /// missing allowlist.
+    attesters: Arc<dyn AttesterRegistry>,
 }
 
 impl<B, D> Clone for FingerprintService<B, D> {
@@ -48,6 +107,7 @@ impl<B, D> Clone for FingerprintService<B, D> {
             dedup: self.dedup.clone(),
             schemes: self.schemes.clone(),
             calendar: self.calendar,
+            attesters: self.attesters.clone(),
         }
     }
 }
@@ -63,7 +123,24 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
     /// The calendar defaults to production days at genesis 0; production wiring sets the
     /// deployment calendar via [`Self::with_calendar`].
     pub fn from_arc(oprf: Arc<B>, dedup: D) -> Self {
-        Self { oprf, dedup: Arc::new(dedup), schemes: Arc::new(SchemePolicy::default()), calendar: Calendar::production(0) }
+        Self {
+            oprf,
+            dedup: Arc::new(dedup),
+            schemes: Arc::new(SchemePolicy::default()),
+            calendar: Calendar::production(0),
+            attesters: Arc::new(NoAttesters),
+        }
+    }
+
+    /// Accept seals from the attesters this registry holds, instead of from nobody.
+    ///
+    /// Production wiring passes the configured (`attesters { addresses = [...] }`) set; the L2
+    /// `AttesterRegistry` read replaces the *source* here later, not the check. Without this
+    /// call every `SealBatch` is refused `PERMISSION_DENIED`, which is the correct behavior for
+    /// a compute-only deployment and a loud one for a misconfigured sealing node.
+    pub fn with_attester_registry(mut self, attesters: impl AttesterRegistry) -> Self {
+        self.attesters = Arc::new(attesters);
+        self
     }
 
     /// Accept the given financial-institution identifier schemes instead of the default set — the
@@ -91,6 +168,163 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
         let (fingerprint, compact_fingerprint) = fingerprint_parts(be);
         pb::Fingerprint { fingerprint, compact_fingerprint, _unknown_fields: Default::default() }
     }
+
+    /// Certify a freshly-sealed `record`: run one committee round over its handle, verify the
+    /// bytes, and submit the certificate to consensus. Returns the certificate as **replicated
+    /// state now holds it** — which is what the response carries — or `None` when there is
+    /// none to produce.
+    ///
+    /// Every input to the signed message comes out of `record`: the count and fold the FS bound
+    /// to the cursor's claim pool, the day the seal applied on, and the attester address and
+    /// attempt id the front door verified at seal time. Nothing is taken from the calling
+    /// request. The one value that is not the record's is `fs_epoch`: the **live** signing
+    /// epoch ([`OprfBackend::signing_epoch`](crate::OprfBackend::signing_epoch)), deliberately
+    /// not `record.fs_epoch` — a batch sealed after a rollover would otherwise need shares that
+    /// are being erased precisely so they cannot be used later.
+    ///
+    /// `None` is a normal answer, never an error:
+    ///
+    /// - this node holds no live share, so it has no epoch to sign under;
+    /// - the committee could not sign (no quorum, transport, an epoch it does not serve);
+    /// - the certificate did not verify here;
+    /// - the `Certify` apply refused it, or the submission failed.
+    ///
+    /// The seal is already finalized in replicated state by the time this runs, so failing the
+    /// RPC would hide an established fact behind a transport error; the contract instead says
+    /// an empty `handle_sig` means *no certificate*, which the BDP handles as its
+    /// `NotServedYet` path. A caller that wants one retries `SealBatch`: the seal apply is
+    /// idempotent, and an uncertified record makes this run again.
+    async fn certify_seal(&self, ctx: LoaderContext, record: &SealRecord) -> Option<SealCertificate> {
+        let Some(fs_epoch) = self.oprf.signing_epoch().await else {
+            warn!(
+                pool_epoch = record.fs_epoch,
+                "SealBatch: no live signing epoch on this node; returning no certificate"
+            );
+            return None;
+        };
+        // Exactly the bytes the BDP recomputes from what it sent (`bdp-fs-handle-v3`), built
+        // from the record's established facts plus the epoch about to sign. Only the cursor
+        // travels to the committee; every signer rebuilds these bytes from its own record.
+        let message = handle_message(
+            &record.attester,
+            ctx.as_bytes(),
+            &record.seal_id,
+            record.count,
+            &record.f_fold,
+            fs_epoch,
+            record.worldwide_day,
+        );
+        let certificate =
+            match self.oprf.sign_seal_handle(fs_epoch, *ctx.as_bytes(), message.clone()).await {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(
+                        fs_epoch, error = %e,
+                        "SealBatch: the committee could not sign the seal handle; returning no certificate"
+                    );
+                    return None;
+                }
+            };
+        // Re-verify the exact wire bytes under the exact rule the enclave will apply — decode
+        // (which is the S2 validation) then `e(sig, G2) == e(H2C(msg, dst), PK_e)`. The backend
+        // verified its own result too; this is the check over the octets that actually leave
+        // the process, which is the artefact the other repo consumes. It also spares consensus
+        // a command its apply would only reject.
+        if !PsoFpV1::verify_handle_bytes(&certificate.group_key, &message, &certificate.signature) {
+            warn!(
+                fs_epoch,
+                "SealBatch: the committee's seal certificate did not verify under PK_e; withholding it"
+            );
+            return None;
+        }
+        let (Ok(group_key), Ok(signature)) = (
+            <[u8; 96]>::try_from(certificate.group_key.as_slice()),
+            <[u8; 48]>::try_from(certificate.signature.as_slice()),
+        ) else {
+            warn!(fs_epoch, "SealBatch: the backend returned a mis-sized key/signature; withholding it");
+            return None;
+        };
+        // Into the log: replicated state, not this node's memory, is where a certificate has to
+        // live — the node a later read reaches is not this one, and the signing epoch's shares
+        // will be erased long before the record's retention ends. Await the apply exactly as
+        // the seal's was awaited, and answer with what the apply stored.
+        match self.dedup.certify(ctx, fs_epoch, group_key, signature).await {
+            Ok(handle) => handle.record.certificate,
+            Err(e) => {
+                warn!(fs_epoch, error = %e, "SealBatch: the certificate could not be recorded; returning none");
+                None
+            }
+        }
+    }
+
+    /// Authenticate a `SealBatch` request: recover the signer of `attester_sig` over the
+    /// canonical request bytes and require it to be the declared attester AND an active one.
+    ///
+    /// Runs BEFORE the seal is submitted — a refused request must leave no trace in replicated
+    /// state — and returns the typed [`FpError::AttesterRejected`] (→ `PERMISSION_DENIED` +
+    /// `AttesterRejectedError`) for every way it can fail. The three failures are kept distinct
+    /// in the `reason` because they call for different fixes: an unrecoverable signature is an
+    /// encoder bug, a mismatch is the wrong key for the declared identity, and an unknown
+    /// address is an organisation this deployment has not been told about.
+    fn authenticate_seal(
+        &self,
+        ctx: LoaderContext,
+        count: u64,
+        f_fold: &[u8; 32],
+        attester: &[u8; 20],
+        seal_id: &[u8; 32],
+        signature: &[u8; 65],
+    ) -> Result<(), FpError> {
+        let message = seal_request_message(ctx.as_bytes(), seal_id, count, f_fold);
+        let recovered = recover_attester(&message, signature).map_err(|e| {
+            warn!(attester = %hex(attester), error = %e, "SealBatch refused: unusable attester signature");
+            FpError::AttesterRejected(format!("attester_sig does not recover a signer: {e}"))
+        })?;
+        if &recovered != attester {
+            warn!(
+                attester = %hex(attester), recovered = %hex(&recovered),
+                "SealBatch refused: the signature recovers a different attester than the request declares"
+            );
+            return Err(FpError::AttesterRejected(
+                "attester_sig recovers a different address than the request's attester".into(),
+            ));
+        }
+        if !self.attesters.is_active(&recovered) {
+            warn!(attester = %hex(&recovered), "SealBatch refused: not an active attester here");
+            return Err(FpError::AttesterRejected(
+                "the signing address is not an active attester of this network".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The wire form of a stored certificate: `(fs_epoch, group_key, dst, handle_sig)`, or four
+/// empty values for the contracted *no certificate* answer. Both handlers build their response
+/// through this, so a certified seal and a certified read are byte-identical by construction.
+///
+/// `dst` is this service's protocol constant rather than a stored value — the tag is not a
+/// per-seal fact, it is what `handle_sig` was made under, and it is delivered only because the
+/// BDP configures no committee and must hardcode nothing.
+fn certificate_fields(certificate: Option<SealCertificate>) -> (u32, Bytes, FastStr, Bytes) {
+    match certificate {
+        Some(c) => (
+            c.fs_epoch,
+            Bytes::copy_from_slice(&c.group_key),
+            FastStr::new(std::str::from_utf8(PsoFpV1::DST_SEAL).expect("DST_SEAL is ASCII")),
+            Bytes::copy_from_slice(&c.signature),
+        ),
+        // The response's `fs_epoch` is the CERTIFICATE's signing epoch, so with no certificate
+        // there is no epoch to state either.
+        None => (0, Bytes::new(), FastStr::empty(), Bytes::new()),
+    }
+}
+
+/// An address as lowercase hex, for log lines. Attester addresses are public identities (L2
+/// lists them) — no key material and no user data, so logging one is safe and is what makes a
+/// refusal diagnosable at all.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Map a dedup [`ClaimStatus`] to the wire `(DedupStatus, winning_context)` pair.
@@ -174,20 +408,30 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         }))
     }
 
-    /// `SealBatch`: submit the batch's declared contents and await the finalized handle.
+    /// `SealBatch`: authenticate the attester, submit the batch's declared contents, await the
+    /// finalized handle, and return the committee's certificate over it.
     ///
     /// The seal declares only what the FS can check — `count` and `f_fold`. The pre-plan
     /// `cfold`/`total_c` are gone: they ranged over `C`, which the FS does not hold, so it could
     /// only relay them. The batch's amount aggregate is computed in the BDP enclave and reaches L2
     /// through the enclave's per-batch quote, not through here.
     ///
-    /// Server-side validation happens INSIDE the consensus apply, not in this handler: the seal's
+    /// **The attester check runs in this handler, first.** `attester`, `seal_id` and
+    /// `attester_sig` are required; the signature is verified over the canonical request bytes
+    /// and the recovered address must be the declared, active attester (see
+    /// [`Self::authenticate_seal`]). A failure is `PERMISSION_DENIED` and **nothing is
+    /// submitted** — an unauthorised seal must not exist in replicated state, so this cannot be
+    /// deferred into the apply, which has no signature to check by then anyway.
+    ///
+    /// Content validation, by contrast, happens INSIDE the consensus apply: the seal's
     /// `(ctx, fs_epoch)` pool must pass all three bindings — the count binding (`PL-255`), the
     /// pool-sum binding (decomposition sound and consistent with the bucket's indexed claims), and
-    /// the fold binding (the declared `f_fold` equals the pool's own accumulator, once activated) —
-    /// before a `SealRecord` is cut. Any failed binding surfaces through the one
+    /// the fold binding (the declared `f_fold` equals the pool's own accumulator) — before a
+    /// `SealRecord` is cut. Any failed binding surfaces through the one
     /// [`DedupBackendError::Failed`](crate::dedup::DedupBackendError::Failed) →
-    /// `DedupRejectedError` / `Aborted` path, deterministic on every node.
+    /// `DedupRejectedError` / `Aborted` path, deterministic on every node. The split is the
+    /// natural one: who may seal is a question about this request, what the seal contains is a
+    /// question about replicated state.
     async fn seal_batch(
         &self,
         req: Request<pb::SealBatchRequest>,
@@ -197,34 +441,90 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         // REQUIRED: the fold binding always runs, so an omitted `f_fold` could only fail as a
         // mismatch against zeros. Rejecting it here names the actual problem instead.
         let f_fold = fixed32(r.f_fold.as_ref(), "f_fold").map_err(fp_error_to_status)?;
-        info!(count = r.count, "gRPC v2 SealBatch");
-        let handle = self.dedup.seal(ctx, r.count, f_fold).await.map_err(|e| {
+        // The seal's identity inputs. All three are required and all three are checked for
+        // shape BEFORE anything is verified or submitted: they enter the bytes the attester
+        // signed and the bytes the committee will sign, so a mis-sized one is named as the
+        // producer bug it is rather than surfacing as a signature that mysteriously fails.
+        let attester = fixed::<20>(r.attester.as_ref(), "attester").map_err(fp_error_to_status)?;
+        let seal_id = fixed::<32>(r.seal_id.as_ref(), "seal_id").map_err(fp_error_to_status)?;
+        let signature = fixed::<65>(r.attester_sig.as_ref(), "attester_sig").map_err(fp_error_to_status)?;
+        self.authenticate_seal(ctx, r.count, &f_fold, &attester, &seal_id, &signature)
+            .map_err(fp_error_to_status)?;
+        info!(count = r.count, attester = %hex(&attester), "gRPC v2 SealBatch");
+        let handle = self.dedup.seal(ctx, r.count, f_fold, attester, seal_id).await.map_err(|e| {
             warn!(count = r.count, error = %e, "v2 SealBatch failed");
             fp_error_to_status(FpError::from(e))
         })?;
+        let record = handle.record;
+        // Certify unless the record already carries a certificate. That covers both shapes of
+        // a repeat: an honest retry of a certified batch answers with the ORIGINAL bytes and
+        // signs nothing, while a retry of a batch whose certification round failed runs it
+        // again — which is how a failed round heals, and why this is keyed on the record's
+        // state rather than on whether this call cut the record.
+        let certificate = match record.certificate {
+            Some(c) => Some(c),
+            None => self.certify_seal(ctx, &record).await,
+        };
+        let (fs_epoch, group_key, dst, handle_sig) = certificate_fields(certificate);
         Ok(Response::new(pb::SealBatchResponse {
             sealed: true,
-            applied_height: handle.record.applied_height,
+            applied_height: record.applied_height,
+            // The certificate's OWN epoch — the one it was signed under, which is the live
+            // epoch at certification time and not necessarily the record's pool epoch. The day
+            // is the record's: what the committee dated the batch to, and what it signed.
+            fs_epoch,
+            worldwide_day: record.worldwide_day,
+            group_key,
+            dst,
+            handle_sig,
             _unknown_fields: Default::default(),
         }))
     }
 
+    /// `GetSealedBatch`: recover a sealed batch's finalized record by cursor — **certificate
+    /// included**, so a lost `SealBatch` response is fully recoverable from any replica.
+    ///
+    /// The read carries no inputs but the cursor and needs none, and it **signs nothing**: the
+    /// certificate is part of the finalized record, so this returns exactly the bytes
+    /// `SealBatch` returned. That is what lets any replica answer — including one that never
+    /// served the seal, and one whose shares for the signing epoch have been erased. The two
+    /// remaining inputs of the signed message (`attester`, `seal_id`) come back with it, so a
+    /// reader can rebuild the message from this response alone.
+    ///
+    /// An unsealed cursor is `sealed = false`, a normal negative answer. An empty `handle_sig`
+    /// on a sealed one is the contracted *no certificate (yet)*: the certification round at
+    /// seal time did not complete, and a replayed `SealBatch` will run it again.
     async fn get_sealed_batch(
         &self,
         req: Request<pb::GetSealedBatchRequest>,
     ) -> Result<Response<pb::GetSealedBatchResponse>, Status> {
         let ctx = require_loader_context(req.into_inner().loader_context.as_ref()).map_err(fp_error_to_status)?;
-        let resp = match self.dedup.get_sealed_batch(ctx).await.map_err(|e| {
+        let record = self.dedup.get_sealed_batch(ctx).await.map_err(|e| {
             warn!(error = %e, "v2 GetSealedBatch failed");
             fp_error_to_status(FpError::from(e))
-        })? {
-            Some(r) => pb::GetSealedBatchResponse {
-                sealed: true,
-                count: r.count,
-                applied_height: r.applied_height,
-                f_fold: Bytes::copy_from_slice(&r.f_fold),
-                _unknown_fields: Default::default(),
-            },
+        })?;
+        let resp = match record {
+            Some(r) => {
+                // A pure read of what consensus recorded — no round, no signature.
+                let (fs_epoch, group_key, dst, handle_sig) = certificate_fields(r.certificate);
+                pb::GetSealedBatchResponse {
+                    sealed: true,
+                    count: r.count,
+                    applied_height: r.applied_height,
+                    f_fold: Bytes::copy_from_slice(&r.f_fold),
+                    // The certificate's signing epoch; the day is the record's own.
+                    fs_epoch,
+                    worldwide_day: r.worldwide_day,
+                    group_key,
+                    dst,
+                    handle_sig,
+                    // The remaining two inputs of the signed message, so a reader can rebuild
+                    // it from this response alone — the point of the read existing at all.
+                    attester: Bytes::copy_from_slice(&r.attester),
+                    seal_id: Bytes::copy_from_slice(&r.seal_id),
+                    _unknown_fields: Default::default(),
+                }
+            }
             // Unsealed cursor: a normal negative answer, not an error.
             None => pb::GetSealedBatchResponse { sealed: false, ..Default::default() },
         };
@@ -242,9 +542,11 @@ mod tests {
     use volo_grpc::Code;
 
     use fp_state::management::dkg::LocalCommittee;
-    use fp_types::dedup::{ClaimOutcome, LoaderContext, SealHandle, SealRecord};
-    use fp_core::PsoFpV1;
+    use fp_types::dedup::{ClaimOutcome, SealHandle};
+    use fp_core::attester::{attester_address, sign_as_attester};
+    use fp_core::{GroupKey, Point, PsoFpV1, Variant};
 
+    use crate::attester::ConfigAttesterRegistry;
     use crate::dedup::{DedupBackend, DedupBackendError, NoDedup};
     use crate::net::pso::transaction_fingerprinting::common::v1 as common;
     use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintService as _;
@@ -252,27 +554,105 @@ mod tests {
 
     const SECS_V1: u64 = 20_354 * 86_400;
     const EPOCH_V1: u32 = 2907;
+    /// The day the mock committee dates a sealed batch to (the record's `worldwide_day`).
+    const SEAL_DAY: u64 = 20_354;
+    const SEAL_ID: [u8; 32] = [0x5D; 32];
+    const CTX: [u8; 32] = [0x33; 32];
+
+    /// The test attester's secp256k1 wallet key. Its address is DERIVED, never written down:
+    /// a test that hardcoded both could pass while the derivation was wrong.
+    const ATTESTER_SK: [u8; 32] = [0x5A; 32];
+    /// A second key, so "signed by someone else" is a real signature by a real other party
+    /// rather than corrupted bytes.
+    const OTHER_SK: [u8; 32] = [0x7C; 32];
+
+    /// The attester address the registry below holds.
+    fn attester() -> [u8; 20] {
+        attester_address(&ATTESTER_SK)
+    }
+
+    /// The configured registry every sealing test wires in — the address set a production node
+    /// gets from `attesters { addresses = [...] }` (and, later, from the L2 registry).
+    fn registry() -> ConfigAttesterRegistry {
+        ConfigAttesterRegistry::new([attester()])
+    }
+
+    /// A `SealBatchRequest` signed by `sk` over the values it actually carries — the producer's
+    /// side of the wire contract, exercised rather than restated.
+    fn signed_seal(sk: &[u8; 32], ctx: [u8; 32], count: u64, f_fold: [u8; 32]) -> pb::SealBatchRequest {
+        let message = fp_core::seal_request_message(&ctx, &SEAL_ID, count, &f_fold);
+        pb::SealBatchRequest {
+            loader_context: Bytes::copy_from_slice(&ctx),
+            count,
+            f_fold: Bytes::copy_from_slice(&f_fold),
+            attestation: Bytes::new(),
+            attester_sig: Bytes::copy_from_slice(&sign_as_attester(sk, &message)),
+            attester: Bytes::copy_from_slice(&attester_address(sk)),
+            seal_id: Bytes::copy_from_slice(&SEAL_ID),
+            _unknown_fields: Default::default(),
+        }
+    }
+
+    /// The honest request the registry accepts: signed by the configured attester over
+    /// `(CTX, SEAL_ID, 5, [3; 32])`.
+    fn honest_seal() -> pb::SealBatchRequest {
+        signed_seal(&ATTESTER_SK, CTX, 5, [3; 32])
+    }
+
+    /// A service whose registry holds the test attester (so a correctly signed seal passes).
+    fn sealing_service(dedup: MockDedup) -> FingerprintService<InProcessOprf, MockDedup> {
+        FingerprintService::new(oprf(), dedup).with_attester_registry(registry())
+    }
+
+    /// **The BDP's verification rule, written out over the response's own bytes** — the
+    /// consumer's check (`bdp-sync-prover`'s `seal::verify_handle`) transliterated: decode the
+    /// compressed key and signature (decoding IS the on-curve/subgroup validation), hash the
+    /// message under the tag *the response delivered*, and pair. Deliberately built from
+    /// commonware primitives rather than `FpSuite::verify_handle_bytes`, so it does not simply
+    /// re-run the function the handler used.
+    fn bdp_verify(group_key: &[u8], dst: &str, signature: &[u8], message: &[u8]) -> bool {
+        use commonware_codec::DecodeExt;
+        use commonware_math::algebra::HashToGroup;
+        let (Ok(pk), Ok(sig)) =
+            (<GroupKey<PsoFpV1>>::decode(group_key), <Point<PsoFpV1>>::decode(signature))
+        else {
+            return false;
+        };
+        let h = <Point<PsoFpV1> as HashToGroup>::hash_to_group(dst.as_bytes(), message);
+        <PsoFpV1 as FpSuite>::Variant::verify(&pk, &h, &sig).is_ok()
+    }
 
     /// The captured argument tuple of a `seal` call (so a test can assert the handler
-    /// extracted the wire fields correctly, since the response echoes none of them).
-    type SealArgs = (LoaderContext, u64, [u8; 32]);
+    /// extracted the wire fields correctly, since the response echoes none of them):
+    /// `(ctx, count, f_fold, attester, seal_id)`.
+    type SealArgs = (LoaderContext, u64, [u8; 32], [u8; 20], [u8; 32]);
 
     /// A dedup backend that replays a scripted sequence of [`ClaimStatus`] (one per
     /// claimed entry, in order) so the wire-mapping is tested independently of real
-    /// consensus; `seal` records its args (shared handle) and echoes the aggregates at
-    /// a fixed height.
+    /// consensus.
+    ///
+    /// The seal half models the ONE property the handler depends on: a certificate lives on
+    /// the record, `certify` writes it there (first write wins), and a later `seal`/read of the
+    /// same cursor returns the record as it now stands. Without that, the handler's "certify
+    /// only an uncertified record, then answer from what was stored" could not be tested.
     struct MockDedup {
         statuses: Mutex<VecDeque<ClaimStatus>>,
         seals: Arc<Mutex<Vec<SealArgs>>>,
-        /// The record `get_sealed_batch` returns (None ⇒ unsealed).
-        stored_seal: Option<SealRecord>,
+        /// The sealed records this backend holds, by cursor — the mock's replicated state.
+        records: Mutex<HashMap<LoaderContext, SealRecord>>,
+        /// Certification attempts, so a test can assert one happened (or did not).
+        certifies: Arc<Mutex<Vec<(LoaderContext, u32)>>>,
+        /// `certify` fails, standing in for a round whose apply was rejected.
+        certify_fails: bool,
     }
     impl MockDedup {
         fn new(statuses: impl IntoIterator<Item = ClaimStatus>) -> Self {
             Self {
                 statuses: Mutex::new(statuses.into_iter().collect()),
                 seals: Arc::new(Mutex::new(Vec::new())),
-                stored_seal: None,
+                records: Mutex::new(HashMap::new()),
+                certifies: Arc::new(Mutex::new(Vec::new())),
+                certify_fails: false,
             }
         }
         /// The mock plus a shared handle to inspect the seal args it captured.
@@ -281,9 +661,16 @@ mod tests {
             let seals = m.seals.clone();
             (m, seals)
         }
-        /// A mock whose `get_sealed_batch` returns `record`.
+        /// A mock already holding `record` under the tests' cursor — the read path's fixture,
+        /// and the "a node that did not serve the seal answers it" one.
         fn with_stored_seal(record: SealRecord) -> Self {
-            Self { stored_seal: Some(record), ..Self::new([]) }
+            let m = Self::new([]);
+            m.records.lock().unwrap().insert(LoaderContext::new(CTX), record);
+            m
+        }
+        /// A mock whose `certify` always fails: the failed-round path.
+        fn refusing_certificates() -> Self {
+            Self { certify_fails: true, ..Self::new([]) }
         }
     }
     impl DedupBackend for MockDedup {
@@ -303,12 +690,73 @@ mod tests {
             ctx: LoaderContext,
             count: u64,
             f_fold: [u8; 32],
+            attester: [u8; 20],
+            seal_id: [u8; 32],
         ) -> Result<SealHandle, DedupBackendError> {
-            self.seals.lock().unwrap().push((ctx, count, f_fold));
-            Ok(SealHandle { ctx, record: SealRecord { f_fold, count, applied_height: 7 } })
+            self.seals.lock().unwrap().push((ctx, count, f_fold, attester, seal_id));
+            // Idempotent, like the real apply: a re-seal of a sealed cursor returns the record
+            // as it stands, certificate included.
+            let record = *self.records.lock().unwrap().entry(ctx).or_insert(SealRecord {
+                f_fold,
+                count,
+                applied_height: 7,
+                // The epoch the in-process committee actually serves, so the certificate
+                // path can sign; the day is the committee's own statement.
+                fs_epoch: EPOCH_V1,
+                worldwide_day: SEAL_DAY,
+                // The two facts the front door verified, recorded as the real state
+                // machine records them (they are what the certificate is built from).
+                attester,
+                seal_id,
+                certificate: None,
+            });
+            Ok(SealHandle { ctx, record })
         }
-        async fn get_sealed_batch(&self, _ctx: LoaderContext) -> Result<Option<SealRecord>, DedupBackendError> {
-            Ok(self.stored_seal)
+        async fn certify(
+            &self,
+            ctx: LoaderContext,
+            fs_epoch: u32,
+            group_key: [u8; 96],
+            signature: [u8; 48],
+        ) -> Result<SealHandle, DedupBackendError> {
+            self.certifies.lock().unwrap().push((ctx, fs_epoch));
+            if self.certify_fails {
+                return Err(DedupBackendError::Failed("certify refused".into()));
+            }
+            let mut records = self.records.lock().unwrap();
+            let record = records.get_mut(&ctx).ok_or(DedupBackendError::Failed("not sealed".into()))?;
+            // First write wins, exactly as the apply does.
+            if record.certificate.is_none() {
+                record.certificate = Some(SealCertificate { fs_epoch, group_key, signature });
+            }
+            Ok(SealHandle { ctx, record: *record })
+        }
+        async fn get_sealed_batch(&self, ctx: LoaderContext) -> Result<Option<SealRecord>, DedupBackendError> {
+            Ok(self.records.lock().unwrap().get(&ctx).copied())
+        }
+    }
+
+    /// A committee that can no longer sign anything: every share it held has been erased (S4
+    /// forward secrecy), so it serves no epoch. The read path must not care.
+    struct ErasedCommittee;
+    impl OprfBackend for ErasedCommittee {
+        async fn fingerprint_batch(
+            &self,
+            epoch: u32,
+            _preimages: Vec<Vec<u8>>,
+        ) -> Result<Vec<ark_bn254::Fr>, crate::oprf_backend::OprfBackendError> {
+            Err(crate::oprf_backend::OprfBackendError::UnknownEpoch { epoch })
+        }
+        async fn signing_epoch(&self) -> Option<u32> {
+            None
+        }
+        async fn sign_seal_handle(
+            &self,
+            _fs_epoch: u32,
+            _ctx: [u8; 32],
+            _message: Vec<u8>,
+        ) -> Result<crate::oprf_backend::HandleCertificate, crate::oprf_backend::OprfBackendError> {
+            Err(crate::oprf_backend::OprfBackendError::Failed("every share is erased".into()))
         }
     }
 
@@ -352,8 +800,9 @@ mod tests {
         let req = pb::ComputeBatchFingerprintRequest {
             transaction_batch: vec![item("a", 11), item("b", 22), item("c", 33)],
             loader_context: Bytes::copy_from_slice(&[0x33; 32]),
-            bdp_sig: Bytes::new(),
             page_sig: Bytes::new(),
+            attester_sig: Bytes::new(),
+            attester: Bytes::new(),
             _unknown_fields: Default::default(),
         };
         let resp = svc.compute_batch_fingerprint(Request::new(req)).await.expect("v2 batch").into_inner();
@@ -378,8 +827,9 @@ mod tests {
         let req = pb::ComputeBatchFingerprintRequest {
             transaction_batch: vec![item("a", 11), item("b", 11)], // same units ⇒ same F
             loader_context: Bytes::copy_from_slice(&[0x33; 32]),
-            bdp_sig: Bytes::new(),
             page_sig: Bytes::new(),
+            attester_sig: Bytes::new(),
+            attester: Bytes::new(),
             _unknown_fields: Default::default(),
         };
         let resp = svc.compute_batch_fingerprint(Request::new(req)).await.expect("v2 batch").into_inner();
@@ -400,8 +850,9 @@ mod tests {
         let req = pb::ComputeBatchFingerprintRequest {
             transaction_batch: vec![item("a", 11)],
             loader_context: Bytes::new(),
-            bdp_sig: Bytes::new(),
             page_sig: Bytes::new(),
+            attester_sig: Bytes::new(),
+            attester: Bytes::new(),
             _unknown_fields: Default::default(),
         };
         let status = svc.compute_batch_fingerprint(Request::new(req)).await.expect_err("must reject");
@@ -409,66 +860,376 @@ mod tests {
     }
 
     // v2 seal_batch echoes the finalized handle AND extracts the wire fields correctly
-    // (cursor, count, f_fold) — verified via the captured backend args, since the
-    // response echoes none of them.
+    // (cursor, count, f_fold, attester, seal_id) — verified via the captured backend args,
+    // since the response echoes none of them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_returns_handle_and_forwards_fields() {
         let (mock, seals) = MockDedup::with_seal_capture();
-        let svc = FingerprintService::new(oprf(), mock);
-        let req = pb::SealBatchRequest {
-            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
-            count: 5,
-            f_fold: Bytes::copy_from_slice(&[3; 32]),
-            attestation: Bytes::new(),
-            bdp_sig: Bytes::new(),
-            _unknown_fields: Default::default(),
-        };
-        let resp = svc.seal_batch(Request::new(req)).await.expect("seal").into_inner();
+        let svc = sealing_service(mock);
+        let resp = svc.seal_batch(Request::new(honest_seal())).await.expect("seal").into_inner();
         assert!(resp.sealed);
         assert_eq!(resp.applied_height, 7);
         let captured = seals.lock().unwrap();
         assert_eq!(captured.len(), 1);
-        let (ctx, count, f_fold) = captured[0];
-        assert_eq!(ctx.as_bytes(), &[0x33; 32], "cursor forwarded");
+        let (ctx, count, f_fold, attester, seal_id) = captured[0];
+        assert_eq!(ctx.as_bytes(), &CTX, "cursor forwarded");
         assert_eq!(count, 5, "count forwarded");
         assert_eq!(f_fold, [3; 32], "f_fold forwarded");
+        // The attester reaches the state machine only after being VERIFIED here, which is what
+        // makes it an established fact on the record rather than a relayed claim.
+        assert_eq!(attester, attester_address(&ATTESTER_SK), "the verified attester forwarded");
+        assert_eq!(seal_id, SEAL_ID, "seal_id forwarded");
     }
 
+    /// The `v3` handle message for the record `honest_seal()` produces, under `fs_epoch`.
+    fn expected_message(fs_epoch: u32) -> Vec<u8> {
+        handle_message(&attester(), &CTX, &SEAL_ID, 5, &[3; 32], fs_epoch, SEAL_DAY)
+    }
+
+    // The seal certificate: a correctly signed request comes back with a threshold signature
+    // over the `v3` handle, and it verifies under the BDP's own rule, over the response's own
+    // bytes — and over a message built from the RECORD's count and fold, which is what `v3`
+    // added: a certificate that did not commit to the batch's contents certified only that
+    // SOMETHING was sealed under this cursor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_returns_a_verifiable_certificate() {
+        let svc = sealing_service(MockDedup::new([]));
+        let resp = svc.seal_batch(Request::new(honest_seal())).await.expect("seal").into_inner();
+
+        assert!(resp.sealed);
+        assert_eq!(resp.fs_epoch, EPOCH_V1, "the epoch the certificate was signed under");
+        assert_eq!(resp.worldwide_day, SEAL_DAY, "the day the committee dated the batch to");
+        assert_eq!(resp.group_key.len(), 96, "PK_e is a compressed G2 point");
+        assert_eq!(resp.handle_sig.len(), 48, "the handle signature is a compressed G1 point");
+        assert_eq!(
+            resp.dst.as_str(),
+            "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_",
+            "the tag is delivered so the BDP hardcodes nothing"
+        );
+        assert!(resp.dst.is_ascii() && !resp.dst.is_empty(), "the BDP refuses any other shape");
+
+        // The consumer's check, over exactly what the wire carries.
+        let message = expected_message(resp.fs_epoch);
+        assert!(
+            bdp_verify(resp.group_key.as_ref(), resp.dst.as_str(), resp.handle_sig.as_ref(), &message),
+            "e(handle_sig, G2) == e(H2C(handle_message, dst), group_key) must hold"
+        );
+        // ...and only over that message: a handle re-dated by an untrusted host does not verify.
+        let redated =
+            handle_message(&attester(), &CTX, &SEAL_ID, 5, &[3; 32], resp.fs_epoch, SEAL_DAY + 1);
+        assert!(
+            !bdp_verify(resp.group_key.as_ref(), resp.dst.as_str(), resp.handle_sig.as_ref(), &redated),
+            "the signed day is bound"
+        );
+        // Nor over other CONTENTS — the `v3` binding: same cursor, same attempt, one record more.
+        let restated =
+            handle_message(&attester(), &CTX, &SEAL_ID, 6, &[3; 32], resp.fs_epoch, SEAL_DAY);
+        assert!(
+            !bdp_verify(resp.group_key.as_ref(), resp.dst.as_str(), resp.handle_sig.as_ref(), &restated),
+            "the signed count is bound"
+        );
+        let refolded =
+            handle_message(&attester(), &CTX, &SEAL_ID, 5, &[4; 32], resp.fs_epoch, SEAL_DAY);
+        assert!(
+            !bdp_verify(resp.group_key.as_ref(), resp.dst.as_str(), resp.handle_sig.as_ref(), &refolded),
+            "the signed fold is bound"
+        );
+        // Nor under the OPRF tag — the domain separation the whole single-key design rests on.
+        assert!(
+            !bdp_verify(
+                resp.group_key.as_ref(),
+                "PSO-FP-v1-H2C_BLS12381G1_XMD:SHA-256_SSWU_RO_",
+                resp.handle_sig.as_ref(),
+                &message
+            ),
+            "a handle signature must not verify under the OPRF tag"
+        );
+    }
+
+    // The certificate goes into REPLICATED STATE, and the response is answered from what was
+    // stored — so a retry signs nothing at all and returns the original bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_the_certificate_is_stored_and_a_retry_returns_the_same_bytes() {
+        let mock = MockDedup::new([]);
+        let certifies = mock.certifies.clone();
+        let svc = sealing_service(mock);
+
+        let first = svc.seal_batch(Request::new(honest_seal())).await.expect("seal").into_inner();
+        assert!(!first.handle_sig.is_empty(), "the seal certified");
+        assert_eq!(certifies.lock().unwrap().len(), 1, "one certification round");
+
+        // The lost-response retry: the identical tuple, answered from the stored certificate.
+        let retry = svc.seal_batch(Request::new(honest_seal())).await.expect("retry").into_inner();
+        assert_eq!(retry.handle_sig, first.handle_sig, "the ORIGINAL certificate, byte for byte");
+        assert_eq!(retry.group_key, first.group_key);
+        assert_eq!(retry.fs_epoch, first.fs_epoch);
+        assert_eq!(retry.worldwide_day, first.worldwide_day);
+        assert_eq!(certifies.lock().unwrap().len(), 1, "a certified record is never re-signed");
+    }
+
+    // A certification that fails leaves the batch SEALED with no certificate — the contracted
+    // empty-`handle_sig` answer, not an error — and a replayed `SealBatch` runs the round
+    // again. That is how a failed round heals, and why the retry is keyed on the record's
+    // state rather than on whether this call cut the record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_a_failed_certification_leaves_the_seal_and_heals_on_replay() {
+        let failing = MockDedup::refusing_certificates();
+        let attempts = failing.certifies.clone();
+        let svc = sealing_service(failing);
+
+        let resp = svc.seal_batch(Request::new(honest_seal())).await.expect("seal succeeds").into_inner();
+        assert!(resp.sealed, "the batch is sealed regardless");
+        assert_eq!(resp.applied_height, 7);
+        assert!(resp.handle_sig.is_empty(), "empty handle_sig means no certificate");
+        assert!(resp.group_key.is_empty());
+        assert!(resp.dst.is_empty());
+        assert_eq!(resp.fs_epoch, 0, "no certificate ⇒ no signing epoch to state");
+        assert_eq!(attempts.lock().unwrap().len(), 1);
+
+        // The replay tries again (the record still carries none) — here it is allowed to
+        // succeed, standing in for the transient failure clearing.
+        let healing = MockDedup::new([]);
+        let attempts = healing.certifies.clone();
+        let svc = sealing_service(healing);
+        svc.seal_batch(Request::new(honest_seal())).await.expect("seal");
+        let replay = svc.seal_batch(Request::new(honest_seal())).await.expect("replay").into_inner();
+        assert!(!replay.handle_sig.is_empty(), "an uncertified record is certified on replay");
+        assert_eq!(attempts.lock().unwrap().len(), 1, "and once certified, never again");
+    }
+
+    // The certificate is signed under the LIVE epoch. The stored record is pooled under an
+    // older one, so a handler that signed under `record.fs_epoch` would ask for a key whose
+    // shares are being erased precisely so they cannot be used later.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_the_certificate_names_the_live_signing_epoch() {
+        let pooled_earlier = SealRecord {
+            f_fold: [3; 32],
+            count: 5,
+            applied_height: 7,
+            fs_epoch: EPOCH_V1 - 1,
+            worldwide_day: SEAL_DAY,
+            attester: attester(),
+            seal_id: SEAL_ID,
+            certificate: None,
+        };
+        let svc = sealing_service(MockDedup::with_stored_seal(pooled_earlier));
+        let resp = svc.seal_batch(Request::new(honest_seal())).await.expect("seal").into_inner();
+
+        assert_eq!(resp.fs_epoch, EPOCH_V1, "signed under the epoch the node serves NOW");
+        assert!(
+            bdp_verify(
+                resp.group_key.as_ref(),
+                resp.dst.as_str(),
+                resp.handle_sig.as_ref(),
+                &expected_message(EPOCH_V1)
+            ),
+            "the message binds the SIGNING epoch, so it verifies under the live key"
+        );
+    }
+
+    // The three identity fields are REQUIRED. An omitted one is INVALID_ARGUMENT (a shape
+    // problem, named), not PERMISSION_DENIED (an authorisation verdict) — and in every case
+    // NOTHING reaches consensus: an unauthenticated seal must leave no trace in replicated state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_requires_attester_seal_id_and_signature() {
+        for (name, mutate) in [
+            ("attester", (|r: &mut pb::SealBatchRequest| r.attester = Bytes::new()) as fn(&mut _)),
+            ("seal_id", |r: &mut pb::SealBatchRequest| r.seal_id = Bytes::new()),
+            ("attester_sig", |r: &mut pb::SealBatchRequest| r.attester_sig = Bytes::new()),
+        ] {
+            let (mock, seals) = MockDedup::with_seal_capture();
+            let svc = sealing_service(mock);
+            let mut req = honest_seal();
+            mutate(&mut req);
+            let status = svc.seal_batch(Request::new(req)).await.expect_err("must reject");
+            assert_eq!(status.code(), Code::InvalidArgument, "missing {name}");
+            assert!(seals.lock().unwrap().is_empty(), "missing {name} must not reach consensus");
+        }
+    }
+
+    // A present-but-wrong-length identity field is a producer bug that must be named, not
+    // signed over or hashed into a message that then fails to authenticate for no visible
+    // reason. Checked BEFORE anything is submitted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_rejects_malformed_identity_fields() {
+        for (name, mutate) in [
+            (
+                "attester",
+                (|r: &mut pb::SealBatchRequest| r.attester = Bytes::copy_from_slice(&[0xA7; 19]))
+                    as fn(&mut _),
+            ),
+            ("seal_id", |r: &mut pb::SealBatchRequest| r.seal_id = Bytes::copy_from_slice(&[0x5D; 16])),
+            (
+                "attester_sig",
+                |r: &mut pb::SealBatchRequest| r.attester_sig = Bytes::copy_from_slice(&[0u8; 64]),
+            ),
+        ] {
+            let (mock, seals) = MockDedup::with_seal_capture();
+            let svc = sealing_service(mock);
+            let mut req = honest_seal();
+            mutate(&mut req);
+            let status = svc.seal_batch(Request::new(req)).await.expect_err("must reject");
+            assert_eq!(status.code(), Code::InvalidArgument, "short {name}");
+            assert!(seals.lock().unwrap().is_empty(), "short {name} must not reach consensus");
+        }
+    }
+
+    // An attester nobody registered cannot seal, however valid its signature: the signature
+    // proves who signed, the REGISTRY decides who may. This is the whole ownership check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_refuses_an_unknown_attester() {
+        let mock = MockDedup::new([]);
+        let seals = mock.seals.clone();
+        let certifies = mock.certifies.clone();
+        let svc = sealing_service(mock);
+        // Correctly signed, self-consistent — and by a party this deployment never heard of.
+        let req = signed_seal(&OTHER_SK, CTX, 5, [3; 32]);
+        let status = svc.seal_batch(Request::new(req)).await.expect_err("must refuse");
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert!(seals.lock().unwrap().is_empty(), "an unknown attester must not reach consensus");
+        // ...and no committee round ran either. The certification path is reachable ONLY
+        // through an authenticated seal, so an unauthenticated caller cannot make this node
+        // gather, hash-to-curve or sign anything — there is no signing lever in front of the
+        // attester check.
+        assert!(certifies.lock().unwrap().is_empty(), "a refused seal must not certify anything");
+
+        // ...and with NO registry at all (the `NoAttesters` default) even the honest attester
+        // is refused: a node that was never told its attesters fails closed.
+        let bare = FingerprintService::new(oprf(), MockDedup::new([]));
+        let status = bare.seal_batch(Request::new(honest_seal())).await.expect_err("must refuse");
+        assert_eq!(status.code(), Code::PermissionDenied, "no registry ⇒ nobody may seal");
+    }
+
+    // The request declares one attester and the signature recovers another: refused. Without
+    // this comparison a valid signature by ANY registered attester would seal under any name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_refuses_an_address_mismatch() {
+        let (mock, seals) = MockDedup::with_seal_capture();
+        let svc = sealing_service(mock);
+        // Signed by the OTHER key, but claiming to be the registered attester.
+        let mut req = signed_seal(&OTHER_SK, CTX, 5, [3; 32]);
+        req.attester = Bytes::copy_from_slice(&attester());
+        let status = svc.seal_batch(Request::new(req)).await.expect_err("must refuse");
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert!(seals.lock().unwrap().is_empty(), "a mismatch must not reach consensus");
+    }
+
+    // Every signed field is bound: tampering with the cursor, the attempt id, the count or the
+    // fold after signing recovers a DIFFERENT address, so the seal is refused. This is what
+    // makes the signature an authorisation of one specific batch rather than of the sealer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_refuses_a_tampered_request() {
+        for (field, mutate) in [
+            (
+                "loader_context",
+                (|r: &mut pb::SealBatchRequest| r.loader_context = Bytes::copy_from_slice(&[0x44; 32]))
+                    as fn(&mut _),
+            ),
+            ("seal_id", |r: &mut pb::SealBatchRequest| r.seal_id = Bytes::copy_from_slice(&[0x11; 32])),
+            ("count", |r: &mut pb::SealBatchRequest| r.count += 1),
+            ("f_fold", |r: &mut pb::SealBatchRequest| r.f_fold = Bytes::copy_from_slice(&[4; 32])),
+        ] {
+            let (mock, seals) = MockDedup::with_seal_capture();
+            let svc = sealing_service(mock);
+            let mut req = honest_seal();
+            mutate(&mut req);
+            let status = svc.seal_batch(Request::new(req)).await.expect_err("must refuse");
+            assert_eq!(status.code(), Code::PermissionDenied, "tampered {field}");
+            assert!(seals.lock().unwrap().is_empty(), "tampered {field} must not reach consensus");
+        }
+    }
+
+    // The same attacks stated from the other side: a signature the attester really made, but
+    // over ANOTHER cursor or ANOTHER attempt, does not authorise this one. (A replay of an old
+    // authorisation onto a new batch is exactly the case this refuses.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_refuses_a_signature_over_another_batch() {
+        // Signed over a different cursor, transplanted onto this request.
+        let elsewhere = signed_seal(&ATTESTER_SK, [0x99; 32], 5, [3; 32]);
+        let mut req = honest_seal();
+        req.attester_sig = elsewhere.attester_sig;
+        let svc = sealing_service(MockDedup::new([]));
+        assert_eq!(
+            svc.seal_batch(Request::new(req)).await.expect_err("must refuse").code(),
+            Code::PermissionDenied,
+            "a signature over another cursor authorises nothing here"
+        );
+
+        // Signed over a different attempt id, same everything else.
+        let other_attempt = fp_core::seal_request_message(&CTX, &[0x11; 32], 5, &[3; 32]);
+        let mut req = honest_seal();
+        req.attester_sig = Bytes::copy_from_slice(&sign_as_attester(&ATTESTER_SK, &other_attempt));
+        let svc = sealing_service(MockDedup::new([]));
+        assert_eq!(
+            svc.seal_batch(Request::new(req)).await.expect_err("must refuse").code(),
+            Code::PermissionDenied,
+            "a signature over another seal_id authorises nothing here"
+        );
+    }
+
+    // The malleable twin of an accepted signature (`s' = n - s`, `v` flipped) recovers the SAME
+    // attester and is refused anyway: one authorisation, one byte string.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_refuses_a_high_s_signature() {
+        use k256::ecdsa::Signature;
+        use k256::elliptic_curve::PrimeField;
+
+        let honest = honest_seal();
+        let mut sig: [u8; 65] = honest.attester_sig.as_ref().try_into().expect("65 bytes");
+        let parsed = Signature::from_slice(&sig[..64]).expect("the produced signature parses");
+        sig[32..64].copy_from_slice(&(-*parsed.s()).to_repr());
+        sig[64] = if sig[64] == 27 { 28 } else { 27 };
+
+        let (mock, seals) = MockDedup::with_seal_capture();
+        let svc = sealing_service(mock);
+        let req = pb::SealBatchRequest { attester_sig: Bytes::copy_from_slice(&sig), ..honest };
+        let status = svc.seal_batch(Request::new(req)).await.expect_err("must refuse");
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert!(seals.lock().unwrap().is_empty(), "a malleable signature must not reach consensus");
+    }
 
     // seal_batch rejects malformed input: an empty cursor, and a present-but-wrong-length f_fold.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_rejects_bad_input() {
-        let svc = FingerprintService::new(oprf(), MockDedup::new([]));
-        let base = || pb::SealBatchRequest {
-            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
-            count: 5,
-            f_fold: Bytes::copy_from_slice(&[3; 32]),
-            attestation: Bytes::new(),
-            bdp_sig: Bytes::new(),
-            _unknown_fields: Default::default(),
-        };
+        let svc = sealing_service(MockDedup::new([]));
         // Empty cursor → InvalidArgument.
-        let mut r = base();
-        r.loader_context = Bytes::new();
-        assert_eq!(svc.seal_batch(Request::new(r)).await.expect_err("empty ctx").code(), Code::InvalidArgument);
+        let req = pb::SealBatchRequest { loader_context: Bytes::new(), ..honest_seal() };
+        assert_eq!(
+            svc.seal_batch(Request::new(req)).await.expect_err("empty ctx").code(),
+            Code::InvalidArgument
+        );
 
         // A malformed `f_fold` IS rejected — the FS reads it, so a producer's encoder bug should
         // surface here rather than as a binding that fails for no visible reason.
-        let mut r = base();
-        r.f_fold = Bytes::copy_from_slice(&[3; 16]);
+        let req = pb::SealBatchRequest { f_fold: Bytes::copy_from_slice(&[3; 16]), ..honest_seal() };
         assert_eq!(
-            svc.seal_batch(Request::new(r)).await.expect_err("short f_fold").code(),
+            svc.seal_batch(Request::new(req)).await.expect_err("short f_fold").code(),
             Code::InvalidArgument
         );
     }
 
-    // GetSealedBatch returns the finalized record for a sealed cursor.
+    // GetSealedBatch returns the finalized record for a sealed cursor — **including the
+    // certificate replicated state holds**, and including the attester and attempt id, so a
+    // reader can rebuild the signed message from this response alone. This node never served
+    // the seal (it only holds the record) and never signs on this path.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_get_sealed_batch_returns_record() {
-        let record = SealRecord { f_fold: [1; 32], count: 9, applied_height: 42 };
-        let svc = FingerprintService::new(oprf(), MockDedup::with_stored_seal(record));
+    async fn v2_get_sealed_batch_returns_record_and_certificate() {
+        let certificate = SealCertificate { fs_epoch: 12, group_key: [0x6B; 96], signature: [0x51; 48] };
+        let record = SealRecord {
+            f_fold: [1; 32],
+            count: 9,
+            applied_height: 42,
+            fs_epoch: EPOCH_V1,
+            worldwide_day: SEAL_DAY,
+            attester: attester(),
+            seal_id: SEAL_ID,
+            certificate: Some(certificate),
+        };
+        let mock = MockDedup::with_stored_seal(record);
+        let certifies = mock.certifies.clone();
+        let svc = sealing_service(mock);
         let req = pb::GetSealedBatchRequest {
-            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
+            loader_context: Bytes::copy_from_slice(&CTX),
             _unknown_fields: Default::default(),
         };
         let resp = svc.get_sealed_batch(Request::new(req)).await.expect("read").into_inner();
@@ -476,12 +1237,125 @@ mod tests {
         assert_eq!(resp.f_fold.as_ref(), &[1; 32], "the read returns the stored, FS-computed fold");
         assert_eq!(resp.count, 9);
         assert_eq!(resp.applied_height, 42);
+        assert_eq!(resp.worldwide_day, SEAL_DAY);
+        // The certificate, verbatim — epoch, key and signature as stored.
+        assert_eq!(resp.fs_epoch, 12, "the CERTIFICATE's signing epoch, not the pool epoch");
+        assert_eq!(resp.group_key.as_ref(), &[0x6B; 96]);
+        assert_eq!(resp.handle_sig.as_ref(), &[0x51; 48]);
+        assert_eq!(resp.dst.as_str(), "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_");
+        // ...and the two remaining inputs of the signed message.
+        assert_eq!(resp.attester.as_ref(), &attester());
+        assert_eq!(resp.seal_id.as_ref(), &SEAL_ID);
+        assert!(certifies.lock().unwrap().is_empty(), "the read path signs nothing");
+    }
+
+    // The read returns the IDENTICAL certificate `SealBatch` did, for the same sealed batch —
+    // because both answer from the record, so a caller that lost the seal response recovers it
+    // byte for byte rather than something merely equivalent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_get_sealed_batch_returns_the_same_certificate_as_seal_batch() {
+        let svc = sealing_service(MockDedup::new([]));
+        let sealed = svc.seal_batch(Request::new(honest_seal())).await.expect("seal").into_inner();
+        let read = svc
+            .get_sealed_batch(Request::new(pb::GetSealedBatchRequest {
+                loader_context: Bytes::copy_from_slice(&CTX),
+                _unknown_fields: Default::default(),
+            }))
+            .await
+            .expect("read")
+            .into_inner();
+
+        assert_eq!(read.fs_epoch, sealed.fs_epoch);
+        assert_eq!(read.worldwide_day, sealed.worldwide_day);
+        assert_eq!(read.group_key, sealed.group_key, "the same committee key");
+        assert_eq!(read.dst, sealed.dst, "the same tag");
+        assert_eq!(read.handle_sig, sealed.handle_sig, "byte-identical signature");
+        assert!(!read.handle_sig.is_empty(), "and it is a real certificate, not two empties");
+        // The read is self-sufficient: the message can be rebuilt from it alone.
+        let message = handle_message(
+            &read.attester.as_ref().try_into().expect("20-byte attester"),
+            &CTX,
+            read.seal_id.as_ref(),
+            read.count,
+            &read.f_fold.as_ref().try_into().expect("32-byte fold"),
+            read.fs_epoch,
+            read.worldwide_day,
+        );
+        assert!(
+            bdp_verify(read.group_key.as_ref(), read.dst.as_str(), read.handle_sig.as_ref(), &message),
+            "the handle message rebuilt from the READ ALONE must verify"
+        );
+    }
+
+    // A sealed record with no certificate reads back as sealed with an empty `handle_sig` —
+    // "no certificate available", never a signing attempt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_get_sealed_batch_without_a_certificate_returns_none_and_does_not_sign() {
+        let record = SealRecord {
+            f_fold: [1; 32],
+            count: 9,
+            applied_height: 42,
+            fs_epoch: EPOCH_V1,
+            worldwide_day: SEAL_DAY,
+            attester: attester(),
+            seal_id: SEAL_ID,
+            certificate: None,
+        };
+        let mock = MockDedup::with_stored_seal(record);
+        let certifies = mock.certifies.clone();
+        let svc = sealing_service(mock);
+        let resp = svc
+            .get_sealed_batch(Request::new(pb::GetSealedBatchRequest {
+                loader_context: Bytes::copy_from_slice(&CTX),
+                _unknown_fields: Default::default(),
+            }))
+            .await
+            .expect("read")
+            .into_inner();
+        assert!(resp.sealed, "the batch is sealed");
+        assert!(resp.handle_sig.is_empty(), "and simply has no certificate yet");
+        assert!(resp.group_key.is_empty());
+        assert!(resp.dst.is_empty());
+        assert!(certifies.lock().unwrap().is_empty(), "the read must never certify");
+    }
+
+    // The certificate outlives the key that made it. This node holds NO shares at all — the
+    // signing epoch's are erased — and the read still answers with the stored certificate,
+    // because reading is not signing. A read that re-derived the signature could not do this,
+    // which is the concrete reason the certificate is replicated state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_a_certificate_survives_the_erasure_of_its_signing_epoch() {
+        let certificate = SealCertificate { fs_epoch: 12, group_key: [0x6B; 96], signature: [0x51; 48] };
+        let record = SealRecord {
+            f_fold: [1; 32],
+            count: 9,
+            applied_height: 42,
+            fs_epoch: EPOCH_V1,
+            worldwide_day: SEAL_DAY,
+            attester: attester(),
+            seal_id: SEAL_ID,
+            certificate: Some(certificate),
+        };
+        let svc = FingerprintService::new(ErasedCommittee, MockDedup::with_stored_seal(record))
+            .with_attester_registry(registry());
+        let resp = svc
+            .get_sealed_batch(Request::new(pb::GetSealedBatchRequest {
+                loader_context: Bytes::copy_from_slice(&CTX),
+                _unknown_fields: Default::default(),
+            }))
+            .await
+            .expect("read")
+            .into_inner();
+        assert!(resp.sealed);
+        assert_eq!(resp.fs_epoch, 12, "the certificate's own epoch, long retired");
+        assert_eq!(resp.group_key.as_ref(), &[0x6B; 96]);
+        assert_eq!(resp.handle_sig.as_ref(), &[0x51; 48], "served whole, with nothing re-signed");
     }
 
     // GetSealedBatch on an unsealed cursor is a normal negative answer (sealed=false), not an error.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_get_sealed_batch_unsealed_is_negative() {
-        let svc = FingerprintService::new(oprf(), MockDedup::new([]));
+        let svc = sealing_service(MockDedup::new([]));
         let req = pb::GetSealedBatchRequest {
             loader_context: Bytes::copy_from_slice(&[0x33; 32]),
             _unknown_fields: Default::default(),
@@ -496,7 +1370,7 @@ mod tests {
     // GetSealedBatch requires a cursor.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_get_sealed_batch_requires_loader_context() {
-        let svc = FingerprintService::new(oprf(), MockDedup::new([]));
+        let svc = sealing_service(MockDedup::new([]));
         let req = pb::GetSealedBatchRequest { loader_context: Bytes::new(), _unknown_fields: Default::default() };
         let status = svc.get_sealed_batch(Request::new(req)).await.expect_err("must reject");
         assert_eq!(status.code(), Code::InvalidArgument);

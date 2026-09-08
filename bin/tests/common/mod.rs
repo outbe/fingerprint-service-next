@@ -12,6 +12,8 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use pilota::FastStr;
 
@@ -24,6 +26,111 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::{
     FingerprintServiceClient as FingerprintServiceClientV2,
     FingerprintServiceClientBuilder as FingerprintServiceClientBuilderV2,
 };
+
+/// The e2e attester's secp256k1 wallet key — the ONE attester every spawned cluster accepts
+/// seals from (its address goes into each full node's `attesters { addresses = [...] }`).
+///
+/// A seal is authenticated by recovering the signer of `attester_sig`, so a gate that wants a
+/// real seal must sign with THIS key; anything else is `PERMISSION_DENIED`, which is itself
+/// worth testing (`multiprocess.rs`). The address is derived, never written down, so the
+/// harness and the node cannot disagree about the derivation.
+pub const E2E_ATTESTER_SK: [u8; 32] = [0x5A; 32];
+
+/// The 20-byte Ethereum address of [`E2E_ATTESTER_SK`].
+pub fn e2e_attester_address() -> [u8; 20] {
+    fp_core::attester::attester_address(&E2E_ATTESTER_SK)
+}
+
+/// A stand-in for the co-located L2 node's attester JSON-RPC port: answers
+/// `attesters_snapshot` with the harness attester, active or suspended, and can be flipped
+/// mid-test.
+///
+/// A raw tokio listener speaking just enough HTTP/1.1, for the same reason the crate-level
+/// tests use one: the whole point is to control the answer, which is a string — not a
+/// server. The nodes reach it over real loopback TCP, so what the e2e exercises is the
+/// production path (`fp_l2::L2AttesterRegistry` polling a socket), not a test seam.
+pub struct StubL2Registry {
+    /// Whether the harness attester is answered as `active`. Read on every request.
+    active: Arc<AtomicBool>,
+    /// The finalized height served, bumped on every flip so the nodes see the snapshot move.
+    height: Arc<AtomicU64>,
+}
+
+impl StubL2Registry {
+    /// Bind `127.0.0.1:port` and serve until the test process exits.
+    pub async fn spawn(port: u16) -> Self {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap_or_else(|e| panic!("stub L2 registry cannot bind 127.0.0.1:{port}: {e}"));
+        let stub =
+            Self { active: Arc::new(AtomicBool::new(true)), height: Arc::new(AtomicU64::new(1)) };
+        let (active, height) = (stub.active.clone(), stub.height.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (active, height) = (active.clone(), height.clone());
+                tokio::spawn(async move { serve_l2_connection(stream, active, height).await });
+            }
+        });
+        stub
+    }
+
+    /// Flip what the next snapshot says about the harness attester, and move the height so
+    /// the change is visible as a new finalized read.
+    pub fn set_active(&self, active: bool) {
+        self.height.fetch_add(1, Ordering::Relaxed);
+        self.active.store(active, Ordering::Relaxed);
+    }
+}
+
+/// One connection: read requests (headers + `Content-Length` body) until the peer closes,
+/// answering each with the current snapshot. The client keeps the connection alive, so this
+/// loops rather than answering once.
+async fn serve_l2_connection(
+    mut stream: tokio::net::TcpStream,
+    active: Arc<AtomicBool>,
+    height: Arc<AtomicU64>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let head_end = loop {
+            if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break at + 4;
+            }
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+        let length: usize = head
+            .split("\r\n")
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        while buf.len() < head_end + length {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        buf.drain(..head_end + length);
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"finalizedHeight":{},"attesters":[{{"address":"0x{}","active":{},"permissionMask":15,"registeredAt":1,"rotationCandidate":false}}]}}}}"#,
+            height.load(Ordering::Relaxed),
+            hex_address(&e2e_attester_address()),
+            active.load(Ordering::Relaxed),
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        if stream.write_all(response.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+}
 
 /// Kills every child process on drop so the test never leaks a cluster.
 pub struct KillAll(pub Vec<Child>);
@@ -163,6 +270,14 @@ pub struct ClusterOpts {
     pub rust_log: Option<&'static str>,
     /// volo caller name for [`ClusterOpts::client`].
     pub client_name: &'static str,
+    /// `Some(port)` ⇒ every FULL node is configured with `l2 { rpc_url =
+    /// "http://127.0.0.1:{port}" }` and **no** `attesters.addresses`, i.e. it takes its
+    /// attester set from the L2 read against a [`StubL2Registry`] bound on that port. `None`
+    /// (the default shape) keeps the statically provisioned list.
+    ///
+    /// The two are mutually exclusive by config, so this is a choice, not an addition — and
+    /// both paths stay covered across the e2e gates.
+    pub l2_rpc_port: Option<u16>,
 }
 
 impl ClusterOpts {
@@ -256,6 +371,11 @@ pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
 /// Spawn `opts.n` `node-full` processes (indices `0..n`) plus `opts.light_nodes` `node-light`
 /// processes (light slots `0..light_nodes`), one config each — with `storage` (if given)
 /// exported to every child as `FP_STORAGE_DIR`, the durable root the share-persistence tests
+/// Lowercase hex of an address, for the generated config files.
+fn hex_address(address: &[u8; 20]) -> String {
+    address.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The wall clock as Unix seconds — what a gate sets `genesis_secs` to at spawn, so the
 /// cluster's consensus calendar opens at ≈ day 0 (see [`ClusterOpts::genesis_secs`]).
 pub fn now_secs() -> u64 {
@@ -291,12 +411,29 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
             dedup.push_str(&format!(", rollover_lead_days = {lead}"));
         }
         let cfg_path = dir.join(format!("node{i}.conf"));
+        // Where each full node's attester set comes from. Either way it is the harness's own
+        // attester (see `E2E_ATTESTER_SK`) — a seal is authenticated against it, so a cluster
+        // that named neither source could not seal at all. Light nodes get neither: they
+        // never serve `SealBatch`.
+        let attester = hex_address(&e2e_attester_address());
+        let attester_source = match opts.l2_rpc_port {
+            // The L2 read, against the gate's own stub registry. `poll_secs = 1` so a
+            // revocation is visible to the assertion a second later; `boot_wait_secs` is
+            // generous because the wait happens at the very end of a slow multi-process boot
+            // and a stub that is up answers it immediately.
+            Some(port) => format!(
+                "l2 {{ rpc_url = \"http://127.0.0.1:{port}\", poll_secs = 1, \
+                 max_stale_secs = 30, boot_wait_secs = 60 }}\n"
+            ),
+            None => format!("attesters {{ addresses = [\"0x{attester}\"] }}\n"),
+        };
         std::fs::write(
             &cfg_path,
             format!(
                 "node {{ seed = {}, size = {}, index = {i}, base_port = {}{light_key} }}\n\
                  committee {{ combine_timeout_ms = {} }}\n\
                  dedup {{ {dedup} }}\n\
+                 {attester_source}\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
                  log {{ level = \"{}\" }}\n",
                 opts.seed,

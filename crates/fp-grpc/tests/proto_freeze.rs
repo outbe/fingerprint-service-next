@@ -24,9 +24,12 @@ const FROZEN: &[(&str, &str)] = &[
         "net/pso/transaction_fingerprinting/common/v1/currency.proto",
         "93c06983130a673b0f0921a246226d928cb32bba0e92c6b42bdc0afd60ec348d",
     ),
+    // Re-pinned for the seal-time attester check: a new `AttesterRejectedError { reason }`
+    // detail, carried on the `PERMISSION_DENIED` a seal gets when its `attester_sig` does not
+    // authenticate a trusted attester. Additive — no existing message, field or number moved.
     (
         "net/pso/transaction_fingerprinting/common/v1/errors.proto",
-        "10bcb51f4b7f4afb8e203652714e9141c93106e1b3d8f3c5dc6ad7aeb466ba81",
+        "0fc8e39172a00fd426a68f39c583d547a9d7b50508dfc82f9c09c41b5f8161f3",
     ),
     (
         "net/pso/transaction_fingerprinting/common/v1/money.proto",
@@ -40,8 +43,33 @@ const FROZEN: &[(&str, &str)] = &[
         "net/pso/transaction_fingerprinting/fingerprint/v1/external_service.proto",
         "7d883641b2d0a6a2732f13d4f46b199ef3c3ddf8f2d82fc8350348a474fd0ca0",
     ),
-    // Re-pinned for the deliberate product decision this gate asks to see: the v2 seal now carries
-    // and stores only what the FS can check.
+    // Re-pinned (2) for the cross-repo seal contract agreed with the BDP
+    // (`bank-data-provider/docs/rfc/0015-batch-seal.md`). Contract only — no verification or
+    // signing logic lands with it; the checks are sealing plan phases 2 and 3.
+    //   * the request-signature field is renamed `attester_sig` on both requests
+    //     (`SealBatchRequest` 11 → 12, `ComputeBatchFingerprintRequest` 30 → 32), with the old
+    //     numbers reserved, plus `attester` (the 20-byte address to look the key up by). A request is
+    //     authenticated by the ORGANISATION's attester key against the L2 `AttesterRegistry`,
+    //     never by a per-enclave key — the rename says what the check actually is.
+    //   * `SealBatchRequest.seal_id` (14) — the BDP-supplied id that goes into the signed handle
+    //     message; today's request carries none.
+    //   * `SealBatchResponse` / `GetSealedBatchResponse` — the seal certificate: `fs_epoch`,
+    //     `worldwide_day`, `group_key` (committee threshold key, G2 compressed), `dst` (the RFC
+    //     9380 tag), `handle_sig` (threshold BLS, G1 compressed). The key and the tag travel with
+    //     every seal because the BDP configures no committee; the read surface carries the same
+    //     five so a lost `SealBatch` response is fully recoverable.
+    //
+    // Re-pinned (3), comments only — no field, number, name or type changed — for the seal
+    // certificate landing (sealing plan phase 3). The five response fields are now PRODUCED:
+    // the committee threshold-signs the handle under the epoch key `PK_e` it already holds as
+    // shares, separated from the OPRF by the delivered `dst`
+    // (`PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_`). The comments now state what a
+    // producer must do to get one (send `attester` AND `seal_id`, both validated for length
+    // before anything is submitted) and that an empty `handle_sig` is the contracted "no
+    // certificate". (Superseded in part by (4), which makes both fields required, and by (5),
+    // which makes the certificate finalized state that the read serves without signing.)
+    //
+    // Re-pinned (1), still in force: the v2 seal carries and stores only what the FS can check.
     //   * `SealBatchRequest.f_fold` (field 5) — REQUIRED; the one declared aggregate the FS
     //     recomputes and refutes, checked on every seal. No staged activation: the network deploys
     //     from fresh genesis, so there is no existing producer to migrate.
@@ -53,9 +81,47 @@ const FROZEN: &[(&str, &str)] = &[
     //     longer stores the two unverifiable aggregates and the read has nothing truthful to say
     //     about them.
     // v1 is untouched.
+    //
+    // Re-pinned (5): the handle contract becomes `v3`, and the retry rule is stated where the
+    // wire states it.
+    //   * `handle_message` gains the finalized record's `count` and `f_fold` and moves to the
+    //     `"bdp-fs-handle-v3"` domain. A certificate that did not commit to the batch's contents
+    //     certified only that SOMETHING was sealed under the cursor; now it is the committee's
+    //     statement of cursor, attempt, count, fold, epoch and day. `fs_epoch` on the responses
+    //     is the committee SIGNING epoch (live at certification time), not the claim-pool epoch;
+    //     `applied_height` stays outside the message (consensus-internal).
+    //   * `seal_id` is per BATCH, not per attempt — `SHA-256("bdp-seal-id-v1" ‖ ctx ‖
+    //     u64le(sequence))` over inputs stable until the batch commits — so an honest retry
+    //     re-sends the identical tuple and is answered idempotently, while a changed re-seal is
+    //     equivocation (`DedupRejectedError`). Stated as a "Retry semantics" paragraph on both
+    //     `SealBatchRequest` and `GetSealedBatch`.
+    //   * `GetSealedBatchResponse` gains `attester` (12) and `seal_id` (13) — the only NEW
+    //     FIELDS in this re-pin — so a reader can rebuild the handle message from the response
+    //     alone. The read serves the STORED certificate and never signs.
+    //   * An empty `handle_sig` means the certificate is not (yet) available — the batch IS
+    //     sealed; a later `GetSealedBatch` (or a replayed `SealBatch`) may return it. The
+    //     "expect a retired epoch" explanation is gone: the certificate is made once, at seal
+    //     time, under the live epoch, and read back thereafter.
+    //   * The old request-signature FIELD NAME is no longer written anywhere, in the proto or
+    //     out of it — only the reserved numbers keep it from returning.
+    //
+    // Re-pinned (4), comments only — no field, number, name or type changed — for the
+    // seal-time attester check (sealing plan phase 2) and the certified read (phase 3):
+    //   * `SealBatchRequest.attester`/`seal_id`/`attester_sig` are documented as REQUIRED and
+    //     VERIFIED. The attester is an organisation's secp256k1 wallet key named by its
+    //     Ethereum address; `attester_sig` is a 65-byte recoverable ECDSA (`r ‖ s ‖ v`, low-s,
+    //     no EIP-191) over `keccak256` of the now-FROZEN canonical bytes
+    //     `"pso-fp-seal-request-v1" ‖ ctx(32) ‖ seal_id(32) ‖ u64le(count) ‖ f_fold(32)`.
+    //     A request that does not authenticate is `PERMISSION_DENIED` and is never sealed.
+    //   * `ComputeBatchFingerprintRequest.attester_sig` stays carried and UNVERIFIED — page
+    //     authentication is a separate item and its canonical bytes are still a proposal.
+    //   * `GetSealedBatchResponse` now carries the certificate: the record holds the verified
+    //     attester and attempt id, so the read returns the same five fields `SealBatch` did.
+    //     The "the read path carries no signature" text is gone. (How it gets them changed with
+    //     (5): the certificate is stored, and the read serves it rather than re-signing.)
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "af5c4c10f0ee002f1f2ff5ca3c19c3c459da253711d18e1acfe20471c13a45ed",
+        "a9e4b47c1071b6df245bc346f819e8fbbaa48222677ff8140902786db40efc8c",
     ),
 ];
 

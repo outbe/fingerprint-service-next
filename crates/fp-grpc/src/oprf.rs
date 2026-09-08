@@ -18,7 +18,7 @@ use fp_core::{csprng, EpochStatus, FpSuite, GroupKey, PartialSignature, Point, P
 use fp_node::FpNode;
 use fp_state::management::dkg::DealtKey;
 
-use crate::oprf_backend::{OprfBackend, OprfBackendError};
+use crate::oprf_backend::{HandleCertificate, OprfBackend, OprfBackendError};
 
 type Suite = PsoFpV1;
 type Var = <Suite as FpSuite>::Variant;
@@ -176,6 +176,36 @@ impl InProcessOprf {
         }
         Ok(out)
     }
+
+    /// Threshold-sign a seal handle in process: hash the message under `DST_SEAL`, gather the
+    /// committee's shards for it through the same in-process gateway the OPRF uses, combine,
+    /// and verify under `PK_e`.
+    ///
+    /// Reference-backend caveat, deliberate: the nodes here are handed the already-hashed
+    /// point (the in-process `NodeBackend` seam takes points, not cursors), whereas over the
+    /// wire each node is handed the CURSOR and rebuilds the message from its own seal record —
+    /// that is the `"H"` frame's whole purpose. The artefact produced is identical; only the
+    /// "who derives the message" property is not exercised by this backend, and it is
+    /// exercised by fp-p2p's own seal-handle round tests.
+    fn sign_handle_sync(&self, fs_epoch: u32, message: &[u8]) -> Result<HandleCertificate, OprfBackendError> {
+        let committee = self.committees.get(&fs_epoch).ok_or(OprfBackendError::UnknownEpoch { epoch: fs_epoch })?;
+        let point = Suite::handle_point(message);
+        let combined = committee
+            .gateway
+            .combine(&committee.sharing, fs_epoch, &[point])
+            .map_err(|e| OprfBackendError::Failed(format!("handle combine failed: {e:?}")))?;
+        let signature = *combined.first().ok_or_else(|| OprfBackendError::Failed("no handle signature".into()))?;
+        let pk_e: &GroupKey<Suite> = committee.sharing.public();
+        // The seam's contract: never return a certificate this node could not verify.
+        if !Suite::verify_handle(pk_e, message, &signature) {
+            return Err(OprfBackendError::Failed("handle signature failed PK_e verification".into()));
+        }
+        Ok(HandleCertificate {
+            group_key: Suite::compress_key(pk_e),
+            dst: String::from_utf8(Suite::DST_SEAL.to_vec()).expect("DST_SEAL is ASCII"),
+            signature: Suite::compress(&signature),
+        })
+    }
 }
 
 impl OprfBackend for InProcessOprf {
@@ -183,5 +213,21 @@ impl OprfBackend for InProcessOprf {
     // future satisfies the async seam.
     async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfBackendError> {
         self.fingerprint_batch_sync(epoch, &preimages)
+    }
+
+    /// The single epoch this reference backend was built for — it holds exactly one committee.
+    async fn signing_epoch(&self) -> Option<u32> {
+        self.committees.keys().next_back().copied()
+    }
+
+    async fn sign_seal_handle(
+        &self,
+        fs_epoch: u32,
+        _ctx: [u8; 32],
+        message: Vec<u8>,
+    ) -> Result<HandleCertificate, OprfBackendError> {
+        // `ctx` is what would travel to the committee; in process there is no frame, and the
+        // caller's message is already the one this backend's nodes would rebuild.
+        self.sign_handle_sync(fs_epoch, &message)
     }
 }
