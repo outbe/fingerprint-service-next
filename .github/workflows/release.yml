@@ -94,8 +94,8 @@ jobs:
       - uses: jdx/mise-action@v2
         with:
           # Pinned: without it the action installs whatever mise.jdx.dev/VERSION names,
-          # and that endpoint has advertised a release before its GitHub assets existed
-          # (2026.9.2 → 404 on every job). Bump deliberately.
+          # and that endpoint has advertised a release hours before its GitHub assets
+          # existed (every job 404'd). Bump deliberately.
           version: 2026.9.2
           install: true
           cache: true
