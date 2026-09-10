@@ -56,9 +56,10 @@ pub(crate) enum Frame {
     /// The reply is an ordinary `"S"` [`Frame::Shards`] carrying exactly one shard: it *is*
     /// a shard on the same polynomial, verified against the same `Y_{e,i}` on the same
     /// gather path, so a separate reply variant would only duplicate the collect loop. A node
-    /// with no record for `ctx` (or one already certified under another epoch) simply does not
-    /// reply, exactly as a node without the share does not.
-    SignHandle { rid: u64, epoch: u32, generation: u32, ctx: [u8; 32] },
+    /// with no record for `(ctx, pool_epoch)` (or one already certified under another epoch)
+    /// simply does not reply, exactly as a node without the share does not. `pool_epoch` names
+    /// which of the cursor's seals: a cursor is sealed once per claim pool (PL-408).
+    SignHandle { rid: u64, epoch: u32, generation: u32, ctx: [u8; 32], pool_epoch: u32 },
     /// `"S"` node → gateway: this node's shards for the requested `generation`, raw
     /// (undecoded) bytes so the gateway decodes + subgroup-checks them in parallel. Its share
     /// index is authenticated by the p2p sender, so the wire `node_id` is only advisory; the
@@ -82,12 +83,13 @@ impl Write for Frame {
                 generation.write(buf);
                 points.write(buf);
             }
-            Frame::SignHandle { rid, epoch, generation, ctx } => {
+            Frame::SignHandle { rid, epoch, generation, ctx, pool_epoch } => {
                 TAG_SIGN_HANDLE.write(buf);
                 rid.write(buf);
                 epoch.write(buf);
                 generation.write(buf);
                 ctx.write(buf);
+                pool_epoch.write(buf);
             }
             Frame::Shards { rid, node_id, generation, shards } => {
                 TAG_SHARDS.write(buf);
@@ -121,8 +123,12 @@ impl EncodeSize for Frame {
             Frame::Evaluate { rid, epoch, generation, points } => {
                 rid.encode_size() + epoch.encode_size() + generation.encode_size() + points.encode_size()
             }
-            Frame::SignHandle { rid, epoch, generation, ctx } => {
-                rid.encode_size() + epoch.encode_size() + generation.encode_size() + ctx.encode_size()
+            Frame::SignHandle { rid, epoch, generation, ctx, pool_epoch } => {
+                rid.encode_size()
+                    + epoch.encode_size()
+                    + generation.encode_size()
+                    + ctx.encode_size()
+                    + pool_epoch.encode_size()
             }
             Frame::Shards { rid, node_id, generation, shards } => {
                 rid.encode_size() + node_id.encode_size() + generation.encode_size() + shards.encode_size()
@@ -152,6 +158,7 @@ impl Read for Frame {
                 epoch: u32::read(buf)?,
                 generation: u32::read(buf)?,
                 ctx: <[u8; 32]>::read(buf)?,
+                pool_epoch: u32::read(buf)?,
             },
             TAG_SHARDS => Frame::Shards {
                 rid,

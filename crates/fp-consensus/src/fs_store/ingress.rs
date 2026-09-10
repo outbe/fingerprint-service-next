@@ -119,7 +119,7 @@ pub enum FsStoreMessage<S: FpSuite> {
     /// Query whether `(fs_epoch, F)` is claimed.
     IsClaimed { fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>> },
     /// Query the finalized seal record for a batch cursor, if sealed (`GetSealedBatch`).
-    SealOf { ctx: LoaderContext, response: oneshot::Sender<Option<SealRecord>> },
+    SealOf { ctx: LoaderContext, fs_epoch: u32, response: oneshot::Sender<Option<SealRecord>> },
 }
 
 /// A cloneable handle to the FS actor: the Simplex `Application`, the marshal `Reporter`,
@@ -183,12 +183,13 @@ impl<S: FpSuite> FsMailbox<S> {
     pub async fn seal(
         &self,
         ctx: LoaderContext,
+        fs_epoch: u32,
         count: u64,
         f_fold: [u8; 32],
         attester: [u8; 20],
         seal_id: [u8; 32],
     ) -> Result<SealHandle, FsSubmitError> {
-        let command = FsCommand::Seal { ctx, count, f_fold, attester, seal_id };
+        let command = FsCommand::Seal { ctx, fs_epoch, count, f_fold, attester, seal_id };
         let (response, rx) = oneshot::channel();
         self.sender.send_lossy(FsStoreMessage::Seal { command, response });
         rx.await.unwrap_or(Err(FsSubmitError::Closed))
@@ -207,11 +208,12 @@ impl<S: FpSuite> FsMailbox<S> {
     pub async fn certify(
         &self,
         ctx: LoaderContext,
+        pool_epoch: u32,
         fs_epoch: u32,
         group_key: [u8; 96],
         signature: [u8; 48],
     ) -> Result<SealHandle, FsSubmitError> {
-        let command = FsCommand::Certify { ctx, fs_epoch, group_key, signature };
+        let command = FsCommand::Certify { ctx, pool_epoch, fs_epoch, group_key, signature };
         let (response, rx) = oneshot::channel();
         self.sender.send_lossy(FsStoreMessage::Certify { command, response });
         rx.await.unwrap_or(Err(FsSubmitError::Closed))
@@ -318,9 +320,9 @@ impl<S: FpSuite> FsMailbox<S> {
     /// authentication that gates the whole client surface (arrives with the identity milestone)
     /// before it can be trusted against a hostile caller; until then it shares the front door's
     /// existing (unauthenticated) exposure with claim/seal.
-    pub async fn seal_of(&self, ctx: LoaderContext) -> Option<SealRecord> {
+    pub async fn seal_of(&self, ctx: LoaderContext, fs_epoch: u32) -> Option<SealRecord> {
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::SealOf { ctx, response });
+        self.sender.send_lossy(FsStoreMessage::SealOf { ctx, fs_epoch, response });
         rx.await.ok().flatten()
     }
 }

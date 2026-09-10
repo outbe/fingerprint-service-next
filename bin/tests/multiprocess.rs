@@ -101,7 +101,7 @@ async fn try_claim(
     units: u64,
     settle: u64,
     ctx: [u8; 32],
-) -> Option<(Vec<u8>, pbv2::DedupStatus, Vec<u8>)> {
+) -> Option<(Vec<u8>, pbv2::DedupStatus, Vec<u8>, u32)> {
     let req = pbv2::ComputeBatchFingerprintRequest {
         transaction_batch: vec![pbv2::compute_batch_fingerprint_request::Item {
             item_id: FastStr::new("x"),
@@ -118,7 +118,7 @@ async fn try_claim(
         .ok()?
         .ok()?;
     let item = resp.into_inner().results.into_iter().next()?;
-    Some((item.fingerprint?.fingerprint.to_vec(), item.dedup_status, item.winning_context.to_vec()))
+    Some((item.fingerprint?.fingerprint.to_vec(), item.dedup_status, item.winning_context.to_vec(), item.fs_epoch))
 }
 
 async fn claim_until(
@@ -127,7 +127,7 @@ async fn claim_until(
     settle: u64,
     ctx: [u8; 32],
     label: &str,
-) -> (Vec<u8>, pbv2::DedupStatus, Vec<u8>) {
+) -> (Vec<u8>, pbv2::DedupStatus, Vec<u8>, u32) {
     for _ in 0..30 {
         if let Some(r) = try_claim(client, units, settle, ctx).await {
             return r;
@@ -150,10 +150,17 @@ fn e2e_attester() -> [u8; 20] {
 
 /// A `SealBatch` request signed by `sk` over exactly the values it carries — the producer's
 /// half of the wire contract, exercised end-to-end against a real node.
-fn signed_seal_req(sk: &[u8; 32], ctx: [u8; 32], count: u64, f_fold: [u8; 32]) -> pbv2::SealBatchRequest {
-    let message = seal_request_message(&ctx, &E2E_SEAL_ID, count, &f_fold);
+fn signed_seal_req(
+    sk: &[u8; 32],
+    ctx: [u8; 32],
+    fs_epoch: u32,
+    count: u64,
+    f_fold: [u8; 32],
+) -> pbv2::SealBatchRequest {
+    let message = seal_request_message(&ctx, &E2E_SEAL_ID, count, &f_fold, fs_epoch);
     pbv2::SealBatchRequest {
         loader_context: Bytes::copy_from_slice(&ctx),
+        fs_epoch,
         count,
         f_fold: Bytes::copy_from_slice(&f_fold),
         attestation: Bytes::new(),
@@ -165,8 +172,8 @@ fn signed_seal_req(sk: &[u8; 32], ctx: [u8; 32], count: u64, f_fold: [u8; 32]) -
 }
 
 /// Seal a batch (v2) as the cluster's configured attester.
-fn seal_req(ctx: [u8; 32], count: u64, f_fold: [u8; 32]) -> pbv2::SealBatchRequest {
-    signed_seal_req(&E2E_ATTESTER_SK, ctx, count, f_fold)
+fn seal_req(ctx: [u8; 32], fs_epoch: u32, count: u64, f_fold: [u8; 32]) -> pbv2::SealBatchRequest {
+    signed_seal_req(&E2E_ATTESTER_SK, ctx, fs_epoch, count, f_fold)
 }
 
 /// One `SealBatch` attempt: `Some(sealed)` if the call completed, `None` if it never answered.
@@ -176,10 +183,11 @@ fn seal_req(ctx: [u8; 32], count: u64, f_fold: [u8; 32]) -> pbv2::SealBatchReque
 async fn seal_once(
     client: &FingerprintServiceClientV2,
     ctx: [u8; 32],
+    fs_epoch: u32,
     count: u64,
     f_fold: [u8; 32],
 ) -> Option<bool> {
-    seal_once_with(client, seal_req(ctx, count, f_fold)).await
+    seal_once_with(client, seal_req(ctx, fs_epoch, count, f_fold)).await
 }
 
 /// [`seal_once`] over an arbitrary (possibly deliberately unauthorised) request — the
@@ -203,6 +211,7 @@ async fn seal_once_with(
 async fn seal_refused_until(
     client: &FingerprintServiceClientV2,
     ctx: [u8; 32],
+    fs_epoch: u32,
     count: u64,
     f_fold: [u8; 32],
     label: &str,
@@ -210,7 +219,7 @@ async fn seal_refused_until(
     for _ in 0..40 {
         match tokio::time::timeout(
             Duration::from_secs(25),
-            client.seal_batch(seal_req(ctx, count, f_fold)),
+            client.seal_batch(seal_req(ctx, fs_epoch, count, f_fold)),
         )
         .await
         {
@@ -224,6 +233,7 @@ async fn seal_refused_until(
 async fn seal_until(
     client: &FingerprintServiceClientV2,
     ctx: [u8; 32],
+    fs_epoch: u32,
     count: u64,
     f_fold: [u8; 32],
     label: &str,
@@ -231,7 +241,7 @@ async fn seal_until(
     for _ in 0..30 {
         if let Ok(Ok(r)) = tokio::time::timeout(
             Duration::from_secs(25),
-            client.seal_batch(seal_req(ctx, count, f_fold)),
+            client.seal_batch(seal_req(ctx, fs_epoch, count, f_fold)),
         )
         .await
         {
@@ -246,9 +256,11 @@ async fn seal_until(
 async fn get_sealed_once(
     client: &FingerprintServiceClientV2,
     ctx: [u8; 32],
+    fs_epoch: u32,
 ) -> Option<pbv2::GetSealedBatchResponse> {
     let req = pbv2::GetSealedBatchRequest {
         loader_context: Bytes::copy_from_slice(&ctx),
+        fs_epoch,
         _unknown_fields: Default::default(),
     };
     let resp = tokio::time::timeout(Duration::from_secs(25), client.get_sealed_batch(req)).await.ok()?.ok()?;
@@ -259,10 +271,11 @@ async fn get_sealed_once(
 async fn get_sealed_until(
     client: &FingerprintServiceClientV2,
     ctx: [u8; 32],
+    fs_epoch: u32,
     label: &str,
 ) -> pbv2::GetSealedBatchResponse {
     for _ in 0..30 {
-        if let Some(r) = get_sealed_once(client, ctx).await {
+        if let Some(r) = get_sealed_once(client, ctx, fs_epoch).await {
             if r.sealed {
                 return r;
             }
@@ -331,14 +344,14 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     let ctx_a = [0xAA_u8; 32];
     let ctx_b = [0xBB_u8; 32];
     let c0v2 = opts.client_v2(0);
-    let (f_a, status_a, _) = claim_until(&c0v2, 12, genesis, ctx_a, "first@node0").await;
+    let (f_a, status_a, _, epoch_a) = claim_until(&c0v2, 12, genesis, ctx_a, "first@node0").await;
     assert!(
         matches!(status_a, pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT),
         "ctx_a must hold F, got {status_a:?}"
     );
 
     let c1v2 = opts.client_v2(1);
-    let (f_b, status_b, winner) = claim_until(&c1v2, 12, genesis, ctx_b, "duplicate@node1").await;
+    let (f_b, status_b, winner, _) = claim_until(&c1v2, 12, genesis, ctx_b, "duplicate@node1").await;
     assert_eq!(f_a, f_b, "same tx yields the same F on every node");
     assert_eq!(
         status_b,
@@ -365,7 +378,7 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     wrong_acc.add(&f_a32, &LoaderContext::new(ctx_a));
     wrong_acc.add(&[0xEE; 32], &LoaderContext::new(ctx_a));
     assert_eq!(
-        seal_once(&c0v2, ctx_a, 1, wrong_acc.root_bytes()).await,
+        seal_once(&c0v2, ctx_a, epoch_a, 1, wrong_acc.root_bytes()).await,
         Some(false),
         "a declared fold covering a record the cursor never won must be refused"
     );
@@ -378,14 +391,14 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     let stranger = [0x7C; 32];
     assert_ne!(attester_address(&stranger), e2e_attester(), "the stranger really is another party");
     assert_eq!(
-        seal_once_with(&c0v2, signed_seal_req(&stranger, ctx_a, 1, f_fold)).await,
+        seal_once_with(&c0v2, signed_seal_req(&stranger, ctx_a, epoch_a, 1, f_fold)).await,
         Some(false),
         "a seal signed by an unregistered attester must be refused"
     );
     // ...and the same for a seal whose fold was altered after signing: the signature covers
     // the cursor, the attempt, the count and the fold, so a tampered request recovers a
     // different address and no longer authenticates.
-    let mut tampered = seal_req(ctx_a, 1, f_fold);
+    let mut tampered = seal_req(ctx_a, epoch_a, 1, f_fold);
     tampered.count += 1;
     assert_eq!(
         seal_once_with(&c0v2, tampered).await,
@@ -393,12 +406,12 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "a request altered after signing must be refused"
     );
     assert!(
-        !get_sealed_once(&c1v2, ctx_a).await.expect("read").sealed,
+        !get_sealed_once(&c1v2, ctx_a, epoch_a).await.expect("read").sealed,
         "a refused seal must leave the cursor unsealed"
     );
 
     // The honest fold, signed by the cluster's configured attester, binds.
-    let sealed = seal_until(&c0v2, ctx_a, 1, f_fold, "seal@node0").await;
+    let sealed = seal_until(&c0v2, ctx_a, epoch_a, 1, f_fold, "seal@node0").await;
     assert!(sealed.sealed, "the honest fold must seal");
 
     // The SEAL CERTIFICATE, over real processes: the committee threshold-signed the batch's
@@ -459,7 +472,7 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "a re-stated count must not verify"
     );
 
-    let got = get_sealed_until(&c1v2, ctx_a, "get-sealed@node1").await;
+    let got = get_sealed_until(&c1v2, ctx_a, epoch_a, "get-sealed@node1").await;
     assert!(got.sealed, "sealed ctx must be recoverable on another node");
     assert_eq!(got.count, 1, "recovered count matches");
     // The recovered record carries the fold the FS itself computed — and it equals the one this
@@ -493,7 +506,7 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "the handle message rebuilt from the READ ALONE must verify"
     );
 
-    let unsealed = get_sealed_once(&c1v2, [0xEE_u8; 32]).await.expect("read");
+    let unsealed = get_sealed_once(&c1v2, [0xEE_u8; 32], epoch_a).await.expect("read");
     assert!(!unsealed.sealed, "an unsealed cursor reads back sealed=false");
 
     // THE L2 REVOCATION, over real processes. Everything above was authenticated against the
@@ -502,7 +515,7 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // `AttesterRejectedError`. Nothing moved but the registry — not the bytes, not the
     // signature, not the cursor — which is what the L2 source buys over a config list.
     l2.set_active(false);
-    let status = seal_refused_until(&c0v2, ctx_a, 1, f_fold, "revoked@node0").await;
+    let status = seal_refused_until(&c0v2, ctx_a, epoch_a, 1, f_fold, "revoked@node0").await;
     assert_eq!(status.code(), Code::PermissionDenied, "a revoked attester may not seal");
     assert!(
         status.message().contains("not an active attester"),
@@ -514,11 +527,11 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "the typed detail must survive the wire"
     );
     // Every node polls for itself, so the revocation is not one process's opinion.
-    let status = seal_refused_until(&c1v2, ctx_a, 1, f_fold, "revoked@node1").await;
+    let status = seal_refused_until(&c1v2, ctx_a, epoch_a, 1, f_fold, "revoked@node1").await;
     assert_eq!(status.code(), Code::PermissionDenied, "and on a different node too");
     // The READ is not gated on the attester registry — a sealed batch stays recoverable.
     assert!(
-        get_sealed_once(&c1v2, ctx_a).await.expect("read").sealed,
+        get_sealed_once(&c1v2, ctx_a, epoch_a).await.expect("read").sealed,
         "a revocation must not unseal what was sealed while the attester was active"
     );
 

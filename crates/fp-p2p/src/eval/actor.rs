@@ -386,10 +386,10 @@ where
                             // state read runs there too — it is a freezer lookup behind a
                             // mailbox, which must never sit on the routing loop.
                             drop(context.child("sign_handle").shared(true).spawn(move |_| async move {
-                                let Ok(Frame::SignHandle { ctx, .. }) = Frame::decode(bytes.as_ref()) else { return };
+                                let Ok(Frame::SignHandle { ctx, pool_epoch, .. }) = Frame::decode(bytes.as_ref()) else { return };
                                 let ctx = LoaderContext::new(ctx);
                                 // THE rule: sign what our own state says, or say nothing.
-                                let Some(record) = seals.seal_of(ctx).await else {
+                                let Some(record) = seals.seal_of(ctx, pool_epoch).await else {
                                     tracing::debug!(rid, epoch, "node SignHandle: no sealed record for this cursor, not replying");
                                     return;
                                 };

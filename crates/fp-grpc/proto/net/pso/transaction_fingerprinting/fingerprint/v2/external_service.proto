@@ -136,6 +136,11 @@ message ComputeBatchFingerprintResponse {
     DedupStatus dedup_status = 20;
     // When DUPLICATE: the loader_context that already holds this F.
     bytes winning_context = 21;
+    // The key epoch this item's settlement date selected — the `(loader_context, fs_epoch)`
+    // claim pool the claim landed in. A seal is per pool: a batch whose items settled in two
+    // epochs is sealed once per `fs_epoch` (`SealBatchRequest.fs_epoch`), so the producer
+    // groups its won records by this value.
+    uint32 fs_epoch = 22;
   }
 
   // One result per request item. Order is not guaranteed.
@@ -148,7 +153,12 @@ message ComputeBatchFingerprintResponse {
 // consensus.
 message SealBatchRequest {
   bytes loader_context = 1;  // the batch cursor being sealed
-  uint64 count = 4;          // BDP-attested record count
+  // REQUIRED. The claim pool being sealed: the `fs_epoch` the sealed records' claims were
+  // made under (`ComputeBatchFingerprintResponse.ItemFingerprint.fs_epoch`). A cursor whose
+  // records settled in two epochs holds two pools and is sealed once per pool; `count` and
+  // `f_fold` range over that pool alone, and the value is inside `attester_sig`.
+  uint32 fs_epoch = 15;
+  uint64 count = 4;          // BDP-attested record count, over the `fs_epoch` pool
 
   // Removed: the pre-plan `cfold` and `total_c`. Both ranged over `C`, which the FS does not hold,
   // so it could neither recompute nor refute them — it only relayed them. The batch's amount
@@ -202,8 +212,8 @@ message SealBatchRequest {
   //
   // **Canonical bytes (frozen — the producer must match bit-exactly):**
   //
-  //     "pso-fp-seal-request-v1" ‖ loader_context(32) ‖ seal_id(32)
-  //                              ‖ u64le(count) ‖ f_fold(32)
+  //     "pso-fp-seal-request-v2" ‖ loader_context(32) ‖ seal_id(32)
+  //                              ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch)
   //
   // All four values that decide what the seal IS are inside the signature, so a request
   // whose cursor, attempt, count or fold was altered in flight recovers a different
@@ -379,6 +389,7 @@ message SealBatchResponse {
 // completes uncertified, and the next batch derives a new cursor.
 message GetSealedBatchRequest {
   bytes loader_context = 1;  // the batch cursor to look up
+  uint32 fs_epoch = 2;       // which of the cursor's seals: the claim pool it was sealed for
 }
 
 message GetSealedBatchResponse {

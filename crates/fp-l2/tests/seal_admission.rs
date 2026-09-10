@@ -59,6 +59,7 @@ impl OprfBackend for NoCommittee {
         &self,
         _fs_epoch: u32,
         _ctx: [u8; 32],
+        _pool_epoch: u32,
         _message: Vec<u8>,
     ) -> Result<HandleCertificate, OprfBackendError> {
         unreachable!("no signing epoch ⇒ no round")
@@ -82,6 +83,7 @@ impl DedupBackend for RecordingDedup {
     async fn seal(
         &self,
         ctx: LoaderContext,
+        fs_epoch: u32,
         count: u64,
         f_fold: [u8; 32],
         attester: [u8; 20],
@@ -94,7 +96,7 @@ impl DedupBackend for RecordingDedup {
                 f_fold,
                 count,
                 applied_height: 7,
-                fs_epoch: 1,
+                fs_epoch,
                 worldwide_day: 0,
                 attester,
                 seal_id,
@@ -105,6 +107,7 @@ impl DedupBackend for RecordingDedup {
     async fn certify(
         &self,
         _ctx: LoaderContext,
+        _pool_epoch: u32,
         _fs_epoch: u32,
         _group_key: [u8; 96],
         _signature: [u8; 48],
@@ -114,6 +117,7 @@ impl DedupBackend for RecordingDedup {
     async fn get_sealed_batch(
         &self,
         _ctx: LoaderContext,
+        _fs_epoch: u32,
     ) -> Result<Option<SealRecord>, DedupBackendError> {
         Ok(None)
     }
@@ -121,9 +125,10 @@ impl DedupBackend for RecordingDedup {
 
 /// A `SealBatchRequest` signed by `sk` over exactly the values it carries.
 fn signed_seal(sk: &[u8; 32]) -> pb::SealBatchRequest {
-    let message = seal_request_message(&CTX, &SEAL_ID, COUNT, &F_FOLD);
+    let message = seal_request_message(&CTX, &SEAL_ID, COUNT, &F_FOLD, 1);
     pb::SealBatchRequest {
         loader_context: Bytes::copy_from_slice(&CTX),
+        fs_epoch: 1,
         count: COUNT,
         f_fold: Bytes::copy_from_slice(&F_FOLD),
         attestation: Bytes::new(),

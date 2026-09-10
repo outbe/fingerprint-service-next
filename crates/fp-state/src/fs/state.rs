@@ -355,14 +355,14 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
-            FsCommand::Seal { ctx, count, f_fold, attester, seal_id } => self
+            FsCommand::Seal { ctx, fs_epoch, count, f_fold, attester, seal_id } => self
                 .dedup
-                .apply_seal(ctx, count, f_fold, attester, seal_id, height, day, clock.secs)
+                .apply_seal(ctx, fs_epoch, count, f_fold, attester, seal_id, height, day, clock.secs)
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
-            FsCommand::Certify { ctx, fs_epoch, group_key, signature } => {
-                self.apply_certify(ctx, fs_epoch, group_key, signature, height).await
+            FsCommand::Certify { ctx, pool_epoch, fs_epoch, group_key, signature } => {
+                self.apply_certify(ctx, pool_epoch, fs_epoch, group_key, signature, height).await
             }
             FsCommand::Evict { fs_epoch } => self
                 .dedup
@@ -422,13 +422,14 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     async fn apply_certify(
         &mut self,
         ctx: LoaderContext,
+        pool_epoch: u32,
         fs_epoch: u32,
         group_key: [u8; 96],
         signature: [u8; 48],
         height: u64,
     ) -> Result<FsOutcome, FsApplyError> {
         let reject = |e: DedupError| FsApplyError::Rejected(FsRejection::Dedup(e));
-        let Some(record) = self.dedup.seal_of(&ctx).await.map_err(FsApplyError::from)? else {
+        let Some(record) = self.dedup.seal_of(&ctx, pool_epoch).await.map_err(FsApplyError::from)? else {
             return Err(reject(DedupError::CertifyUnsealed { ctx }));
         };
         // Already certified: first write wins, and a second valid certificate is a no-op. Taken
@@ -437,7 +438,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
         if record.certificate.is_some() {
             return self
                 .dedup
-                .apply_certify(ctx, SealCertificate { fs_epoch, group_key, signature }, height)
+                .apply_certify(ctx, pool_epoch, SealCertificate { fs_epoch, group_key, signature }, height)
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from);
@@ -463,7 +464,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
             return Err(reject(DedupError::CertifyInvalidSignature { ctx, fs_epoch }));
         }
         self.dedup
-            .apply_certify(ctx, SealCertificate { fs_epoch, group_key, signature }, height)
+            .apply_certify(ctx, pool_epoch, SealCertificate { fs_epoch, group_key, signature }, height)
             .await
             .map(FsOutcome::Dedup)
             .map_err(FsApplyError::from)
@@ -570,8 +571,8 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     }
 
     /// The sealed record for a batch cursor, if sealed (`FR-16` read).
-    pub async fn seal_of(&self, ctx: &LoaderContext) -> Result<Option<SealRecord>, FsApplyError> {
-        self.dedup.seal_of(ctx).await.map_err(FsApplyError::from)
+    pub async fn seal_of(&self, ctx: &LoaderContext, fs_epoch: u32) -> Result<Option<SealRecord>, FsApplyError> {
+        self.dedup.seal_of(ctx, fs_epoch).await.map_err(FsApplyError::from)
     }
 
     /// The `(ctx, fs_epoch)` pool's accumulator digest + first-claim count + honesty flag
@@ -696,7 +697,7 @@ mod tests {
         s.apply(finalize(d), 1, day_at(1)).await.unwrap();
         s.apply(claim(1), 1, day_at(1)).await.unwrap();
         let fold = s.pool_sum(&ctx(9), 0).expect("the claimed pool").sum;
-        let cmd = FsCommand::Seal { ctx: ctx(9), count: 1, f_fold: fold, attester: ATTESTER, seal_id: SEAL_ID };
+        let cmd = FsCommand::Seal { ctx: ctx(9), fs_epoch: 0, count: 1, f_fold: fold, attester: ATTESTER, seal_id: SEAL_ID };
         match s.apply(cmd, 2, day_at(2)).await {
             Ok(FsOutcome::Dedup(ApplyResult::Sealed(h))) => h.record,
             other => panic!("expected a sealed record, got {:?}", other.is_ok()),
@@ -714,13 +715,13 @@ mod tests {
             assert!(record.certificate.is_none(), "a fresh seal carries no certificate");
 
             let (group_key, signature) = certificate_for(&d, &record, &ctx(9), 0);
-            let cmd = FsCommand::Certify { ctx: ctx(9), fs_epoch: 0, group_key, signature };
+            let cmd = FsCommand::Certify { ctx: ctx(9), pool_epoch: 0, fs_epoch: 0, group_key, signature };
             assert!(matches!(
                 s.apply(cmd.clone(), 3, day_at(3)).await,
                 Ok(FsOutcome::Dedup(ApplyResult::Sealed(_)))
             ));
 
-            let stored = s.seal_of(&ctx(9)).await.unwrap().expect("sealed").certificate.expect("certified");
+            let stored = s.seal_of(&ctx(9), 0).await.unwrap().expect("sealed").certificate.expect("certified");
             assert_eq!(stored.fs_epoch, 0);
             assert_eq!(stored.group_key, group_key);
             assert_eq!(stored.signature, signature);
@@ -728,7 +729,7 @@ mod tests {
             // The replay a lost `SealBatch` response provokes: applied again, changing nothing.
             s.apply(cmd, 4, day_at(4)).await.expect("a duplicate certificate is a no-op");
             assert_eq!(
-                s.seal_of(&ctx(9)).await.unwrap().unwrap().certificate.unwrap().signature,
+                s.seal_of(&ctx(9), 0).await.unwrap().unwrap().certificate.unwrap().signature,
                 signature,
                 "the record keeps its ORIGINAL certificate"
             );
@@ -748,7 +749,7 @@ mod tests {
             let record = sealed(&mut s, &d).await;
             let (group_key, signature) = certificate_for(&d, &record, &ctx(9), 0);
 
-            let unsealed = FsCommand::Certify { ctx: ctx(8), fs_epoch: 0, group_key, signature };
+            let unsealed = FsCommand::Certify { ctx: ctx(8), pool_epoch: 0, fs_epoch: 0, group_key, signature };
             assert!(
                 matches!(
                     s.apply(unsealed, 3, day_at(3)).await,
@@ -762,7 +763,7 @@ mod tests {
             // which is the whole point of `v3` binding the record's contents.
             let other = SealRecord { count: record.count + 1, ..record };
             let (_, wrong_contents) = certificate_for(&d, &other, &ctx(9), 0);
-            let bad = FsCommand::Certify { ctx: ctx(9), fs_epoch: 0, group_key, signature: wrong_contents };
+            let bad = FsCommand::Certify { ctx: ctx(9), pool_epoch: 0, fs_epoch: 0, group_key, signature: wrong_contents };
             assert!(
                 matches!(
                     s.apply(bad, 3, day_at(3)).await,
@@ -778,6 +779,7 @@ mod tests {
             let (foreign_key, foreign_sig) = certificate_for(&foreign, &record, &ctx(9), 0);
             let usurper = FsCommand::Certify {
                 ctx: ctx(9),
+                pool_epoch: 0,
                 fs_epoch: 0,
                 group_key: foreign_key,
                 signature: foreign_sig,
@@ -791,14 +793,14 @@ mod tests {
             );
 
             // An epoch the directory has no record of at all lands in the same rejection.
-            let unknown = FsCommand::Certify { ctx: ctx(9), fs_epoch: 7, group_key, signature };
+            let unknown = FsCommand::Certify { ctx: ctx(9), pool_epoch: 0, fs_epoch: 7, group_key, signature };
             assert!(matches!(
                 s.apply(unknown, 3, day_at(3)).await,
                 Err(FsApplyError::Rejected(FsRejection::Dedup(DedupError::CertifyKeyMismatch { .. })))
             ));
 
             assert!(
-                s.seal_of(&ctx(9)).await.unwrap().unwrap().certificate.is_none(),
+                s.seal_of(&ctx(9), 0).await.unwrap().unwrap().certificate.is_none(),
                 "no rejected certificate touched the record"
             );
         });
@@ -828,10 +830,10 @@ mod tests {
             s.apply(rollover, 3, day_at(3)).await.unwrap();
 
             let (group_key, signature) = certificate_for(&live_committee, &record, &ctx(9), 1);
-            let cmd = FsCommand::Certify { ctx: ctx(9), fs_epoch: 1, group_key, signature };
+            let cmd = FsCommand::Certify { ctx: ctx(9), pool_epoch: 0, fs_epoch: 1, group_key, signature };
             s.apply(cmd, 4, day_at(4)).await.expect("the live epoch certifies a batch pooled earlier");
 
-            let stored = s.seal_of(&ctx(9)).await.unwrap().unwrap();
+            let stored = s.seal_of(&ctx(9), 0).await.unwrap().unwrap();
             assert_eq!(stored.fs_epoch, 0, "the record still names the pool epoch");
             assert_eq!(stored.certificate.unwrap().fs_epoch, 1, "the certificate names the signing epoch");
         });
@@ -881,6 +883,7 @@ mod tests {
             // A binding failure is a value in the block fold (slot-positional), not a halt.
             let bad = FsCommand::Seal {
                 ctx: ctx(9),
+                fs_epoch: 0,
                 count: 5,
                 f_fold: [0; 32],
                 attester: ATTESTER,
@@ -900,6 +903,7 @@ mod tests {
             // test's subject is the facade read and the reject-as-value discipline.
             let good = FsCommand::Seal {
                 ctx: ctx(9),
+                fs_epoch: 0,
                 count: 2,
                 f_fold: p.sum,
                 attester: ATTESTER,

@@ -115,8 +115,9 @@ impl crate::SealLookup for MemSeals {
     fn seal_of(
         &self,
         ctx: fp_state::dedup::LoaderContext,
+        pool_epoch: u32,
     ) -> futures::future::BoxFuture<'_, Option<fp_state::dedup::SealRecord>> {
-        let found = self.0.get(ctx.as_bytes()).copied();
+        let found = self.0.get(ctx.as_bytes()).copied().filter(|r| r.fs_epoch == pool_epoch);
         Box::pin(async move { found })
     }
 }
@@ -726,7 +727,7 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_e() {
             epoch,
             record.worldwide_day,
         );
-        let (sig, pk_e) = gateway.sign_seal_handle(epoch, &ctx, &msg).await.expect("seal-handle round");
+        let (sig, pk_e) = gateway.sign_seal_handle(epoch, &ctx, record.fs_epoch, &msg).await.expect("seal-handle round");
 
         assert_eq!(pk_e, *dealt.sharing.public(), "the round returns the epoch's own PK_e");
         assert!(Suite::verify_handle(&pk_e, &msg, &sig), "the BDP's pairing check must pass");
@@ -749,7 +750,7 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_e() {
             record.worldwide_day + 1,
         );
         assert!(!Suite::verify_handle(&pk_e, &other, &sig), "another day must not verify");
-        assert!(gateway.sign_seal_handle(2, &ctx, &msg).await.is_err(), "an unheld epoch cannot be signed");
+        assert!(gateway.sign_seal_handle(2, &ctx, record.fs_epoch, &msg).await.is_err(), "an unheld epoch cannot be signed");
 
         // An UNSEALED cursor: every host looks it up, finds nothing, and stays silent, so the
         // round cannot reach `t` and times out. This is the no-oracle property — a caller
@@ -766,7 +767,7 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_e() {
             record.worldwide_day,
         );
         assert!(
-            gateway.sign_seal_handle(epoch, &unsealed, &unsealed_msg).await.is_err(),
+            gateway.sign_seal_handle(epoch, &unsealed, record.fs_epoch, &unsealed_msg).await.is_err(),
             "an unsealed cursor must gather no shards at all"
         );
     });
@@ -834,7 +835,7 @@ fn a_record_certified_under_another_epoch_is_not_signed_again() {
             record.worldwide_day,
         );
         assert!(
-            gateway.sign_seal_handle(epoch, &ctx, &msg).await.is_err(),
+            gateway.sign_seal_handle(epoch, &ctx, record.fs_epoch, &msg).await.is_err(),
             "a batch already certified under another epoch must not be re-certified under this one"
         );
     });
