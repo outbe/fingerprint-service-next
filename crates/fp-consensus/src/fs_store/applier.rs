@@ -17,6 +17,7 @@ use commonware_utils::Acknowledgement;
 
 use fp_core::{EpochStatus, FpSuite};
 use fp_state::dedup::{DedupValue, LoaderContext, PoolSum, SealRecord, StoreContext};
+use fp_state::fs::BlockClock;
 use fp_state::fs::{FsApplyError, FsOutcome, FsRejection, FsState};
 use fp_state::management::{EpochDirectory, QualifiedLogs};
 
@@ -245,7 +246,7 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
         let ids: Vec<Digest> = cmds.iter().map(command_id).collect();
         // A storage fault mid-block aborts here (`?`, the block is not fully applied). Commands
         // already applied re-apply idempotently when the restarted node replays.
-        let results = self.state.apply_block(cmds, height, day).await?;
+        let results = self.state.apply_block(cmds, height, BlockClock { day, secs: timestamp_secs }).await?;
         let outcomes: Vec<_> = ids.into_iter().zip(results).collect();
         let cmds_ms = apply_start.elapsed().as_millis() as u64;
         let evict_t0 = Instant::now();

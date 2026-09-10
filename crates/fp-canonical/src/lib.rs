@@ -354,3 +354,72 @@ pub fn canonical_with_policy(
 pub fn epoch_of(settlement_secs: u64, genesis_secs: u64) -> u32 {
     Calendar::production(genesis_secs).epoch_of(settlement_secs)
 }
+
+/// The network's `worldwide_day` of a Unix instant: the `YYYYMMDD` calendar date that
+/// instant has at UTC+14, the easternmost civil offset — the **later** of the two calendar
+/// dates present somewhere on Earth at that instant.
+///
+/// A worldwide day `D` is not a UTC date: it is the span during which the local calendar
+/// date `D` exists somewhere on Earth, from `D 00:00` at UTC+14 to `D 24:00` at UTC−12,
+/// i.e. `[(D−1) 10:00Z, (D+1) 12:00Z)` — about 50 hours, so consecutive days overlap and one
+/// instant belongs to two of them. Every party of the network dates the same instant to the
+/// same day only if the choice is fixed; this picks the later one, which is also the day
+/// with the longest offering window still ahead of it. The result therefore always
+/// satisfies `(D−1) 10:00Z ≤ secs < D 10:00Z`.
+///
+/// Independent of [`Calendar`]: the genesis-relative day index drives epochs, eviction and
+/// the claim pools, this is only what a seal is dated to on the wire (`SealRecord::worldwide_day`).
+pub const fn worldwide_day(secs: u64) -> u64 {
+    let (y, m, d) = civil_from_days((secs + 14 * 3_600) / SECS_PER_DAY);
+    y * 10_000 + m * 100 + d
+}
+
+/// The proleptic Gregorian `(year, month, day)` of a day count since 1970-01-01 (Howard
+/// Hinnant's `civil_from_days`).
+const fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097); // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    (y as u64, m as u64, d as u64)
+}
+
+#[cfg(test)]
+mod worldwide_day_tests {
+    use super::{worldwide_day, SECS_PER_DAY};
+
+    /// 2026-09-10T00:00:00Z.
+    const SEP_10: u64 = 1_788_998_400;
+
+    #[test]
+    fn a_day_is_the_yyyymmdd_date_at_utc_plus_14() {
+        assert_eq!(worldwide_day(0), 19_700_101);
+        assert_eq!(worldwide_day(SEP_10 + 9 * 3_600), 20_260_910, "09:00Z is still the 10th at UTC+14");
+        assert_eq!(worldwide_day(SEP_10 + 11 * 3_600), 20_260_911, "11:00Z is already the 11th at UTC+14");
+        // The span of day D opens at (D−1) 10:00Z: the first second dates to D, the one before to D−1.
+        assert_eq!(worldwide_day(SEP_10 - 14 * 3_600), 20_260_910);
+        assert_eq!(worldwide_day(SEP_10 - 14 * 3_600 - 1), 20_260_909);
+        // Month, year and leap-day rollovers.
+        assert_eq!(worldwide_day(1_767_139_200 + 10 * 3_600), 20_260_101, "2025-12-31T10:00Z opens 2026-01-01");
+        assert_eq!(worldwide_day(1_709_164_800), 20_240_229, "2024-02-29T00:00Z");
+        assert_eq!(worldwide_day(1_709_164_800 + SECS_PER_DAY), 20_240_301);
+    }
+
+    /// The chosen day's span always contains the instant: `(D−1) 10:00Z ≤ t < D 10:00Z`
+    /// under the later-day rule, checked hour by hour across three days.
+    #[test]
+    fn the_chosen_day_always_contains_the_instant() {
+        for h in 0..72u64 {
+            let t = SEP_10 - 14 * 3_600 + h * 3_600;
+            let d = worldwide_day(t);
+            assert!((20_260_910..=20_260_912).contains(&d), "{t} → {d}");
+            let d_midnight = SEP_10 + (d % 100 - 10) * SECS_PER_DAY;
+            assert!(d_midnight - 14 * 3_600 <= t && t < d_midnight + 10 * 3_600, "{t} → {d}");
+        }
+    }
+}
