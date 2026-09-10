@@ -38,6 +38,17 @@ use crate::management::{
 
 use super::command::FsCommand;
 
+/// The applying block's consensus clock: its quorum-verified timestamp (`secs`) and that
+/// timestamp's genesis-relative day through the deployment calendar (`day`). Computed once
+/// per block by the applier and threaded through the fold, so no state transition reads a
+/// wall clock. `day` drives epochs, buckets and eviction; `secs` dates a seal to the
+/// network's `YYYYMMDD` day (`fp_canonical::worldwide_day`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockClock {
+    pub day: u64,
+    pub secs: u64,
+}
+
 /// The unified FS state: the committee/key half + the dedup half, each a lawful
 /// deterministic State machine. The fields are the two "lenses" a command zooms into —
 /// **private on purpose**: reads go through the facade accessors, mutations through
@@ -325,13 +336,15 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
         self.mgmt_writes
     }
 
-    /// Apply one command at `height` on consensus day `day` (the applying block's
-    /// timestamp through the deployment [`fp_canonical::Calendar`]), zooming into the half
-    /// it belongs to. The dedup half is async (freezer I/O); the mgmt half is a pure
-    /// in-memory transition (it ignores `height`/`day`). `Finalize.generation` is threaded
-    /// to the directory, which keys records by `(epoch, generation)` — a new generation
-    /// (same `PK_e`) coexists with prior ones (S5).
-    pub async fn apply(&mut self, cmd: FsCommand<S>, height: u64, day: u64) -> Result<FsOutcome, FsApplyError> {
+    /// Apply one command at `height` under the applying block's `clock` (its consensus
+    /// timestamp, and that timestamp's day through the deployment
+    /// [`fp_canonical::Calendar`]), zooming into the half it belongs to. The dedup half is
+    /// async (freezer I/O); the mgmt half is a pure in-memory transition (it ignores
+    /// `height`/`clock`). `Finalize.generation` is threaded to the directory, which keys
+    /// records by `(epoch, generation)` — a new generation (same `PK_e`) coexists with prior
+    /// ones (S5).
+    pub async fn apply(&mut self, cmd: FsCommand<S>, height: u64, clock: BlockClock) -> Result<FsOutcome, FsApplyError> {
+        let day = clock.day;
         // The dedup variants dispatch to the half's per-variant methods (the `FsCommand`
         // payloads ARE the dedup inputs — the parallel `DedupCommand` enum is gone, and the
         // `FsCommand` golden vectors are the one codec anchor).
@@ -344,7 +357,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                 .map_err(FsApplyError::from),
             FsCommand::Seal { ctx, count, f_fold, attester, seal_id } => self
                 .dedup
-                .apply_seal(ctx, count, f_fold, attester, seal_id, height, day)
+                .apply_seal(ctx, count, f_fold, attester, seal_id, height, day, clock.secs)
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
@@ -495,12 +508,12 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
         &mut self,
         commands: impl IntoIterator<Item = FsCommand<S>>,
         height: u64,
-        day: u64,
+        clock: BlockClock,
     ) -> Result<Vec<Result<FsOutcome, FsRejection>>, FsApplyError> {
         let commands = commands.into_iter();
         let mut outcomes = Vec::with_capacity(commands.size_hint().0);
         for cmd in commands {
-            match self.apply(cmd, height, day).await {
+            match self.apply(cmd, height, clock).await {
                 Ok(o) => outcomes.push(Ok(o)),
                 Err(FsApplyError::Rejected(r)) => outcomes.push(Err(r)),
                 Err(e @ FsApplyError::Storage(_)) => return Err(e),
@@ -601,10 +614,10 @@ mod tests {
 
     type St = FsState<PsoFpV1, deterministic::Context>;
 
-    /// The consensus day of a test timestamp (legacy 1 s/height fixtures: heights double as
+    /// The block clock of a test timestamp (legacy 1 s/height fixtures: heights double as
     /// seconds-since-genesis under the production calendar).
-    const fn day_at(now_secs: u64) -> u64 {
-        now_secs / fp_canonical::SECS_PER_DAY
+    const fn day_at(now_secs: u64) -> BlockClock {
+        BlockClock { day: now_secs / fp_canonical::SECS_PER_DAY, secs: now_secs }
     }
 
     fn cfg(tag: &'static str) -> DedupConfig {

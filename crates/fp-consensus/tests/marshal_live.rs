@@ -220,10 +220,11 @@ fn live_marshal_fs_converges() {
         // the consensus day of the applying block. Both are FS-established facts, which is
         // what lets the enclave certify a day the committee stated.
         assert_eq!(sealed.record.fs_epoch, 0, "the pool epoch the claims were made under");
-        // Day 0: the deterministic runtime's clock starts at the Unix epoch and this harness
-        // runs on `Calendar::production(0)`, so every block in it stamps day 0. The value is
-        // the BLOCK's, not the caller's — nothing in the `Seal` command carries a day.
-        assert_eq!(sealed.record.worldwide_day, 0, "the consensus day of the applying block");
+        // 1970-01-01: the deterministic runtime's clock starts at the Unix epoch, so every
+        // block in it stamps an instant on the first day, and the record carries that instant
+        // as the network's YYYYMMDD day. The value is the BLOCK's, not the caller's — nothing
+        // in the `Seal` command carries a day.
+        assert_eq!(sealed.record.worldwide_day, 19_700_101, "the applying block's instant as a network day");
         // ...and the attester pair the front door established, carried verbatim through
         // consensus onto every replica's record — the remaining two inputs to the handle
         // message, and what makes a read-path certificate possible at all.

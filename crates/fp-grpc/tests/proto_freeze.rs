@@ -121,7 +121,7 @@ const FROZEN: &[(&str, &str)] = &[
     //     (5): the certificate is stored, and the read serves it rather than re-signing.)
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "a9e4b47c1071b6df245bc346f819e8fbbaa48222677ff8140902786db40efc8c",
+        "cb50b2fe93cec373c36446abe00b58e4c2f5c2a0628a539130407e8dac63fe6b",
     ),
 ];
 

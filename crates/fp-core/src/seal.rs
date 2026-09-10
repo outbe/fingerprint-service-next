@@ -58,7 +58,8 @@ pub const HANDLE_DOMAIN: &[u8] = b"bdp-fs-handle-v3";
 /// signature, `ctx` the batch cursor, `seal_id` the BDP-supplied per-batch id that signature
 /// covered (32 bytes as the front door requires, but length-prefixed here because the
 /// consumer's format is generic), `count` and `f_fold` the finalized record's contents
-/// binding, and `worldwide_day` the day the record is dated to. `fs_epoch` is the one value
+/// binding, and `worldwide_day` the `YYYYMMDD` network day the record is dated to
+/// (`fp_canonical::worldwide_day` of the applying block's instant). `fs_epoch` is the one value
 /// that is not the record's: it is the **committee signing epoch** — the epoch whose key
 /// makes this signature, which is the epoch live at certification time.
 ///

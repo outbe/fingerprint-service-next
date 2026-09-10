@@ -315,9 +315,14 @@ message SealBatchResponse {
   // sealed after an epoch rollover.
   uint32 fs_epoch = 3;
 
-  // The settlement day the committee dates this batch to. Signed, so the enclave
-  // certifies a day the **committee** stated rather than one an untrusted host put
-  // in the response.
+  // The network day the committee dates this batch to, as `YYYYMMDD` (e.g. 20260910).
+  // A worldwide day `D` is the span during which the local calendar date `D` exists
+  // somewhere on Earth, `[(D−1) 10:00Z, (D+1) 12:00Z)`, so consecutive days overlap and
+  // one instant belongs to two of them; the committee dates a batch to the **later** of
+  // the two days of the instant its seal was applied at (the calendar date at UTC+14),
+  // deterministically and as part of consensus, so every node states the same day.
+  // Signed, so the enclave certifies a day the **committee** stated rather than one an
+  // untrusted host put in the response.
   uint64 worldwide_day = 4;
 
   // The committee's threshold public key for `fs_epoch`: BLS12-381 **G2, compressed,
@@ -344,7 +349,8 @@ message SealBatchResponse {
   // `loader_context`, `seal_id` the `SealBatchRequest.seal_id` the BDP supplied, `count`
   // and `f_fold` the **finalized record's** (the values the FS established and bound to
   // the cursor's claim pool, not whatever the request declared), `fs_epoch` the committee
-  // signing epoch that produced this signature, and `worldwide_day` the record's day.
+  // signing epoch that produced this signature, and `worldwide_day` the record's
+  // `YYYYMMDD` network day (see the field above).
   //
   // `count` and `f_fold` are inside the signed bytes because a certificate that did not
   // commit to the batch's contents certified only that *something* was sealed under this
@@ -402,6 +408,7 @@ message GetSealedBatchResponse {
   // `handle_sig`, which is the epoch that was live when the batch was certified, not the
   // epoch the batch's claims were pooled under.
   uint32 fs_epoch = 7;
+  // The record's `YYYYMMDD` network day, exactly as `SealBatchResponse.worldwide_day`.
   uint64 worldwide_day = 8;
 
   // **The read is fully self-sufficient**: it returns the same certificate `SealBatch`
