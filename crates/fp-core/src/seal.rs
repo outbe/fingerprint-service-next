@@ -95,22 +95,25 @@ pub fn handle_message(
 /// A distinct tag from [`HANDLE_DOMAIN`] so the two seal-side messages can never be confused
 /// for one another: a committee handle signature and an attester's request authorisation are
 /// different statements by different parties, and neither may be replayed as the other.
-pub const SEAL_REQUEST_DOMAIN: &[u8] = b"pso-fp-seal-request-v1";
+pub const SEAL_REQUEST_DOMAIN: &[u8] = b"pso-fp-seal-request-v2";
 
 /// Build the canonical bytes an attester signs on a `SealBatch` request.
 ///
 /// ```text
-/// seal_request_message = "pso-fp-seal-request-v1" ‖ loader_context(32) ‖ seal_id(32)
-///                        ‖ u64le(count) ‖ f_fold(32)
+/// seal_request_message = "pso-fp-seal-request-v2" ‖ loader_context(32) ‖ seal_id(32)
+///                        ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch)
 /// ```
+///
+/// `fs_epoch` (v2) names the claim pool the seal is for: a cursor whose records settled in
+/// two epochs holds two pools and is sealed once per pool, so the attester binds which one.
 ///
 /// **This is a cross-repo wire contract** (the producer is the BDP): the FS recomputes these
 /// bytes from the request's own fields, Keccak-256-hashes them, recovers the signer's Ethereum
 /// address ([`fp_core::attester::recover_attester`](crate::attester::recover_attester)) and
 /// refuses the seal unless that address is a trusted, request-declared attester. A byte of
 /// drift here refuses every seal, by design: an attester must sign exactly the batch it is
-/// sealing, so all four values that decide what the seal *is* — the cursor, the attempt, the
-/// count and the fold — are inside the signature. Tampering with any one of them on the wire
+/// sealing, so all five values that decide what the seal *is* — the cursor, the attempt, the
+/// count, the fold and the pool epoch — are inside the signature. Tampering with any one of them on the wire
 /// recovers a different address and the request is rejected.
 ///
 /// Little-endian `count`, like the handle message and for the same reason: this is the
@@ -124,13 +127,15 @@ pub fn seal_request_message(
     seal_id: &[u8; 32],
     count: u64,
     f_fold: &[u8; 32],
+    fs_epoch: u32,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(SEAL_REQUEST_DOMAIN.len() + 32 + 32 + 8 + 32);
+    let mut out = Vec::with_capacity(SEAL_REQUEST_DOMAIN.len() + 32 + 32 + 8 + 32 + 4);
     out.extend_from_slice(SEAL_REQUEST_DOMAIN);
     out.extend_from_slice(loader_context);
     out.extend_from_slice(seal_id);
     out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(f_fold);
+    out.extend_from_slice(&fs_epoch.to_le_bytes());
     out
 }
 
@@ -218,20 +223,22 @@ mod tests {
     /// would silently accept one signed over different values if the change were a widening).
     #[test]
     fn seal_request_message_layout_is_pinned() {
-        let msg = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32]);
-        assert_eq!(msg.len(), 22 + 32 + 32 + 8 + 32);
-        assert_eq!(&msg[..22], b"pso-fp-seal-request-v1");
+        let msg = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32], 7);
+        assert_eq!(msg.len(), 22 + 32 + 32 + 8 + 32 + 4);
+        assert_eq!(&msg[..22], b"pso-fp-seal-request-v2");
         assert_eq!(&msg[22..54], &CTX, "loader_context");
         assert_eq!(&msg[54..86], &seal_id(), "seal_id");
         assert_eq!(&msg[86..94], &42u64.to_le_bytes(), "u64le count");
-        assert_eq!(&msg[94..], &[0xF0; 32], "f_fold");
+        assert_eq!(&msg[94..126], &[0xF0; 32], "f_fold");
+        assert_eq!(&msg[126..], &7u32.to_le_bytes(), "u32le fs_epoch");
         assert_eq!(
             hex::encode(&msg),
-            "70736f2d66702d7365616c2d726571756573742d7631\
+            "70736f2d66702d7365616c2d726571756573742d7632\
              c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7\
              10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b\
              2a00000000000000\
-             f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0"
+             f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0\
+             07000000"
                 .replace(['\n', ' '], "")
         );
     }
@@ -240,18 +247,19 @@ mod tests {
     /// another cursor, attempt, count or fold under one signature.
     #[test]
     fn every_seal_request_field_is_bound() {
-        let base = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32]);
-        assert_ne!(base, seal_request_message(&[0xC8; 32], &seal_id(), 42, &[0xF0; 32]), "ctx");
-        assert_ne!(base, seal_request_message(&CTX, &[0u8; 32], 42, &[0xF0; 32]), "seal_id");
-        assert_ne!(base, seal_request_message(&CTX, &seal_id(), 43, &[0xF0; 32]), "count");
-        assert_ne!(base, seal_request_message(&CTX, &seal_id(), 42, &[0xF1; 32]), "f_fold");
+        let base = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32], 7);
+        assert_ne!(base, seal_request_message(&[0xC8; 32], &seal_id(), 42, &[0xF0; 32], 7), "ctx");
+        assert_ne!(base, seal_request_message(&CTX, &[0u8; 32], 42, &[0xF0; 32], 7), "seal_id");
+        assert_ne!(base, seal_request_message(&CTX, &seal_id(), 43, &[0xF0; 32], 7), "count");
+        assert_ne!(base, seal_request_message(&CTX, &seal_id(), 42, &[0xF1; 32], 7), "f_fold");
+        assert_ne!(base, seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32], 8), "fs_epoch");
     }
 
     /// The two seal-side messages are separated by their domain tags, so neither can be
     /// replayed as the other even where their remaining fields would line up.
     #[test]
     fn the_request_message_is_domain_separated_from_the_handle() {
-        let request = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32]);
+        let request = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32], 7);
         let handle = handle_message(&ATTESTER, &CTX, &seal_id(), COUNT, &F_FOLD, 9, 20_331);
         assert_ne!(&request[..16], &handle[..16]);
         assert_ne!(request, handle);

@@ -129,6 +129,7 @@ pub trait OprfBackend: Send + Sync + 'static {
         &self,
         fs_epoch: u32,
         ctx: [u8; 32],
+        pool_epoch: u32,
         message: Vec<u8>,
     ) -> impl Future<Output = Result<HandleCertificate, OprfBackendError>> + Send;
 }

@@ -56,6 +56,10 @@ pub enum FsCommand<S: FpSuite> {
     Seal {
         /// The batch cursor being sealed.
         ctx: LoaderContext,
+        /// The claim pool being sealed: the fs-epoch the sealed records' claims were made
+        /// under. A cursor whose records settled in two epochs holds two pools and is sealed
+        /// once per pool; the bindings run on this pool alone.
+        fs_epoch: u32,
         /// The record count, bound to the cursor's finalized first-claim pool.
         count: u64,
         /// The batch's fold over its won records — the one declared aggregate the FS can
@@ -87,6 +91,9 @@ pub enum FsCommand<S: FpSuite> {
     Certify {
         /// The sealed batch cursor being certified.
         ctx: LoaderContext,
+        /// The pool the sealed record lives in (`Seal::fs_epoch`): which of the cursor's seals
+        /// this certificate is for.
+        pool_epoch: u32,
         /// The committee **signing** epoch — the epoch whose key made the signature, which is
         /// the one live at certification time (not necessarily the record's claim-pool epoch).
         fs_epoch: u32,
@@ -142,15 +149,17 @@ impl<S: FpSuite> Clone for FsCommand<S> {
             FsCommand::ClaimBatch { fs_epoch, claims } => {
                 FsCommand::ClaimBatch { fs_epoch: *fs_epoch, claims: claims.clone() }
             }
-            FsCommand::Seal { ctx, count, f_fold, attester, seal_id } => FsCommand::Seal {
+            FsCommand::Seal { ctx, fs_epoch, count, f_fold, attester, seal_id } => FsCommand::Seal {
                 ctx: *ctx,
+                fs_epoch: *fs_epoch,
                 count: *count,
                 f_fold: *f_fold,
                 attester: *attester,
                 seal_id: *seal_id,
             },
-            FsCommand::Certify { ctx, fs_epoch, group_key, signature } => FsCommand::Certify {
+            FsCommand::Certify { ctx, pool_epoch, fs_epoch, group_key, signature } => FsCommand::Certify {
                 ctx: *ctx,
+                pool_epoch: *pool_epoch,
                 fs_epoch: *fs_epoch,
                 group_key: *group_key,
                 signature: *signature,
@@ -184,17 +193,19 @@ impl<S: FpSuite> Write for FsCommand<S> {
                 fs_epoch.write(buf);
                 claims.write(buf);
             }
-            FsCommand::Seal { ctx, count, f_fold, attester, seal_id } => {
+            FsCommand::Seal { ctx, fs_epoch, count, f_fold, attester, seal_id } => {
                 TAG_SEAL.write(buf);
                 ctx.write(buf);
+                fs_epoch.write(buf);
                 count.write(buf);
                 f_fold.write(buf);
                 attester.write(buf);
                 seal_id.write(buf);
             }
-            FsCommand::Certify { ctx, fs_epoch, group_key, signature } => {
+            FsCommand::Certify { ctx, pool_epoch, fs_epoch, group_key, signature } => {
                 TAG_CERTIFY.write(buf);
                 ctx.write(buf);
+                pool_epoch.write(buf);
                 fs_epoch.write(buf);
                 group_key.write(buf);
                 signature.write(buf);
@@ -230,8 +241,8 @@ impl<S: FpSuite> EncodeSize for FsCommand<S> {
     fn encode_size(&self) -> usize {
         1 + match self {
             FsCommand::ClaimBatch { claims, .. } => 4 + claims.encode_size(),
-            FsCommand::Seal { .. } => LoaderContext::SIZE + 8 + 32 + 20 + 32,
-            FsCommand::Certify { .. } => LoaderContext::SIZE + 4 + 96 + 48,
+            FsCommand::Seal { .. } => LoaderContext::SIZE + 4 + 8 + 32 + 20 + 32,
+            FsCommand::Certify { .. } => LoaderContext::SIZE + 4 + 4 + 96 + 48,
             FsCommand::Evict { .. } => 4,
             FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
                 epoch.encode_size()
@@ -259,18 +270,20 @@ impl<S: FpSuite> Read for FsCommand<S> {
             }
             TAG_SEAL => {
                 let ctx = LoaderContext::read(buf)?;
+                let fs_epoch = u32::read(buf)?;
                 let count = u64::read(buf)?;
                 let f_fold = <[u8; 32]>::read(buf)?;
                 let attester = <[u8; 20]>::read(buf)?;
                 let seal_id = <[u8; 32]>::read(buf)?;
-                Ok(FsCommand::Seal { ctx, count, f_fold, attester, seal_id })
+                Ok(FsCommand::Seal { ctx, fs_epoch, count, f_fold, attester, seal_id })
             }
             TAG_CERTIFY => {
                 let ctx = LoaderContext::read(buf)?;
+                let pool_epoch = u32::read(buf)?;
                 let fs_epoch = u32::read(buf)?;
                 let group_key = <[u8; 96]>::read(buf)?;
                 let signature = <[u8; 48]>::read(buf)?;
-                Ok(FsCommand::Certify { ctx, fs_epoch, group_key, signature })
+                Ok(FsCommand::Certify { ctx, pool_epoch, fs_epoch, group_key, signature })
             }
             TAG_EVICT => {
                 let fs_epoch = u32::read(buf)?;
@@ -357,6 +370,7 @@ mod tests {
         assert_roundtrip(&Cmd::ClaimBatch { fs_epoch: 0, claims: vec![] });
         assert_roundtrip(&Cmd::Seal {
             ctx: ctx(3),
+            fs_epoch: 7,
             count: 42,
             f_fold: [9; 32],
             attester: [0xA7; 20],
@@ -365,6 +379,7 @@ mod tests {
         assert_roundtrip(&Cmd::Evict { fs_epoch: 99 });
         assert_roundtrip(&Cmd::Certify {
             ctx: ctx(3),
+            pool_epoch: 5,
             fs_epoch: 12,
             group_key: [0x6B; 96],
             signature: [0x51; 48],
@@ -403,6 +418,7 @@ mod tests {
             (
                 Cmd::Seal {
                     ctx: ctx(1),
+                    fs_epoch: 7,
                     count: 1,
                     f_fold: [0; 32],
                     attester: [0; 20],
@@ -424,7 +440,7 @@ mod tests {
             ),
             (Cmd::DestructionAck { epoch: 1, node_id: 1 }, 4),
             (Cmd::AgreeQualifiedLogs { round: 1, qualified: qualified_of(&d) }, 5),
-            (Cmd::Certify { ctx: ctx(1), fs_epoch: 1, group_key: [0; 96], signature: [0; 48] }, 6),
+            (Cmd::Certify { ctx: ctx(1), pool_epoch: 1, fs_epoch: 1, group_key: [0; 96], signature: [0; 48] }, 6),
         ];
         for (cmd, tag) in &cases {
             assert_eq!(cmd.encode()[0], *tag, "wrong wire tag");
@@ -455,7 +471,7 @@ mod tests {
         let certify_vector = format!(
             "06\
              0303030303030303030303030303030303030303030303030303030303030303\
-             0000000c{}{}",
+             000000050000000c{}{}",
             "6b".repeat(96),
             "51".repeat(48)
         );
@@ -480,6 +496,7 @@ mod tests {
             (
                 Cmd::Seal {
                     ctx: ctx(3),
+                    fs_epoch: 7,
                     count: 42,
                     f_fold: [9; 32],
                     attester: [0xA7; 20],
@@ -487,21 +504,22 @@ mod tests {
                 },
                 "01\
                  0303030303030303030303030303030303030303030303030303030303030303\
+                 00000007\
                  000000000000002a\
                  0909090909090909090909090909090909090909090909090909090909090909\
                  a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7\
                  5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d",
-                "Seal: tag 01, ctx, count 42 BE u64, f_fold, attester(20), seal_id(32) — \
-                 RE-PINNED (+52 bytes) for the seal-time attester check: the recovered \
-                 attester address and the signed attempt id are established facts and travel \
-                 with the command into replicated state. Tag unchanged; fresh-genesis \
-                 deployment, so no older frame can mis-decode",
+                "Seal: tag 01, ctx, fs_epoch 7 BE u32, count 42 BE u64, f_fold, attester(20), \
+                 seal_id(32) — RE-PINNED (+4 bytes) for seal-per-pool (PL-408): the pool the \
+                 seal binds travels with the command. Tag unchanged; fresh-genesis deployment, \
+                 so no older frame can mis-decode",
             ),
             (Cmd::Evict { fs_epoch: 99 }, "0200000063", "Evict: tag 02, epoch 99 BE u32"),
             (
-                Cmd::Certify { ctx: ctx(3), fs_epoch: 12, group_key: [0x6B; 96], signature: [0x51; 48] },
+                Cmd::Certify { ctx: ctx(3), pool_epoch: 5, fs_epoch: 12, group_key: [0x6B; 96], signature: [0x51; 48] },
                 &certify_vector,
-                "Certify: tag 06, ctx, fs_epoch 12 BE u32, group_key (96B G2), signature (48B G1)",
+                "Certify: tag 06, ctx, pool_epoch 5 BE u32, fs_epoch 12 BE u32, group_key (96B G2), \
+                 signature (48B G1) — RE-PINNED (+4 bytes) for seal-per-pool (PL-408)",
             ),
             (
                 Cmd::DestructionAck { epoch: 7, node_id: 3 },

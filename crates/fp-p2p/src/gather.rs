@@ -63,7 +63,7 @@ pub(crate) enum RequestKind<'a> {
     /// message from its own seal record before hashing it under `DST_SEAL`. The caller
     /// chooses neither the point nor the message, which is what keeps the seal path from
     /// being an oracle for committee signatures over bytes no one's state establishes.
-    Handle(&'a [u8; 32]),
+    Handle(&'a [u8; 32], u32),
 }
 
 /// One gather round, packed: fan `blinded` out to the committee nodes and gather `need`
@@ -183,7 +183,9 @@ where
         // collect loop, the per-shard verify, the combine — is shared verbatim.
         let request = match kind {
             RequestKind::Oprf => Frame::Evaluate { rid, epoch, generation, points: points.clone() },
-            RequestKind::Handle(ctx) => Frame::SignHandle { rid, epoch, generation, ctx: *ctx },
+            RequestKind::Handle(ctx, pool_epoch) => {
+                Frame::SignHandle { rid, epoch, generation, ctx: *ctx, pool_epoch }
+            }
         };
         let send_t0 = Instant::now();
         let sent = sender.send(Recipients::Some(remote.clone()), request.encode(), false);

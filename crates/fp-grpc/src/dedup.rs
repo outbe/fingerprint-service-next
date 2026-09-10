@@ -46,7 +46,8 @@ pub trait DedupBackend: Send + Sync + 'static {
         entries: Vec<ClaimEntry>,
     ) -> impl Future<Output = Result<Vec<ClaimOutcome>, DedupBackendError>> + Send;
 
-    /// Seal a batch; await finalization; return the handle.
+    /// Seal one of a batch's claim pools (`fs_epoch`); await finalization; return the handle.
+    /// A cursor whose records settled in two epochs is sealed once per pool (PL-408).
     ///
     /// Only what the FS can check crosses this seam. `count` is bound to the cursor's finalized
     /// first-claim pool, and `f_fold` ranges over the `(F, ctx)` pairs the FS finalized itself, so
@@ -63,6 +64,7 @@ pub trait DedupBackend: Send + Sync + 'static {
     fn seal(
         &self,
         ctx: LoaderContext,
+        fs_epoch: u32,
         count: u64,
         f_fold: [u8; 32],
         attester: [u8; 20],
@@ -81,6 +83,7 @@ pub trait DedupBackend: Send + Sync + 'static {
     fn certify(
         &self,
         ctx: LoaderContext,
+        pool_epoch: u32,
         fs_epoch: u32,
         group_key: [u8; 96],
         signature: [u8; 48],
@@ -92,6 +95,7 @@ pub trait DedupBackend: Send + Sync + 'static {
     fn get_sealed_batch(
         &self,
         ctx: LoaderContext,
+        fs_epoch: u32,
     ) -> impl Future<Output = Result<Option<SealRecord>, DedupBackendError>> + Send;
 }
 
@@ -109,6 +113,7 @@ impl DedupBackend for NoDedup {
     async fn seal(
         &self,
         _ctx: LoaderContext,
+        _fs_epoch: u32,
         _count: u64,
         _f_fold: [u8; 32],
         _attester: [u8; 20],
@@ -120,6 +125,7 @@ impl DedupBackend for NoDedup {
     async fn certify(
         &self,
         _ctx: LoaderContext,
+        _pool_epoch: u32,
         _fs_epoch: u32,
         _group_key: [u8; 96],
         _signature: [u8; 48],
@@ -127,7 +133,7 @@ impl DedupBackend for NoDedup {
         Err(DedupBackendError::NotConfigured)
     }
 
-    async fn get_sealed_batch(&self, _ctx: LoaderContext) -> Result<Option<SealRecord>, DedupBackendError> {
+    async fn get_sealed_batch(&self, _ctx: LoaderContext, _fs_epoch: u32) -> Result<Option<SealRecord>, DedupBackendError> {
         Err(DedupBackendError::NotConfigured)
     }
 }

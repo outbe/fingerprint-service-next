@@ -69,6 +69,7 @@ impl OprfBackend for P2pOprf {
         &self,
         _fs_epoch: u32,
         _ctx: [u8; 32],
+        _pool_epoch: u32,
         _message: Vec<u8>,
     ) -> Result<HandleCertificate, OprfBackendError> {
         Err(OprfBackendError::Failed("the remote gateway client does not sign seal handles".into()))

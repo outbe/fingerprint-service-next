@@ -63,17 +63,19 @@ where
     /// compressed G1, and the service's own `DST_SEAL`, delivered so the BDP hardcodes no
     /// committee constant.
     ///
-    /// `ctx` is what goes on the wire (each node rebuilds the message from its own record);
+    /// `ctx` and `pool_epoch` are what go on the wire (each node rebuilds the message from its
+    /// own record of that pool);
     /// `message` is this host's rendering, used locally to derive the point the shards are
     /// verified against.
     async fn sign_seal_handle(
         &self,
         fs_epoch: u32,
         ctx: [u8; 32],
+        pool_epoch: u32,
         message: Vec<u8>,
     ) -> Result<HandleCertificate, OprfBackendError> {
         let (signature, pk_e) =
-            self.0.sign_seal_handle(fs_epoch, &ctx, &message).await.map_err(to_backend_error)?;
+            self.0.sign_seal_handle(fs_epoch, &ctx, pool_epoch, &message).await.map_err(to_backend_error)?;
         Ok(HandleCertificate {
             group_key: PsoFpV1::compress_key(&pk_e),
             dst: String::from_utf8(PsoFpV1::DST_SEAL.to_vec()).expect("DST_SEAL is ASCII"),

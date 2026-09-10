@@ -102,7 +102,8 @@ where
     /// committee: gather the shards, combine, and **verify the result against `PK_e`** before
     /// returning it.
     ///
-    /// Only `ctx` travels; `message` is this host's own rendering of the handle, rebuilt from
+    /// Only `ctx` and `pool_epoch` (which of the cursor's seals) travel; `message` is this
+    /// host's own rendering of the handle, rebuilt from
     /// the seal record it holds, and is what the gathered shards are verified against. Every
     /// signer rebuilds the same bytes from its own state, so a disagreement about the batch
     /// shows up as shards that do not verify rather than as a signature over the wrong thing.
@@ -119,10 +120,11 @@ where
         &self,
         epoch: u32,
         ctx: &[u8; 32],
+        pool_epoch: u32,
         message: &[u8],
     ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
         let started = Instant::now();
-        let (signature, pk_e) = self.gateway.sign_handle(epoch, ctx, message).await?;
+        let (signature, pk_e) = self.gateway.sign_handle(epoch, ctx, pool_epoch, message).await?;
         if !Suite::verify_handle(&pk_e, message, &signature) {
             return Err(OprfError::VerificationFailed);
         }

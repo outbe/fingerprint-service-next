@@ -195,7 +195,7 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    **The canonical bytes are now FROZEN** (`fp_core::seal::seal_request_message`, byte-pinned):
 
    ```text
-   "pso-fp-seal-request-v1" ‖ loader_context(32) ‖ seal_id(32) ‖ u64le(count) ‖ f_fold(32)
+   "pso-fp-seal-request-v2" ‖ loader_context(32) ‖ seal_id(32) ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch)
    ```
 
    All four values that decide what the seal *is* are inside the signature, so a request
@@ -442,4 +442,17 @@ plus per-epoch-not-the-sum, pool-drops-with-its-bucket, only-first-claims-count,
 conflict-beats-count-mismatch), `ClaimAfterSeal` tests (new-F-after-seal rejected;
 idempotent re-claim after seal allowed; full-batch replay end-to-end harmless), and a
 `GetSealedBatch` round-trip.
+
+## Addendum (2026-09-11, PL-408): one seal per claim pool
+
+`Seal` names its pool. `SealBatchRequest.fs_epoch` (inside `attester_sig`, request message
+v2) selects the `(ctx, fs_epoch)` pool the bindings run on; a cursor whose records settled
+in two epochs holds two pools and is sealed once per pool, each under its own `seal_id`.
+The I0 rule "exactly one live pool per cursor" is gone: the count binding does the exact
+per-epoch lookup it anticipated, the sum binding runs on the named bucket alone, and a pool
+the cursor does not hold rejects as `SealCountMismatch { counted: 0 }`. Seal records are
+keyed by `SHA-256(ctx ‖ u32be(fs_epoch))`; `Certify` and `GetSealedBatch` name the pool
+(`pool_epoch` / `GetSealedBatchRequest.fs_epoch`), and the `"H"` frame carries it so a
+signer rebuilds the right record. The claim-after-seal freeze is per pool. The BDP learns
+each claim's pool from `ItemFingerprint.fs_epoch` and tallies per `(ctx, fs_epoch)`.
 

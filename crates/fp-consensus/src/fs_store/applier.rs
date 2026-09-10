@@ -44,7 +44,7 @@ pub(crate) enum ApplierMessage<S: FpSuite> {
     /// [`FsMailbox::pool_sum`](super::ingress::FsMailbox::pool_sum) for who this read is for.
     PoolSum { ctx: LoaderContext, fs_epoch: u32, response: oneshot::Sender<Option<PoolSum>> },
     IsClaimed { fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>> },
-    SealOf { ctx: LoaderContext, response: oneshot::Sender<Option<SealRecord>> },
+    SealOf { ctx: LoaderContext, fs_epoch: u32, response: oneshot::Sender<Option<SealRecord>> },
 }
 
 /// The applier's report to the front actor once a finalized block is durably applied: the new
@@ -98,8 +98,8 @@ impl<S: FpSuite> ApplierMailbox<S> {
         self.sender.send_lossy(ApplierMessage::IsClaimed { fs_epoch, f, response });
     }
     /// Route the seal-by-cursor lookup.
-    pub(crate) fn seal_of(&self, ctx: LoaderContext, response: oneshot::Sender<Option<SealRecord>>) {
-        self.sender.send_lossy(ApplierMessage::SealOf { ctx, response });
+    pub(crate) fn seal_of(&self, ctx: LoaderContext, fs_epoch: u32, response: oneshot::Sender<Option<SealRecord>>) {
+        self.sender.send_lossy(ApplierMessage::SealOf { ctx, fs_epoch, response });
     }
     /// Route the DKG qualified-log-set query for `round`.
     pub(crate) fn dkg_qualified(&self, round: u64, response: oneshot::Sender<Option<QualifiedLogs<S>>>) {
@@ -215,8 +215,8 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
                         let v = self.state.is_claimed(fs_epoch, &f).await.ok().flatten();
                         response.send_lossy(v);
                     }
-                    ApplierMessage::SealOf { ctx, response } => {
-                        let v = self.state.seal_of(&ctx).await.ok().flatten();
+                    ApplierMessage::SealOf { ctx, fs_epoch, response } => {
+                        let v = self.state.seal_of(&ctx, fs_epoch).await.ok().flatten();
                         response.send_lossy(v);
                     }
                 }

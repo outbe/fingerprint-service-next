@@ -33,10 +33,10 @@ use crate::{OprfError, Suite, Var};
 /// consensus engine — the same seam shape `fp-grpc`'s `DedupBackend` uses, adapted by the
 /// binary at wiring time over exactly the read `GetSealedBatch` serves.
 pub trait SealLookup: Send + Sync + 'static {
-    /// The finalized seal record for `ctx`, or `None` if this node's state does not establish
-    /// one (unsealed, or not yet applied here). Boxed rather than an `async fn` so the actor
+    /// The finalized seal record for the `(ctx, pool_epoch)` pool, or `None` if this node's
+    /// state does not establish one (unsealed, or not yet applied here). Boxed rather than an `async fn` so the actor
     /// can hold this behind `dyn`.
-    fn seal_of(&self, ctx: LoaderContext) -> BoxFuture<'_, Option<SealRecord>>;
+    fn seal_of(&self, ctx: LoaderContext, pool_epoch: u32) -> BoxFuture<'_, Option<SealRecord>>;
 }
 
 /// Everything [`EvalActor::start`](crate::EvalActor::start) needs besides the runtime
@@ -293,6 +293,7 @@ where
         &self,
         epoch: u32,
         ctx: &[u8; 32],
+        pool_epoch: u32,
         message: &[u8],
     ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
         // Same unbounded round inbox, same rationale as `combine`.
@@ -324,7 +325,7 @@ where
             epoch,
             generation,
             blinded: &point,
-            kind: RequestKind::Handle(ctx),
+            kind: RequestKind::Handle(ctx, pool_epoch),
         }
         .run()
         .await?;
