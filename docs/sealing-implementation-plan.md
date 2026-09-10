@@ -334,7 +334,7 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    | Field | What it is |
    |---|---|
    | `fs_epoch` | the committee **signing** epoch that produced the signature (the live one at certification time, which differs from the claim-pool epoch when a batch is sealed across a rollover) |
-   | `worldwide_day` | the settlement day the committee dates the batch to |
+   | `worldwide_day` | the network day the committee dates the batch to, as `YYYYMMDD`: the later of the two days the seal's applying instant belongs to (`fp_canonical::worldwide_day`) |
    | `group_key` | the committee's threshold public key for `fs_epoch`: BLS12-381 **G2, compressed, 96 bytes** |
    | `dst` | the RFC 9380 hash-to-curve domain separation tag the signature verifies under: non-empty ASCII |
    | `handle_sig` | the threshold BLS signature over the message below: BLS12-381 **G1, compressed, 48 bytes** |

@@ -193,9 +193,11 @@ pub struct SealRecord {
     /// the sum binding established, not a value the request declared. It names the committee
     /// key epoch the handle is signed under.
     pub fs_epoch: u32,
-    /// The settlement day the committee dates this batch to: the consensus day of the block
-    /// the seal applied at. Signed into the handle, so the enclave certifies a day the
-    /// **committee** stated.
+    /// The network day the committee dates this batch to: the `YYYYMMDD` day of the
+    /// applying block's consensus instant under the overlap rule
+    /// (`fp_canonical::worldwide_day` — the later of the two days the instant belongs to).
+    /// Not the genesis-relative day index that keys the buckets. Signed into the handle, so
+    /// the enclave certifies a day the **committee** stated.
     pub worldwide_day: u64,
     /// The 20-byte L2 address of the attester that sealed this batch — **recovered** from the
     /// request's `attester_sig` and found active in the attester registry before the seal was

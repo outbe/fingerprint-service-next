@@ -15,4 +15,4 @@ pub mod command;
 pub mod state;
 
 pub use command::FsCommand;
-pub use state::{FsApplyError, FsOutcome, FsRejection, FsState, MgmtRestore, UnrecoveredFsState};
+pub use state::{BlockClock, FsApplyError, FsOutcome, FsRejection, FsState, MgmtRestore, UnrecoveredFsState};

@@ -1012,13 +1012,14 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         seal_id: [u8; 32],
         height: u64,
         current_day: u64,
+        block_secs: u64,
     ) -> Result<ApplyResult, ApplyError> {
         let result = match self.seal_lookup(&ctx).await? {
             // Equivocation detection keys on what the FS ESTABLISHED — the fold, the count, and
             // (since the seal-time attester check) the verified attester address and the attempt
             // id it signed. Every one of the four is a value this node verified rather than
             // relayed, so a re-seal that differs in any of them is equivocation and not a retry.
-            Some(existing)
+            Some((_, existing))
                 if existing.f_fold == f_fold
                     && existing.count == count
                     && existing.attester == attester
@@ -1059,7 +1060,11 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
                     count,
                     applied_height: height,
                     fs_epoch: pool_epoch,
-                    worldwide_day: current_day,
+                    // The network day the batch is dated to on the wire: the `YYYYMMDD`
+                    // date of the applying block's consensus instant under the overlap
+                    // rule (`fp_canonical::worldwide_day`), not the genesis-relative
+                    // index that keys the buckets. Signed into the handle.
+                    worldwide_day: fp_canonical::worldwide_day(block_secs),
                     attester,
                     seal_id,
                     // No certificate yet, and none is possible here: the committee signs a
@@ -1106,13 +1111,14 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         certificate: SealCertificate,
         height: u64,
     ) -> Result<ApplyResult, ApplyError> {
-        let record = self.seal_lookup(&ctx).await?.ok_or(DedupError::CertifyUnsealed { ctx })?;
+        let (seal_epoch, record) =
+            self.seal_lookup(&ctx).await?.ok_or(DedupError::CertifyUnsealed { ctx })?;
         if record.certificate.is_none() {
             let certified = SealRecord { certificate: Some(certificate), ..record };
-            // Into the bucket that HOLDS the record — keyed by the record's own day, not by the
-            // day this block applies on. A certification that crossed a bucket boundary would
-            // otherwise write a second copy into a newer bucket and leave the first behind.
-            let seal_epoch = epoch_of_day(record.worldwide_day);
+            // Into the bucket that HOLDS the record — the one the lookup found it in, not the
+            // bucket of the day this block applies on. A certification that crossed a bucket
+            // boundary would otherwise write a second copy into a newer bucket and leave the
+            // first behind.
             let key = FixedBytes::new(*ctx.as_bytes());
             self.seal_buckets
                 .get_mut(&seal_epoch)
@@ -1194,11 +1200,12 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
             .collect()
     }
 
-    async fn seal_lookup(&self, ctx: &LoaderContext) -> Result<Option<SealRecord>, ApplyError> {
+    /// The cursor's seal record and the fs-epoch of the bucket holding it.
+    async fn seal_lookup(&self, ctx: &LoaderContext) -> Result<Option<(u32, SealRecord)>, ApplyError> {
         let key = FixedBytes::new(*ctx.as_bytes());
-        for fz in self.seal_buckets.values() {
+        for (epoch, fz) in &self.seal_buckets {
             if let Some(r) = fz.get(Identifier::Key(&key)).await.map_err(store_err)? {
-                return Ok(Some(r));
+                return Ok(Some((*epoch, r)));
             }
         }
         Ok(None)
@@ -1262,7 +1269,7 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
 
     /// The sealed record for a batch cursor, if sealed (`FR-16` read).
     pub async fn seal_of(&self, ctx: &LoaderContext) -> Result<Option<SealRecord>, ApplyError> {
-        self.seal_lookup(ctx).await
+        Ok(self.seal_lookup(ctx).await?.map(|(_, record)| record))
     }
 
     /// The `(ctx, fs_epoch)` pool's accumulator digest, first-claim count and honesty flag
@@ -1449,7 +1456,7 @@ mod tests {
     ) -> Result<ApplyResult, ApplyError> {
         // Scans the epochs the fixtures use rather than naming one: some cursors live in epoch 1.
         let f_fold = (0..4).find_map(|e| s.pool_sum(&ctx, e).map(|p| p.sum)).unwrap_or([0; 32]);
-        s.apply_seal(ctx, count, f_fold, ATTESTER, SEAL_ID, height, day_at(height)).await
+        s.apply_seal(ctx, count, f_fold, ATTESTER, SEAL_ID, height, day_at(height), height).await
     }
 
     /// The fold an honest proposer declares for a batch that won exactly `won` — computed the way
@@ -1543,7 +1550,7 @@ mod tests {
             ] {
                 assert!(
                     matches!(
-                        s.apply_seal(ctx(7), 2, declared, ATTESTER, SEAL_ID, 2, day_at(2)).await,
+                        s.apply_seal(ctx(7), 2, declared, ATTESTER, SEAL_ID, 2, day_at(2), 2).await,
                         Err(ApplyError::Rejected(DedupError::SealFoldMismatch { .. }))
                     ),
                     "{why} must be refused"
@@ -1552,7 +1559,7 @@ mod tests {
 
             assert!(
                 matches!(
-                    s.apply_seal(ctx(7), 2, fold_of(&[(1, 7), (2, 7)]), ATTESTER, SEAL_ID, 2, day_at(2)).await,
+                    s.apply_seal(ctx(7), 2, fold_of(&[(1, 7), (2, 7)]), ATTESTER, SEAL_ID, 2, day_at(2), 2).await,
                     Ok(ApplyResult::Sealed(_))
                 ),
                 "the exact fold over the cursor's finalized first-claims binds"
@@ -1581,7 +1588,7 @@ mod tests {
             // So ctx 7's fold is over F=1 alone — not the loser, and not F=1 twice.
             assert!(
                 matches!(
-                    s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, 3, day_at(3)).await,
+                    s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, 3, day_at(3), 3).await,
                     Ok(ApplyResult::Sealed(_))
                 ),
                 "the fold over the won record alone binds"
@@ -1601,7 +1608,7 @@ mod tests {
             assert_ne!(fold_of(&[(1, 7)]), fold_of(&[(1, 8)]), "same F, different cursor ⇒ different fold");
             assert!(
                 matches!(
-                    s.apply_seal(ctx(7), 1, fold_of(&[(1, 8)]), ATTESTER, SEAL_ID, 2, day_at(2)).await,
+                    s.apply_seal(ctx(7), 1, fold_of(&[(1, 8)]), ATTESTER, SEAL_ID, 2, day_at(2), 2).await,
                     Err(ApplyError::Rejected(DedupError::SealFoldMismatch { .. }))
                 ),
                 "a fold computed under the wrong cursor must be refused"
@@ -1888,7 +1895,7 @@ mod tests {
             // A conflicting re-seal — a DIFFERENT declared fold for the same sealed cursor. The
             // record now holds only established facts, so equivocation is detected on those: the
             // fold and the count.
-            let err = s.apply_seal(ctx(7), 1, [9; 32], ATTESTER, SEAL_ID, 4, day_at(4)).await.unwrap_err();
+            let err = s.apply_seal(ctx(7), 1, [9; 32], ATTESTER, SEAL_ID, 4, day_at(4), 4).await.unwrap_err();
             assert!(
                 matches!(err, ApplyError::Rejected(DedupError::SealConflict { .. })),
                 "equivocation detection must survive the restart, got {err:?}"
@@ -1963,7 +1970,7 @@ mod tests {
             {
                 let mut s = fresh(context.child("us1"), "us").await;
                 s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
-                s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, 2, day_at(2)).await.unwrap();
+                s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, 2, day_at(2), 2).await.unwrap();
                 s.apply_claim_batch(0, entries(&[(2, 9)]), 3, day_at(3)).await.unwrap();
                 s.sync().await.unwrap();
                 // Simulate the pre-Phase-7 store: the durable state has everything EXCEPT a
@@ -2002,7 +2009,7 @@ mod tests {
             // invisible, so there is nothing to recompute from — the idempotent arm answering from
             // the seal store is exactly the point.
             let replay =
-                s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, 7, day_at(7)).await.unwrap();
+                s.apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, 7, day_at(7), 7).await.unwrap();
             assert!(matches!(replay, ApplyResult::Sealed(SealHandle { record, .. }) if record.count == 1));
 
             // Unsoundness is durable: sync never commits the partial map as authoritative,
@@ -2475,16 +2482,16 @@ mod tests {
             s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
             let fold = fold_of(&[(1, 7)]);
             let first =
-                s.apply_seal(ctx(7), 1, fold, ATTESTER, SEAL_ID, 2, day_at(2)).await.unwrap();
+                s.apply_seal(ctx(7), 1, fold, ATTESTER, SEAL_ID, 2, day_at(2), 2).await.unwrap();
 
             // Same everything ⇒ the original record, unchanged (the honest retry).
             let replay =
-                s.apply_seal(ctx(7), 1, fold, ATTESTER, SEAL_ID, 3, day_at(3)).await.unwrap();
+                s.apply_seal(ctx(7), 1, fold, ATTESTER, SEAL_ID, 3, day_at(3), 3).await.unwrap();
             assert_eq!(replay, first, "the identical tuple is idempotent");
 
             // A different attempt id under the same attester.
             let other_id =
-                s.apply_seal(ctx(7), 1, fold, ATTESTER, [0x11; 32], 4, day_at(4)).await.unwrap_err();
+                s.apply_seal(ctx(7), 1, fold, ATTESTER, [0x11; 32], 4, day_at(4), 4).await.unwrap_err();
             assert!(
                 matches!(other_id, ApplyError::Rejected(DedupError::SealConflict { .. })),
                 "a re-seal with another seal_id must conflict, got {other_id:?}"
@@ -2492,7 +2499,7 @@ mod tests {
 
             // A different attester under the same attempt id.
             let other_attester =
-                s.apply_seal(ctx(7), 1, fold, [0xB0; 20], SEAL_ID, 5, day_at(5)).await.unwrap_err();
+                s.apply_seal(ctx(7), 1, fold, [0xB0; 20], SEAL_ID, 5, day_at(5), 5).await.unwrap_err();
             assert!(
                 matches!(other_attester, ApplyError::Rejected(DedupError::SealConflict { .. })),
                 "a re-seal by another attester must conflict, got {other_attester:?}"
@@ -2506,8 +2513,8 @@ mod tests {
     }
 
     // The record carries the facts the committee SIGNS into the seal handle: the fs-epoch
-    // of the single live pool the sum binding established, the applying block's consensus
-    // day, and the attester/attempt pair the front door verified before submitting. The epoch and
+    // of the single live pool the sum binding established, the applying block's instant as
+    // the network's YYYYMMDD day, and the attester/attempt pair the front door verified before submitting. The epoch and
     // the day are not declared by the caller — `FsCommand::Seal` carries neither —
     // which is what lets the enclave certify a day the committee stated rather than one an
     // untrusted host chose. Claims here land in epoch 1, so a record that echoed some default
@@ -2519,12 +2526,16 @@ mod tests {
             s.apply_claim_batch(1, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
             let seal_secs = 9 * SECS_PER_DAY;
             let sealed = s
-                .apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, seal_secs, day_at(seal_secs))
+                .apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, seal_secs, day_at(seal_secs), seal_secs)
                 .await
                 .unwrap();
             let ApplyResult::Sealed(handle) = sealed else { panic!("expected a sealed handle") };
             assert_eq!(handle.record.fs_epoch, 1, "the epoch the claims were made under");
-            assert_eq!(handle.record.worldwide_day, 9, "the applying block's day");
+            assert_eq!(
+                handle.record.worldwide_day,
+                19_700_110,
+                "the applying block's instant (9 days after the Unix epoch) as a YYYYMMDD day"
+            );
             assert_eq!(handle.record.applied_height, seal_secs);
             // The command's attester pair is recorded verbatim — the front door verified it, so
             // the record can carry it and the read path can certify from it.
@@ -2535,7 +2546,7 @@ mod tests {
             // answers over the identical message rather than dating the batch to the retry.
             let later = 11 * SECS_PER_DAY;
             let replay = s
-                .apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, later, day_at(later))
+                .apply_seal(ctx(7), 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, later, day_at(later), later)
                 .await
                 .unwrap();
             let ApplyResult::Sealed(replayed) = replay else { panic!("expected a sealed handle") };
@@ -2621,7 +2632,7 @@ mod tests {
             // substitutions (2 and 4). `counted` reports the cross-epoch total as a diagnostic.
             for bad in [6u64, 2, 4] {
                 let err = s
-                    .apply_seal(ctx(7), bad, [0; 32], ATTESTER, SEAL_ID, 3, day_at(3))
+                    .apply_seal(ctx(7), bad, [0; 32], ATTESTER, SEAL_ID, 3, day_at(3), 3)
                     .await
                     .unwrap_err();
                 assert!(
@@ -2678,7 +2689,7 @@ mod tests {
             let mut s = fresh(context.child("a"), "se").await;
             s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
             let f_fold = fold_of(&[(1, 7)]);
-            let r1 = s.apply_seal(ctx(7), 1, f_fold, ATTESTER, SEAL_ID, 2, day_at(2)).await.unwrap();
+            let r1 = s.apply_seal(ctx(7), 1, f_fold, ATTESTER, SEAL_ID, 2, day_at(2), 2).await.unwrap();
 
             // Day 28: epoch-0 claim bucket (and its per-ctx pool) is evictable and dropped.
             let evicted = s.apply_evict(0, 28 * SECS_PER_DAY, day_at(28 * SECS_PER_DAY)).await.unwrap();
@@ -2690,7 +2701,7 @@ mod tests {
             // FS would recompute from is gone.)
             let after = 28 * SECS_PER_DAY + 1;
             let replay =
-                s.apply_seal(ctx(7), 1, f_fold, ATTESTER, SEAL_ID, after, day_at(after)).await.unwrap();
+                s.apply_seal(ctx(7), 1, f_fold, ATTESTER, SEAL_ID, after, day_at(after), after).await.unwrap();
             assert_eq!(r1, replay, "idempotent re-seal after eviction");
         });
     }

@@ -40,7 +40,9 @@ that is wrong whenever real block production deviates from
 Put a **timestamp in every block**, stamped by the leader and validated by
 verifiers (monotone, bounded ahead-drift). The timestamp of the block being
 applied **is** consensus time: `now_secs = block.timestamp`,
-`current_day = (now_secs − genesis_secs) / 86_400`. Everything downstream is
+`current_day = (now_secs − genesis_secs) / 86_400`. (That index stays internal: the day
+a seal is dated to on the wire, `SealRecord::worldwide_day`, is the network's `YYYYMMDD`
+day of the same instant, `fp_canonical::worldwide_day(now_secs)`.) Everything downstream is
 unchanged in shape — the existing reaction chain already does exactly what we
 want, it just reads a better clock:
 

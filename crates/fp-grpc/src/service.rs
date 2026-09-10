@@ -554,8 +554,9 @@ mod tests {
 
     const SECS_V1: u64 = 20_354 * 86_400;
     const EPOCH_V1: u32 = 2907;
-    /// The day the mock committee dates a sealed batch to (the record's `worldwide_day`).
-    const SEAL_DAY: u64 = 20_354;
+    /// The day the mock committee dates a sealed batch to (the record's `worldwide_day`,
+    /// a `YYYYMMDD` network day).
+    const SEAL_DAY: u64 = 20_260_910;
     const SEAL_ID: [u8; 32] = [0x5D; 32];
     const CTX: [u8; 32] = [0x33; 32];
 
