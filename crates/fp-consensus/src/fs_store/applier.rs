@@ -269,10 +269,11 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
         self.state.sync().await.map_err(FsApplyError::from)?;
         let sync_ms = sync_t0.elapsed().as_millis() as u64;
         let total_ms = apply_start.elapsed().as_millis() as u64;
-        // Empty heartbeat blocks (the idle plane's ~1/interval pace) are common — `debug`; only
-        // command-carrying (claim/seal/mgmt) blocks — on a claim's critical path — at `info`.
+        // Per block, so `debug` either way; the two messages stay distinct because command
+        // blocks are the ones a test waits on for durability (`fs apply_block (commands)` is
+        // logged AFTER `sync`).
         if n_cmds > 0 {
-            tracing::info!(height, cmds = n_cmds, cmds_ms, evict_ms, sync_ms, total_ms, "fs apply_block (commands)");
+            tracing::debug!(height, cmds = n_cmds, cmds_ms, evict_ms, sync_ms, total_ms, "fs apply_block (commands)");
         } else {
             tracing::debug!(height, cmds = 0, cmds_ms, evict_ms, sync_ms, total_ms, "fs apply_block (heartbeat)");
         }

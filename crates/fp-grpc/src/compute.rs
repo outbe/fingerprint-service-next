@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pilota::FastStr;
-use tracing::{info, warn};
+use tracing::{debug, warn};
 use volo_grpc::{Request, Response, Status};
 
 use fp_canonical::{Calendar, SchemePolicy};
@@ -99,7 +99,7 @@ impl<B: OprfBackend> pb::FingerprintService for ComputeService<B> {
             data.direction.inner(),
         )
         .map_err(fp_error_to_status)?;
-        info!(epoch, "gRPC v1 ComputeSingleFingerprint");
+        debug!(epoch, "gRPC v1 ComputeSingleFingerprint");
         let f = self
             .oprf
             .fingerprint_batch(epoch, vec![preimage])
@@ -122,7 +122,7 @@ impl<B: OprfBackend> pb::FingerprintService for ComputeService<B> {
         req: Request<pb::ComputeBatchFingerprintRequest>,
     ) -> Result<Response<pb::ComputeBatchFingerprintResponse>, Status> {
         let batch = req.into_inner().transaction_batch;
-        info!(items = batch.len(), "gRPC v1 ComputeBatchFingerprint");
+        debug!(items = batch.len(), "gRPC v1 ComputeBatchFingerprint");
 
         // Build every preimage, grouping by key epoch so each epoch is one committee
         // fan-out round (the gateway combines all its points at once).

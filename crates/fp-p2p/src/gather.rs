@@ -260,7 +260,7 @@ where
                     None => return Err(OprfError::Transport("node inbox closed".into())),
                 },
                 _ = deadline => {
-                    tracing::info!(
+                    tracing::warn!(
                         got = good.len(), need, arrivals = ?arrivals,
                         wait_ms = wait_total.as_millis() as u64, verify_ms = verify_total.as_millis() as u64,
                         total_ms = round_start.elapsed().as_millis() as u64,
@@ -346,8 +346,9 @@ where
             fp_core::oprf_pool().map_collect_vec(0..n, combine_one).into_iter().collect()
         };
         // One line per successful gather round: the full CPU-vs-wait breakdown + per-node arrivals.
+        // Per batch, so `debug` — the timeout above is the one that matters at the default level.
         tracing::Span::current().record("got", good.len());
-        tracing::info!(
+        tracing::debug!(
             got = good.len(), need, arrivals = ?arrivals,
             wait_ms = wait_total.as_millis() as u64,
             verify_ms = verify_total.as_millis() as u64,

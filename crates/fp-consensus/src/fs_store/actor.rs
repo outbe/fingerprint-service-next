@@ -187,7 +187,7 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
                         let build_ms = build_t0.elapsed().as_millis() as u64;
                         let cmds = block.commands.len();
                         if cmds > 0 {
-                            tracing::info!(height = block.height().get(), cmds, build_ms, "fs propose/Build (commands)");
+                            tracing::debug!(height = block.height().get(), cmds, build_ms, "fs propose/Build (commands)");
                         } else {
                             tracing::debug!(height = block.height().get(), cmds = 0, build_ms, "fs propose/Build (heartbeat)");
                         }
