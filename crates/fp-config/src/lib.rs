@@ -156,7 +156,11 @@ impl FingerprintConfig {
 /// attesters cannot authenticate one, and failing open on a missing section would silently turn
 /// an authenticated surface into an unauthenticated one. A compute-only deployment wants
 /// exactly this; a sealing node configures `l2 { }` (or, off-chain, lists its attesters here).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+///
+/// **`authenticate = false` switches the check off** — for a dev deployment whose client cannot
+/// sign. It must be the explicit, lone setting: it is rejected next to `l2 { }` or a non-empty
+/// list, so a config cannot both name attesters and ignore them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttestersConfig {
     /// The accepted attester addresses, as 20-byte hex — with or without the `0x` prefix, in
@@ -164,9 +168,24 @@ pub struct AttestersConfig {
     /// verified). Every node of a network should carry the same list.
     #[serde(default)]
     pub addresses: Vec<String>,
+    /// Whether `SealBatch` authenticates its attester at all (default `true`). `false` skips
+    /// the signature recovery AND the registry check: the request's declared `attester` is
+    /// recorded as-is and `attester_sig` is ignored. **Dev only** — every seal is anonymous.
+    #[serde(default = "AttestersConfig::default_authenticate")]
+    pub authenticate: bool,
+}
+
+impl Default for AttestersConfig {
+    fn default() -> Self {
+        Self { addresses: Vec::new(), authenticate: true }
+    }
 }
 
 impl AttestersConfig {
+    fn default_authenticate() -> bool {
+        true
+    }
+
     /// The parsed 20-byte addresses, or an error naming the offending entry.
     ///
     /// Validated at startup so a mistyped address is a boot failure rather than a seal that is
@@ -574,6 +593,7 @@ mod tests {
         assert_eq!(dedup.active_generations, 3);
         assert_eq!(FingerprintConfig::default().financial_institution_id_schemes, ["dbc", "aba"]);
         assert!(AttestersConfig::default().addresses.is_empty(), "no attesters unless configured");
+        assert!(AttestersConfig::default().authenticate, "seals are authenticated unless switched off");
         assert_eq!(LogConfig::default().level, "info");
     }
 

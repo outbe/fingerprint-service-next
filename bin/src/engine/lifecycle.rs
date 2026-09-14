@@ -1223,13 +1223,26 @@ impl BootComplete {
 /// * `attesters.addresses` — the statically provisioned set (compute-only / dev).
 /// * neither — `NoAttesters`: no seals at all, which is correct for a compute-only node and
 ///   a misconfiguration a sealing node has to be able to see, hence the warning.
+/// * `attesters.authenticate = false` — `None`: no registry, because the seal path checks
+///   nothing. Dev only, and said so in the log.
 ///
 /// The source is re-derived here rather than threaded down from `Config::load` so the phase
 /// that installs it is the phase that names it; `Config::attester_source` is side-effect
 /// free and already validated once, so the only error this can add is the L2 client build.
-async fn install_attester_registry(core: &Core) -> Result<Arc<dyn AttesterRegistry>, BootError> {
+async fn install_attester_registry(
+    core: &Core,
+) -> Result<Option<Arc<dyn AttesterRegistry>>, BootError> {
     let source = core.cfg.attester_source().map_err(BootError::ConfigRejected)?;
     match source {
+        AttesterSource::Unauthenticated => {
+            tracing::warn!(
+                source = "unauthenticated",
+                boot_ms = core.boot_ms(),
+                "attester authentication is OFF (`attesters.authenticate = false`) — every \
+                 SealBatch is accepted with its declared attester, unsigned. Dev only."
+            );
+            Ok(None)
+        }
         AttesterSource::L2(l2) => {
             let (registry, poller) = fp_l2::L2AttesterRegistry::start(&fp_l2::L2Options {
                 rpc_url: l2.rpc_url.clone(),
@@ -1260,7 +1273,7 @@ async fn install_attester_registry(core: &Core) -> Result<Arc<dyn AttesterRegist
                 boot_ms = core.boot_ms(),
                 "attester registry installed — seals are authenticated against L2"
             );
-            Ok(registry)
+            Ok(Some(registry))
         }
         AttesterSource::List(addresses) => {
             tracing::info!(
@@ -1270,7 +1283,7 @@ async fn install_attester_registry(core: &Core) -> Result<Arc<dyn AttesterRegist
                 "attester registry installed — the configured `attesters.addresses` set, which \
                  carries no suspension state; a sealing deployment reads L2 (`l2 {{ }}`)"
             );
-            Ok(Arc::new(fp_grpc::ConfigAttesterRegistry::new(addresses)))
+            Ok(Some(Arc::new(fp_grpc::ConfigAttesterRegistry::new(addresses))))
         }
         AttesterSource::None => {
             if core.cfg.dedup.enabled {
@@ -1285,7 +1298,7 @@ async fn install_attester_registry(core: &Core) -> Result<Arc<dyn AttesterRegist
                 boot_ms = core.boot_ms(),
                 "attester registry installed — none, so no seals are accepted"
             );
-            Ok(Arc::new(fp_grpc::NoAttesters))
+            Ok(Some(Arc::new(fp_grpc::NoAttesters)))
         }
     }
 }
@@ -1379,8 +1392,11 @@ impl Serving {
             FsBackendAdapter::new(fs_handle, core.cfg.dedup.enabled),
         )
         .with_scheme_policy(schemes)
-        .with_calendar(core.calendar())
-        .with_attester_registry(attesters);
+        .with_calendar(core.calendar());
+        let fingerprint = match attesters {
+            Some(registry) => fingerprint.with_attester_registry(registry),
+            None => fingerprint.without_attester_authentication(),
+        };
         // Day-1 health (§4, resolved decision 3): SERVING on entering `Serving` — flipped
         // before the listener binds, so the first Check a probe can land already answers
         // truthfully. v2 is MOUNTED either way (one socket, both services), but only answers

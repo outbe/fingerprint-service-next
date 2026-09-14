@@ -105,7 +105,7 @@ is a startup error, never a silently defaulted one.
 | `committee` | `combine_timeout_ms`, DKG/reshare phase and agreement deadlines (no mesh-warmup knob: gen-0 boot DKGs are height-anchored, fail-safe keyring-driver rounds) |
 | `dedup` | `enabled`, `genesis_secs`, `block_interval_secs`, `blocks_per_epoch`, `reshare_interval_blocks` (`0` disables proactive resharing), `rollover_lead_days` (days of DKG lead before each new week opens; default `2`, `0` = **kill switch** back to single-epoch behavior), `active_generations` |
 | `fingerprint` | `financial_institution_id_schemes` — the accepted `{scheme}:{value}` identifier schemes, default `["dbc", "aba"]` |
-| `attesters` | `addresses` — a statically provisioned attester set, for compute-only and dev deployments; empty (the default) accepts no seals |
+| `attesters` | `addresses` — a statically provisioned attester set, for compute-only and dev deployments; empty (the default) accepts no seals. `authenticate` (true) — `false` switches the seal check off entirely, dev only, and is rejected next to any source |
 | `l2` | `rpc_url` (required when present), `poll_secs` (5), `max_stale_secs` (600), `boot_wait_secs` (30) — the attester set read from the co-located L2 node. **Presence selects it**, and it is mutually exclusive with a non-empty `attesters.addresses` |
 | `grpc` | `listen` |
 | `log` | `level` (`RUST_LOG` overrides) |

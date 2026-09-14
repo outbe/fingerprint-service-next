@@ -98,6 +98,9 @@ pub struct FingerprintService<B, D> {
     /// attesters cannot authenticate one, and failing closed is the only safe reading of a
     /// missing allowlist.
     attesters: Arc<dyn AttesterRegistry>,
+    /// Whether `SealBatch` checks the attester at all. `false` (dev only) skips the signature
+    /// recovery and the registry: the declared `attester` is taken at its word.
+    authenticate: bool,
 }
 
 impl<B, D> Clone for FingerprintService<B, D> {
@@ -108,6 +111,7 @@ impl<B, D> Clone for FingerprintService<B, D> {
             schemes: self.schemes.clone(),
             calendar: self.calendar,
             attesters: self.attesters.clone(),
+            authenticate: self.authenticate,
         }
     }
 }
@@ -129,6 +133,7 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
             schemes: Arc::new(SchemePolicy::default()),
             calendar: Calendar::production(0),
             attesters: Arc::new(NoAttesters),
+            authenticate: true,
         }
     }
 
@@ -140,6 +145,14 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
     /// a compute-only deployment and a loud one for a misconfigured sealing node.
     pub fn with_attester_registry(mut self, attesters: impl AttesterRegistry) -> Self {
         self.attesters = Arc::new(attesters);
+        self
+    }
+
+    /// Accept every `SealBatch` **without** authenticating its attester: `attester_sig` is
+    /// ignored and the declared `attester` is recorded as-is. The wiring for
+    /// `attesters { authenticate = false }` — a dev deployment whose client cannot sign.
+    pub fn without_attester_authentication(mut self) -> Self {
+        self.authenticate = false;
         self
     }
 
@@ -452,12 +465,14 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         // producer bug it is rather than surfacing as a signature that mysteriously fails.
         let attester = fixed::<20>(r.attester.as_ref(), "attester").map_err(fp_error_to_status)?;
         let seal_id = fixed::<32>(r.seal_id.as_ref(), "seal_id").map_err(fp_error_to_status)?;
-        let signature = fixed::<65>(r.attester_sig.as_ref(), "attester_sig").map_err(fp_error_to_status)?;
         // The pool being sealed: a cursor whose records settled in two epochs holds two pools
         // and is sealed once per pool (PL-408). Inside the attester's signature.
         let fs_epoch = r.fs_epoch;
-        self.authenticate_seal(ctx, fs_epoch, r.count, &f_fold, &attester, &seal_id, &signature)
-            .map_err(fp_error_to_status)?;
+        if self.authenticate {
+            let signature = fixed::<65>(r.attester_sig.as_ref(), "attester_sig").map_err(fp_error_to_status)?;
+            self.authenticate_seal(ctx, fs_epoch, r.count, &f_fold, &attester, &seal_id, &signature)
+                .map_err(fp_error_to_status)?;
+        }
         info!(count = r.count, fs_epoch, attester = %hex(&attester), "gRPC v2 SealBatch");
         let handle = self.dedup.seal(ctx, fs_epoch, r.count, f_fold, attester, seal_id).await.map_err(|e| {
             warn!(count = r.count, error = %e, "v2 SealBatch failed");
@@ -1117,6 +1132,30 @@ mod tests {
         let bare = FingerprintService::new(oprf(), MockDedup::new([]));
         let status = bare.seal_batch(Request::new(honest_seal())).await.expect_err("must refuse");
         assert_eq!(status.code(), Code::PermissionDenied, "no registry ⇒ nobody may seal");
+    }
+
+    // `attesters { authenticate = false }`: an UNSIGNED seal by an address nobody registered
+    // is accepted, and the declared attester is what reaches consensus. The registry is not
+    // consulted (the service still holds the `NoAttesters` default). A declared attester of
+    // the wrong shape is still an InvalidArgument — it enters the record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_skips_the_attester_check_when_authentication_is_off() {
+        let (mock, seals) = MockDedup::with_seal_capture();
+        let svc = FingerprintService::new(oprf(), mock).without_attester_authentication();
+        let mut req = signed_seal(&OTHER_SK, CTX, 5, [3; 32]);
+        req.attester_sig = Bytes::new();
+        let resp = svc.seal_batch(Request::new(req)).await.expect("unsigned seal accepted").into_inner();
+        assert!(resp.sealed);
+        {
+            let captured = seals.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].4, attester_address(&OTHER_SK), "the declared attester forwarded as-is");
+        }
+
+        let mut req = honest_seal();
+        req.attester = Bytes::from_static(&[1; 19]);
+        let status = svc.seal_batch(Request::new(req)).await.expect_err("must reject");
+        assert_eq!(status.code(), Code::InvalidArgument, "the attester still has to be 20 bytes");
     }
 
     // The request declares one attester and the signature recovers another: refused. Without
