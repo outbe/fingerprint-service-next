@@ -1,0 +1,19 @@
+version: v2
+modules:
+  - path: crates/fp-grpc/proto
+    name: buf.build/psonet/fingerprint-service-next
+lint:
+  use:
+    - STANDARD
+  ignore:
+    # Vendored verbatim from grpc/grpc-proto; not lint-clean and must stay byte-identical.
+    - crates/fp-grpc/proto/grpc/health/v1/health.proto
+  ignore_only:
+    # The errors.proto import is deliberate although nothing references it: volo.yml's
+    # touch_all generates the trailer error-detail types from it (see fp-grpc/volo.yml).
+    IMPORT_USED:
+      - crates/fp-grpc/proto/net/pso/transaction_fingerprinting/fingerprint/v1/external_service.proto
+      - crates/fp-grpc/proto/net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto
+breaking:
+  use:
+    - FILE

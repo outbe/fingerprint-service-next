@@ -4,3 +4,5 @@
 # fp-grpc's volo-build protobuf codegen).
 [tools]
 rust = "1.95"
+# buf lints the gRPC IDL in CI's `check` and pushes it to the BSR on release.
+buf = "1.70.0"
