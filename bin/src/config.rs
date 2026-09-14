@@ -254,12 +254,13 @@ pub enum IdentityMode<'a> {
     Mesh(&'a MeshConfig),
 }
 
-/// Where the attester set comes from — chosen by the PRESENCE of `l2 { }` and by whether
-/// `attesters.addresses` is non-empty, and nothing else. Built by
-/// [`Config::attester_source`], which rejects the config that names both.
+/// Where the attester set comes from — chosen by the PRESENCE of `l2 { }`, by whether
+/// `attesters.addresses` is non-empty, and by `attesters.authenticate`, and nothing else.
+/// Built by [`Config::attester_source`], which rejects a config that names more than one.
 ///
-/// The three arms are the three registries behind `fp_grpc::AttesterRegistry`:
+/// The first three arms are the three registries behind `fp_grpc::AttesterRegistry`:
 /// `fp_l2::L2AttesterRegistry`, `fp_grpc::ConfigAttesterRegistry`, `fp_grpc::NoAttesters`.
+/// The fourth is no registry at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttesterSource<'a> {
     /// `l2 { }` present: poll the L2 node's finalized registry (the source of record).
@@ -270,6 +271,9 @@ pub enum AttesterSource<'a> {
     /// Neither: **no seals are accepted**. Correct for a compute-only deployment, and a
     /// misconfiguration a sealing node must see in its startup log.
     None,
+    /// `attesters.authenticate = false`: **every seal is accepted unauthenticated** — no
+    /// signature check, no registry. Dev only.
+    Unauthenticated,
 }
 
 /// Committee timing (identity is in `node`).
@@ -396,6 +400,15 @@ impl Config {
     /// and the engine's phase 8 call it.
     pub fn attester_source(&self) -> anyhow::Result<AttesterSource<'_>> {
         let addresses = self.attesters.addresses()?;
+        if !self.attesters.authenticate {
+            if self.l2.is_some() || !addresses.is_empty() {
+                anyhow::bail!(
+                    "`attesters.authenticate = false` next to `l2 {{ }}` or `attesters.addresses` \
+                     names attesters and then ignores them. Delete the flag, or delete the source."
+                );
+            }
+            return Ok(AttesterSource::Unauthenticated);
+        }
         match (&self.l2, addresses.is_empty()) {
             (Some(_), false) => anyhow::bail!(
                 "`l2 {{ }}` and `attesters.addresses` both name an attester source, and one node \
@@ -782,6 +795,23 @@ mod tests {
 
         let none: Config = fp_config::load_str(REQUIRED).unwrap();
         assert_eq!(none.attester_source().expect("valid"), AttesterSource::None);
+
+        let off: Config =
+            fp_config::load_str(&format!("{REQUIRED}attesters {{ authenticate = false }}\n")).unwrap();
+        assert_eq!(off.attester_source().expect("valid"), AttesterSource::Unauthenticated);
+    }
+
+    /// `authenticate = false` next to a source is a REJECTION — never a silent bypass.
+    #[test]
+    fn authentication_off_next_to_a_source_is_rejected() {
+        for source in [
+            "attesters { addresses = [\"0x7e5f4552091a69125d5dfcb7b8c2659029395bdf\"], authenticate = false }",
+            "attesters { authenticate = false }\nl2 { rpc_url = \"http://127.0.0.1:8546\" }",
+        ] {
+            let cfg: Config = fp_config::load_str(&format!("{REQUIRED}{source}\n")).unwrap();
+            let err = cfg.attester_source().expect_err("must reject").to_string();
+            assert!(err.contains("attesters.authenticate"), "the error names the flag: {err}");
+        }
     }
 
     /// Both sources at once is a REJECTION naming both keys — never a silent preference.
