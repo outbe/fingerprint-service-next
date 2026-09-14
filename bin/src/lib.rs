@@ -36,16 +36,20 @@ pub mod sharefile;
 /// Install the tracing subscriber both binaries boot with. `RUST_LOG` wins when set (so a
 /// traced benchmark can dial in per-component targets like
 /// `fp_p2p=debug,fp_consensus=debug,commonware_consensus=info` without touching the config);
-/// otherwise fall back to the config `level` with `commonware_consensus` quieted. Spawned
+/// otherwise fall back to the config `level` with `commonware_consensus` and `volo`'s
+/// hot-restart bookkeeping quieted. Spawned
 /// children inherit this process's env, so `RUST_LOG=…` propagates to every node.
-/// `with_target(true)` surfaces the emitting module; `FmtSpan::CLOSE` logs each instrumented
-/// span's busy/idle duration on close (the span-timing the perf analysis reads).
+/// `with_target(true)` surfaces the emitting module.
+///
+/// No span events: `FmtSpan::CLOSE` would log every `commonware_runtime` blob write, sync and
+/// mutex acquisition as an INFO line (98% of a node's output at the default level — ~10 MB per
+/// node per minute on a loopback cluster). The two instrumented spans this workspace owns
+/// (the gather round and the DKG ceremony) already log their own timing as events.
 pub fn init_tracing(level: &str) {
-    use tracing_subscriber::fmt::format::FmtSpan;
     use tracing_subscriber::{fmt, EnvFilter};
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        let directive = format!("commonware_consensus=warn,{level}");
+        let directive = format!("commonware_consensus=warn,volo=warn,{level}");
         EnvFilter::try_new(&directive).unwrap_or_else(|_| EnvFilter::new("info"))
     });
-    fmt().with_env_filter(filter).with_target(true).with_span_events(FmtSpan::CLOSE).init();
+    fmt().with_env_filter(filter).with_target(true).init();
 }

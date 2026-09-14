@@ -53,11 +53,9 @@ const EPOCH_SURVIVOR: u32 = 1;
 /// `common::now_secs`), and the S4 gate additionally compresses the calendar.
 ///
 /// `log_to_files` is required: the boot decision is observed through the node's own log. The
-/// `RUST_LOG` filter is deliberately narrow — a blanket `info` turns on `commonware_runtime`'s
-/// per-blob-write span timings (`FmtSpan::CLOSE`), which on a four-process loopback cluster is
-/// ~10 MB of log per node per minute and enough extra I/O to blow the DKG phase deadlines.
-/// These four targets carry every line these tests match (`fp_p2p` because the ceremony now
-/// owns the persist, so [`PERSIST_LINE`] is its line).
+/// `RUST_LOG` filter names the targets that carry every line these tests match (`fp_p2p`
+/// because the ceremony owns the persist, so [`PERSIST_LINE`] is its line; the applier at
+/// `debug` because [`APPLIED_COMMANDS`] is a per-block line).
 const BASE: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: 0,
@@ -75,7 +73,7 @@ const BASE: ClusterOpts = ClusterOpts {
     // survivor control; the roll itself is `multiprocess_epoch_rollover`'s gate).
     rollover_lead_days: Some(0),
     log_to_files: true,
-    rust_log: Some("warn,node_full=info,fp_bin=info,fp_consensus=info,fp_p2p=info"),
+    rust_log: Some("warn,node_full=info,fp_bin=info,fp_consensus=info,fp_consensus::fs_store::applier=debug,fp_p2p=info"),
     client_name: "fp-restart",
     // The statically provisioned attester list (`attesters.addresses`) — this gate is not
     // about where the set comes from. The L2 read is exercised by `multiprocess.rs`.

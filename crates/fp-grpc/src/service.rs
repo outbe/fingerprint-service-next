@@ -70,7 +70,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pilota::{Bytes, FastStr};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use volo_grpc::{Request, Response, Status};
 
 use fp_canonical::{Calendar, SchemePolicy};
@@ -363,7 +363,7 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         let batch = inner.transaction_batch;
         // v2 always dedups: the batch cursor is required.
         let ctx = require_loader_context(inner.loader_context.as_ref()).map_err(fp_error_to_status)?;
-        info!(items = batch.len(), "gRPC v2 ComputeBatchFingerprint");
+        debug!(items = batch.len(), "gRPC v2 ComputeBatchFingerprint");
 
         // Build every preimage, grouping by key epoch so each epoch is one committee
         // fan-out round (the gateway combines all its points at once).

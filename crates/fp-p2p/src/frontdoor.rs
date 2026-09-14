@@ -83,7 +83,7 @@ where
         // The client-side OPRF cost split for one epoch's fan-out: blind + gather(=combine) +
         // the final combined-σ MSM verify. `combine_ms` here should ≈ the gather round's
         // `total_ms`; the gap is p2p/scheduling around the gather.
-        tracing::info!(
+        tracing::debug!(
             epoch, points = preimages.len(), blind_ms, combine_ms, verify_ms,
             total_ms = batch_start.elapsed().as_millis() as u64,
             "DirectGateway fingerprint_batch complete"
@@ -128,7 +128,7 @@ where
         if !Suite::verify_handle(&pk_e, message, &signature) {
             return Err(OprfError::VerificationFailed);
         }
-        tracing::info!(
+        tracing::debug!(
             epoch, msg_len = message.len(), total_ms = started.elapsed().as_millis() as u64,
             "DirectGateway sign_seal_handle complete"
         );
