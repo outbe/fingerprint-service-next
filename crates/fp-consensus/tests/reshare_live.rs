@@ -218,6 +218,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
             context.child("state").with_attribute("node", idx),
             DedupConfig::new(format!("rs{idx}")),
             keep as usize,
+            Calendar::production(0),
         )
         .await
         .unwrap();
@@ -365,6 +366,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
                 // engines) — this scenario exercises exactly the reshare path.
                 boot: None,
                 stray: (), // no durable transcripts to serve in this harness
+                signer: (), // successor certification is exercised by the rollover gate
             }
             .run()
             .await

@@ -174,7 +174,7 @@ fn restore_replays_ascending_so_retention_drops_the_oldest_generation() {
     let snapshot = state.snapshot();
 
     // Restored under N = 3: the NEWEST three survive.
-    let restored = ManagementState::<PsoFpV1>::restore(snapshot, 3).expect("restore");
+    let restored = ManagementState::<PsoFpV1>::restore(snapshot, 3, fp_canonical::Calendar::production(0)).expect("restore");
     assert_eq!(
         restored.directory().list_generations(A),
         vec![1, 2, 3],
@@ -188,7 +188,7 @@ fn restore_replays_ascending_so_retention_drops_the_oldest_generation() {
     );
 
     // Restored under a LARGER N: nothing extra appears, nothing is lost.
-    let restored_wide = ManagementState::<PsoFpV1>::restore(state.snapshot(), 9).expect("restore");
+    let restored_wide = ManagementState::<PsoFpV1>::restore(state.snapshot(), 9, fp_canonical::Calendar::production(0)).expect("restore");
     assert_eq!(restored_wide.directory().list_generations(A), vec![0, 1, 2, 3]);
 }
 
@@ -223,7 +223,7 @@ fn restore_keeps_destruction_bookkeeping_verbatim() {
     assert_eq!(state.ack_count(A), 7);
     assert!(!state.is_destroyed(A), "a Finalize after the acks never re-tests the tally");
 
-    let restored = ManagementState::<PsoFpV1>::restore(state.snapshot(), 3).expect("restore");
+    let restored = ManagementState::<PsoFpV1>::restore(state.snapshot(), 3, fp_canonical::Calendar::production(0)).expect("restore");
     assert_eq!(restored.ack_count(A), 7, "the ack tally is restored verbatim");
     assert!(
         !restored.is_destroyed(A),
@@ -246,6 +246,7 @@ fn a_member_outside_the_sharing_fails_the_restore_loudly() {
 
     let snapshot = MgmtSnapshot::<PsoFpV1> {
         epochs: vec![SnapshotEpoch {
+            entry: None,
             epoch: A,
             generations: vec![SnapshotGeneration {
                 generation: 0,
@@ -259,7 +260,7 @@ fn a_member_outside_the_sharing_fails_the_restore_loudly() {
         destroyed: Default::default(),
         dkg_agreements: Default::default(),
     };
-    let err = ManagementState::<PsoFpV1>::restore(snapshot, 3).map(|_| ()).unwrap_err();
+    let err = ManagementState::<PsoFpV1>::restore(snapshot, 3, fp_canonical::Calendar::production(0)).map(|_| ()).unwrap_err();
     assert!(
         matches!(err, CommitteeError::UnknownMember { epoch: A, node_id: 999 }),
         "a corrupt member must fail the restore, not produce a served record: {err:?}"
@@ -288,7 +289,7 @@ fn snapshot_restore_preserves_everything_served() {
     assert!(qualified.is_some(), "the agreement is in the pre-snapshot state");
     assert!(state.is_destroyed(B), "B reached its destruction quorum pre-snapshot");
 
-    let restored = ManagementState::<PsoFpV1>::restore(state.snapshot(), 3).expect("restore");
+    let restored = ManagementState::<PsoFpV1>::restore(state.snapshot(), 3, fp_canonical::Calendar::production(0)).expect("restore");
     let (ao, _) = canonical_window(A);
     for epoch in [A, B] {
         let before = state.directory().get(epoch, ao).expect("served before");

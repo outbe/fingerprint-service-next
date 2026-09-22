@@ -227,6 +227,17 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   well as the committee's epoch and day, so a certificate states *what* was
   sealed rather than merely that something was; the key and the tag are
   delivered with every seal, so no consumer configures a committee.
+- **A self-certifying epoch directory.** Every finalized epoch has one canonical
+  entry (`version ‖ epoch ‖ PK_att ‖ dst ‖ start_wwd ‖ members_hash ‖ prev_hash`,
+  digested with keccak256) built once from the epoch's first generation, and
+  the entry of epoch `e+1` is threshold-signed by the epoch-`e` committee with
+  its attestation shares as soon as `e+1` finalizes; the signature is agreed
+  through consensus, stored beside the entry and served with every seal and by
+  `GetEpoch`. A verifier walks the chain from epoch 0 with epoch 0's `PK_att`
+  as its only trust anchor: check `entry(e).prev_hash == digest(entry(e-1))`,
+  check `sig_prev(e)` under `PK_att(e-1)` over `digest(entry(e))`, then trust
+  `entry(e).pk_att` — the key the epoch's seal certificates verify under.
+  Epoch 0's entry carries no signature.
 - **The certificate is finalized state, made once.** It is gathered at seal time
   under the epoch the committee is signing with then, agreed through consensus —
   every replica re-verifies it against the epoch directory before storing it —
@@ -268,9 +279,9 @@ guarantees. Not for production or real value.
 **Persisted formats are cut over, never migrated.** A node refuses a share file
 or a management snapshot written under another format version with an operator
 message; there is no in-place upgrade. A format change (the two-key share file
-is format 2) deploys from a fresh genesis: stop every node, delete the data
-directories — the share files and the FS store — and re-key the network with a
-new DKG.
+is format 2, the entry-carrying snapshot is format 3) deploys from a fresh
+genesis: stop every node, delete the data directories — the share files and the
+FS store — and re-key the network with a new DKG.
 
 ## License
 

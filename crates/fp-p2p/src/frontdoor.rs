@@ -36,6 +36,13 @@ impl<S, E> DirectGateway<S, E> {
     }
 }
 
+impl<S: Clone, E: Spawner> DirectGateway<S, E> {
+    /// A second backend over the same actor (see [`CombineHandle::fork`]).
+    pub fn fork(&self, label: &'static str) -> Self {
+        Self { gateway: self.gateway.fork(label) }
+    }
+}
+
 impl<S, E> DirectGateway<S, E>
 where
     // `S: Sender` already implies `Clone + Send + Sync + 'static` (LimitedSender), so many
@@ -132,6 +139,25 @@ where
             epoch, msg_len = message.len(), total_ms = started.elapsed().as_millis() as u64,
             "DirectGateway sign_seal_handle complete"
         );
+        Ok((signature, pk_att))
+    }
+
+    /// Threshold-sign the canonical directory entry of epoch `target` under this host's
+    /// `epoch` share (the outgoing committee certifying its successor), and **verify the
+    /// result against `PK_att`** before returning it — the same trust anchor as
+    /// [`sign_seal_handle`](Self::sign_seal_handle), for the same reason. Only `target`
+    /// travels; `digest` is this host's reading of the entry and is what the shards are
+    /// verified against.
+    pub async fn sign_epoch_entry(
+        &self,
+        epoch: u32,
+        target: u32,
+        digest: &[u8; 32],
+    ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
+        let (signature, pk_att) = self.gateway.sign_epoch_entry(epoch, target, digest).await?;
+        if !Suite::verify_handle(&pk_att, digest, &signature) {
+            return Err(OprfError::VerificationFailed);
+        }
         Ok((signature, pk_att))
     }
 }

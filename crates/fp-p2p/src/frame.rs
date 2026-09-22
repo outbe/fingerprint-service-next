@@ -25,6 +25,7 @@ pub(crate) const TAG_EVALUATE: u8 = b'Q';
 pub(crate) const TAG_SHARDS: u8 = b'S';
 pub(crate) const TAG_COMBINE: u8 = b'C';
 pub(crate) const TAG_SIGN_HANDLE: u8 = b'H';
+pub(crate) const TAG_SIGN_ENTRY: u8 = b'N';
 const TAG_COMBINED: u8 = b'R';
 const TAG_FAILED: u8 = b'E';
 
@@ -60,6 +61,15 @@ pub(crate) enum Frame {
     /// simply does not reply, exactly as a node without the share does not. `pool_epoch` names
     /// which of the cursor's seals: a cursor is sealed once per claim pool (PL-408).
     SignHandle { rid: u64, epoch: u32, generation: u32, ctx: [u8; 32], pool_epoch: u32 },
+    /// `"N"` caller → node: sign the canonical directory entry of epoch `target` with the
+    /// `(epoch, generation)` share — the epoch `e−1` committee certifying epoch `e`.
+    ///
+    /// The same rule as `"H"`: only the epoch NUMBER travels. The signing node reads the
+    /// entry from its own finalized directory, hashes its digest under `DST_SEAL` and answers
+    /// `[s_i]·H_seal(digest)`; a node whose directory holds no entry for `target` does not
+    /// reply. So a peer can never obtain a partial over an entry the signer's consensus state
+    /// did not produce — the one property that makes the chain a committee statement.
+    SignEntry { rid: u64, epoch: u32, generation: u32, target: u32 },
     /// `"S"` node → gateway: this node's shards for the requested `generation`, raw
     /// (undecoded) bytes so the gateway decodes + subgroup-checks them in parallel. Its share
     /// index is authenticated by the p2p sender, so the wire `node_id` is only advisory; the
@@ -90,6 +100,13 @@ impl Write for Frame {
                 generation.write(buf);
                 ctx.write(buf);
                 pool_epoch.write(buf);
+            }
+            Frame::SignEntry { rid, epoch, generation, target } => {
+                TAG_SIGN_ENTRY.write(buf);
+                rid.write(buf);
+                epoch.write(buf);
+                generation.write(buf);
+                target.write(buf);
             }
             Frame::Shards { rid, node_id, generation, shards } => {
                 TAG_SHARDS.write(buf);
@@ -130,6 +147,9 @@ impl EncodeSize for Frame {
                     + ctx.encode_size()
                     + pool_epoch.encode_size()
             }
+            Frame::SignEntry { rid, epoch, generation, target } => {
+                rid.encode_size() + epoch.encode_size() + generation.encode_size() + target.encode_size()
+            }
             Frame::Shards { rid, node_id, generation, shards } => {
                 rid.encode_size() + node_id.encode_size() + generation.encode_size() + shards.encode_size()
             }
@@ -160,6 +180,12 @@ impl Read for Frame {
                 ctx: <[u8; 32]>::read(buf)?,
                 pool_epoch: u32::read(buf)?,
             },
+            TAG_SIGN_ENTRY => Frame::SignEntry {
+                rid,
+                epoch: u32::read(buf)?,
+                generation: u32::read(buf)?,
+                target: u32::read(buf)?,
+            },
             TAG_SHARDS => Frame::Shards {
                 rid,
                 node_id: u32::read(buf)?,
@@ -183,14 +209,15 @@ pub(crate) fn peek_tag_rid(bytes: &[u8]) -> Option<(u8, u64)> {
     Some((tag, rid))
 }
 
-/// Cheaply read an `"Q"` (`Evaluate`) or `"H"` (`SignHandle`) frame's `(epoch, generation)`
+/// Cheaply read an `"Q"` (`Evaluate`), `"H"` (`SignHandle`) or `"N"` (`SignEntry`) frame's `(epoch, generation)`
 /// without decoding its payload — so the merged Evaluate actor can look the share up **on its loop** and hand the
 /// still-encoded frame to an offloaded task, never allocating the point vector on the actor.
 /// Both fields are fixed-width BE `u32` right after `tag(1) ‖ rid(8)` (commonware's numeric
 /// codec is fixed-width big-endian), matching [`Frame::write`]'s `Evaluate` layout. Returns
 /// `None` if the buffer is too short; the caller must have already confirmed the tag is
-/// [`TAG_EVALUATE`] or [`TAG_SIGN_HANDLE`] — the offsets are variant-specific, and those two
-/// variants share this `tag ‖ rid ‖ epoch ‖ generation` prefix by construction.
+/// [`TAG_EVALUATE`], [`TAG_SIGN_HANDLE`] or [`TAG_SIGN_ENTRY`] — the offsets are
+/// variant-specific, and those variants share this `tag ‖ rid ‖ epoch ‖ generation` prefix by
+/// construction.
 pub(crate) fn peek_eval_header(bytes: &[u8]) -> Option<(u32, u32)> {
     let epoch = u32::from_be_bytes(bytes.get(9..13)?.try_into().ok()?);
     let generation = u32::from_be_bytes(bytes.get(13..17)?.try_into().ok()?);

@@ -27,7 +27,7 @@ use rand_core::Rng;
 use fp_core::{EpochStatus, FpSuite};
 use fp_state::dedup::{ClaimEntry, ClaimOutcome, DedupValue, LoaderContext, PoolSum, SealHandle, SealRecord};
 use fp_state::fs::{FsCommand, FsRejection};
-use fp_state::management::{EpochDirectory, QualifiedLogs};
+use fp_state::management::{EpochDirectory, EpochEntryRecord, QualifiedLogs};
 
 use crate::engine::{FsBlk, FsContext, Sch};
 
@@ -106,6 +106,9 @@ pub enum FsStoreMessage<S: FpSuite> {
     /// `DirectoryServer` answers `GetEpoch` from (so a storage-less light node can bootstrap
     /// its gateway).
     Directory { response: oneshot::Sender<EpochDirectory<S>> },
+    /// One epoch's canonical entry record — a keyed read, so `GetEpoch` and the seal
+    /// responses never clone the whole directory for one entry.
+    EpochEntry { epoch: u32, response: oneshot::Sender<Option<EpochEntryRecord<S>>> },
     /// Subscribe to applied-block pings: `(height, timestamp_secs)` per applied finalized
     /// block — the ONE clock the keyring driver and lifecycle bridge read
     /// (`docs/consensus-time.md` §11.2: the ping carries the timestamp so subscribers never
@@ -263,6 +266,15 @@ impl<S: FpSuite> FsMailbox<S> {
     pub async fn directory(&self) -> Option<EpochDirectory<S>> {
         let (response, rx) = oneshot::channel();
         self.sender.send_lossy(FsStoreMessage::Directory { response });
+        rx.await.ok()
+    }
+
+    /// The canonical [`EpochEntryRecord`] the finalized directory holds for `epoch`: the
+    /// entry and, once certified, the previous committee's signature. The outer `None` only
+    /// if the FS actor has closed; the inner `None` if the directory holds no entry.
+    pub async fn epoch_entry(&self, epoch: u32) -> Option<Option<EpochEntryRecord<S>>> {
+        let (response, rx) = oneshot::channel();
+        self.sender.send_lossy(FsStoreMessage::EpochEntry { epoch, response });
         rx.await.ok()
     }
 

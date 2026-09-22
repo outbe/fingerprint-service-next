@@ -248,6 +248,9 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
                     FsStoreMessage::Directory { response } => {
                         self.applier.directory(response);
                     }
+                    FsStoreMessage::EpochEntry { epoch, response } => {
+                        self.applier.epoch_entry(epoch, response);
+                    }
                     FsStoreMessage::Subscribe { response } => {
                         let (tx, rx) = mpsc::channel(SUBSCRIBER_BUFFER);
                         self.subscriptions.push(tx);

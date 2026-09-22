@@ -15,12 +15,25 @@
 //! by the mgmt half of the unified FS consensus (spec-0004 §5) on DKG
 //! finalization. Here the directory is the in-memory map + the day-derived
 //! [`EpochStatus`] lifecycle; the DKG lives alongside it at [`super::dkg`].
+//!
+//! ## The self-certifying chain
+//!
+//! Beside its records, the directory keeps one canonical [`EpochEntry`] per epoch — built
+//! from the epoch's FIRST finalized generation (`PK_att`, the members' `Y_{e,i}` and
+//! `Y_att_{e,i}`, the window) and the previous epoch's entry digest — and, for `e ≥ 1`, the
+//! predecessor committee's threshold signature over that entry's digest, made with its
+//! attestation shares `s_{e−1}` ([`EpochEntryRecord::sig_prev`]), attached through the
+//! `CertifyEpoch` command once the epoch `e−1` share holders have gathered it. An external
+//! verifier walks the chain from epoch 0 with no other trust input: each entry names its
+//! attestation key, each signature ties it to the attestation key before it.
 
 use std::collections::BTreeMap;
 
-use commonware_codec::Encode;
+use commonware_codec::{DecodeExt, Encode};
 use commonware_utils::Participant;
-use fp_core::{EpochStatus, FpSuite, GroupKey, IdentityPublic, Sharing};
+use fp_canonical::Calendar;
+use fp_core::epoch_entry::{g2_to_eip2537, members_hash, EpochEntry};
+use fp_core::{EpochStatus, FpSuite, GroupKey, IdentityPublic, Point, Sharing};
 
 use super::error::CommitteeError;
 use super::snapshot::{SnapshotEpoch, SnapshotGeneration};
@@ -172,17 +185,43 @@ impl<S: FpSuite> Clone for EpochRecord<S> {
     }
 }
 
+/// An epoch's canonical entry and, once the previous committee has signed it, that
+/// signature — the two things an external verifier reads per epoch.
+pub struct EpochEntryRecord<S: FpSuite> {
+    /// The canonical entry (see [`fp_core::epoch_entry`]).
+    pub entry: EpochEntry,
+    /// The epoch `e−1` committee's threshold signature over `entry.digest()`, hashed to the
+    /// shard group under the entry's `dst` — `None` for epoch 0, and until the `CertifyEpoch`
+    /// carrying it applies.
+    pub sig_prev: Option<Point<S>>,
+}
+
+impl<S: FpSuite> Clone for EpochEntryRecord<S> {
+    fn clone(&self) -> Self {
+        Self { entry: self.entry.clone(), sig_prev: self.sig_prev }
+    }
+}
+
 /// The canonical epoch directory: `epoch → (generation → record)`. A reshare adds a
 /// new generation for the same epoch (same `PK_e`, new `Y_i`); the last
-/// [`keep_generations`](EpochDirectory::with_keep_generations) are retained.
+/// [`keep_generations`](EpochDirectory::with_keep_generations) are retained. Beside the
+/// records, one [`EpochEntryRecord`] per epoch (see the module docs).
 pub struct EpochDirectory<S: FpSuite> {
     epochs: BTreeMap<u32, BTreeMap<u32, EpochRecord<S>>>,
+    entries: BTreeMap<u32, EpochEntryRecord<S>>,
     keep_generations: usize,
+    /// Maps an epoch's genesis-relative `opens_day` to the `YYYYMMDD` day its entry states.
+    calendar: Calendar,
 }
 
 impl<S: FpSuite> Clone for EpochDirectory<S> {
     fn clone(&self) -> Self {
-        Self { epochs: self.epochs.clone(), keep_generations: self.keep_generations }
+        Self {
+            epochs: self.epochs.clone(),
+            entries: self.entries.clone(),
+            keep_generations: self.keep_generations,
+            calendar: self.calendar,
+        }
     }
 }
 
@@ -195,7 +234,12 @@ impl<S: FpSuite> Default for EpochDirectory<S> {
 impl<S: FpSuite> EpochDirectory<S> {
     /// An empty directory retaining `DEFAULT_KEEP_GENERATIONS` generations per epoch.
     pub fn new() -> Self {
-        Self { epochs: BTreeMap::new(), keep_generations: DEFAULT_KEEP_GENERATIONS }
+        Self {
+            epochs: BTreeMap::new(),
+            entries: BTreeMap::new(),
+            keep_generations: DEFAULT_KEEP_GENERATIONS,
+            calendar: Calendar::production(0),
+        }
     }
 
     /// Retain the last `n` reshare generations per epoch (≥ 1). Should be ≥ the
@@ -203,6 +247,19 @@ impl<S: FpSuite> EpochDirectory<S> {
     pub fn with_keep_generations(mut self, n: usize) -> Self {
         self.keep_generations = n.max(1);
         self
+    }
+
+    /// Use the deployment calendar for the entries' `start_wwd` (the `YYYYMMDD` day of an
+    /// epoch's `opens_day`). Consensus-binding like the calendar itself: every node derives
+    /// the same entry only under the same calendar.
+    pub fn with_calendar(mut self, calendar: Calendar) -> Self {
+        self.calendar = calendar;
+        self
+    }
+
+    /// The calendar the entries are dated under.
+    pub fn calendar(&self) -> Calendar {
+        self.calendar
     }
 
     /// Finalize `(epoch, generation)` from a DKG/reshare's public `sharing` (`PK_e` +
@@ -288,8 +345,88 @@ impl<S: FpSuite> EpochDirectory<S> {
                 let oldest = *gens.keys().next().expect("non-empty after insert");
                 gens.remove(&oldest);
             }
+            self.fill_entries(epoch);
             Ok(Changed::Yes)
         }
+    }
+
+    /// Build the canonical entry of every epoch from `from` upwards that has a record but no
+    /// entry yet, as long as its predecessor's entry exists (epoch 0 needs none). An entry is
+    /// built ONCE, from the generation retained when the epoch first appears — a reshare
+    /// changes the members' `Y_i` but never the entry, which the previous committee has
+    /// already signed.
+    fn fill_entries(&mut self, from: u32) {
+        for (&epoch, gens) in self.epochs.range(from..) {
+            if self.entries.contains_key(&epoch) {
+                continue;
+            }
+            let prev_hash = match epoch.checked_sub(1) {
+                None => [0u8; 32],
+                Some(prev) => match self.entries.get(&prev) {
+                    Some(rec) => rec.entry.digest(),
+                    None => return, // the chain has a gap here; nothing above it can be built
+                },
+            };
+            let Some(rec) = gens.values().next_back() else { return };
+            let Some(pk_att) = <[u8; 96]>::try_from(S::compress_key(&rec.pk_att)).ok().and_then(|k| g2_to_eip2537(&k))
+            else {
+                return;
+            };
+            // `members_hash` binds each member's OPRF and attestation verification keys.
+            let keys: Vec<(u32, Vec<u8>)> = rec
+                .members
+                .iter()
+                .map(|m| (m.node_id, [S::compress_key(&m.verification_key), S::compress_key(&m.att_verification_key)].concat()))
+                .collect();
+            let opens_secs = self.calendar.genesis_secs + rec.opens_day * self.calendar.day_secs;
+            let Ok(entry) = EpochEntry::new(
+                epoch,
+                pk_att,
+                S::DST_SEAL.to_vec(),
+                fp_canonical::worldwide_day(opens_secs) as u32,
+                members_hash(keys.iter().map(|(id, k)| (*id, k.as_slice()))),
+                prev_hash,
+            ) else {
+                return;
+            };
+            self.entries.insert(epoch, EpochEntryRecord { entry, sig_prev: None });
+        }
+    }
+
+    /// Attach the epoch `e−1` committee's signature over `epoch`'s entry digest (the
+    /// `CertifyEpoch` apply). `signature` is the compressed G1 wire form; it must decode and
+    /// verify under epoch `e−1`'s attestation key `PK_att` over the digest hashed under the
+    /// entry's `dst` ([`FpSuite::verify_handle`]). Epoch 0 has no predecessor and is refused. An entry
+    /// already signed stays as it is ([`Changed::No`]): threshold BLS is deterministic, so a
+    /// second valid signature is the same bytes.
+    pub fn certify_epoch(&mut self, epoch: u32, signature: &[u8]) -> Result<Changed, CommitteeError> {
+        let Some(prev) = epoch.checked_sub(1) else {
+            return Err(CommitteeError::EntryMissing(epoch));
+        };
+        let pk_prev = self.pk_att(prev).ok_or(CommitteeError::EntryMissing(prev))?;
+        let record = self.entries.get_mut(&epoch).ok_or(CommitteeError::EntryMissing(epoch))?;
+        if record.sig_prev.is_some() {
+            return Ok(Changed::No);
+        }
+        let sig = <Point<S>>::decode(signature).map_err(|_| CommitteeError::EntryInvalidSignature(epoch))?;
+        if !S::verify_handle(&pk_prev, &record.entry.digest(), &sig) {
+            return Err(CommitteeError::EntryInvalidSignature(epoch));
+        }
+        record.sig_prev = Some(sig);
+        Ok(Changed::Yes)
+    }
+
+    /// The canonical entry of `epoch` and its predecessor signature, if the epoch is
+    /// finalized and its chain back to epoch 0 is complete.
+    pub fn entry(&self, epoch: u32) -> Option<&EpochEntryRecord<S>> {
+        self.entries.get(&epoch)
+    }
+
+    /// Seed an entry verbatim from a durable snapshot — BEFORE the records are replayed, so
+    /// the replay never rebuilds an entry from a newer generation than the one that was
+    /// signed.
+    pub(super) fn seed_entry(&mut self, epoch: u32, record: EpochEntryRecord<S>) {
+        self.entries.insert(epoch, record);
     }
 
     /// Whether two committee member lists are byte-identical (`node_id` + encoded
@@ -408,6 +545,7 @@ impl<S: FpSuite> EpochDirectory<S> {
             .iter()
             .map(|(epoch, gens)| SnapshotEpoch {
                 epoch: *epoch,
+                entry: self.entries.get(epoch).cloned(),
                 generations: gens
                     .iter()
                     .map(|(generation, rec)| SnapshotGeneration {
@@ -460,13 +598,143 @@ impl<S: FpSuite> EpochDirectory<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::management::dkg::LocalCommittee;
+    use crate::management::dkg::{DealtKey, LocalCommittee};
     use commonware_cryptography::Signer;
     use commonware_math::algebra::Random as _;
+    use fp_core::epoch_entry::{g1_from_eip2537, g1_to_eip2537};
     use fp_core::{ed25519, PsoFpV1};
     use rand::{rngs::StdRng, SeedableRng};
 
     type Suite = PsoFpV1;
+
+    fn members_of(dealt: &DealtKey<Suite>) -> Vec<(u32, String, IdentityPublic<Suite>)> {
+        dealt
+            .shares
+            .iter()
+            .map(|s| {
+                let k = ed25519::PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                (s.index.get(), format!("n{}", s.index.get()), k)
+            })
+            .collect()
+    }
+
+    /// The epoch `e−1` committee's signature over `entry(e)`: `t` attestation partials under
+    /// `DST_SEAL` over the digest, combined — what the keyring driver gathers over the wire.
+    fn sign_entry(dealt: &DealtKey<Suite>, digest: &[u8; 32]) -> Vec<u8> {
+        let need = dealt.att_sharing.required::<commonware_utils::N3f1>() as usize;
+        let parts: Vec<_> = dealt.att_shares[..need].iter().map(|s| Suite::sign_handle_partial(s, digest)).collect();
+        Suite::compress(&Suite::combine_handle(&dealt.att_sharing, &parts).expect("combine"))
+    }
+
+    /// The same digest signed with the OPRF shares — what the OPRF path could hand an
+    /// attacker — which the directory must refuse.
+    fn sign_entry_with_oprf_key(dealt: &DealtKey<Suite>, digest: &[u8; 32]) -> Vec<u8> {
+        let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
+        let parts: Vec<_> = dealt.shares[..need].iter().map(|s| Suite::sign_handle_partial(s, digest)).collect();
+        Suite::compress(&Suite::combine_handle(&dealt.sharing, &parts).expect("combine"))
+    }
+
+    /// Two consecutive finalized epochs chain: `entry(1).prev_hash == entry(0).digest()`,
+    /// `entry(0).prev_hash` is zero, the entry states `PK_att` (EIP-2537), the seal tag and
+    /// the window's `YYYYMMDD` day; and epoch 0's committee signature over `entry(1)` is
+    /// accepted, verifies under `PK_att(0)` — including after a round trip through the
+    /// EIP-2537 G1 layout — while a signature by any other key, including epoch 0's OWN OPRF
+    /// key, is refused.
+    #[test]
+    fn consecutive_epochs_chain_and_the_predecessor_signature_verifies() {
+        let mut rng = StdRng::seed_from_u64(0xE1);
+        let k0 = LocalCommittee::<Suite>::generate(&mut rng, b"entry-0", 4).unwrap().dealt_key();
+        let k1 = LocalCommittee::<Suite>::generate(&mut rng, b"entry-1", 4).unwrap().dealt_key();
+        // Genesis 2026-01-01T00:00Z: epoch 0 opens on worldwide day 20260101, epoch 1 seven
+        // days after that.
+        let calendar = Calendar::production(1_767_225_600);
+        let mut dir = EpochDirectory::<Suite>::new().with_calendar(calendar);
+        for (e, k) in [(0u32, &k0), (1u32, &k1)] {
+            let (o, x) = canonical_window(e);
+            assert!(dir.finalize_epoch(e, 0, &k.sharing, &k.att_sharing, &members_of(k), o, x).unwrap().is_yes());
+        }
+
+        let e0 = dir.entry(0).expect("entry 0").entry.clone();
+        let e1 = dir.entry(1).expect("entry 1").entry.clone();
+        assert_eq!(e0.prev_hash, [0u8; 32], "epoch 0 has no predecessor");
+        assert_eq!(e1.prev_hash, e0.digest(), "entry(1) chains to entry(0)");
+        assert_eq!(e0.start_wwd, 20_260_101);
+        assert_eq!(e1.start_wwd, 20_260_108);
+        assert_eq!(e1.dst, <Suite as FpSuite>::DST_SEAL);
+        let pk1: [u8; 96] = Suite::compress_key(k1.att_sharing.public()).try_into().unwrap();
+        assert_eq!(e1.pk_att, g2_to_eip2537(&pk1).unwrap(), "pk_att is PK_att(1) in the EIP-2537 layout");
+        let pk1_oprf: [u8; 96] = Suite::compress_key(k1.sharing.public()).try_into().unwrap();
+        assert_ne!(e1.pk_att, g2_to_eip2537(&pk1_oprf).unwrap(), "the entry never names the OPRF key");
+        let keys: Vec<(u32, Vec<u8>)> = members_of(&k1)
+            .iter()
+            .map(|(id, _, _)| {
+                let p = Participant::new(*id);
+                (*id, [
+                    Suite::compress_key(&k1.sharing.partial_public(p).unwrap()),
+                    Suite::compress_key(&k1.att_sharing.partial_public(p).unwrap()),
+                ].concat())
+            })
+            .collect();
+        assert_eq!(e1.members_hash, members_hash(keys.iter().map(|(id, k)| (*id, k.as_slice()))));
+        assert!(dir.entry(0).unwrap().sig_prev.is_none() && dir.entry(1).unwrap().sig_prev.is_none());
+
+        // A signature by the WRONG committee (epoch 1's own key) is refused; epoch 0 cannot be
+        // certified at all; an unknown epoch neither.
+        let digest = e1.digest();
+        assert!(matches!(
+            dir.certify_epoch(1, &sign_entry(&k1, &digest)),
+            Err(CommitteeError::EntryInvalidSignature(1))
+        ));
+        assert!(
+            matches!(dir.certify_epoch(1, &sign_entry_with_oprf_key(&k0, &digest)), Err(CommitteeError::EntryInvalidSignature(1))),
+            "epoch 0's OPRF key signs nothing the directory accepts"
+        );
+        assert!(matches!(dir.certify_epoch(0, &sign_entry(&k0, &digest)), Err(CommitteeError::EntryMissing(0))));
+        assert!(matches!(dir.certify_epoch(2, &sign_entry(&k0, &digest)), Err(CommitteeError::EntryMissing(2))));
+        assert!(matches!(dir.certify_epoch(1, &[0u8; 48]), Err(CommitteeError::EntryInvalidSignature(1))));
+
+        // Epoch 0's committee signs entry(1): stored, verifiable under PK_0, idempotent.
+        let sig = sign_entry(&k0, &digest);
+        assert!(dir.certify_epoch(1, &sig).unwrap().is_yes());
+        assert!(dir.certify_epoch(1, &sig).unwrap() == Changed::No, "a second identical signature changes nothing");
+        let stored = dir.entry(1).unwrap().sig_prev.expect("signed");
+        assert!(Suite::verify_handle(k0.att_sharing.public(), &digest, &stored));
+        assert!(!Suite::verify_handle(k1.att_sharing.public(), &digest, &stored), "not under PK_att(1)");
+        assert!(!Suite::verify_handle(k0.sharing.public(), &digest, &stored), "not under PK_e(0)");
+
+        // The verifier's view: the wire form (EIP-2537 G1), converted back and re-verified.
+        let compressed: [u8; 48] = Suite::compress(&stored).try_into().unwrap();
+        let wide = g1_to_eip2537(&compressed).expect("a valid signature converts");
+        let back = g1_from_eip2537(&wide).expect("and converts back");
+        assert_eq!(back, compressed);
+        assert!(Suite::verify_handle_bytes(&Suite::compress_key(k0.att_sharing.public()), &digest, &back));
+
+        // A reshare of epoch 1 (same PK_e, a new generation) leaves the signed entry untouched.
+        let (o, x) = canonical_window(1);
+        assert!(dir.finalize_epoch(1, 1, &k1.sharing, &k1.att_sharing, &members_of(&k1), o, x).unwrap().is_yes());
+        assert_eq!(dir.entry(1).unwrap().entry, e1, "the entry is built once, at the epoch's first generation");
+        assert!(dir.entry(1).unwrap().sig_prev.is_some());
+    }
+
+    /// An epoch finalized ahead of its predecessor has no entry until the gap closes, and the
+    /// chain then fills forward in one go.
+    #[test]
+    fn entries_fill_forward_once_the_chain_is_contiguous() {
+        let mut rng = StdRng::seed_from_u64(0xE2);
+        let k = LocalCommittee::<Suite>::generate(&mut rng, b"entry-gap", 4).unwrap().dealt_key();
+        let m = members_of(&k);
+        let mut dir = EpochDirectory::<Suite>::new();
+        let (o2, x2) = canonical_window(2);
+        assert!(dir.finalize_epoch(2, 0, &k.sharing, &k.att_sharing, &m, o2, x2).unwrap().is_yes());
+        assert!(dir.entry(2).is_none(), "no entry without epoch 1's");
+        let (o0, x0) = canonical_window(0);
+        assert!(dir.finalize_epoch(0, 0, &k.sharing, &k.att_sharing, &m, o0, x0).unwrap().is_yes());
+        assert!(dir.entry(0).is_some() && dir.entry(2).is_none());
+        let (o1, x1) = canonical_window(1);
+        assert!(dir.finalize_epoch(1, 0, &k.sharing, &k.att_sharing, &m, o1, x1).unwrap().is_yes());
+        assert!(dir.entry(1).is_some() && dir.entry(2).is_some(), "the gap closed; 2 filled forward");
+        assert_eq!(dir.entry(2).unwrap().entry.prev_hash, dir.entry(1).unwrap().entry.digest());
+    }
 
     /// The directory retains EXACTLY `keep_generations` reshare generations per epoch — the
     /// window is config-driven (not hardcoded to 3). This is the directory half of the three

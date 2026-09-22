@@ -223,6 +223,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
             context.child("state").with_attribute("node", idx),
             DedupConfig::new(format!("bo{idx}")),
             3, // active_generations (default; aligned with the node rings + actors below)
+            Calendar::production(0),
         )
         .await
         .unwrap();
@@ -366,6 +367,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
                 initial: BTreeMap::new(), // no pre-run ceremonies: the driver births every chain
                 boot: Some(BootParams { agreement_timeout: BOOT_AGREE_TIMEOUT }),
                 stray: (), // no durable transcripts to serve in this harness
+                signer: (), // successor certification is exercised by the rollover gate
             }
             .run()
             .await;

@@ -3,9 +3,10 @@
 //! dedup plane), keeping `fp-grpc` free of a consensus dependency.
 //!
 //! The same mailbox backs [`SealReader`], the fp-p2p `SealLookup` seam: the Evaluate actor
-//! answers a `"H"` frame only from finalized seal state, and this is the read it uses — the
-//! very one `GetSealedBatch` serves, so a signer and a reader can never disagree about what
-//! this node's state says.
+//! answers a `"H"` frame only from finalized seal state and a `"N"` frame only from the
+//! finalized epoch directory, and these are the reads it uses — the very ones
+//! `GetSealedBatch` and `GetEpoch` serve, so a signer and a reader can never disagree about
+//! what this node's state says.
 
 use fp_consensus::{FsMailbox, FsSubmitError};
 use fp_core::PsoFpV1;
@@ -100,8 +101,8 @@ impl DedupBackend for FsBackendAdapter {
     }
 }
 
-/// The Evaluate actor's read side of finalized seal state ([`fp_p2p::SealLookup`]), over the
-/// same FS mailbox the dedup seam uses.
+/// The Evaluate actor's read side of finalized state ([`fp_p2p::SealLookup`]) — seal records
+/// and the epoch directory — over the same FS mailbox the dedup seam uses.
 ///
 /// A newtype rather than an impl on `FsMailbox` because both the trait and the type are
 /// foreign to this crate — the same reason [`FsBackendAdapter`] exists. It is deliberately NOT
@@ -121,5 +122,9 @@ impl SealReader {
 impl fp_p2p::SealLookup for SealReader {
     fn seal_of(&self, ctx: LoaderContext, pool_epoch: u32) -> BoxFuture<'_, Option<SealRecord>> {
         Box::pin(self.0.seal_of(ctx, pool_epoch))
+    }
+
+    fn entry_digest(&self, epoch: u32) -> BoxFuture<'_, Option<[u8; 32]>> {
+        Box::pin(async move { self.0.epoch_entry(epoch).await?.map(|r| r.entry.digest()) })
     }
 }

@@ -102,12 +102,21 @@ async fn link_all(oracle: &SimOracle, peers: &[ed25519::PublicKey]) {
 /// mailbox `GetSealedBatch` uses; what a test needs is only "does this node's state establish
 /// this batch, and with what contents".
 #[derive(Default, Clone)]
-struct MemSeals(std::collections::BTreeMap<[u8; 32], fp_state::dedup::SealRecord>);
+struct MemSeals {
+    seals: std::collections::BTreeMap<[u8; 32], fp_state::dedup::SealRecord>,
+    /// The epoch directory entries this host's state establishes, as their digests.
+    entries: std::collections::BTreeMap<u32, [u8; 32]>,
+}
 
 impl MemSeals {
     /// A host holding one sealed record for `ctx`, with the pinned attester/attempt pair.
     fn one(ctx: [u8; 32], record: fp_state::dedup::SealRecord) -> std::sync::Arc<dyn crate::SealLookup> {
-        std::sync::Arc::new(Self(std::collections::BTreeMap::from([(ctx, record)])))
+        std::sync::Arc::new(Self { seals: std::collections::BTreeMap::from([(ctx, record)]), ..Default::default() })
+    }
+
+    /// A host whose directory holds these `(epoch, digest)` entries.
+    fn entries(entries: &[(u32, [u8; 32])]) -> std::sync::Arc<dyn crate::SealLookup> {
+        std::sync::Arc::new(Self { entries: entries.iter().copied().collect(), ..Default::default() })
     }
 }
 
@@ -117,7 +126,12 @@ impl crate::SealLookup for MemSeals {
         ctx: fp_state::dedup::LoaderContext,
         pool_epoch: u32,
     ) -> futures::future::BoxFuture<'_, Option<fp_state::dedup::SealRecord>> {
-        let found = self.0.get(ctx.as_bytes()).copied().filter(|r| r.fs_epoch == pool_epoch);
+        let found = self.seals.get(ctx.as_bytes()).copied().filter(|r| r.fs_epoch == pool_epoch);
+        Box::pin(async move { found })
+    }
+
+    fn entry_digest(&self, epoch: u32) -> futures::future::BoxFuture<'_, Option<[u8; 32]>> {
+        let found = self.entries.get(&epoch).copied();
         Box::pin(async move { found })
     }
 }
@@ -775,6 +789,67 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_att() {
             gateway.sign_seal_handle(epoch, &unsealed, record.fs_epoch, &unsealed_msg).await.is_err(),
             "an unsealed cursor must gather no shards at all"
         );
+    });
+}
+
+/// The epoch-entry certification round (`"N"`): the outgoing committee (epoch 1's shares)
+/// signs the digest each host's OWN directory holds for epoch 2, the result verifies under
+/// `PK_1` and equals the direct threshold signature; an epoch no host's directory establishes
+/// gathers nothing — the digest never travels, so the caller cannot steer it.
+#[test]
+fn sign_entry_round_yields_a_signature_verifiable_under_pk_att() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(120));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let epoch = 1u32;
+        let digest = [0xD1u8; 32];
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"epoch-entry", n).unwrap().dealt_key();
+        let need = dealt.sharing.required::<N3f1>() as usize;
+        let node_pks: Vec<ed25519::PublicKey> =
+            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let oracle = sim_network(&mut context, &node_pks).await;
+        let mem = members(&node_pks, &dealt);
+
+        let mut host0: Option<Handle> = None;
+        for (i, pk) in node_pks.iter().enumerate() {
+            let (mailbox, handle) = start_merged_with_seals(
+                &mut context,
+                &oracle,
+                pk.clone(),
+                share_ring(epoch, 0, &dealt, i),
+                epoch,
+                &dealt,
+                mem.clone(),
+                need,
+                Duration::from_secs(10),
+                Some(MemSeals::entries(&[(epoch + 1, digest), (epoch + 5, digest)])),
+            )
+            .await;
+            drop(mailbox);
+            if i == 0 {
+                host0 = Some(handle);
+            }
+        }
+        link_all(&oracle, &node_pks).await;
+
+        let gateway = DirectGateway::new(host0.expect("host 0 keeps its gather seam"));
+        let (sig, pk_att) = gateway.sign_epoch_entry(epoch, epoch + 1, &digest).await.expect("entry round");
+        assert_eq!(pk_att, *dealt.att_sharing.public());
+        assert!(Suite::verify_handle(&pk_att, &digest, &sig), "verifies under PK_att(1) over the digest");
+        assert!(!Suite::verify_handle(dealt.sharing.public(), &digest, &sig), "never under the OPRF key");
+        let parts: Vec<_> =
+            dealt.att_shares.iter().take(need).map(|s| Suite::sign_handle_partial(s, &digest)).collect();
+        let reference = Suite::combine_handle(&dealt.att_sharing, &parts).expect("reference combine");
+        assert_eq!(Suite::compress(&sig), Suite::compress(&reference), "signature != reference");
+
+        // A caller with a DIFFERENT reading of the entry gathers shards that do not verify
+        // against its point, so it gets nothing — never a signature over its own bytes.
+        assert!(gateway.sign_epoch_entry(epoch, epoch + 1, &[0xD2; 32]).await.is_err());
+        // An entry every directory holds but that is NOT epoch e's successor: every host stays
+        // silent — the epoch-e share signs entry(e+1) and nothing else.
+        assert!(gateway.sign_epoch_entry(epoch, epoch + 5, &digest).await.is_err());
+        // An epoch no directory establishes: every host stays silent.
+        assert!(gateway.sign_epoch_entry(epoch, epoch + 2, &digest).await.is_err());
     });
 }
 

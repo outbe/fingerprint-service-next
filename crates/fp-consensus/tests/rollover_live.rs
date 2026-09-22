@@ -46,7 +46,7 @@ use futures::StreamExt as _;
 
 use fp_consensus::keyring::{KeyringDkgChannel, KeyringDriver, KeyringParams};
 use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
-use fp_core::{EpochStatus, PsoFpV1};
+use fp_core::{EpochStatus, FpSuite, PsoFpV1};
 use fp_node::FpNode;
 use fp_p2p::{Ceremony, DirectGateway, DkgShare, EvalActor, EvalConfig, OprfError};
 use fp_state::management::LocalAgreement;
@@ -231,6 +231,8 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     // Genesis assertion (part 1): every node agrees on epoch 0's PK_e.
     let boot_pks: BTreeMap<u32, _> =
         boot_epochs.iter().map(|&e| (e, *node_shares[0][&e].sharing.public())).collect();
+    let boot_att_pks: BTreeMap<u32, _> =
+        boot_epochs.iter().map(|&e| (e, *node_shares[0][&e].att_sharing.public())).collect();
     for &e in &boot_epochs {
         for s in &node_shares {
             assert_eq!(*s[&e].sharing.public(), boot_pks[&e], "epoch {e}: nodes disagree on PK_e");
@@ -245,6 +247,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
             context.child("state").with_attribute("node", idx),
             DedupConfig::new(format!("ro{idx}")),
             3, // active_generations (default; aligned with the node rings + Evaluate actors below)
+            CAL,
         )
         .await
         .unwrap();
@@ -295,7 +298,9 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     // view — a peer answers `"Q"` off its share ring alone, `views` is never consulted there),
     // exactly how the keyring driver later feeds a rolled-over epoch into a running actor. ----
     let mut mailboxes = Vec::with_capacity(N);
-    let mut node0_combine = None;
+    // Every node's combine handle is kept: node 0's fronts the fingerprint computations
+    // below, and each node's keyring driver signs the successor epoch's entry through its own.
+    let mut combines = Vec::with_capacity(N);
     for (idx, shares) in node_shares.iter().enumerate() {
         let (etx, erx) = evals[idx].take().unwrap();
         let mut node = FpNode::<Suite>::new(); // default ring = 3 generations
@@ -316,8 +321,9 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                 need: N,
                 timeout: COMBINE_TIMEOUT,
                 active_generations: 3, // default; aligned with the FS directory above
-                // These live-consensus gates exercise the OPRF/keyring paths, not sealing.
-                seals: None,
+                // No seal state in this gate (no `"H"` is answered); the directory read is
+                // what a `"N"` — the successor-entry certification — is answered from.
+                seals: Some(std::sync::Arc::new(common::DirEntries(fs_handles[idx].clone()))),
             },
         );
         if idx == 0 {
@@ -326,8 +332,8 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                     mailbox.install_view(e, 0, shares[&e].sharing.clone(), shares[&e].att_sharing.clone());
                 }
             }
-            node0_combine = Some(combine);
         }
+        combines.push(combine);
         // DestructionAck submitter (S4): every erased share is confirmed through consensus.
         let ack_handle = fs_handles[idx].clone();
         context.child("acks").with_attribute("node", idx).spawn(move |_| async move {
@@ -337,7 +343,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         });
         mailboxes.push(mailbox);
     }
-    let backend = DirectGateway::new(node0_combine.expect("node 0 combine handle"));
+    let backend = DirectGateway::new(combines[0].fork("frontdoor"));
 
     // Record every boot epoch's gen-0 directory THROUGH consensus (node 0 submits; the
     // command-id dedup makes extra submissions harmless).
@@ -417,6 +423,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
             .into_iter()
             .map(|(e, s)| (e, common::to_round_output(s)))
             .collect::<BTreeMap<_, _>>();
+        let signer = common::EntrySigner(DirectGateway::new(combines[idx].fork("entry_signer")));
         context.child("keyring").with_attribute("node", idx).spawn(move |c| async move {
             let dkg = common::CeremonyRound { ctx: c.child("dkg_round"), store: common::MemShareStore::default(), keep: 2 };
             KeyringDriver {
@@ -432,6 +439,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                 // engines) — this scenario exercises the rollover/reshare/expiry paths.
                 boot: None,
                 stray: (), // no durable transcripts to serve in this harness
+                signer,
             }
             .run()
             .await
@@ -454,6 +462,35 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     for &e in &boot_epochs {
         assert_ne!(pk_next.encode(), boot_pks[&e].encode(), "epoch 1 must have a FRESH key (not epoch {e}'s)");
     }
+    // ---- Self-certifying directory: epoch 1's canonical entry chains to epoch 0's, and the
+    // epoch-0 committee's threshold signature over it lands in the directory (the drivers'
+    // `"N"` rounds + `CertifyEpoch`), verifiable under PK_0 by anyone holding the chain. ----
+    assert!(
+        wait_for(&context, || async {
+            fs_handles[0].directory().await.is_some_and(|d| d.entry(EPOCH_NEXT).is_some_and(|r| r.sig_prev.is_some()))
+        })
+        .await,
+        "epoch 1's entry never got the epoch-0 committee's signature"
+    );
+    let dir = fs_handles[0].directory().await.expect("directory");
+    let e0 = dir.entry(0).expect("epoch 0 entry");
+    let e1 = dir.entry(EPOCH_NEXT).expect("epoch 1 entry");
+    assert_eq!(e1.entry.prev_hash, e0.entry.digest(), "entry(1) chains to entry(0)");
+    assert!(e0.sig_prev.is_none(), "epoch 0 has no predecessor");
+    assert!(
+        PsoFpV1::verify_handle(&boot_att_pks[&0], &e1.entry.digest(), &e1.sig_prev.expect("signed")),
+        "the signature verifies under PK_att(0) over entry(1)'s digest"
+    );
+    assert!(
+        !PsoFpV1::verify_handle(&boot_pks[&0], &e1.entry.digest(), &e1.sig_prev.expect("signed")),
+        "and not under epoch 0's OPRF key"
+    );
+    assert_eq!(
+        e1.entry.pk_att,
+        fp_core::epoch_entry::g2_to_eip2537(&PsoFpV1::compress_key(&g0.pk_att).try_into().unwrap()).unwrap(),
+        "entry(1) names epoch 1's attestation key"
+    );
+
     // Pending before opens_day: the directory verdict says so for every pre-open day, and
     // the data plane refuses to serve it (nodes hold it Pending → no shard answers).
     assert_eq!(fs_handles[0].epoch_status(EPOCH_NEXT, opens_next - 1).await, Some(EpochStatus::Pending));

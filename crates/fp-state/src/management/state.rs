@@ -24,6 +24,7 @@ use bytes::{Buf, BufMut};
 use commonware_codec::{EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write};
 use commonware_cryptography::bls12381::primitives::sharing::ModeVersion;
 use commonware_utils::Faults;
+use fp_canonical::Calendar;
 use fp_core::{FpSuite, IdentityPublic, Sharing};
 
 // Decode bounds + the members codec live in [`crate::wire`] — the single source of truth
@@ -34,6 +35,7 @@ use crate::wire::{members_size, read_members, write_members, MAX_PARTICIPANTS, M
 const TAG_FINALIZE: u8 = 0;
 const TAG_DESTRUCTION_ACK: u8 = 1;
 const TAG_AGREE_QUALIFIED: u8 = 2;
+const TAG_CERTIFY_EPOCH: u8 = 3;
 
 /// The canonical qualified-dealer-log set agreed for a DKG round: each qualified
 /// dealer's identity paired with the SHA-256 digest of its `SignedDealerLog`.
@@ -90,6 +92,16 @@ pub enum Command<S: FpSuite> {
         /// `(dealer identity, log digest)`, sorted by dealer key.
         qualified: QualifiedLogs<S>,
     },
+    /// Attach the epoch `e−1` committee's threshold signature over epoch `e`'s canonical
+    /// entry digest (see [`EpochDirectory::certify_epoch`]). Verified on every replica under
+    /// the directory's own `PK_att` of epoch `e−1`; a second signature for an already-signed entry is an
+    /// idempotent no-op.
+    CertifyEpoch {
+        /// The epoch whose entry is certified (`≥ 1`).
+        epoch: u32,
+        /// The signature: BLS12-381 G1, compressed.
+        signature: [u8; 48],
+    },
 }
 
 // Manual `Clone` so the marker `S` need not be `Clone` (the payloads are).
@@ -112,6 +124,9 @@ impl<S: FpSuite> Clone for Command<S> {
             }
             Command::AgreeQualifiedLogs { round, qualified } => {
                 Command::AgreeQualifiedLogs { round: *round, qualified: qualified.clone() }
+            }
+            Command::CertifyEpoch { epoch, signature } => {
+                Command::CertifyEpoch { epoch: *epoch, signature: *signature }
             }
         }
     }
@@ -143,6 +158,11 @@ impl<S: FpSuite> Write for Command<S> {
                 round.write(buf);
                 qualified.write(buf);
             }
+            Command::CertifyEpoch { epoch, signature } => {
+                TAG_CERTIFY_EPOCH.write(buf);
+                epoch.write(buf);
+                signature.write(buf);
+            }
         }
     }
 }
@@ -161,6 +181,7 @@ impl<S: FpSuite> EncodeSize for Command<S> {
             }
             Command::DestructionAck { epoch, node_id } => epoch.encode_size() + node_id.encode_size(),
             Command::AgreeQualifiedLogs { round, qualified } => round.encode_size() + qualified.encode_size(),
+            Command::CertifyEpoch { .. } => 4 + 48,
         }
     }
 }
@@ -190,6 +211,11 @@ impl<S: FpSuite> Read for Command<S> {
                 let qual_cfg = (RangeCfg::from(0..=MAX_QUALIFIED), ((), ()));
                 let qualified = Vec::<(IdentityPublic<S>, [u8; 32])>::read_cfg(buf, &qual_cfg)?;
                 Ok(Command::AgreeQualifiedLogs { round, qualified })
+            }
+            TAG_CERTIFY_EPOCH => {
+                let epoch = u32::read(buf)?;
+                let signature = <[u8; 48]>::read(buf)?;
+                Ok(Command::CertifyEpoch { epoch, signature })
             }
             _ => Err(CodecError::Invalid("Command", "unknown variant tag")),
         }
@@ -246,6 +272,13 @@ impl<S: FpSuite> ManagementState<S> {
         }
     }
 
+    /// Date the directory's epoch entries under the deployment `calendar` (see
+    /// [`EpochDirectory::with_calendar`]).
+    pub fn with_calendar(mut self, calendar: Calendar) -> Self {
+        self.directory = self.directory.with_calendar(calendar);
+        self
+    }
+
     /// Apply one consensus-ordered command, deterministically. A rejected
     /// command (e.g. a split-brain `Finalize`) leaves the state unchanged and
     /// returns the error — and because the transition is deterministic, **every**
@@ -291,13 +324,15 @@ impl<S: FpSuite> ManagementState<S> {
                     }
                 }
             }
+            Command::CertifyEpoch { epoch, signature } => self.directory.certify_epoch(epoch, &signature),
         }
     }
 
     /// This state as a durable snapshot — encoded with [`MgmtSnapshot::to_body`].
     ///
     /// The directory contributes its `finalize_epoch` INPUTS (ascending, `Y_i` re-derived on
-    /// restore); the three bookkeeping structures go in verbatim.
+    /// restore) plus each epoch's entry and signature verbatim; the three bookkeeping
+    /// structures go in verbatim.
     pub fn snapshot(&self) -> MgmtSnapshot<S> {
         MgmtSnapshot {
             epochs: self.directory.snapshot_epochs(),
@@ -318,15 +353,26 @@ impl<S: FpSuite> ManagementState<S> {
     /// * the retention prune drops the OLDEST generation, so shrinking `N` across a restart keeps
     ///   the newest `N` (what a live node would converge to on its next `Finalize`).
     ///
-    /// `acks` / `destroyed` / `dkg_agreements` are assigned VERBATIM. `destroyed` in particular
+    /// The entries are seeded verbatim before the replay (they are signed artefacts, not
+    /// derivable from the retained generations), and `acks` / `destroyed` / `dkg_agreements`
+    /// are assigned VERBATIM. `destroyed` in particular
     /// MUST NOT be recomputed: an epoch enters it only when the quorum-th ack applies *while the
     /// directory already knows the committee size*, so replaying acks against a restored
     /// directory could destroy an epoch the original run had not.
     pub fn restore(
         snapshot: MgmtSnapshot<S>,
         keep_generations: usize,
+        calendar: Calendar,
     ) -> Result<Self, CommitteeError> {
-        let mut directory = EpochDirectory::new().with_keep_generations(keep_generations);
+        let mut directory = EpochDirectory::new().with_keep_generations(keep_generations).with_calendar(calendar);
+        // Entries first: they were built from the generation the epoch FIRST appeared with
+        // (since pruned, possibly) and signed by the previous committee, so the replay below
+        // must find them present rather than rebuild them from whatever generation survived.
+        for e in &snapshot.epochs {
+            if let Some(entry) = &e.entry {
+                directory.seed_entry(e.epoch, entry.clone());
+            }
+        }
         for e in &snapshot.epochs {
             for g in &e.generations {
                 let _ = directory.finalize_epoch(

@@ -12,11 +12,14 @@ use commonware_p2p::Sender;
 use commonware_runtime::{Clock, Spawner};
 
 use fp_consensus::keyring::{
-    DkgRound, GenerationSink, RoundError, RoundOutput, RoundParams, SinkClosed,
+    DkgRound, EpochSigner, GenerationSink, RoundError, RoundOutput, RoundParams, SinkClosed,
 };
-use fp_core::{FpSuite, PsoFpV1, Share, Sharing};
-use fp_p2p::{Ceremony, DkgOutput, DkgShare, EvalMailbox, ShareStore};
+use fp_consensus::FsMailbox;
+use fp_core::{FpSuite, Point, PsoFpV1, Share, Sharing};
+use fp_p2p::{Ceremony, DirectGateway, DkgOutput, DkgShare, EvalMailbox, SealLookup, ShareStore};
+use fp_state::dedup::{LoaderContext, SealRecord};
 use fp_state::management::DkgAgreement;
+use futures::future::BoxFuture;
 
 type Var = <PsoFpV1 as FpSuite>::Variant;
 
@@ -62,6 +65,35 @@ impl ShareStore for MemShareStore {
 
     fn prune_round(&self, round: u64) {
         self.logs.lock().unwrap().remove(&round);
+    }
+}
+
+/// [`EpochSigner`] over the host's real [`DirectGateway`] — the production adapter shape:
+/// one `"N"` round under the epoch-`e` attestation share, verified against `PK_att` inside the gateway.
+pub struct EntrySigner<S, E>(pub DirectGateway<S, E>);
+
+impl<S, E> EpochSigner for EntrySigner<S, E>
+where
+    S: Sender<PublicKey = PublicKey>,
+    E: Spawner + Clock + Send + Sync + 'static,
+{
+    async fn sign_epoch_entry(&self, epoch: u32, target: u32, digest: [u8; 32]) -> Result<Point<PsoFpV1>, String> {
+        self.0.sign_epoch_entry(epoch, target, &digest).await.map(|(sig, _)| sig).map_err(|e| e.to_string())
+    }
+}
+
+/// [`SealLookup`] over a host's FS mailbox for the directory half only: a `"N"` frame is
+/// answered from the entry this host's consensus directory holds (no seal state in these
+/// gates, so no `"H"` is answered).
+pub struct DirEntries(pub FsMailbox<PsoFpV1>);
+
+impl SealLookup for DirEntries {
+    fn seal_of(&self, _ctx: LoaderContext, _pool_epoch: u32) -> BoxFuture<'_, Option<SealRecord>> {
+        Box::pin(async { None })
+    }
+
+    fn entry_digest(&self, epoch: u32) -> BoxFuture<'_, Option<[u8; 32]>> {
+        Box::pin(async move { self.0.epoch_entry(epoch).await?.map(|r| r.entry.digest()) })
     }
 }
 

@@ -1,8 +1,9 @@
 //! The keyring's consumer-side seams (§3.5): [`GenerationSink`] (install a generation /
-//! install a view — the key-material plane), [`DkgRound`] (execute one ceremony round), and
-//! [`StrayFetchResponder`] (serve stored transcripts for rounds this node is not running).
+//! install a view — the key-material plane), [`DkgRound`] (execute one ceremony round),
+//! [`StrayFetchResponder`] (serve stored transcripts for rounds this node is not running) and
+//! [`EpochSigner`] (gather the committee's signature over the next epoch's directory entry).
 //!
-//! All three traits are expressed ONLY in types this crate already sees — commonware
+//! All four traits are expressed ONLY in types this crate already sees — commonware
 //! `Share`/`Sharing`/Feldman–Desmedt `Output`, ed25519 keys, `commonware_p2p` sender bounds,
 //! and the [`RoundReceiver`](super::channel::RoundReceiver) handed out by the driver's own
 //! [`KeyringDkgChannel`](super::channel::KeyringDkgChannel) — so the
@@ -20,7 +21,7 @@ use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_p2p::Sender;
 use commonware_utils::ordered::Set;
 
-use fp_core::{FpSuite, PsoFpV1, Share, Sharing};
+use fp_core::{FpSuite, Point, PsoFpV1, Share, Sharing};
 use fp_state::management::DkgAgreement;
 
 use super::channel::RoundReceiver;
@@ -183,6 +184,31 @@ pub trait StrayFetchResponder: Send + Sync + 'static {
 impl StrayFetchResponder for () {
     fn respond(&self, _round: u64, _frame: &[u8]) -> Option<Vec<u8>> {
         None
+    }
+}
+
+/// Gathers the epoch-`epoch` committee's threshold signature over the canonical directory
+/// entry of epoch `target` (`= epoch + 1`): the driver's seam onto fp-p2p's
+/// `DirectGateway::sign_epoch_entry` — one `"N"` fan-out under this host's `epoch` share,
+/// where every signer hashes the digest ITS OWN directory holds for `target`. `digest` is
+/// this host's reading, used to verify the gathered shards; the driver re-verifies the
+/// result under `PK_att(epoch)` before submitting `FsCommand::CertifyEpoch`. Any `Err` is
+/// retryable (WARN + retry at the next height).
+pub trait EpochSigner {
+    /// One signing round; `Err` carries the reason for the log line.
+    fn sign_epoch_entry(
+        &self,
+        epoch: u32,
+        target: u32,
+        digest: [u8; 32],
+    ) -> impl Future<Output = Result<Point<PsoFpV1>, String>> + Send;
+}
+
+/// The no-op signer: every round fails, so a driver built with it certifies nothing (a
+/// harness that only exercises the DKG paths, or a host that never holds a share).
+impl EpochSigner for () {
+    async fn sign_epoch_entry(&self, _epoch: u32, _target: u32, _digest: [u8; 32]) -> Result<Point<PsoFpV1>, String> {
+        Err("no epoch signer".into())
     }
 }
 

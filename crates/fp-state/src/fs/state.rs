@@ -26,6 +26,7 @@
 
 use std::collections::BTreeMap;
 
+use fp_canonical::Calendar;
 use fp_core::{EpochStatus, FpSuite};
 use crate::dedup::{
     ApplyError, ApplyResult, DedupConfig, DedupError, DedupState, DedupValue, LoaderContext,
@@ -207,12 +208,17 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     /// generations per epoch (`N = active_generations`). Threads a non-default `N` into the
     /// mgmt directory so all three retention windows — this directory, the node ring, and the
     /// gateway's pinned-generation window — stay aligned end-to-end.
+    ///
+    /// `calendar` dates the directory's canonical epoch entries (their `start_wwd`); like the
+    /// calendar itself it is consensus-binding, so every node must pass the deployment's.
     pub async fn open_with_keep_generations(
         context: E,
         cfg: DedupConfig,
         keep_generations: usize,
+        calendar: Calendar,
     ) -> Result<UnrecoveredFsState<S, E>, ApplyError> {
-        Self::build(ManagementState::with_keep_generations(keep_generations), context, cfg).await
+        Self::build(ManagementState::with_keep_generations(keep_generations).with_calendar(calendar), context, cfg)
+            .await
     }
 
     async fn build(
@@ -252,6 +258,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     ///   "this network has not finalized an epoch yet".
     fn restore_mgmt(&mut self, resume_height: u64) -> Result<(), ApplyError> {
         let keep_generations = self.mgmt.directory().keep_generations();
+        let calendar = self.mgmt.directory().calendar();
         let Some(record) = self.dedup.sidecar(MGMT_SNAPSHOT_SIDECAR) else {
             if resume_height == 0 {
                 return Ok(());
@@ -276,7 +283,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                  {SNAPSHOT_FORMAT}): {e}"
             ))
         })?;
-        self.mgmt = ManagementState::restore(snapshot, keep_generations).map_err(|e| {
+        self.mgmt = ManagementState::restore(snapshot, keep_generations, calendar).map_err(|e| {
             ApplyError::Storage(format!(
                 "the durable management snapshot does not replay into a valid directory ({e}); \
                  refusing to serve a partially restored epoch directory"
@@ -378,6 +385,9 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
             FsCommand::AgreeQualifiedLogs { round, qualified } => {
                 self.apply_mgmt(Command::AgreeQualifiedLogs { round, qualified })
             }
+            FsCommand::CertifyEpoch { epoch, signature } => {
+                self.apply_mgmt(Command::CertifyEpoch { epoch, signature })
+            }
         }
     }
 
@@ -473,7 +483,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     }
 
     /// The management half's transition, recording whether it actually MOVED so the next
-    /// [`Self::sync`] knows whether a snapshot is owed. The three commands share this so a new
+    /// [`Self::sync`] knows whether a snapshot is owed. The management commands share this so a new
     /// management command cannot be added that mutates the half without marking it dirty.
     fn apply_mgmt(&mut self, cmd: Command<S>) -> Result<FsOutcome, FsApplyError> {
         match self.mgmt.apply(cmd) {
@@ -941,7 +951,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let d = dealt(0xA1);
             // N = 2: keep exactly the last 2 reshare generations of epoch 0.
-            let mut s = St::open_with_keep_generations(context.child("k2"), cfg("k2"), 2)
+            let mut s = St::open_with_keep_generations(context.child("k2"), cfg("k2"), 2, Calendar::production(0))
                 .await
                 .unwrap()
                 .recover(0)
@@ -1215,7 +1225,7 @@ mod tests {
             };
             assert!(msg.contains("255"), "the message must name the version found: {msg}");
             assert!(msg.contains(&format!("version {SNAPSHOT_FORMAT}")), "…and the version supported: {msg}");
-            assert!(msg.contains("Do not downgrade"), "…and what to do: {msg}");
+            assert!(msg.contains("Restart the matching binary"), "…and what to do: {msg}");
         });
     }
 

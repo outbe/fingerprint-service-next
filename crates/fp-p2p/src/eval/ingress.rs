@@ -21,13 +21,14 @@ use futures::future::BoxFuture;
 use crate::gather::{GatherRound, Membership, RequestKind};
 use crate::{OprfError, Suite, Var};
 
-/// This host's read side of finalized seal state — the ONLY thing a `"H"` frame may be
+/// This host's read side of finalized state — the ONLY thing a `"H"` or `"N"` frame may be
 /// answered from.
 ///
 /// A node asked to sign a seal handle does not receive the bytes to sign; it receives a
-/// cursor, looks the cursor up here, and rebuilds the message from the record it finds. So
-/// this trait is the boundary that makes "a signer signs only what its own state establishes"
-/// enforceable: no record, no signature.
+/// cursor, looks the cursor up here, and rebuilds the message from the record it finds. A
+/// node asked to sign an epoch directory entry receives the epoch number and hashes the entry
+/// its own directory holds. So this trait is the boundary that makes "a signer signs only
+/// what its own state establishes" enforceable: no record, no signature.
 ///
 /// It is a trait (and not, say, an `FsMailbox`) because fp-p2p must not depend on the
 /// consensus engine — the same seam shape `fp-grpc`'s `DedupBackend` uses, adapted by the
@@ -37,6 +38,15 @@ pub trait SealLookup: Send + Sync + 'static {
     /// state does not establish one (unsealed, or not yet applied here). Boxed rather than an `async fn` so the actor
     /// can hold this behind `dyn`.
     fn seal_of(&self, ctx: LoaderContext, pool_epoch: u32) -> BoxFuture<'_, Option<SealRecord>>;
+
+    /// The digest of the canonical directory entry this node's finalized directory holds for
+    /// `epoch`, or `None` if it holds none — the message a `"N"` frame is answered over. A
+    /// host without a directory (the default) signs no entry, exactly as a host without seal
+    /// state signs no handle.
+    fn entry_digest(&self, epoch: u32) -> BoxFuture<'_, Option<[u8; 32]>> {
+        let _ = epoch;
+        Box::pin(async { None })
+    }
 }
 
 /// Everything [`EvalActor::start`](crate::EvalActor::start) needs besides the runtime
@@ -216,6 +226,21 @@ pub struct CombineHandle<S, E> {
     pub(crate) to_actor: mpsc::UnboundedSender<EvalMessage>,
 }
 
+impl<S: Clone, E: Spawner> CombineHandle<S, E> {
+    /// A second front onto the SAME actor (the keyring driver's epoch-entry signer beside the
+    /// gRPC front door's gateway): the sender and mailbox are cloned, the context is a child
+    /// labeled `label` (runtime contexts derive, they do not clone).
+    pub fn fork(&self, label: &'static str) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            clock: self.clock.child(label),
+            need: self.need,
+            timeout: self.timeout,
+            to_actor: self.to_actor.clone(),
+        }
+    }
+}
+
 impl<S, E> CombineHandle<S, E>
 where
     S: Sender<PublicKey = PublicKey>,
@@ -315,6 +340,21 @@ where
         message: &[u8],
     ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
         self.sign_point(epoch, Suite::handle_point(message), RequestKind::Handle(ctx, pool_epoch)).await
+    }
+
+    /// Threshold-sign the canonical directory entry of epoch `target` under this host's
+    /// `epoch` attestation share (`epoch = target − 1`: the outgoing committee certifies its
+    /// successor). Only `target` travels; `digest` is this host's own reading of the entry,
+    /// used locally to derive the point the gathered shards are verified against. Same round,
+    /// same rule, same return as [`sign_handle`](Self::sign_handle) — the signature is
+    /// returned unverified against `PK_att`; the caller re-checks it.
+    pub async fn sign_epoch_entry(
+        &self,
+        epoch: u32,
+        target: u32,
+        digest: &[u8; 32],
+    ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
+        self.sign_point(epoch, Suite::handle_point(digest), RequestKind::Entry(target)).await
     }
 
     /// One signing round over `point` under `epoch`'s pinned ATTESTATION view: a

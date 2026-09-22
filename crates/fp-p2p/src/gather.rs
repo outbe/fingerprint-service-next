@@ -80,6 +80,10 @@ pub(crate) enum RequestKind<'a> {
     /// its ATTESTATION share. The caller chooses neither the point nor the message, and the
     /// OPRF key — which does evaluate caller-chosen points — never signs.
     Handle(&'a [u8; 32], u32),
+    /// The epoch directory entry (`"N"`): the target epoch NUMBER travels, and each node
+    /// hashes the digest of the entry ITS OWN directory holds for it — the same no-oracle
+    /// shape as [`Handle`](Self::Handle), for the chain's certification.
+    Entry(u32),
 }
 
 /// One gather round, packed: fan `blinded` out to the committee nodes and gather `need`
@@ -108,9 +112,9 @@ pub(crate) struct GatherRound<'a, S, E> {
     pub(crate) epoch: u32,
     pub(crate) generation: u32,
     /// The points every gathered shard is verified against — the caller's blinded batch for
-    /// [`RequestKind::Oprf`], or the single `H_seal(message)` for [`RequestKind::Handle`],
-    /// which the gatherer derives from ITS OWN seal record exactly as each node derives it
-    /// from theirs (the message itself never travels).
+    /// [`RequestKind::Oprf`], or the single `H_seal(message)` for [`RequestKind::Handle`] /
+    /// [`RequestKind::Entry`], which the gatherer derives from ITS OWN state exactly as each
+    /// node derives it from theirs (the message itself never travels).
     pub(crate) blinded: &'a [Point<Suite>],
     /// What to fan out. The verification, collection and combine are identical either way.
     pub(crate) kind: RequestKind<'a>,
@@ -204,6 +208,7 @@ where
             RequestKind::Handle(ctx, pool_epoch) => {
                 Frame::SignHandle { rid, epoch, generation, ctx: *ctx, pool_epoch }
             }
+            RequestKind::Entry(target) => Frame::SignEntry { rid, epoch, generation, target },
         };
         let send_t0 = Instant::now();
         let sent = sender.send(Recipients::Some(remote.clone()), request.encode(), false);

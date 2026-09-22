@@ -50,7 +50,7 @@ use fp_types::{Suite, FS_NAMESPACE, MAX_MSG, P2P_NAMESPACE};
 use crate::boot::{Artifacts, BootDecision};
 use crate::config::{AttesterSource, Config};
 use crate::fs_adapter::{FsBackendAdapter, SealReader};
-use crate::keyring_adapter::{CeremonyRound, EvalSink, StrayTranscriptServer};
+use crate::keyring_adapter::{CeremonyRound, EntrySigner, EvalSink, StrayTranscriptServer};
 use crate::light_sync;
 use crate::mesh::{resolve, P2pPolicy, Role};
 use crate::oprf_adapter::OprfBackendAdapter;
@@ -456,6 +456,9 @@ impl PeerUp {
                 core.ctx.child("fs_state"),
                 DedupStoreConfig::new(format!("fs-st-{me}")),
                 active_generations,
+                // Dates the directory's canonical epoch entries — consensus-binding, like
+                // the calendar itself.
+                core.calendar(),
             )
             .await
             .map_err(|e| BootError::StorageUnwritable(anyhow::anyhow!("open FS dedup store: {e:?}")))?;
@@ -1003,6 +1006,9 @@ impl EvalPlaneUp {
         // retrying a pinned round after this node completed it fetches the durable
         // transcripts through the channel's persistent reader — no live ceremony needed.
         let stray = StrayTranscriptServer { store: share_store };
+        // The successor-certification seam: the driver signs epoch `e+1`'s directory entry
+        // with this host's epoch-`e` share through a second front onto the same actor.
+        let signer = EntrySigner(backend.fork("entry_signer"));
         let sink_mailbox = mailbox.clone();
         // The rejoined epochs' restored chains (empty on a fresh network — the driver
         // births every other chain from its boot rounds).
@@ -1019,6 +1025,7 @@ impl EvalPlaneUp {
                 initial,
                 boot,
                 stray,
+                signer,
             }
             .run()
         });

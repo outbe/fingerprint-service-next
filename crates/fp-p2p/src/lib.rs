@@ -5,8 +5,9 @@
 //!
 //! - [`EvalActor`] / [`EvalMailbox`] / [`CombineHandle`] — the host's **one** Evaluate actor.
 //!   On its single channel it answers a peer's `"Q"` (computing its shard, S2-validating via
-//!   [`FpNode::evaluate_wire`](fp_node::FpNode::evaluate_wire)) and a peer's `"H"` (signing a
-//!   seal handle with the same share, over a point it hashes itself), routes inbound `"S"`
+//!   [`FpNode::evaluate_wire`](fp_node::FpNode::evaluate_wire)), a peer's `"H"` (signing a
+//!   seal handle with the same share, over a point it hashes itself) and a peer's `"N"`
+//!   (signing the next epoch's directory entry, read from its own directory), routes inbound `"S"`
 //!   shards to the round that asked for them, serves a peer's remote `"C"`, and gathers this
 //!   host's own rounds — contributing its own shard **in-process**, since a self-addressed p2p send is
 //!   silently discarded. [`EvalMailbox`] is its lifecycle surface (status verdicts, reshared

@@ -1,7 +1,7 @@
-//! Production adapters for the keyring driver's two §3.5 seams — [`GenerationSink`] over the
-//! host's real Evaluate-actor mailbox ([`EvalMailbox`]) and [`DkgRound`] over the real
-//! [`Ceremony`] — the same adapter move [`crate::fs_adapter`] makes for `FsMailbox` →
-//! `DedupBackend`. The [`KeyringDriver`](fp_consensus::KeyringDriver) is generic over these
+//! Production adapters for the keyring driver's §3.5 seams — [`GenerationSink`] over the
+//! host's real Evaluate-actor mailbox ([`EvalMailbox`]), [`DkgRound`] over the real
+//! [`Ceremony`], and [`EpochSigner`] over the host's [`DirectGateway`] — the same adapter
+//! move [`crate::fs_adapter`] makes for `FsMailbox` → `DedupBackend`. The [`KeyringDriver`](fp_consensus::KeyringDriver) is generic over these
 //! traits, so `fp-consensus` carries no fp-p2p dependency; this module (assembled in
 //! `engine/wiring.rs`) is where the two crates actually meet.
 //!
@@ -28,11 +28,11 @@ use commonware_p2p::Sender;
 use commonware_runtime::{Clock, Spawner};
 
 use fp_consensus::keyring::{
-    DkgRound, GenerationSink, RoundError, RoundOutput, RoundParams, SinkClosed,
+    DkgRound, EpochSigner, GenerationSink, RoundError, RoundOutput, RoundParams, SinkClosed,
     StrayFetchResponder,
 };
-use fp_core::{FpSuite, PsoFpV1, Share, Sharing};
-use fp_p2p::{Ceremony, EvalMailbox, ShareStore as _};
+use fp_core::{FpSuite, Point, PsoFpV1, Share, Sharing};
+use fp_p2p::{Ceremony, DirectGateway, EvalMailbox, ShareStore as _};
 use fp_state::management::DkgAgreement;
 
 use crate::sharefile::ShareFileStore;
@@ -166,6 +166,21 @@ where
             Ok(Err(e)) => Err(RoundError::Ceremony(e.to_string())),
             Err(e) => Err(RoundError::Task(format!("{e:?}"))),
         }
+    }
+}
+
+/// [`EpochSigner`] over the host's [`DirectGateway`]: one `"N"` fan-out under this host's
+/// epoch-`e` attestation share for epoch `e+1`'s directory entry, combined and verified
+/// against `PK_att` inside the gateway before the driver re-verifies and submits it.
+pub struct EntrySigner<S, E>(pub DirectGateway<S, E>);
+
+impl<S, E> EpochSigner for EntrySigner<S, E>
+where
+    S: Sender<PublicKey = PublicKey>,
+    E: Spawner + Clock + Send + Sync + 'static,
+{
+    async fn sign_epoch_entry(&self, epoch: u32, target: u32, digest: [u8; 32]) -> Result<Point<PsoFpV1>, String> {
+        self.0.sign_epoch_entry(epoch, target, &digest).await.map(|(sig, _)| sig).map_err(|e| e.to_string())
     }
 }
 

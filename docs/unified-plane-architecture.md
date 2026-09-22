@@ -129,7 +129,15 @@ struct FsState<S: FpSuite, E: StoreContext> {
 ```
 
 The `directory` has a generation axis: for a given `epoch`, `PK_e` is stable but each reshare
-generation has its own `Y_i` set — it keeps the last **N** generations (§3.7). `apply(&mut self,
+generation has its own `Y_i` set — it keeps the last **N** generations (§3.7). Beside the generations
+it holds **one `EpochEntryRecord` per epoch**: the canonical entry (`version ‖ epoch ‖ PK_att ‖ dst ‖
+start_wwd ‖ members_hash ‖ prev_hash`, `fp_core::epoch_entry`) built once from the epoch's first
+finalized generation, and `sig_prev` — the epoch `e−1` committee's threshold signature over
+`digest(entry(e))` with its attestation shares, stored once a `CertifyEpoch { epoch, signature }`
+command applies and every replica has verified it under its own `PK_att(e−1)`. Entries and
+signatures ride the management snapshot verbatim (format 3), so a restore never rebuilds a signed
+entry from a pruned generation. The record is what `GetEpoch` and the seal responses serve; a
+verifier walks the chain from epoch 0's `PK_att`. `apply(&mut self,
 FsCommand, height)` is one match dispatching each tag to its half's reducer — both deterministic,
 `BTreeMap`-based, and driven by `(height, day)` — the day derived once per block from its
 consensus timestamp (`docs/consensus-time.md`):
@@ -138,12 +146,13 @@ consensus timestamp (`docs/consensus-time.md`):
 flowchart LR
   cmd["FsCommand"] --> sw{tag}
   sw -->|AgreeQualifiedLogs| A["dkg_agreements[round] first-wins<br/>else DkgAgreementConflict"]
-  sw -->|Finalize| F["directory.finalize_epoch epoch,gen<br/>SplitBrain on differing PK_e"]
+  sw -->|Finalize| F["directory.finalize_epoch epoch,gen<br/>SplitBrain on differing PK_e / PK_att<br/>gen 0 also builds the epoch's entry"]
+  sw -->|CertifyEpoch| CE["verify sig under PK_att e-1 over digest entry e<br/>→ entries[e].sig_prev, first wins"]
   sw -->|DestructionAck| D["acks[epoch]+=id<br/>≥quorum → destroyed"]
   sw -->|ClaimBatch| C["per f: freezer.get →<br/>Claimed / Idempotent / Duplicate"]
   sw -->|Seal| S["seal_lookup → Sealed / SealConflict"]
   sw -->|Evict| E["is_expired? → freezer.destroy"]
-  A & F & D & C & S & E --> root["committed_root = Poseidon2 fold over live<br/>buckets, sorted by epoch (indep. of arrival order)"]
+  A & F & CE & D & C & S & E --> root["committed_root = Poseidon2 fold over live<br/>buckets, sorted by epoch (indep. of arrival order)"]
 ```
 
 `ApplyError` keeps the two-tier discipline that already exists: `Rejected(DedupError | CommitteeError)`

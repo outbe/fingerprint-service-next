@@ -18,7 +18,7 @@ use fp_node::{evaluate_wire_with, FpNode};
 
 use crate::frame::{
     compress_point, peek_combine_epoch, peek_eval_header, peek_tag_rid, Frame, TAG_COMBINE, TAG_EVALUATE,
-    TAG_SHARDS, TAG_SIGN_HANDLE,
+    TAG_SHARDS, TAG_SIGN_ENTRY, TAG_SIGN_HANDLE,
 };
 use crate::gather::{GatherRound, Membership, RequestKind};
 use crate::{Suite, Var};
@@ -442,6 +442,50 @@ where
                                 );
                                 // Answered as an ordinary one-shard `"S"`: it is a shard on the
                                 // pinned polynomial and is verified as one by the gatherer.
+                                let resp = Frame::Shards {
+                                    rid,
+                                    node_id: partial.index.get(),
+                                    generation,
+                                    shards: vec![compress_point(&partial.value)],
+                                }
+                                .encode();
+                                reply_to.send(Recipients::One(from), resp, false);
+                            }));
+                        }
+                        // A peer asking US to certify an epoch directory entry with this
+                        // share — the `"H"` shape over the directory instead of the seal
+                        // store: what arrives is the target EPOCH, and the digest signed is
+                        // the one this node's own finalized directory establishes for it.
+                        Some((TAG_SIGN_ENTRY, rid)) => {
+                            let Some((epoch, generation)) = peek_eval_header(bytes.as_ref()) else { continue };
+                            let share = match node.live_att_share_cloned(epoch, generation) {
+                                Ok(share) => share,
+                                Err(err) => {
+                                    tracing::debug!(rid, epoch, generation, ?err, "node SignEntry: no live attestation share, not replying");
+                                    continue;
+                                }
+                            };
+                            let Some(seals) = seals.clone() else {
+                                tracing::debug!(rid, epoch, "node SignEntry: no finalized state on this host, not replying");
+                                continue;
+                            };
+                            let mut reply_to = sender.clone();
+                            drop(context.child("sign_entry").shared(true).spawn(move |_| async move {
+                                let Ok(Frame::SignEntry { target, .. }) = Frame::decode(bytes.as_ref()) else { return };
+                                // The epoch-`e` share signs exactly one entry: its successor's.
+                                // Anything else would make this arm a signing oracle over every
+                                // digest the directory holds.
+                                if epoch.checked_add(1) != Some(target) {
+                                    tracing::debug!(rid, epoch, target, "node SignEntry: the target is not this epoch's successor, not replying");
+                                    return;
+                                }
+                                // THE rule: sign the entry our own directory holds, or say nothing.
+                                let Some(digest) = seals.entry_digest(target).await else {
+                                    tracing::debug!(rid, epoch, target, "node SignEntry: no directory entry for this epoch, not replying");
+                                    return;
+                                };
+                                let partial = Suite::sign_handle_partial(&share, &digest);
+                                tracing::debug!(rid, epoch, generation, target, "node SignEntry: signed the entry its own directory establishes");
                                 let resp = Frame::Shards {
                                     rid,
                                     node_id: partial.index.get(),
