@@ -9,8 +9,8 @@
 //! what this node's state says.
 
 use fp_consensus::{FsMailbox, FsSubmitError};
-use fp_core::PsoFpV1;
-use fp_grpc::{DedupBackend, DedupBackendError};
+use fp_core::{FpSuite, PsoFpV1};
+use fp_grpc::{DedupBackend, DedupBackendError, SignedEpochEntry};
 use fp_state::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord};
 use futures::future::BoxFuture;
 
@@ -98,6 +98,21 @@ impl DedupBackend for FsBackendAdapter {
         }
         // A pure read of finalized state via the FS handle — no consensus submission.
         Ok(self.handle.seal_of(ctx, fs_epoch).await)
+    }
+
+    /// Deliberately NOT gated on `dedup.enabled`: the directory exists on every full node
+    /// (the FS engine always carries the management plane), and a compute-only deployment
+    /// still has a chain worth reading.
+    async fn get_epoch(&self, epoch: u32) -> Result<Option<SignedEpochEntry>, DedupBackendError> {
+        let Some(record) = self.handle.epoch_entry(epoch).await else {
+            return Err(DedupBackendError::Failed("FS state closed".into()));
+        };
+        Ok(record.map(|r| SignedEpochEntry {
+            entry: r.entry,
+            sig_prev: r
+                .sig_prev
+                .map(|s| PsoFpV1::compress(&s).try_into().expect("a compressed G1 is 48 bytes")),
+        }))
     }
 }
 

@@ -32,7 +32,9 @@ import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
 //
 // **What the seal returns.** The BDP configures no committee — no group key, no
 // hash-to-curve tag, no pin — so every sealed response carries the committee key the
-// handle was signed under and the tag it verifies under (see `SealBatchResponse`).
+// handle was signed under and the tag it verifies under (see `SealBatchResponse`), plus
+// the signing epoch's self-certifying directory entry (`EpochEntry`), which ties that key
+// to the chain of committees before it.
 
 // The raw debit/credit signal (spec-0001 §4.3).
 enum Direction {
@@ -282,10 +284,14 @@ message SealBatchResponse {
   // The seal certificate — the cross-repo handle contract agreed with the BDP
   // (`bank-data-provider/docs/rfc/0015-batch-seal.md`).
   //
-  // The committee threshold-signs the batch's handle with the **epoch key it already
-  // holds as shares** (`PK_e`, the same key the OPRF uses); what separates a handle
-  // signature from an OPRF evaluation is the hash-to-curve domain in `dst`, which is
-  // used for nothing else. There is no separate signing key and no second ceremony.
+  // The committee threshold-signs the batch's handle with the epoch's **attestation
+  // key** `s_e` (`PK_att`) — a second polynomial dealt in the same DKG ceremony as the
+  // OPRF key `k_e` (`PK_e`), reshared with it, and used for nothing but signing. The two
+  // keys are never confused on this surface: `group_key` here (and `EpochEntry.pk_att`)
+  // is always `PK_att`; no message delivers `PK_e` to a client — OPRF outputs are
+  // verified against `PK_e` inside the service before a fingerprint is returned. The
+  // OPRF key cannot sign: it multiplies into a point the caller chooses, so a signature
+  // under `PK_e` over the seal point would be obtainable through the OPRF path.
   //
   // Every value in the signed message comes from the FINALIZED seal record — the
   // attester and attempt id the seal was recorded under, the count and fold the FS
@@ -335,8 +341,9 @@ message SealBatchResponse {
   // untrusted host put in the response.
   uint64 worldwide_day = 4;
 
-  // The committee's threshold public key for `fs_epoch`: BLS12-381 **G2, compressed,
-  // 96 bytes**.
+  // The committee's attestation public key `PK_att` for `fs_epoch` — the key
+  // `handle_sig` verifies under, never the OPRF key: BLS12-381 **G2, compressed,
+  // 96 bytes**. The same key `epoch_entry.pk_att` carries in the EIP-2537 layout.
   bytes group_key = 5;
 
   // The RFC 9380 hash-to-curve domain separation tag `handle_sig` is verified under:
@@ -371,6 +378,66 @@ message SealBatchResponse {
   // bookkeeping (which finalized block the seal applied at), not a fact about the batch,
   // and binding it would make the certificate depend on this network's block numbering.
   bytes handle_sig = 7;
+
+  // The signing epoch's (`fs_epoch`) canonical directory entry — the statement that
+  // `group_key` IS the committee's attestation key for `fs_epoch`, signed by the epoch
+  // before it. Unset when there is no certificate, or when this node's directory does
+  // not hold the entry.
+  EpochEntry epoch_entry = 8;
+}
+
+// One epoch of the self-certifying directory — the canonical bytes an external verifier
+// (the L2 epoch-directory contract, an auditor) checks an epoch by, and the previous
+// epoch's committee signature over them.
+//
+//     canonical = u8(version = 1) ‖ u32be(epoch) ‖ pk_att(256) ‖ u8(len(dst)) ‖ dst
+//               ‖ u32be(start_wwd) ‖ members_hash(32) ‖ prev_hash(32)
+//     digest    = keccak256(canonical)
+//
+// `sig_prev` is the epoch `e−1` committee's threshold BLS signature, made with its
+// attestation shares, under `PK_att(e−1)` (the previous entry's `pk_att`) over `digest`,
+// hashed to G1 under `dst` (the same tag and the same rule as `handle_sig`):
+//
+//     verify: e(sig_prev, G2) == e(H2C(digest, dst), PK_att(e−1))
+//
+// so a verifier walks the chain from epoch 0 with epoch 0's `pk_att` as its only trust
+// anchor: check `prev_hash == digest(entry(e−1))`, check `sig_prev` under `entry(e−1).pk_att`,
+// then trust `pk_att` — the key every seal certificate of epoch `e` verifies under. Epoch 0
+// carries no signature. The decoded fields (5–9) are the parsed `canonical`, carried for
+// convenience; `canonical` and `digest` are what a verifier hashes and checks.
+message EpochEntry {
+  uint32 epoch = 1;
+  // The exact canonical entry bytes.
+  bytes canonical = 2;
+  // keccak256(canonical), 32 bytes.
+  bytes digest = 3;
+  // The previous committee's signature over `digest`: BLS12-381 **G1 in the EIP-2537
+  // layout, 128 bytes** (`0^16 ‖ x(48) ‖ 0^16 ‖ y(48)`). Empty for epoch 0, and while the
+  // signature has not been recovered yet.
+  bytes sig_prev = 4;
+  // The epoch's attestation key `PK_att` (never the OPRF key `PK_e`): BLS12-381 **G2 in
+  // the EIP-2537 layout, 256 bytes** (`x.c0 ‖ x.c1 ‖ y.c0 ‖ y.c1`, each `0^16 ‖ be48`).
+  // The same key `SealBatchResponse.group_key` carries compressed.
+  bytes pk_att = 5;
+  // The hash-to-curve tag `sig_prev` (and every seal certificate under `pk_att`) verifies
+  // under — `SealBatchResponse.dst`.
+  string dst = 6;
+  // The `YYYYMMDD` worldwide day the epoch opens on.
+  uint32 start_wwd = 7;
+  // keccak256 over the committee members in ascending node-id order, each contributing
+  // `u64be(node_id) ‖ Y_{e,i} ‖ Y_att_{e,i}` — the member's OPRF and attestation
+  // verification keys, each a compressed G2 point (96 bytes).
+  bytes members_hash = 8;
+  // The previous entry's `digest`; all zero for epoch 0.
+  bytes prev_hash = 9;
+}
+
+message GetEpochRequest {
+  uint32 epoch = 1;
+}
+
+message GetEpochResponse {
+  EpochEntry entry = 1;
 }
 
 // Recover a sealed batch's finalized record from FS state (so a lost SealBatch response
@@ -436,7 +503,8 @@ message GetSealedBatchResponse {
   //
   // `fs_epoch` is the **certificate's signing epoch** — the epoch whose key produced
   // `handle_sig`, which is the epoch that was live when the batch was certified, not the
-  // epoch the batch's claims were pooled under.
+  // epoch the batch's claims were pooled under. `group_key` is that epoch's attestation
+  // key `PK_att`, exactly as on `SealBatchResponse`.
   bytes group_key = 9;
   string dst = 10;
   bytes handle_sig = 11;
@@ -453,6 +521,10 @@ message GetSealedBatchResponse {
   // situation this RPC exists to repair.
   bytes attester = 12;
   bytes seal_id = 13;
+
+  // The certificate's signing epoch's directory entry, exactly as `SealBatchResponse`
+  // returns it. Unset without a certificate, or when this node's directory does not hold it.
+  EpochEntry epoch_entry = 14;
 }
 
 /**
@@ -478,4 +550,9 @@ service FingerprintService {
   // from finalized state, CERTIFICATE INCLUDED (a pure read: nothing is submitted to
   // consensus and nothing is signed — the certificate is part of the record).
   rpc GetSealedBatch(GetSealedBatchRequest) returns (GetSealedBatchResponse);
+
+  // Read one epoch of the self-certifying directory (a pure read of finalized state).
+  //
+  // NOT_FOUND - the epoch is not finalized here, or its chain back to epoch 0 is incomplete
+  rpc GetEpoch(GetEpochRequest) returns (GetEpochResponse);
 }

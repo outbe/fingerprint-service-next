@@ -10,7 +10,20 @@
 
 use std::future::Future;
 
+use fp_core::EpochEntry;
 use fp_types::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord};
+
+/// One epoch of the self-certifying directory as replicated state holds it: the canonical
+/// entry and, once the previous committee's `CertifyEpoch` has applied, its signature over
+/// the entry digest (BLS12-381 G1, compressed — the wire converts it to EIP-2537).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SignedEpochEntry {
+    /// The canonical entry.
+    pub entry: EpochEntry,
+    /// The epoch `e−1` committee's signature over `entry.digest()`; `None` for epoch 0 and
+    /// until it is recovered.
+    pub sig_prev: Option<[u8; 48]>,
+}
 
 /// Why a dedup backend could not produce an outcome — **typed** so the service maps each
 /// class to its own gRPC status code instead of a blanket `Aborted`:
@@ -97,6 +110,14 @@ pub trait DedupBackend: Send + Sync + 'static {
         ctx: LoaderContext,
         fs_epoch: u32,
     ) -> impl Future<Output = Result<Option<SealRecord>, DedupBackendError>> + Send;
+
+    /// Read `epoch`'s canonical directory entry and predecessor signature (`GetEpoch`, and
+    /// the `epoch_entry` every certified seal response carries), or `None` if this node's
+    /// finalized directory holds no entry for it. A pure read of finalized state.
+    fn get_epoch(
+        &self,
+        epoch: u32,
+    ) -> impl Future<Output = Result<Option<SignedEpochEntry>, DedupBackendError>> + Send;
 }
 
 /// A dedup backend that is not wired to a consensus instance: the compute-only
@@ -134,6 +155,10 @@ impl DedupBackend for NoDedup {
     }
 
     async fn get_sealed_batch(&self, _ctx: LoaderContext, _fs_epoch: u32) -> Result<Option<SealRecord>, DedupBackendError> {
+        Err(DedupBackendError::NotConfigured)
+    }
+
+    async fn get_epoch(&self, _epoch: u32) -> Result<Option<SignedEpochEntry>, DedupBackendError> {
         Err(DedupBackendError::NotConfigured)
     }
 }

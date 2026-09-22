@@ -67,6 +67,13 @@
 //! The FS is amount-blind and stays that way: the seal carries no amount aggregate, because
 //! the FS could not check one. `Σ C_j` is computed in the BDP enclave and travels to L2 through
 //! its per-batch quote.
+//!
+//! ## The signing epoch's directory entry
+//!
+//! A certificate says "signed under `group_key` for `fs_epoch`"; the **epoch entry** beside it
+//! ([`epoch_entry`]) says that `group_key` IS epoch `fs_epoch`'s key — its canonical directory
+//! entry, signed by the epoch before it. `GetEpoch` serves any epoch's entry, so a consumer
+//! walks the chain from epoch 0 and needs no committee configuration beyond epoch 0's key.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -76,12 +83,13 @@ use tracing::{debug, info, warn};
 use volo_grpc::{Request, Response, Status};
 
 use fp_canonical::{Calendar, SchemePolicy};
+use fp_core::epoch_entry::g1_to_eip2537;
 use fp_core::{fr_to_be32, handle_message, recover_attester, seal_request_message, FpSuite, PsoFpV1};
 use fp_types::dedup::{ClaimEntry, ClaimStatus, LoaderContext, SealCertificate, SealRecord};
 
 use crate::attester::{AttesterRegistry, NoAttesters};
 use crate::convert::{fingerprint_parts, fixed, fixed32, preimage_from, require_loader_context};
-use crate::dedup::DedupBackend;
+use crate::dedup::{DedupBackend, SignedEpochEntry};
 use crate::error::{fp_error_to_status, invalid_argument, FpError};
 use crate::oprf_backend::OprfBackend;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2 as pb;
@@ -182,6 +190,21 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
     fn to_fingerprint(be: [u8; 32]) -> pb::Fingerprint {
         let (fingerprint, compact_fingerprint) = fingerprint_parts(be);
         pb::Fingerprint { fingerprint, compact_fingerprint, _unknown_fields: Default::default() }
+    }
+
+    /// The signing epoch's directory entry for a certified seal response, or `None` when
+    /// there is no certificate or this node's directory does not hold the entry (a normal
+    /// answer — the certificate stands on its own; the entry is what ties its key to the
+    /// chain).
+    async fn epoch_entry_of(&self, certificate: Option<&SealCertificate>) -> Option<pb::EpochEntry> {
+        let fs_epoch = certificate?.fs_epoch;
+        match self.dedup.get_epoch(fs_epoch).await {
+            Ok(entry) => entry.map(epoch_entry),
+            Err(e) => {
+                debug!(fs_epoch, error = %e, "no directory entry to attach to the seal response");
+                None
+            }
+        }
     }
 
     /// Certify a freshly-sealed `record`: run one committee round over its handle, verify the
@@ -338,6 +361,28 @@ fn certificate_fields(certificate: Option<SealCertificate>) -> (u32, Bytes, Fast
     }
 }
 
+/// The wire form of a directory entry: the exact canonical bytes and digest, the previous
+/// committee's signature in the EIP-2537 G1 layout (empty for epoch 0, or while unrecovered), and
+/// the decoded fields.
+fn epoch_entry(signed: SignedEpochEntry) -> pb::EpochEntry {
+    let SignedEpochEntry { entry, sig_prev } = signed;
+    let sig_prev = sig_prev
+        .and_then(|s| g1_to_eip2537(&s))
+        .map_or_else(Bytes::new, |wide| Bytes::copy_from_slice(&wide));
+    pb::EpochEntry {
+        epoch: entry.epoch,
+        canonical: Bytes::from(entry.canonical()),
+        digest: Bytes::copy_from_slice(&entry.digest()),
+        sig_prev,
+        pk_att: Bytes::copy_from_slice(&entry.pk_att),
+        dst: FastStr::new(String::from_utf8_lossy(&entry.dst)),
+        start_wwd: entry.start_wwd,
+        members_hash: Bytes::copy_from_slice(&entry.members_hash),
+        prev_hash: Bytes::copy_from_slice(&entry.prev_hash),
+        _unknown_fields: Default::default(),
+    }
+}
+
 /// An address as lowercase hex, for log lines. Attester addresses are public identities (L2
 /// lists them) — no key material and no user data, so logging one is safe and is what makes a
 /// refusal diagnosable at all.
@@ -490,6 +535,7 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
             Some(c) => Some(c),
             None => self.certify_seal(ctx, &record).await,
         };
+        let epoch_entry = self.epoch_entry_of(certificate.as_ref()).await;
         let (fs_epoch, group_key, dst, handle_sig) = certificate_fields(certificate);
         Ok(Response::new(pb::SealBatchResponse {
             sealed: true,
@@ -502,6 +548,7 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
             group_key,
             dst,
             handle_sig,
+            epoch_entry,
             _unknown_fields: Default::default(),
         }))
     }
@@ -532,6 +579,7 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         let resp = match record {
             Some(r) => {
                 // A pure read of what consensus recorded — no round, no signature.
+                let epoch_entry = self.epoch_entry_of(r.certificate.as_ref()).await;
                 let (fs_epoch, group_key, dst, handle_sig) = certificate_fields(r.certificate);
                 pb::GetSealedBatchResponse {
                     sealed: true,
@@ -548,6 +596,7 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
                     // it from this response alone — the point of the read existing at all.
                     attester: Bytes::copy_from_slice(&r.attester),
                     seal_id: Bytes::copy_from_slice(&r.seal_id),
+                    epoch_entry,
                     _unknown_fields: Default::default(),
                 }
             }
@@ -555,6 +604,21 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
             None => pb::GetSealedBatchResponse { sealed: false, ..Default::default() },
         };
         Ok(Response::new(resp))
+    }
+
+    /// `GetEpoch`: one epoch of the self-certifying directory, from finalized state. `NOT_FOUND`
+    /// when this node's directory holds no entry for it — not finalized here, or its chain
+    /// back to epoch 0 is incomplete.
+    async fn get_epoch(&self, req: Request<pb::GetEpochRequest>) -> Result<Response<pb::GetEpochResponse>, Status> {
+        let epoch = req.into_inner().epoch;
+        let entry = self.dedup.get_epoch(epoch).await.map_err(|e| {
+            warn!(epoch, error = %e, "v2 GetEpoch failed");
+            fp_error_to_status(FpError::from(e))
+        })?;
+        let Some(entry) = entry else {
+            return Err(Status::new(volo_grpc::Code::NotFound, format!("epoch {epoch} has no directory entry here")));
+        };
+        Ok(Response::new(pb::GetEpochResponse { entry: Some(epoch_entry(entry)), _unknown_fields: Default::default() }))
     }
 }
 
@@ -573,7 +637,8 @@ mod tests {
     use fp_core::{GroupKey, Point, PsoFpV1, Variant};
 
     use crate::attester::ConfigAttesterRegistry;
-    use crate::dedup::{DedupBackend, DedupBackendError, NoDedup};
+    use crate::dedup::{DedupBackend, DedupBackendError, NoDedup, SignedEpochEntry};
+    use fp_core::epoch_entry::{g1_from_eip2537, g2_to_eip2537, EpochEntry};
     use crate::net::pso::transaction_fingerprinting::common::v1 as common;
     use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintService as _;
     use crate::oprf::InProcessOprf;
@@ -672,6 +737,8 @@ mod tests {
         certifies: Arc<Mutex<Vec<(LoaderContext, u32)>>>,
         /// `certify` fails, standing in for a round whose apply was rejected.
         certify_fails: bool,
+        /// The epoch directory entries this replica holds, by epoch.
+        entries: HashMap<u32, SignedEpochEntry>,
     }
     impl MockDedup {
         fn new(statuses: impl IntoIterator<Item = ClaimStatus>) -> Self {
@@ -681,7 +748,13 @@ mod tests {
                 records: Mutex::new(HashMap::new()),
                 certifies: Arc::new(Mutex::new(Vec::new())),
                 certify_fails: false,
+                entries: HashMap::new(),
             }
+        }
+        /// A mock whose directory holds `entry` for its epoch.
+        fn with_entry(mut self, entry: SignedEpochEntry) -> Self {
+            self.entries.insert(entry.entry.epoch, entry);
+            self
         }
         /// The mock plus a shared handle to inspect the seal args it captured.
         fn with_seal_capture() -> (Self, Arc<Mutex<Vec<SealArgs>>>) {
@@ -768,6 +841,112 @@ mod tests {
         ) -> Result<Option<SealRecord>, DedupBackendError> {
             Ok(self.records.lock().unwrap().get(&(ctx, fs_epoch)).copied())
         }
+        async fn get_epoch(&self, epoch: u32) -> Result<Option<SignedEpochEntry>, DedupBackendError> {
+            Ok(self.entries.get(&epoch).cloned())
+        }
+    }
+
+    /// The directory entry of `EPOCH_V1` as replicated state would hold it: `pk_att` is the
+    /// test committee's attestation key, `sig_prev` a valid G1 point standing in for the
+    /// previous committee's signature.
+    fn signed_entry() -> SignedEpochEntry {
+        let dealt = {
+            let mut rng = StdRng::seed_from_u64(0x5e);
+            LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7).unwrap().dealt_key()
+        };
+        let pk_att: [u8; 96] = PsoFpV1::compress_key(dealt.att_sharing.public()).try_into().unwrap();
+        let entry = EpochEntry::new(
+            EPOCH_V1,
+            g2_to_eip2537(&pk_att).unwrap(),
+            PsoFpV1::DST_SEAL.to_vec(),
+            20_260_910,
+            [0x11; 32],
+            [0x22; 32],
+        )
+        .unwrap();
+        let sig_prev: [u8; 48] = PsoFpV1::compress(&PsoFpV1::handle_point(b"a previous committee's signature"))
+            .try_into()
+            .unwrap();
+        SignedEpochEntry { entry, sig_prev: Some(sig_prev) }
+    }
+
+    /// The wire form of a directory entry against the replicated one: the exact canonical
+    /// bytes and digest, the decoded fields, and `sig_prev` widened to the EIP-2537 G1 layout.
+    fn assert_entry_matches(wire: &pb::EpochEntry, want: &SignedEpochEntry) {
+        assert_eq!(wire.epoch, want.entry.epoch);
+        assert_eq!(wire.canonical.as_ref(), want.entry.canonical().as_slice(), "the exact canonical bytes");
+        assert_eq!(wire.digest.as_ref(), &want.entry.digest(), "keccak256(canonical)");
+        assert_eq!(wire.pk_att.as_ref(), &want.entry.pk_att, "PK_att in the EIP-2537 G2 layout");
+        assert_eq!(wire.dst.as_bytes(), want.entry.dst.as_slice());
+        assert_eq!(wire.start_wwd, want.entry.start_wwd);
+        assert_eq!(wire.members_hash.as_ref(), &want.entry.members_hash);
+        assert_eq!(wire.prev_hash.as_ref(), &want.entry.prev_hash);
+        match want.sig_prev {
+            Some(compressed) => {
+                assert_eq!(wire.sig_prev.len(), 128, "EIP-2537 G1");
+                let wide: [u8; 128] = wire.sig_prev.as_ref().try_into().unwrap();
+                assert_eq!(g1_from_eip2537(&wide), Some(compressed), "sig_prev widens the stored signature");
+            }
+            None => assert!(wire.sig_prev.is_empty(), "no signature ⇒ empty sig_prev"),
+        }
+    }
+
+    // `GetEpoch` serves the entry replicated state holds, byte-exact, and `NOT_FOUND` for an
+    // epoch this node's directory has no entry for (not finalized here, or a gap in the chain).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_get_epoch_serves_the_entry_and_not_found_otherwise() {
+        let want = signed_entry();
+        let svc = sealing_service(MockDedup::new([]).with_entry(want.clone()));
+        let req = |epoch| Request::new(pb::GetEpochRequest { epoch, _unknown_fields: Default::default() });
+        let resp = svc.get_epoch(req(EPOCH_V1)).await.expect("found").into_inner();
+        assert_entry_matches(resp.entry.as_ref().expect("entry"), &want);
+
+        let status = svc.get_epoch(req(EPOCH_V1 + 1)).await.expect_err("unknown epoch");
+        assert_eq!(status.code(), Code::NotFound);
+
+        // Epoch 0's shape: no predecessor, so no signature, and the wire says so with an
+        // empty field rather than zero bytes.
+        let genesis = SignedEpochEntry { entry: EpochEntry { epoch: 0, ..want.entry.clone() }, sig_prev: None };
+        let svc = sealing_service(MockDedup::new([]).with_entry(genesis.clone()));
+        let resp = svc.get_epoch(req(0)).await.expect("found").into_inner();
+        assert_entry_matches(resp.entry.as_ref().expect("entry"), &genesis);
+
+        // Without dedup wired there is no directory to read.
+        let status = FingerprintService::new(oprf(), NoDedup).get_epoch(req(0)).await.expect_err("no dedup");
+        assert_eq!(status.code(), Code::FailedPrecondition);
+    }
+
+    // A certified seal response carries the SIGNING epoch's directory entry — the statement
+    // that its `group_key` is that epoch's attestation key — and the read returns the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_certified_seal_responses_carry_the_signing_epochs_entry() {
+        let want = signed_entry();
+        let svc = sealing_service(MockDedup::new([]).with_entry(want.clone()));
+        let sealed = svc.seal_batch(Request::new(honest_seal())).await.expect("seal").into_inner();
+        assert!(!sealed.handle_sig.is_empty(), "certified");
+        let entry = sealed.epoch_entry.as_ref().expect("the signing epoch's entry rides the seal response");
+        assert_entry_matches(entry, &want);
+        assert_eq!(entry.epoch, sealed.fs_epoch, "the entry is the certificate's signing epoch's");
+        // The certificate's key IS the entry's key: compressed on the seal, EIP-2537 on the entry.
+        let group_key: [u8; 96] = sealed.group_key.as_ref().try_into().unwrap();
+        assert_eq!(g2_to_eip2537(&group_key).unwrap().as_slice(), entry.pk_att.as_ref());
+
+        let read = svc
+            .get_sealed_batch(Request::new(pb::GetSealedBatchRequest {
+                fs_epoch: EPOCH_V1,
+                loader_context: Bytes::copy_from_slice(&CTX),
+                _unknown_fields: Default::default(),
+            }))
+            .await
+            .expect("read")
+            .into_inner();
+        assert_eq!(read.epoch_entry, sealed.epoch_entry, "the read serves the same entry");
+
+        // No certificate ⇒ no entry either (nothing states a signing epoch).
+        let svc = sealing_service(MockDedup::refusing_certificates().with_entry(want));
+        let uncertified = svc.seal_batch(Request::new(honest_seal())).await.expect("seal").into_inner();
+        assert!(uncertified.handle_sig.is_empty());
+        assert!(uncertified.epoch_entry.is_none(), "no certificate ⇒ no signing epoch to name");
     }
 
     /// A committee that can no longer sign anything: every share it held has been erased (S4
