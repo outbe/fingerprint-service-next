@@ -8,6 +8,8 @@
 //!
 //! - [`attester`] — the attester identity: the organisation's secp256k1 wallet key,
 //!   named by its Ethereum address, recovered from a seal request's signature.
+//! - [`epoch_entry`] — the canonical epoch directory entry (its bytes, its keccak digest, the
+//!   EIP-2537 point layouts) that the previous epoch's committee signs.
 //! - [`primitive`] — the swappable field-hash trait + instance (the BLS variant
 //!   is commonware's own `Variant`).
 //! - [`suite`] — the [`FpSuite`] trait + default formulas. The production
@@ -25,6 +27,7 @@
 
 pub mod attester;
 pub mod epoch;
+pub mod epoch_entry;
 pub mod error;
 pub mod field;
 pub mod primitive;
@@ -34,6 +37,7 @@ pub mod suite;
 
 pub use attester::{recover_attester, AttesterSigError, ATTESTER_ADDRESS_LEN, ATTESTER_SIG_LEN};
 pub use epoch::EpochStatus;
+pub use epoch_entry::EpochEntry;
 pub use error::Error;
 pub use field::{fr_from_be32, fr_to_be32};
 pub use rng::{csprng, try_csprng, ChaCha20Rng, CryptoRng};
