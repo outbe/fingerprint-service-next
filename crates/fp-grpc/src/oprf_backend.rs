@@ -19,10 +19,11 @@
 //!
 //! ## The seal certificate
 //!
-//! [`OprfBackend::sign_seal_handle`] is the same committee, the same epoch key and the same
-//! gather round — a seal handle is threshold-signed under `PK_e` with a seal-specific
-//! hash-to-curve domain ([`FpSuite::DST_SEAL`](fp_core::FpSuite::DST_SEAL)), so no separate
-//! signing key exists. It signs under the epoch [`OprfBackend::signing_epoch`] reports —
+//! [`OprfBackend::sign_seal_handle`] is the same committee and the same gather round over
+//! the epoch's **attestation key** `s_e` (`PK_att`) — the second polynomial of the epoch's
+//! DKG ceremony, independent of the OPRF key `k_e` — under the hash-to-curve domain
+//! [`FpSuite::DST_SEAL`](fp_core::FpSuite::DST_SEAL). The certificate's `group_key` is
+//! `PK_att`. It signs under the epoch [`OprfBackend::signing_epoch`] reports —
 //! whichever one this node's shares serve now — not under the sealed batch's own epoch. Like `fingerprint_batch`, the backend **must verify its own result**
 //! before returning it (`FpSuite::verify_handle`): a certificate this service cannot verify
 //! is one the BDP enclave would refuse a network hop later, and there is nothing to gain by
@@ -74,8 +75,8 @@ pub enum OprfBackendError {
 /// against the on-chain epoch directory.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct HandleCertificate {
-    /// The committee's threshold public key for the signing epoch: BLS12-381 **G2,
-    /// compressed, 96 bytes**.
+    /// The committee's attestation public key `PK_att` for the signing epoch: BLS12-381
+    /// **G2, compressed, 96 bytes**. Never the OPRF key `PK_e`.
     pub group_key: Vec<u8>,
     /// The RFC 9380 hash-to-curve domain separation tag the signature verifies under —
     /// non-empty ASCII, the service's own protocol constant, delivered so the BDP hardcodes
@@ -122,7 +123,7 @@ pub trait OprfBackend: Send + Sync + 'static {
     /// property being relied on rather than assumed.
     ///
     /// One committee round per seal. The implementation MUST verify the combined signature
-    /// under the epoch's `PK_e` before returning it (see the module docs), so an `Ok` here
+    /// under the epoch's `PK_att` before returning it (see the module docs), so an `Ok` here
     /// means "this certificate verifies", never "the nodes said so". An epoch the deployment
     /// does not serve is [`OprfBackendError::UnknownEpoch`].
     fn sign_seal_handle(

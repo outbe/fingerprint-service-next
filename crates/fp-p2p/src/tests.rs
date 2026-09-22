@@ -147,14 +147,14 @@ async fn start_merged(
     me: ed25519::PublicKey,
     node: fp_node::FpNode<Suite>,
     epoch: u32,
-    sharing: fp_core::Sharing<Var>,
+    dealt: &DealtKey<Suite>,
     members: Vec<(ed25519::PublicKey, u32)>,
     need: usize,
     timeout: Duration,
 ) -> (crate::EvalMailbox, Handle) {
     // No seal state: the host answers `"Q"` normally and no `"H"` at all, which is what
     // every test but the seal-handle ones is about.
-    start_merged_with_seals(context, oracle, me, node, epoch, sharing, members, need, timeout, None).await
+    start_merged_with_seals(context, oracle, me, node, epoch, dealt, members, need, timeout, None).await
 }
 
 /// [`start_merged`] for a host that also holds finalized seal state — the source its `"H"`
@@ -166,7 +166,7 @@ async fn start_merged_with_seals(
     me: ed25519::PublicKey,
     node: fp_node::FpNode<Suite>,
     epoch: u32,
-    sharing: fp_core::Sharing<Var>,
+    dealt: &DealtKey<Suite>,
     members: Vec<(ed25519::PublicKey, u32)>,
     need: usize,
     timeout: Duration,
@@ -182,7 +182,8 @@ async fn start_merged_with_seals(
             me,
             node,
             epoch,
-            sharing,
+            sharing: dealt.sharing.clone(),
+            att_sharing: dealt.att_sharing.clone(),
             members,
             need,
             timeout,
@@ -193,10 +194,12 @@ async fn start_merged_with_seals(
     (mailbox, handle)
 }
 
-/// A share ring holding exactly one `(epoch, generation)` share, installed `Live`.
-fn share_ring(epoch: u32, generation: u32, share: Share) -> fp_node::FpNode<Suite> {
+/// A share ring holding exactly one `(epoch, generation)` pair of shares — member `i`'s
+/// OPRF and attestation shares of `dealt` — installed `Live`.
+fn share_ring(epoch: u32, generation: u32, dealt: &DealtKey<Suite>, i: usize) -> fp_node::FpNode<Suite> {
     let mut node = fp_node::FpNode::<Suite>::new();
-    node.install_epoch(epoch, generation, share, EpochStatus::Live);
+    node.install_epoch(epoch, generation, dealt.shares[i].clone(), EpochStatus::Live);
+    node.install_att_share(epoch, generation, dealt.att_shares[i].clone());
     node
 }
 
@@ -251,9 +254,9 @@ where
                         &mut context,
                         &oracle,
                         pk.clone(),
-                        share_ring(epoch, 0, dealt.shares[i].clone()),
+                        share_ring(epoch, 0, &dealt, i),
                         epoch,
-                        dealt.sharing.clone(),
+                        &dealt,
                         mem.clone(),
                         need,
                         gw_timeout,
@@ -676,7 +679,7 @@ fn byzantine_node_is_dropped() {
 /// yields nothing at all: with the message off the wire, a peer cannot obtain a partial over
 /// a statement the signers' state does not establish.
 #[test]
-fn sign_handle_round_yields_a_certificate_verifiable_under_pk_e() {
+fn sign_handle_round_yields_a_certificate_verifiable_under_pk_att() {
     let executor = deterministic::Runner::timed(Duration::from_secs(120));
     executor.start(|mut context| async move {
         let n = 4usize;
@@ -699,9 +702,9 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_e() {
                 &mut context,
                 &oracle,
                 pk.clone(),
-                share_ring(epoch, 0, dealt.shares[i].clone()),
+                share_ring(epoch, 0, &dealt, i),
                 epoch,
-                dealt.sharing.clone(),
+                &dealt,
                 mem.clone(),
                 need,
                 Duration::from_secs(10),
@@ -727,16 +730,18 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_e() {
             epoch,
             record.worldwide_day,
         );
-        let (sig, pk_e) = gateway.sign_seal_handle(epoch, &ctx, record.fs_epoch, &msg).await.expect("seal-handle round");
+        let (sig, pk_att) = gateway.sign_seal_handle(epoch, &ctx, record.fs_epoch, &msg).await.expect("seal-handle round");
 
-        assert_eq!(pk_e, *dealt.sharing.public(), "the round returns the epoch's own PK_e");
-        assert!(Suite::verify_handle(&pk_e, &msg, &sig), "the BDP's pairing check must pass");
+        assert_eq!(pk_att, *dealt.att_sharing.public(), "the round returns the epoch's own PK_att");
+        assert_ne!(pk_att, *dealt.sharing.public(), "never the OPRF key");
+        assert!(Suite::verify_handle(&pk_att, &msg, &sig), "the BDP's pairing check must pass");
+        assert!(!Suite::verify_handle(dealt.sharing.public(), &msg, &sig), "a handle is not a statement under PK_e");
         assert_eq!(Suite::compress(&sig).len(), 48, "compressed G1");
 
         // The distributed round reproduces the direct threshold signature exactly.
         let parts: Vec<_> =
-            dealt.shares.iter().take(need).map(|s| Suite::sign_handle_partial(s, &msg)).collect();
-        let reference = Suite::combine_handle(&dealt.sharing, &parts).expect("reference combine");
+            dealt.att_shares.iter().take(need).map(|s| Suite::sign_handle_partial(s, &msg)).collect();
+        let reference = Suite::combine_handle(&dealt.att_sharing, &parts).expect("reference combine");
         assert_eq!(Suite::compress(&sig), Suite::compress(&reference), "signature != reference");
 
         // The signature is over THIS statement only, and no other epoch can be signed for.
@@ -749,7 +754,7 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_e() {
             epoch,
             record.worldwide_day + 1,
         );
-        assert!(!Suite::verify_handle(&pk_e, &other, &sig), "another day must not verify");
+        assert!(!Suite::verify_handle(&pk_att, &other, &sig), "another day must not verify");
         assert!(gateway.sign_seal_handle(2, &ctx, record.fs_epoch, &msg).await.is_err(), "an unheld epoch cannot be signed");
 
         // An UNSEALED cursor: every host looks it up, finds nothing, and stays silent, so the
@@ -808,9 +813,9 @@ fn a_record_certified_under_another_epoch_is_not_signed_again() {
                 &mut context,
                 &oracle,
                 pk.clone(),
-                share_ring(epoch, 0, dealt.shares[i].clone()),
+                share_ring(epoch, 0, &dealt, i),
                 epoch,
-                dealt.sharing.clone(),
+                &dealt,
                 mem.clone(),
                 need,
                 Duration::from_secs(5),
@@ -864,7 +869,7 @@ fn directory_get_epoch_over_p2p() {
             .map(|(i, s)| (s.index.get(), format!("node-{i}.fp.internal:9000"), member_pks[i].clone()))
             .collect();
         let (opens, expires) = canonical_window(epoch);
-        assert!(dir.finalize_epoch(epoch, 0, &dealt.sharing, &dir_members, opens, expires).unwrap().is_yes());
+        assert!(dir.finalize_epoch(epoch, 0, &dealt.sharing, &dealt.att_sharing, &dir_members, opens, expires).unwrap().is_yes());
 
         // Two peers: the directory server and a querying client.
         let dir_pk = ed25519::PrivateKey::random(&mut context).public_key();
@@ -947,10 +952,10 @@ fn directory_serve_refresh_advances_generation() {
 
         // Initial served directory: gen-0 only.
         let mut dir0 = EpochDirectory::<Suite>::new();
-        assert!(dir0.finalize_epoch(epoch, 0, &gen0.sharing, &dir_members, opens, expires).unwrap().is_yes());
+        assert!(dir0.finalize_epoch(epoch, 0, &gen0.sharing, &gen0.att_sharing, &dir_members, opens, expires).unwrap().is_yes());
         // Refreshed directory: gen-0 + gen-1 (so `get` returns the latest — gen-1).
         let mut dir1 = dir0.clone();
-        assert!(dir1.finalize_epoch(epoch, 1, &gen1.sharing, &dir_members, opens, expires).unwrap().is_yes());
+        assert!(dir1.finalize_epoch(epoch, 1, &gen1.sharing, &gen1.att_sharing, &dir_members, opens, expires).unwrap().is_yes());
 
         // Two peers: the directory server and a querying client.
         let dir_pk = ed25519::PrivateKey::random(&mut context).public_key();
@@ -1040,6 +1045,8 @@ impl ShareStore for MemShareStore {
         generation: u32,
         _share: &Share,
         _output: &DkgOutput,
+        _att_share: &Share,
+        _att_output: &DkgOutput,
         _keep: usize,
     ) -> Result<(), String> {
         self.inner.lock().unwrap().shares.push((epoch, generation));
@@ -1184,9 +1191,11 @@ fn distributed_dkg_converges_and_key_is_usable() {
                     dealer_set: dset,
                     player_set: pset,
                     prior_share: None,
+                    prior_att_share: None,
                     round: 0,
                     namespace: b"pso-fp-dkg-test".to_vec(),
                     previous: None,
+                    previous_att: None,
                     phase_timeout: Duration::from_secs(10),
                     agreement: LocalAgreement,
                     store: MemShareStore::default(),
@@ -1223,6 +1232,31 @@ fn distributed_dkg_converges_and_key_is_usable() {
         let parts: Vec<_> = results.iter().take(t).map(|r| Suite::node_eval(&r.share, &p)).collect();
         let sigma = Suite::combine(&results[0].sharing, &parts).expect("combine t shards");
         assert!(Suite::verify_combined(&pk_e, &p, &sigma), "distributed-DKG key fails PK_e verification");
+
+        // (4) The SECOND key of the same ceremony: every node agreed on one PK_att, it is
+        //     independent of PK_e, and the attestation shares sign a handle that verifies under
+        //     PK_att alone.
+        let pk_att = *results[0].att_sharing.public();
+        for r in &results {
+            assert_eq!(*r.att_sharing.public(), pk_att, "nodes disagree on PK_att (attestation lane forked)");
+            assert_eq!(r.att_share.index, r.share.index, "one participant index across both lanes");
+        }
+        assert_ne!(pk_att.encode(), pk_e.encode(), "PK_att must be an independent key, not PK_e");
+        let msg = b"PSO-FP-v1 dkg attestation probe";
+        let handle_parts: Vec<_> =
+            results.iter().take(t).map(|r| Suite::sign_handle_partial(&r.att_share, msg)).collect();
+        let handle = Suite::combine_handle(&results[0].att_sharing, &handle_parts).expect("combine handle");
+        assert!(Suite::verify_handle(&pk_att, msg, &handle), "the handle verifies under PK_att");
+        assert!(!Suite::verify_handle(&pk_e, msg, &handle), "…and not under PK_e");
+
+        // (5) The reason there are two keys: an OPRF evaluation of the seal point under k_e is a
+        //     valid signature under PK_e — obtainable by any OPRF caller — and is NOT a handle
+        //     under PK_att.
+        let h_seal = Suite::handle_point(msg);
+        let oprf_parts: Vec<_> = results.iter().take(t).map(|r| Suite::node_eval(&r.share, &h_seal)).collect();
+        let forged = Suite::combine(&results[0].sharing, &oprf_parts).expect("combine oprf shards");
+        assert!(Suite::verify_handle(&pk_e, msg, &forged), "k_e·H_seal(m) verifies under PK_e");
+        assert!(!Suite::verify_handle(&pk_att, msg, &forged), "the OPRF path yields no handle under PK_att");
     });
 }
 
@@ -1278,9 +1312,11 @@ fn distributed_dkg_reshare_preserves_key() {
                     dealer_set: ds,
                     player_set: ps,
                     prior_share: None,
+                    prior_att_share: None,
                     round: 0,
                     namespace: nsc,
                     previous: None,
+                    previous_att: None,
                     phase_timeout: timeout,
                     agreement: LocalAgreement,
                     store: MemShareStore::default(),
@@ -1295,7 +1331,9 @@ fn distributed_dkg_reshare_preserves_key() {
             a.push(h.await.expect("A task joined").expect("A DKG ok"));
         }
         let pk_a = *a[0].sharing.public();
+        let pk_att_a = *a[0].att_sharing.public();
         let output_a = a[0].output.clone(); // identical across A's nodes
+        let att_output_a = a[0].att_output.clone();
 
         // ----- Round 1: reshare the SAME k_e to committee B, on channel 1. -----
         // Continuing nodes 1,2,3 deal from their A shares; node 4 joins (player only).
@@ -1303,8 +1341,9 @@ fn distributed_dkg_reshare_preserves_key() {
         for i in 1..5 {
             let (tx, rx) = oracle.control(pks[i].clone()).register(1, quota).await.unwrap();
             let prior = if i < 4 { Some(a[i].share.clone()) } else { None };
-            let (k, ds, ps, nsc, prev) =
-                (keys[i].clone(), cont_set.clone(), b_set.clone(), ns.clone(), output_a.clone());
+            let prior_att = if i < 4 { Some(a[i].att_share.clone()) } else { None };
+            let (k, ds, ps, nsc, prev, prev_att) =
+                (keys[i].clone(), cont_set.clone(), b_set.clone(), ns.clone(), output_a.clone(), att_output_a.clone());
             b_handles.push(context.child("b").spawn(move |c| {
                 Ceremony {
                     sender: tx,
@@ -1314,9 +1353,11 @@ fn distributed_dkg_reshare_preserves_key() {
                     dealer_set: ds,
                     player_set: ps,
                     prior_share: prior,
+                    prior_att_share: prior_att,
                     round: 1,
                     namespace: nsc,
                     previous: Some(prev),
+                    previous_att: Some(prev_att),
                     phase_timeout: timeout,
                     agreement: LocalAgreement,
                     store: MemShareStore::default(),
@@ -1337,6 +1378,9 @@ fn distributed_dkg_reshare_preserves_key() {
             assert_eq!(*r.sharing.public(), pk_b, "B nodes disagree on PK_e");
         }
         assert_eq!(pk_b, pk_a, "reshare CHANGED PK_e — k_e was not preserved");
+        for r in &b {
+            assert_eq!(*r.att_sharing.public(), pk_att_a, "reshare CHANGED PK_att — s_e was not preserved");
+        }
 
         // B's fresh shares are a usable threshold sharing of the SAME k_e.
         let t = b[0].sharing.required::<N3f1>() as usize;
@@ -1395,9 +1439,11 @@ fn distributed_dkg_tolerates_absent_node() {
                     dealer_set: dset,
                     player_set: pset,
                     prior_share: None,
+                    prior_att_share: None,
                     round: 0,
                     namespace: b"pso-fp-dkg-fault".to_vec(),
                     previous: None,
+                    previous_att: None,
                     phase_timeout: Duration::from_secs(2),
                     agreement: LocalAgreement,
                     store: MemShareStore::default(),
@@ -1435,7 +1481,10 @@ fn distributed_dkg_tolerates_absent_node() {
 /// "everyone learns the same agreed set" oracle for the seam.
 #[derive(Clone, Default)]
 struct SharedAgreement {
+    /// The OPRF lane's agreement (the base round) — what every assertion below inspects.
     inner: Arc<Mutex<AgreementInner>>,
+    /// The attestation lane's agreement (`att_round`), pinned on its own like the real log.
+    att: Arc<Mutex<AgreementInner>>,
 }
 
 #[derive(Default)]
@@ -1454,6 +1503,7 @@ impl SharedAgreement {
                 submissions: Vec::new(),
                 canonical: Some(canonical),
             })),
+            att: Arc::default(),
         }
     }
 }
@@ -1461,10 +1511,11 @@ impl SharedAgreement {
 impl DkgAgreement for SharedAgreement {
     async fn agree(
         &self,
-        _round: u64,
+        round: u64,
         mine: QualifiedLogs<PsoFpV1>,
     ) -> Result<QualifiedLogs<PsoFpV1>, fp_state::management::AgreementError> {
-        let mut g = self.inner.lock().unwrap();
+        let lane = if round & fp_types::ATT_LANE_BIT == 0 { &self.inner } else { &self.att };
+        let mut g = lane.lock().unwrap();
         g.submissions.push(mine.clone());
         Ok(g.canonical.get_or_insert(mine).clone())
     }
@@ -1520,9 +1571,11 @@ fn distributed_dkg_finalizes_over_agreed_qualified_set() {
                     dealer_set: dset,
                     player_set: pset,
                     prior_share: None,
+                    prior_att_share: None,
                     round: 0,
                     namespace: b"pso-fp-dkg-agree".to_vec(),
                     previous: None,
+                    previous_att: None,
                     phase_timeout: Duration::from_secs(10),
                     agreement: ag,
                     store: MemShareStore::default(),
@@ -1673,9 +1726,11 @@ async fn run_injection_case(
                 dealer_set: dset,
                 player_set: pset,
                 prior_share: None,
+                prior_att_share: None,
                 round: 0,
                 namespace: ns,
                 previous: None,
+                previous_att: None,
                 phase_timeout: Duration::from_secs(1),
                 agreement: ag,
                 store: MemShareStore::default(),
@@ -1851,9 +1906,11 @@ fn distributed_dkg_fetches_missing_agreed_log() {
                     dealer_set: dset,
                     player_set: pset,
                     prior_share: None,
+                    prior_att_share: None,
                     round: 0,
                     namespace: ns,
                     previous: None,
+                    previous_att: None,
                     phase_timeout: Duration::from_secs(1),
                     agreement: ag,
                     store: MemShareStore::default(),
@@ -2009,9 +2066,11 @@ fn dkg_pinned_round_retry_completes_from_durable_transcripts() {
                     dealer_set: ds,
                     player_set: ps,
                     prior_share: None,
+                    prior_att_share: None,
                     round,
                     namespace: ns,
                     previous: None,
+                    previous_att: None,
                     phase_timeout: node_timeout,
                     agreement: ag,
                     store: st,
@@ -2042,9 +2101,11 @@ fn dkg_pinned_round_retry_completes_from_durable_transcripts() {
                     dealer_set: ds,
                     player_set: ps,
                     prior_share: None,
+                    prior_att_share: None,
                     round,
                     namespace: ns,
                     previous: None,
+                    previous_att: None,
                     phase_timeout: 2 * timeout,
                     agreement: FailAgreement,
                     store: st,
@@ -2107,9 +2168,11 @@ fn dkg_pinned_round_retry_completes_from_durable_transcripts() {
                     dealer_set: ds,
                     player_set: ps,
                     prior_share: None,
+                    prior_att_share: None,
                     round,
                     namespace: ns,
                     previous: None,
+                    previous_att: None,
                     phase_timeout: timeout,
                     agreement: ag,
                     store,
@@ -2205,9 +2268,11 @@ fn dkg_agreement_refuses_without_durable_logs() {
                     dealer_set: dset,
                     player_set: pset,
                     prior_share: None,
+                    prior_att_share: None,
                     round,
                     namespace: b"pso-fp-dkg-choke".to_vec(),
                     previous: None,
+                    previous_att: None,
                     phase_timeout: Duration::from_secs(2),
                     agreement: ag,
                     store,
@@ -2283,9 +2348,11 @@ async fn run_committee_round(
                 dealer_set: ds,
                 player_set: ps,
                 prior_share: None,
+                prior_att_share: None,
                 round,
                 namespace: ns,
                 previous: None,
+                previous_att: None,
                 phase_timeout: timeout,
                 agreement: ag,
                 store: st,
@@ -2377,9 +2444,11 @@ fn dkg_propose_drops_byzantine_unfinalizable_log() {
                     dealer_set: dset,
                     player_set: pset,
                     prior_share: None,
+                    prior_att_share: None,
                     round: 0,
                     namespace: ns,
                     previous: None,
+                    previous_att: None,
                     phase_timeout: Duration::from_secs(1),
                     agreement: ag,
                     store: MemShareStore::default(),
@@ -2626,9 +2695,11 @@ fn dkg_resume_onto_poisoned_pin_fails_diagnosably() {
             dealer_set,
             player_set,
             prior_share: None,
+            prior_att_share: None,
             round,
             namespace,
             previous: None,
+            previous_att: None,
             phase_timeout: Duration::from_millis(500),
             agreement: agreement.clone(),
             store: store.clone(),
@@ -2689,9 +2760,9 @@ fn direct_gateway_matches_reference() {
                 &mut context,
                 &oracle,
                 pk.clone(),
-                share_ring(epoch, 0, dealt.shares[i].clone()),
+                share_ring(epoch, 0, &dealt, i),
                 epoch,
-                dealt.sharing.clone(),
+                &dealt,
                 mem.clone(),
                 need,
                 Duration::from_secs(5),
@@ -2749,7 +2820,7 @@ fn direct_gateway_serves_two_epochs_and_retires_one() {
             node.install_epoch(epoch_a, 0, dealt_a.shares[i].clone(), EpochStatus::Live);
             node.install_epoch(epoch_b, 0, dealt_b.shares[i].clone(), EpochStatus::Live);
             let (mailbox, handle) = start_merged(
-                &mut context, &oracle, pk.clone(), node, epoch_a, dealt_a.sharing.clone(), mem_a.clone(), need,
+                &mut context, &oracle, pk.clone(), node, epoch_a, &dealt_a, mem_a.clone(), need,
                 Duration::from_secs(5),
             )
             .await;
@@ -2757,7 +2828,7 @@ fn direct_gateway_serves_two_epochs_and_retires_one() {
                 // Host 0 also needs epoch B registered in its OWN views to gather it —
                 // exactly how the keyring driver feeds a rolled-over epoch into a running
                 // actor.
-                mailbox.install_view(epoch_b, 0, dealt_b.sharing.clone());
+                mailbox.install_view(epoch_b, 0, dealt_b.sharing.clone(), dealt_b.att_sharing.clone());
                 gatherer = Some((mailbox, handle));
             }
         }
@@ -2825,9 +2896,9 @@ fn gateway_pins_latest_generation_after_reshare() {
                 &mut context,
                 &oracle,
                 pk.clone(),
-                share_ring(epoch, 1, gen1.shares[i].clone()),
+                share_ring(epoch, 1, &gen1, i),
                 epoch,
-                gen0.sharing.clone(),
+                &gen0,
                 mem0.clone(),
                 need,
                 Duration::from_secs(5),
@@ -2835,7 +2906,7 @@ fn gateway_pins_latest_generation_after_reshare() {
             .await;
             if i == 0 {
                 // The gatherer is seeded with generation 0; the reshare publishes generation 1.
-                mailbox.install_view(epoch, 1, gen1.sharing.clone());
+                mailbox.install_view(epoch, 1, gen1.sharing.clone(), gen1.att_sharing.clone());
                 gatherer = Some((mailbox, handle));
             }
         }
@@ -2879,9 +2950,9 @@ fn concurrent_direct_gateway_rounds_dont_cross_talk() {
                 &mut context,
                 &oracle,
                 pk.clone(),
-                share_ring(epoch, 0, dealt.shares[i].clone()),
+                share_ring(epoch, 0, &dealt, i),
                 epoch,
-                dealt.sharing.clone(),
+                &dealt,
                 mem.clone(),
                 need,
                 Duration::from_secs(5),
@@ -2946,9 +3017,9 @@ fn concurrent_requests_do_not_cross_contaminate() {
                     &mut context,
                     &oracle,
                     pk.clone(),
-                    share_ring(epoch, 0, dealt.shares[i].clone()),
+                    share_ring(epoch, 0, &dealt, i),
                     epoch,
-                    dealt.sharing.clone(),
+                    &dealt,
                     mem.clone(),
                     need,
                     Duration::from_secs(5),
@@ -3081,9 +3152,9 @@ fn gather_uses_in_process_self_shard() {
                     &mut context,
                     &oracle,
                     pk.clone(),
-                    share_ring(epoch, 0, dealt.shares[i].clone()),
+                    share_ring(epoch, 0, &dealt, i),
                     epoch,
-                    dealt.sharing.clone(),
+                    &dealt,
                     mem.clone(),
                     need,
                     Duration::from_secs(5),
@@ -3105,7 +3176,7 @@ fn gather_uses_in_process_self_shard() {
             }
         });
 
-        let membership = crate::gather::Membership::new(&dealt.sharing, &mem);
+        let membership = crate::gather::Membership::new(&dealt.sharing, &dealt.att_sharing, &mem);
         let probe = b"PSO-FP-v1 in-process self shard";
         let blinded = vec![Suite::h1(probe)];
         let gclock = context.child("gather");
@@ -3174,9 +3245,9 @@ fn merged_actor_self_shard_at_need_n() {
 
         let mut gatherer = None;
         for (i, pk) in pks.iter().enumerate() {
-            let node = share_ring(epoch, 0, dealt.shares[i].clone());
+            let node = share_ring(epoch, 0, &dealt, i);
             let started = start_merged(
-                &mut context, &oracle, pk.clone(), node, epoch, dealt.sharing.clone(), mem.clone(), need,
+                &mut context, &oracle, pk.clone(), node, epoch, &dealt, mem.clone(), need,
                 Duration::from_secs(5),
             )
             .await;
@@ -3234,9 +3305,9 @@ fn merged_actors_serve_q_while_their_own_rounds_are_in_flight() {
         let mut handles = Vec::new();
         let mut host0_mailbox = None;
         for (i, pk) in pks.iter().enumerate() {
-            let node = share_ring(epoch, 0, dealt.shares[i].clone());
+            let node = share_ring(epoch, 0, &dealt, i);
             let (mailbox, handle) = start_merged(
-                &mut context, &oracle, pk.clone(), node, epoch, dealt.sharing.clone(), mem.clone(), need,
+                &mut context, &oracle, pk.clone(), node, epoch, &dealt, mem.clone(), need,
                 Duration::from_millis(500),
             )
             .await;
@@ -3249,7 +3320,7 @@ fn merged_actors_serve_q_while_their_own_rounds_are_in_flight() {
 
         // Host 0 alone registers a view for epoch 7 (same committee/sharing, a different
         // epoch tag) — a KNOWN epoch with no answerers, distinct from an unknown one.
-        host0_mailbox.expect("host 0 mailbox").install_view(7, 0, dealt.sharing.clone());
+        host0_mailbox.expect("host 0 mailbox").install_view(7, 0, dealt.sharing.clone(), dealt.att_sharing.clone());
 
         let probe_a = Suite::h1(b"PSO-FP-v1 concurrent host 0");
         let probe_b = Suite::h1(b"PSO-FP-v1 concurrent host 1");
@@ -3299,16 +3370,16 @@ fn share_less_merged_actor_gathers_but_answers_no_evaluate() {
         let mem = members(&pks, &dealt);
 
         for (i, pk) in pks.iter().enumerate() {
-            let node = share_ring(epoch, 0, dealt.shares[i].clone());
+            let node = share_ring(epoch, 0, &dealt, i);
             start_merged(
-                &mut context, &oracle, pk.clone(), node, epoch, dealt.sharing.clone(), mem.clone(), need,
+                &mut context, &oracle, pk.clone(), node, epoch, &dealt, mem.clone(), need,
                 Duration::from_secs(5),
             )
             .await;
         }
         // The light host: no epoch installed at all, and not a committee member.
         let (_lm, light) = start_merged(
-            &mut context, &oracle, light_pk.clone(), fp_node::FpNode::<Suite>::new(), epoch, dealt.sharing.clone(),
+            &mut context, &oracle, light_pk.clone(), fp_node::FpNode::<Suite>::new(), epoch, &dealt,
             mem.clone(), need, Duration::from_secs(5),
         )
         .await;
@@ -3374,14 +3445,14 @@ fn merged_actor_remote_combine_pins_latest_generation() {
         let mut serving = None;
         for (i, pk) in pks.iter().enumerate() {
             // Every host holds ONLY generation 1 — a generation-0 `"Q"` goes unanswered.
-            let node = share_ring(epoch, 1, gen1.shares[i].clone());
+            let node = share_ring(epoch, 1, &gen1, i);
             let (mailbox, _handle) = start_merged(
-                &mut context, &oracle, pk.clone(), node, epoch, gen0.sharing.clone(), mem0.clone(), need,
+                &mut context, &oracle, pk.clone(), node, epoch, &gen0, mem0.clone(), need,
                 Duration::from_secs(5),
             )
             .await;
             // Roll every host's pinned view to generation 1 (what the reshare driver does).
-            mailbox.install_view(epoch, 1, gen1.sharing.clone());
+            mailbox.install_view(epoch, 1, gen1.sharing.clone(), gen1.att_sharing.clone());
             if i == 0 {
                 serving = Some(mailbox); // keep host 0's mailbox alive; it serves the "C"
             }
@@ -3432,12 +3503,12 @@ fn merged_actor_remote_combine_reports_failure_promptly() {
         for (i, pk) in pks.iter().enumerate() {
             // Hosts 2 and 3 hold nothing: 2 of 4 answerers vs t = 3.
             let node = if i < 2 {
-                share_ring(epoch, 0, dealt.shares[i].clone())
+                share_ring(epoch, 0, &dealt, i)
             } else {
                 fp_node::FpNode::<Suite>::new()
             };
             start_merged(
-                &mut context, &oracle, pk.clone(), node, epoch, dealt.sharing.clone(), mem.clone(), need,
+                &mut context, &oracle, pk.clone(), node, epoch, &dealt, mem.clone(), need,
                 Duration::from_millis(500), // the SERVER's round deadline
             )
             .await;

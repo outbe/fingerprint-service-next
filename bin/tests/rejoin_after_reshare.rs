@@ -102,10 +102,10 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
             for i in 0..N {
                 let store = ShareFileStore::new(root.join(format!("node{i}")));
                 store
-                    .persist(EPOCH, 0, &d0.shares[i], gen0.output(), KEEP)
+                    .persist(EPOCH, 0, &d0.shares[i], gen0.output(), &d0.att_shares[i], gen0.att_output(), KEEP)
                     .expect("persist generation 0");
                 store
-                    .persist(EPOCH, 1, &d1.shares[i], gen1.output(), KEEP)
+                    .persist(EPOCH, 1, &d1.shares[i], gen1.output(), &d1.att_shares[i], gen1.att_output(), KEEP)
                     .expect("persist generation 1");
                 store
                     .persist_log(round_g0, &[0xD0; 32], b"gen-0 pinned dealer log")
@@ -149,11 +149,11 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
                 .collect();
             let mut dir = EpochDirectory::<Suite>::new().with_keep_generations(KEEP);
             assert!(dir
-                .finalize_epoch(EPOCH, 0, &d0.sharing, &members, opens, expires)
+                .finalize_epoch(EPOCH, 0, &d0.sharing, &d0.att_sharing, &members, opens, expires)
                 .expect("finalize 0")
                 .is_yes());
             assert!(dir
-                .finalize_epoch(EPOCH, 1, &d1.sharing, &members, opens, expires)
+                .finalize_epoch(EPOCH, 1, &d1.sharing, &d1.att_sharing, &members, opens, expires)
                 .expect("finalize 1")
                 .is_yes());
             assert_eq!(dir.list_generations(EPOCH), vec![0, 1]);
@@ -219,16 +219,17 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
                         record.share.clone(),
                         EpochStatus::Live,
                     );
+                    node.install_att_share(EPOCH, record.generation, record.att_share.clone());
                     if record.generation == 1 {
-                        view_sharing = Some(record.sharing().clone());
+                        view_sharing = Some((record.sharing().clone(), record.att_sharing().clone()));
                     }
                 }
-                let seed_sharing = restored[i]
+                let seed = restored[i]
                     .iter()
                     .find(|r| r.generation == 0)
-                    .expect("generation 0 was loaded")
-                    .sharing()
-                    .clone();
+                    .expect("generation 0 was loaded");
+                let seed_sharing = seed.sharing().clone();
+                let seed_att_sharing = seed.att_sharing().clone();
                 let (mailbox, combine, _erased_rx) = EvalActor::start(
                     context.child("node"),
                     EvalConfig {
@@ -238,6 +239,7 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
                         node,
                         epoch: EPOCH,
                         sharing: seed_sharing,
+                        att_sharing: seed_att_sharing,
                         members: committee.clone(),
                         need,
                         timeout: Duration::from_secs(5),
@@ -246,7 +248,8 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
                     },
                 );
                 // The restored generation, NOT 0 — the gather must pin the reshared view.
-                mailbox.install_view(EPOCH, 1, view_sharing.expect("generation 1 was loaded"));
+                let (view_sharing, view_att_sharing) = view_sharing.expect("generation 1 was loaded");
+                mailbox.install_view(EPOCH, 1, view_sharing, view_att_sharing);
                 mailboxes.push(mailbox);
                 if i == 0 {
                     gatherer = Some(combine);
@@ -289,7 +292,9 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
             // ---- the disk retention window is the same N ----
             let node0 = root.join("node0");
             let store = ShareFileStore::new(node0.clone());
-            store.persist(EPOCH, 2, &d1.shares[0], gen1.output(), 1).expect("persist generation 2");
+            store
+                .persist(EPOCH, 2, &d1.shares[0], gen1.output(), &d1.att_shares[0], gen1.att_output(), 1)
+                .expect("persist generation 2");
             assert_eq!(
                 sharefile::list_shares(&node0, EPOCH).expect("list"),
                 vec![2],

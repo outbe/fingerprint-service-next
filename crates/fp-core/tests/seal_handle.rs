@@ -1,11 +1,13 @@
-//! The seal-handle signature (sealing plan phase 3): the committee threshold-signs a
-//! batch handle with the **epoch OPRF key `PK_e`** it already holds as shares, separated
-//! from the OPRF only by [`FpSuite::DST_SEAL`].
+//! The seal-handle signature: the committee threshold-signs a batch handle with the epoch's
+//! **attestation key `s_e`** (`PK_att`), a second polynomial dealt beside the OPRF key `k_e`,
+//! under [`FpSuite::DST_SEAL`].
 //!
 //! These tests pin the two things the BDP's verifier depends on: the exact curve point the
 //! handle message hashes to under our tag (against a vector produced by *arkworks*, the
-//! library on the consumer side), and that a handle signature and an OPRF evaluation under
-//! the same key never cross-verify.
+//! library on the consumer side), and that the OPRF key can never produce a handle — the
+//! OPRF evaluates caller-chosen points, so `k_e·H2C(m, DST_SEAL)` is obtainable by anyone,
+//! and the only thing that keeps it from being a certificate is that certificates verify
+//! under `PK_att`, not `PK_e`.
 
 use commonware_cryptography::bls12381::{
     dkg::feldman_desmedt as dkg,
@@ -81,20 +83,20 @@ fn handle_point_matches_the_arkworks_vector() {
     assert_eq!(hex::encode(PsoFpV1::compress(&p)), HANDLE_POINT_HEX);
 }
 
-/// The full committee path: `t` nodes each sign the message with their share, the shards
-/// combine, and the combined signature verifies under `PK_e` — and is **subset-agnostic**
+/// The full committee path: `t` nodes each sign the message with their attestation share,
+/// the shards combine, and the combined signature verifies under `PK_att` — and is **subset-agnostic**
 /// and deterministic, which is what lets a lost response be re-signed to the same bytes.
 #[test]
 fn threshold_handle_signature_round_trips_and_is_deterministic() {
     let mut rng = StdRng::seed_from_u64(0x5EA1);
     let (sharing, shares) = dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::default(), NZU32!(7));
-    let pk_e = sharing.public();
+    let pk_att = sharing.public();
     let msg = pinned_message();
 
     // Subset {0..5} — the first `t = 5` of the 7 members.
     let parts: Vec<_> = shares[0..5].iter().map(|s| PsoFpV1::sign_handle_partial(s, &msg)).collect();
     let sig = PsoFpV1::combine_handle(&sharing, &parts).expect("combine handle");
-    assert!(PsoFpV1::verify_handle(pk_e, &msg, &sig), "combined handle must verify under PK_e");
+    assert!(PsoFpV1::verify_handle(pk_att, &msg, &sig), "combined handle must verify under PK_att");
     assert_eq!(PsoFpV1::compress(&sig).len(), 48, "a handle signature is a compressed G1 point");
 
     // A different `t`-subset recovers the SAME signature (no nonce in threshold BLS), so
@@ -132,45 +134,47 @@ fn a_handle_signed_under_another_epoch_key_fails() {
     assert!(!PsoFpV1::verify_handle(sharing_a.public(), &other_day, &sig), "day is bound");
 }
 
-/// Domain separation is the whole reason no separate signing key is needed: with ONE
-/// `k_e`, a handle signature and an OPRF evaluation of the same bytes are different
-/// objects, and neither verifier accepts the other's.
+/// The reason the attestation key exists: the OPRF server multiplies `k_e` into whatever
+/// point the caller supplies, so a caller that submits `H2C(m, DST_SEAL)` walks away with
+/// `k_e·H_seal(m)` — a valid signature over `m` under `PK_e`. With one key that would be a
+/// forged certificate. With two independent keys it verifies under `PK_e` only, never under
+/// `PK_att`, and no OPRF query can produce anything under `PK_att`.
 #[test]
-fn handle_and_oprf_signatures_do_not_cross_verify() {
+fn an_oprf_evaluation_of_the_seal_point_is_not_a_handle_under_pk_att() {
     let mut rng = StdRng::seed_from_u64(0x5EA3);
-    let (sharing, shares) = dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::default(), NZU32!(7));
-    let pk_e = sharing.public();
+    // Two independent polynomials, as the DKG ceremony deals them.
+    let (oprf_sharing, oprf_shares) = dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::default(), NZU32!(7));
+    let (att_sharing, att_shares) = dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::default(), NZU32!(7));
+    let (pk_e, pk_att) = (oprf_sharing.public(), att_sharing.public());
+    assert_ne!(PsoFpV1::compress_key(pk_e), PsoFpV1::compress_key(pk_att), "two keys");
     let msg = pinned_message();
 
-    // The two points the same bytes hash to under the two tags are different to begin with.
+    // The attack: submit the seal point itself as a "blinded" OPRF input (rho = 1, or any
+    // rho — unblinding recovers the same value) and combine the committee's shards.
     let h_seal = PsoFpV1::handle_point(&msg);
-    let h_oprf = PsoFpV1::h1(&msg);
-    assert_ne!(PsoFpV1::compress(&h_seal), PsoFpV1::compress(&h_oprf), "tags separate the points");
-
-    // A committee handle signature: `[k_e]·H_seal(m)`.
-    let handle_parts: Vec<_> = shares[0..5].iter().map(|s| PsoFpV1::sign_handle_partial(s, &msg)).collect();
-    let handle_sig = PsoFpV1::combine_handle(&sharing, &handle_parts).expect("combine handle");
-
-    // An OPRF round over the same bytes, unblinded (`rho = 1` is not needed — take the
-    // blinded form and verify against its own blinded point, which is the OPRF's own check).
     let rho = Scalar::random(&mut rng);
-    let b = PsoFpV1::blind(&h_oprf, &rho);
-    let oprf_parts: Vec<_> = shares[0..5].iter().map(|s| PsoFpV1::node_eval(s, &b)).collect();
-    let oprf_sigma = PsoFpV1::combine(&sharing, &oprf_parts).expect("combine oprf");
-    assert!(PsoFpV1::verify_combined(pk_e, &b, &oprf_sigma), "the OPRF round itself is sound");
+    let b = PsoFpV1::blind(&h_seal, &rho);
+    let oprf_parts: Vec<_> = oprf_shares[0..5].iter().map(|s| PsoFpV1::node_eval(s, &b)).collect();
+    let sigma = PsoFpV1::combine(&oprf_sharing, &oprf_parts).expect("combine oprf");
+    assert!(PsoFpV1::verify_combined(pk_e, &b, &sigma), "the OPRF round itself is sound");
+    let forged = PsoFpV1::unblind(&sigma, &rho);
+    assert!(
+        PsoFpV1::verify_handle(pk_e, &msg, &forged),
+        "under ONE key this would be a valid certificate: k_e·H_seal(m) verifies under PK_e"
+    );
+    assert!(
+        !PsoFpV1::verify_handle(pk_att, &msg, &forged),
+        "the OPRF path cannot produce a handle under PK_att"
+    );
 
-    // Neither verifier accepts the other's object.
+    // The real certificate is made with the attestation shares and verifies under PK_att
+    // alone; PK_e accepts nothing the attestation key signed.
+    let handle_parts: Vec<_> = att_shares[0..5].iter().map(|s| PsoFpV1::sign_handle_partial(s, &msg)).collect();
+    let handle_sig = PsoFpV1::combine_handle(&att_sharing, &handle_parts).expect("combine handle");
+    assert!(PsoFpV1::verify_handle(pk_att, &msg, &handle_sig));
+    assert!(!PsoFpV1::verify_handle(pk_e, &msg, &handle_sig), "a handle is not a statement under PK_e");
     assert!(
-        !PsoFpV1::verify_handle(pk_e, &msg, &oprf_sigma),
-        "an OPRF evaluation must not pass as a seal certificate"
+        !PsoFpV1::verify_combined(pk_att, &b, &sigma),
+        "an OPRF evaluation is not a statement under PK_att"
     );
-    assert!(
-        !PsoFpV1::verify_combined(pk_e, &h_oprf, &handle_sig),
-        "a handle signature must not pass as an OPRF evaluation of the same bytes"
-    );
-    // Even the unblinded OPRF output `[k_e]·H1(m)` — the closest thing to a signature the
-    // OPRF path can produce for these bytes — is not a handle signature.
-    let kp = PsoFpV1::unblind(&oprf_sigma, &rho);
-    assert!(!PsoFpV1::verify_handle(pk_e, &msg, &kp), "[k_e]·H1(m) is not [k_e]·H_seal(m)");
 }
-

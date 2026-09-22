@@ -270,10 +270,11 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
 
     // A placeholder seed view (see [`SEED_PLACEHOLDER_EPOCH`]): locally dealt, test-support
     // only, never Live/gathered — every REAL epoch reaches the actors via the driver.
-    let placeholder_sharing = LocalCommittee::<Suite>::generate(&mut context, b"boot-live-placeholder", N)
+    let placeholder = LocalCommittee::<Suite>::generate(&mut context, b"boot-live-placeholder", N)
         .expect("local placeholder dealing")
-        .dealt_key()
-        .sharing;
+        .dealt_key();
+    let placeholder_sharing = placeholder.sharing;
+    let placeholder_att_sharing = placeholder.att_sharing;
 
     // ---- per node: the ONE merged Evaluate actor with an EMPTY share ring (nothing exists
     // before the boot rounds), + the lifecycle bridge that promotes epochs from directory
@@ -291,6 +292,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
                 node: FpNode::<Suite>::new(), // empty ring: gen-0 arrives via the driver
                 epoch: SEED_PLACEHOLDER_EPOCH,
                 sharing: placeholder_sharing.clone(),
+                att_sharing: placeholder_att_sharing.clone(),
                 members: members.clone(),
                 need: N,
                 timeout: COMBINE_TIMEOUT,

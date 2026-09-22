@@ -156,9 +156,24 @@ fn keyring_rings_generations_and_forgets_all() {
         Err(NodeError::UnknownGeneration(EPOCH, 9))
     ));
 
+    // The attestation share rides beside the OPRF share of its generation: absent until
+    // installed, then a Live lookup returns it, and it is pruned with its generation.
+    assert!(matches!(node.live_att_share_cloned(EPOCH, 0), Err(NodeError::UnknownGeneration(EPOCH, 0))));
+    node.install_att_share(EPOCH, 0, g0.att_shares[0].clone());
+    node.install_att_share(EPOCH, 7, g0.att_shares[0].clone()); // no OPRF share at 7 ⇒ dropped
+    assert_eq!(
+        node.live_att_share_cloned(EPOCH, 0).expect("installed").public::<fp_core::MinSig>(),
+        g0.att_shares[0].public::<fp_core::MinSig>()
+    );
+    assert!(matches!(node.live_att_share_cloned(EPOCH, 7), Err(NodeError::UnknownGeneration(EPOCH, 7))));
+
     // The ring keeps the last GENERATIONS_RETAINED (3); installing gens 2, 3 evicts gen 0.
     node.install_epoch(EPOCH, 2, g0.shares[1].clone(), EpochStatus::Pending);
     node.install_epoch(EPOCH, 3, g1.shares[1].clone(), EpochStatus::Pending);
+    assert!(
+        matches!(node.live_att_share_cloned(EPOCH, 0), Err(NodeError::UnknownGeneration(EPOCH, 0))),
+        "the attestation share aged out with its generation"
+    );
     assert!(
         matches!(
             node.evaluate_wire(EPOCH, 0, &[b_wire.as_slice()]),

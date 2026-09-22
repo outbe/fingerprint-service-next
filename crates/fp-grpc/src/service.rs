@@ -32,9 +32,11 @@
 //!
 //! Both `SealBatch` and `GetSealedBatch` return the **seal certificate** (`fs_epoch`,
 //! `worldwide_day`, `group_key`, `dst`, `handle_sig`): the committee threshold-signs the
-//! batch's handle with the epoch key `PK_e` it already holds as shares, under the
-//! seal-specific hash-to-curve domain [`DST_SEAL`](fp_core::FpSuite::DST_SEAL) — no separate
-//! signing key, no `PK_att` ceremony.
+//! batch's handle with the epoch's **attestation key** `s_e` — the second polynomial of the
+//! epoch's DKG ceremony, beside the OPRF key `k_e` — under the hash-to-curve domain
+//! [`DST_SEAL`](fp_core::FpSuite::DST_SEAL). `group_key` is therefore `PK_att`, never
+//! `PK_e`: the OPRF key evaluates caller-chosen points, so a signature under it would be
+//! obtainable through the OPRF path.
 //!
 //! **It is made once, at seal time, and lands in replicated state.** After the seal applies,
 //! this node builds the `v3` handle message from the finalized record and the **live** signing
@@ -239,14 +241,14 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
                 }
             };
         // Re-verify the exact wire bytes under the exact rule the enclave will apply — decode
-        // (which is the S2 validation) then `e(sig, G2) == e(H2C(msg, dst), PK_e)`. The backend
+        // (which is the S2 validation) then `e(sig, G2) == e(H2C(msg, dst), PK_att)`. The backend
         // verified its own result too; this is the check over the octets that actually leave
         // the process, which is the artefact the other repo consumes. It also spares consensus
         // a command its apply would only reject.
         if !PsoFpV1::verify_handle_bytes(&certificate.group_key, &message, &certificate.signature) {
             warn!(
                 fs_epoch,
-                "SealBatch: the committee's seal certificate did not verify under PK_e; withholding it"
+                "SealBatch: the committee's seal certificate did not verify under PK_att; withholding it"
             );
             return None;
         }
@@ -933,7 +935,7 @@ mod tests {
         assert!(resp.sealed);
         assert_eq!(resp.fs_epoch, EPOCH_V1, "the epoch the certificate was signed under");
         assert_eq!(resp.worldwide_day, SEAL_DAY, "the day the committee dated the batch to");
-        assert_eq!(resp.group_key.len(), 96, "PK_e is a compressed G2 point");
+        assert_eq!(resp.group_key.len(), 96, "PK_att is a compressed G2 point");
         assert_eq!(resp.handle_sig.len(), 48, "the handle signature is a compressed G1 point");
         assert_eq!(
             resp.dst.as_str(),

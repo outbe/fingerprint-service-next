@@ -61,14 +61,15 @@ impl GenerationSink for EvalSink {
         epoch: u32,
         generation: u32,
         share: Share,
+        att_share: Share,
     ) -> Result<(), SinkClosed> {
-        self.mailbox.install_generation(epoch, generation, share).await.map_err(|_| SinkClosed)?;
+        self.mailbox.install_generation(epoch, generation, share, att_share).await.map_err(|_| SinkClosed)?;
         let _ = self.installed.unbounded_send(epoch);
         Ok(())
     }
 
-    fn install_view(&mut self, epoch: u32, generation: u32, sharing: Sharing<Var>) {
-        self.mailbox.install_view(epoch, generation, sharing);
+    fn install_view(&mut self, epoch: u32, generation: u32, sharing: Sharing<Var>, att_sharing: Sharing<Var>) {
+        self.mailbox.install_view(epoch, generation, sharing, att_sharing);
     }
 }
 
@@ -117,9 +118,11 @@ where
             dealer_set,
             player_set,
             prior_share,
+            prior_att_share,
             round,
             namespace,
             previous,
+            previous_att,
             phase_timeout,
             agreement,
             min_acks,
@@ -138,9 +141,11 @@ where
                 dealer_set,
                 player_set,
                 prior_share,
+                prior_att_share,
                 round,
                 namespace,
                 previous,
+                previous_att,
                 phase_timeout,
                 agreement,
                 store,
@@ -150,7 +155,14 @@ where
             .run()
         });
         match handle.await {
-            Ok(Ok(s)) => Ok(RoundOutput { sharing: s.sharing, share: s.share, output: s.output }),
+            Ok(Ok(s)) => Ok(RoundOutput {
+                sharing: s.sharing,
+                share: s.share,
+                output: s.output,
+                att_sharing: s.att_sharing,
+                att_share: s.att_share,
+                att_output: s.att_output,
+            }),
             Ok(Err(e)) => Err(RoundError::Ceremony(e.to_string())),
             Err(e) => Err(RoundError::Task(format!("{e:?}"))),
         }
@@ -183,9 +195,9 @@ pub struct StrayTranscriptServer {
 
 impl StrayFetchResponder for StrayTranscriptServer {
     fn respond(&self, round: u64, frame: &[u8]) -> Option<Vec<u8>> {
-        let digest = fp_p2p::decode_fetch_request(frame)?;
-        let (_, raw) = self.store.load_logs(round).into_iter().find(|(d, _)| *d == digest)?;
-        Some(fp_p2p::encode_fetch_response(&raw))
+        let (lane, digest) = fp_p2p::decode_fetch_request(frame)?;
+        let (_, raw) = self.store.load_logs(lane.round(round)).into_iter().find(|(d, _)| *d == digest)?;
+        Some(fp_p2p::encode_fetch_response(lane, &raw))
     }
 }
 
@@ -222,23 +234,18 @@ mod tests {
     /// shape, shared across both attempts (a retry consults the same pinned agreement).
     #[derive(Clone, Default)]
     struct PinningAgreement {
-        pinned: Arc<Mutex<Option<QualifiedLogs<Suite>>>>, // test oracle, not production actor style
+        /// round → pinned set (both lanes pin their own round). Test oracle, not production
+        /// actor style.
+        pinned: Arc<Mutex<std::collections::BTreeMap<u64, QualifiedLogs<Suite>>>>,
     }
 
     impl DkgAgreement for PinningAgreement {
         async fn agree(
             &self,
-            _round: u64,
+            round: u64,
             mine: QualifiedLogs<Suite>,
         ) -> Result<QualifiedLogs<Suite>, AgreementError> {
-            let mut g = self.pinned.lock().unwrap();
-            match &*g {
-                Some(c) => Ok(c.clone()),
-                None => {
-                    *g = Some(mine.clone());
-                    Ok(mine)
-                }
-            }
+            Ok(self.pinned.lock().unwrap().entry(round).or_insert(mine).clone())
         }
     }
 
@@ -349,9 +356,11 @@ mod tests {
                         dealer_set: ds,
                         player_set: ps,
                         prior_share: None,
+                        prior_att_share: None,
                         round,
                         namespace: ns,
                         previous: None,
+                        previous_att: None,
                         phase_timeout: timeout,
                         agreement: ag,
                         store: st,
@@ -372,11 +381,12 @@ mod tests {
             // The residual's precondition: the round is pinned and each completed node
             // holds every pinned transcript DURABLY — but no ceremony is running anywhere
             // (the handles above all returned), so nothing in the old world would serve.
-            let pinned =
-                agreement.pinned.lock().unwrap().clone().expect("attempt 1 pinned a set");
-            assert_eq!(pinned.len(), 3, "the full dealer set must be pinned");
-            for (i, store) in stores.iter().enumerate().take(3) {
-                assert_eq!(store.load_logs(round).len(), 3, "node {i} holds the transcripts");
+            for lane in fp_p2p::KeyLane::ALL {
+                let pinned = agreement.pinned.lock().unwrap().get(&lane.round(round)).cloned();
+                assert_eq!(pinned.map(|s| s.len()), Some(3), "the full dealer set must be pinned ({lane:?})");
+                for (i, store) in stores.iter().enumerate().take(3) {
+                    assert_eq!(store.load_logs(lane.round(round)).len(), 3, "node {i} holds the {lane:?} transcripts");
+                }
             }
 
             // ----- Attempt 2: node 3 (wiped store) retries alone -----
@@ -404,9 +414,11 @@ mod tests {
                         dealer_set: ds,
                         player_set: ps,
                         prior_share: None,
+                        prior_att_share: None,
                         round,
                         namespace: ns,
                         previous: None,
+                        previous_att: None,
                         phase_timeout: timeout,
                         agreement: ag,
                         store: st,
@@ -422,11 +434,14 @@ mod tests {
             // The straggler converged on the PINNED key, and every fetched transcript was
             // persisted on receipt (its wiped store ends the round holding the full set).
             assert_eq!(*share.sharing.public(), pk_e, "straggler diverged from the pinned PK_e");
-            assert_eq!(
-                stores[3].load_logs(round).len(),
-                3,
-                "fetched pinned transcripts must be durable on the straggler"
-            );
+            for lane in fp_p2p::KeyLane::ALL {
+                assert_eq!(
+                    stores[3].load_logs(lane.round(round)).len(),
+                    3,
+                    "fetched pinned transcripts must be durable on the straggler ({lane:?})"
+                );
+            }
+            assert_eq!(*share.att_sharing.public(), *committee[0].att_sharing.public(), "straggler diverged from the pinned PK_att");
 
             // And the share is a REAL member of the pinned sharing: t = quorum(4) = 3
             // shards — two committee shares + the straggler's — combine to a σ that

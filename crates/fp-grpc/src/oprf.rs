@@ -109,10 +109,14 @@ impl NodeBackend<Suite> for LocalNode {
     }
 }
 
-/// A committee serving a single epoch: the public sharing + the in-process gateway.
+/// A committee serving a single epoch: the public OPRF sharing + the in-process gateway
+/// over the OPRF shares, and the attestation sharing + a second gateway over the
+/// attestation shares (what handles are signed with).
 struct EpochCommittee {
     sharing: Sharing<Var>,
     gateway: Gateway<Suite, LocalNode>,
+    att_sharing: Sharing<Var>,
+    att_gateway: Gateway<Suite, LocalNode>,
 }
 
 /// The in-process OPRF reference backend: one committee per served epoch. It
@@ -126,17 +130,28 @@ impl InProcessOprf {
     /// Build a single-epoch committee from a **pre-dealt** key — lets a test control the
     /// DKG and compute a reference `F` independently.
     pub fn from_dealt(epoch: u32, dealt: &DealtKey<Suite>) -> Self {
-        let backends = dealt
-            .shares
-            .iter()
-            .map(|s| {
-                let mut node = FpNode::new();
-                node.install_epoch(epoch, 0, s.clone(), EpochStatus::Live);
-                LocalNode { node }
-            })
-            .collect();
+        let nodes_over = |shares: &[fp_core::Share]| -> Vec<LocalNode> {
+            shares
+                .iter()
+                .map(|s| {
+                    let mut node = FpNode::new();
+                    node.install_epoch(epoch, 0, s.clone(), EpochStatus::Live);
+                    LocalNode { node }
+                })
+                .collect()
+        };
         let mut committees = BTreeMap::new();
-        committees.insert(epoch, EpochCommittee { sharing: dealt.sharing.clone(), gateway: Gateway::new(backends) });
+        committees.insert(
+            epoch,
+            EpochCommittee {
+                sharing: dealt.sharing.clone(),
+                gateway: Gateway::new(nodes_over(&dealt.shares)),
+                // The attestation shares ride a ring of their own here: the in-process
+                // `NodeBackend` seam evaluates whatever share its ring holds at generation 0.
+                att_sharing: dealt.att_sharing.clone(),
+                att_gateway: Gateway::new(nodes_over(&dealt.att_shares)),
+            },
+        );
         Self { committees }
     }
 
@@ -178,8 +193,8 @@ impl InProcessOprf {
     }
 
     /// Threshold-sign a seal handle in process: hash the message under `DST_SEAL`, gather the
-    /// committee's shards for it through the same in-process gateway the OPRF uses, combine,
-    /// and verify under `PK_e`.
+    /// committee's ATTESTATION shards for it through the in-process gateway over the
+    /// attestation shares, combine against the attestation sharing, and verify under `PK_att`.
     ///
     /// Reference-backend caveat, deliberate: the nodes here are handed the already-hashed
     /// point (the in-process `NodeBackend` seam takes points, not cursors), whereas over the
@@ -191,17 +206,17 @@ impl InProcessOprf {
         let committee = self.committees.get(&fs_epoch).ok_or(OprfBackendError::UnknownEpoch { epoch: fs_epoch })?;
         let point = Suite::handle_point(message);
         let combined = committee
-            .gateway
-            .combine(&committee.sharing, fs_epoch, &[point])
+            .att_gateway
+            .combine(&committee.att_sharing, fs_epoch, &[point])
             .map_err(|e| OprfBackendError::Failed(format!("handle combine failed: {e:?}")))?;
         let signature = *combined.first().ok_or_else(|| OprfBackendError::Failed("no handle signature".into()))?;
-        let pk_e: &GroupKey<Suite> = committee.sharing.public();
+        let pk_att: &GroupKey<Suite> = committee.att_sharing.public();
         // The seam's contract: never return a certificate this node could not verify.
-        if !Suite::verify_handle(pk_e, message, &signature) {
-            return Err(OprfBackendError::Failed("handle signature failed PK_e verification".into()));
+        if !Suite::verify_handle(pk_att, message, &signature) {
+            return Err(OprfBackendError::Failed("handle signature failed PK_att verification".into()));
         }
         Ok(HandleCertificate {
-            group_key: Suite::compress_key(pk_e),
+            group_key: Suite::compress_key(pk_att),
             dst: String::from_utf8(Suite::DST_SEAL.to_vec()).expect("DST_SEAL is ASCII"),
             signature: Suite::compress(&signature),
         })

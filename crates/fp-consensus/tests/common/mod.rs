@@ -39,6 +39,8 @@ impl ShareStore for MemShareStore {
         _generation: u32,
         _share: &Share,
         _output: &DkgOutput,
+        _att_share: &Share,
+        _att_output: &DkgOutput,
         _keep: usize,
     ) -> Result<(), String> {
         Ok(())
@@ -72,12 +74,13 @@ impl GenerationSink for EvalSink {
         epoch: u32,
         generation: u32,
         share: Share,
+        att_share: Share,
     ) -> Result<(), SinkClosed> {
-        self.0.install_generation(epoch, generation, share).await.map_err(|_| SinkClosed)
+        self.0.install_generation(epoch, generation, share, att_share).await.map_err(|_| SinkClosed)
     }
 
-    fn install_view(&mut self, epoch: u32, generation: u32, sharing: Sharing<Var>) {
-        self.0.install_view(epoch, generation, sharing);
+    fn install_view(&mut self, epoch: u32, generation: u32, sharing: Sharing<Var>, att_sharing: Sharing<Var>) {
+        self.0.install_view(epoch, generation, sharing, att_sharing);
     }
 }
 
@@ -107,9 +110,11 @@ where
             dealer_set,
             player_set,
             prior_share,
+            prior_att_share,
             round,
             namespace,
             previous,
+            previous_att,
             phase_timeout,
             agreement,
             min_acks,
@@ -125,9 +130,11 @@ where
                 dealer_set,
                 player_set,
                 prior_share,
+                prior_att_share,
                 round,
                 namespace,
                 previous,
+                previous_att,
                 phase_timeout,
                 agreement,
                 store,
@@ -147,5 +154,12 @@ where
 /// Convert an externally-run ceremony's [`DkgShare`] into the seam's [`RoundOutput`]
 /// (field-identical mirror) — for seeding [`KeyringDriver::initial`].
 pub fn to_round_output(s: DkgShare) -> RoundOutput {
-    RoundOutput { sharing: s.sharing, share: s.share, output: s.output }
+    RoundOutput {
+        sharing: s.sharing,
+        share: s.share,
+        output: s.output,
+        att_sharing: s.att_sharing,
+        att_share: s.att_share,
+        att_output: s.att_output,
+    }
 }

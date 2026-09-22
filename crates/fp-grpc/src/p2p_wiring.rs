@@ -135,7 +135,7 @@ fn grpc_front_door_over_p2p_committee() {
                     me: pk.clone(),
                     node,
                     epoch,
-                    sharing: dealt.sharing.clone(),
+                    sharing: dealt.sharing.clone(), att_sharing: dealt.att_sharing.clone(),
                     members: g_members.clone(),
                     need,
                     timeout: Duration::from_secs(5),

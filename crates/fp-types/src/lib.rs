@@ -115,6 +115,25 @@ pub const fn key_round(epoch: u32, generation: u32) -> u64 {
     (epoch as u64) << 32 | generation as u64
 }
 
+/// The bit that marks the **attestation lane** of a DKG round in the agreement / transcript
+/// namespace. One ceremony deals two independent polynomials per `(epoch, generation)` — the
+/// OPRF key `k_e` and the attestation key `s_e` — and each lane pins its own qualified-log
+/// set and persists its own transcripts, so the attestation lane's agreement round is
+/// [`att_round`]`(key_round(epoch, generation))`. Epochs are week numbers, so bit 63 of the
+/// packed id is never an epoch bit; [`round_epoch`] masks it back off.
+pub const ATT_LANE_BIT: u64 = 1 << 63;
+
+/// The attestation lane's agreement / transcript round for a base [`key_round`].
+pub const fn att_round(round: u64) -> u64 {
+    round | ATT_LANE_BIT
+}
+
+/// The epoch a round id (either lane) belongs to — the inverse of [`key_round`]'s packing
+/// with the lane bit ignored.
+pub const fn round_epoch(round: u64) -> u32 {
+    ((round & !ATT_LANE_BIT) >> 32) as u32
+}
+
 /// The production OPRF suite: BLS12-381 MinSig, `N3f1`, BN254 Poseidon2 finalization.
 pub type Suite = fp_core::PsoFpV1;
 
@@ -141,12 +160,17 @@ mod tests {
     #[test]
     fn key_round_is_collision_free() {
         let pairs =
-            [(0u32, 0u32), (0, 1), (0, 2), (1, 0), (1, 1), (2907, 0), (2907, 1), (2908, 0), (u32::MAX, u32::MAX)];
+            [(0u32, 0u32), (0, 1), (0, 2), (1, 0), (1, 1), (2907, 0), (2907, 1), (2908, 0), (i32::MAX as u32, u32::MAX)];
         let rounds: Vec<u64> = pairs.iter().map(|&(e, g)| key_round(e, g)).collect();
         for (i, a) in rounds.iter().enumerate() {
             for (j, b) in rounds.iter().enumerate() {
                 assert_eq!(i == j, a == b, "key_round{:?} vs key_round{:?}", pairs[i], pairs[j]);
+                assert_ne!(*a, super::att_round(*b), "the attestation lane never collides with a base round");
             }
+        }
+        for &(e, g) in &pairs {
+            assert_eq!(super::round_epoch(key_round(e, g)), e);
+            assert_eq!(super::round_epoch(super::att_round(key_round(e, g))), e, "the lane bit is not an epoch bit");
         }
         // The epoch-0 slice matches the legacy flat rounds (boot round 0, reshare round = g).
         assert_eq!(key_round(0, 0), 0);

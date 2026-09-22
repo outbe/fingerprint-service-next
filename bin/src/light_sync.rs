@@ -76,7 +76,7 @@ pub async fn boot_probe(
     let mut held = BTreeMap::from([(epoch, generation)]);
     for e in boot_probe_targets(epoch) {
         if let Ok(Some(f)) = client.fetch(e, canonical_window(e).0).await {
-            mailbox.install_view(e, f.generation, f.sharing);
+            mailbox.install_view(e, f.generation, f.sharing, f.att_sharing);
             held.insert(e, f.generation);
         }
     }
@@ -126,7 +126,7 @@ pub async fn run_directory_sync<E: Clock>(
                         // `install_view` reuses the Evaluate actor's stored `members` — every
                         // epoch shares the SAME committee, only the key material differs — so
                         // no member list needs to be threaded through here.
-                        mailbox.install_view(e, f.generation, f.sharing);
+                        mailbox.install_view(e, f.generation, f.sharing, f.att_sharing);
                         held.insert(e, f.generation);
                     }
                 }
@@ -274,7 +274,7 @@ mod tests {
             let mut dir = EpochDirectory::<Suite>::new();
             for e in 1..=3u32 {
                 let (opens, expires) = canonical_window(e);
-                assert!(dir.finalize_epoch(e, 0, &dealt.sharing, &members, opens, expires).unwrap().is_yes());
+                assert!(dir.finalize_epoch(e, 0, &dealt.sharing, &dealt.att_sharing, &members, opens, expires).unwrap().is_yes());
             }
             let (srv_tx, srv_rx) =
                 oracle.control(dir_pk.clone()).register(DIR_CH, quota).await.unwrap();
@@ -300,7 +300,7 @@ mod tests {
                     me: light_pk,
                     node: FpNode::<Suite>::new(),
                     epoch: 3,
-                    sharing: dealt.sharing.clone(),
+                    sharing: dealt.sharing.clone(), att_sharing: dealt.att_sharing.clone(),
                     members: node_pks
                         .iter()
                         .cloned()

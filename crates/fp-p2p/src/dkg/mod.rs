@@ -4,7 +4,10 @@
 //! Player** of commonware's Feldman–Desmedt protocol, exchanges the protocol
 //! messages over p2p, and finalizes **only its own share** `s_{e,i}`. The group
 //! key `k_e` is the sum of the dealers' secrets and is **never assembled
-//! anywhere** — no process ever holds it (S1). This replaces the single-process
+//! anywhere** — no process ever holds it (S1). Every ceremony runs the protocol
+//! twice in lockstep — two **lanes** ([`KeyLane`]) over the one channel — so an
+//! epoch is born with two independent keys: the OPRF key `k_e` and the attestation
+//! key `s_e` that seal handles and epoch entries are signed with. This replaces the single-process
 //! `fp_state::management::dkg::LocalCommittee::generate` (a trusted-dealer simulation)
 //! for any real deployment.
 //!
@@ -87,7 +90,7 @@ mod frame;
 mod phases;
 
 pub use ceremony::{Ceremony, DkgError, DkgOutput, DkgShare, ShareStore};
-pub use frame::{decode_fetch_request, encode_fetch_response};
+pub use frame::{decode_fetch_request, encode_fetch_response, KeyLane};
 pub use phases::{log_unfinalizable, Unfinalizable};
 
 #[cfg(test)]

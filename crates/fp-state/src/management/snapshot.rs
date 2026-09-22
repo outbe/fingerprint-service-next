@@ -46,7 +46,9 @@ use super::state::QualifiedLogs;
 /// discipline as the `Command` wire tags): a restore that mis-reads a body would serve a wrong
 /// directory. A body written with any other version is refused on the recovery path with an
 /// operator message — never decoded on a best-effort basis.
-pub const SNAPSHOT_FORMAT: u8 = 1;
+///
+/// Version 2 adds each generation's attestation sharing after its OPRF sharing.
+pub const SNAPSHOT_FORMAT: u8 = 2;
 
 /// The management-half bookkeeping maps, as stored (`acks`, `destroyed`, `dkg_agreements`).
 type Acks = BTreeMap<u32, BTreeSet<u32>>;
@@ -99,6 +101,9 @@ pub struct SnapshotGeneration<S: FpSuite> {
     /// The finalized public sharing (`PK_e` + the commitment polynomial) — every `Y_i` is
     /// re-derived from it on restore.
     pub sharing: Sharing<S::Variant>,
+    /// The finalized attestation sharing (`PK_att` + its commitment polynomial) — every
+    /// `Y_att_i` is re-derived from it on restore.
+    pub att_sharing: Sharing<S::Variant>,
     /// Committee members as `(node_id, endpoint, ed25519 p2p key)`.
     pub members: Vec<(u32, String, IdentityPublic<S>)>,
 }
@@ -159,6 +164,7 @@ impl<S: FpSuite> Write for MgmtSnapshot<S> {
                 g.opens_day.write(buf);
                 g.expires_day.write(buf);
                 g.sharing.write(buf);
+                g.att_sharing.write(buf);
                 write_members::<S>(&g.members, buf);
             }
         }
@@ -184,6 +190,7 @@ impl<S: FpSuite> EncodeSize for MgmtSnapshot<S> {
                                     + g.opens_day.encode_size()
                                     + g.expires_day.encode_size()
                                     + g.sharing.encode_size()
+                                    + g.att_sharing.encode_size()
                                     + members_size::<S>(&g.members)
                             })
                             .sum::<usize>()
@@ -223,16 +230,16 @@ impl<S: FpSuite> Read for MgmtSnapshot<S> {
                 let expires_day = u64::read(buf)?;
                 // The `Sharing` cfg is the one the mgmt `Command` codec uses (same bound, same
                 // mode version), so a snapshot can hold exactly what a command could carry.
-                let sharing = Sharing::<S::Variant>::read_cfg(
-                    buf,
-                    &(NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"), ModeVersion::v0()),
-                )?;
+                let cfg = (NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"), ModeVersion::v0());
+                let sharing = Sharing::<S::Variant>::read_cfg(buf, &cfg)?;
+                let att_sharing = Sharing::<S::Variant>::read_cfg(buf, &cfg)?;
                 let members = read_members::<S>(buf, "MgmtSnapshot")?;
                 generations.push(SnapshotGeneration {
                     generation,
                     opens_day,
                     expires_day,
                     sharing,
+                    att_sharing,
                     members,
                 });
             }
@@ -363,7 +370,7 @@ mod tests {
                         generation,
                         opens_day: epoch as u64 * 7,
                         expires_day: epoch as u64 * 7 + 27,
-                        sharing: d.sharing.clone(),
+                        sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
                         members: members(&d),
                     })
                     .collect(),
@@ -448,7 +455,7 @@ mod tests {
                 generation: 0,
                 opens_day: 0,
                 expires_day: 27,
-                sharing: d.sharing.clone(),
+                sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
                 members: members(&d),
             }],
         };
@@ -469,7 +476,7 @@ mod tests {
             generation,
             opens_day: 0,
             expires_day: 27,
-            sharing: d.sharing.clone(),
+            sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
             members: members(&d),
         };
         let bad_gens = MgmtSnapshot::<Suite> {

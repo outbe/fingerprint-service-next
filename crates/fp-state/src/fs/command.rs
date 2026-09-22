@@ -120,8 +120,10 @@ pub enum FsCommand<S: FpSuite> {
         opens_day: u64,
         /// Last valid day (`e_end + W`).
         expires_day: u64,
-        /// The finalized public sharing (`PK_e` + each `Y_{e,i}`).
+        /// The finalized public OPRF sharing (`PK_e` + each `Y_{e,i}`).
         sharing: Sharing<S::Variant>,
+        /// The finalized public attestation sharing (`PK_att` + each `Y_att_{e,i}`).
+        att_sharing: Sharing<S::Variant>,
         /// Committee members `(node_id, endpoint, ed25519 p2p public key)`. The p2p key is
         /// published so a storage-less light node can gateway to the committee.
         members: Vec<(u32, String, IdentityPublic<S>)>,
@@ -165,13 +167,14 @@ impl<S: FpSuite> Clone for FsCommand<S> {
                 signature: *signature,
             },
             FsCommand::Evict { fs_epoch } => FsCommand::Evict { fs_epoch: *fs_epoch },
-            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
+            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
                 FsCommand::Finalize {
                     epoch: *epoch,
                     generation: *generation,
                     opens_day: *opens_day,
                     expires_day: *expires_day,
                     sharing: sharing.clone(),
+                    att_sharing: att_sharing.clone(),
                     members: members.clone(),
                 }
             }
@@ -214,13 +217,14 @@ impl<S: FpSuite> Write for FsCommand<S> {
                 TAG_EVICT.write(buf);
                 fs_epoch.write(buf);
             }
-            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
+            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
                 TAG_FINALIZE.write(buf);
                 epoch.write(buf);
                 generation.write(buf);
                 opens_day.write(buf);
                 expires_day.write(buf);
                 sharing.write(buf);
+                att_sharing.write(buf);
                 write_members::<S>(members, buf);
             }
             FsCommand::DestructionAck { epoch, node_id } => {
@@ -244,12 +248,13 @@ impl<S: FpSuite> EncodeSize for FsCommand<S> {
             FsCommand::Seal { .. } => LoaderContext::SIZE + 4 + 8 + 32 + 20 + 32,
             FsCommand::Certify { .. } => LoaderContext::SIZE + 4 + 4 + 96 + 48,
             FsCommand::Evict { .. } => 4,
-            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
+            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
                 epoch.encode_size()
                     + generation.encode_size()
                     + opens_day.encode_size()
                     + expires_day.encode_size()
                     + sharing.encode_size()
+                    + att_sharing.encode_size()
                     + members_size::<S>(members)
             }
             FsCommand::DestructionAck { epoch, node_id } => epoch.encode_size() + node_id.encode_size(),
@@ -294,12 +299,11 @@ impl<S: FpSuite> Read for FsCommand<S> {
                 let generation = u32::read(buf)?;
                 let opens_day = u64::read(buf)?;
                 let expires_day = u64::read(buf)?;
-                let sharing = Sharing::<S::Variant>::read_cfg(
-                    buf,
-                    &(NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"), ModeVersion::v0()),
-                )?;
+                let cfg = (NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"), ModeVersion::v0());
+                let sharing = Sharing::<S::Variant>::read_cfg(buf, &cfg)?;
+                let att_sharing = Sharing::<S::Variant>::read_cfg(buf, &cfg)?;
                 let members = read_members::<S>(buf, "FsCommand")?;
-                Ok(FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members })
+                Ok(FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members })
             }
             TAG_DESTRUCTION_ACK => {
                 let epoch = u32::read(buf)?;
@@ -399,7 +403,7 @@ mod tests {
             generation: 2,
             opens_day: 10,
             expires_day: 40,
-            sharing: d.sharing.clone(),
+            sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
             members: members_of(&d),
         });
     }
@@ -433,7 +437,7 @@ mod tests {
                     generation: 0,
                     opens_day: 0,
                     expires_day: 1,
-                    sharing: d.sharing.clone(),
+                    sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
                     members: members_of(&d),
                 },
                 3,
@@ -542,7 +546,7 @@ mod tests {
             generation: 2,
             opens_day: 10,
             expires_day: 40,
-            sharing: d.sharing.clone(),
+            sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
             members: members_of(&d),
         };
         assert_eq!(

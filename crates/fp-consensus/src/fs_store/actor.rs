@@ -386,7 +386,7 @@ mod tests {
                 generation: 0,
                 opens_day: 0,
                 expires_day: 27,
-                sharing: d.sharing.clone(),
+                sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
                 members: d
                     .shares
                     .iter()
@@ -456,7 +456,7 @@ mod tests {
                 generation: 0,
                 opens_day: 0,
                 expires_day: 27,
-                sharing: d.sharing.clone(),
+                sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
                 members: d
                     .shares
                     .iter()

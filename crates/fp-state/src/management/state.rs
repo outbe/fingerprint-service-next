@@ -63,8 +63,11 @@ pub enum Command<S: FpSuite> {
         opens_day: u64,
         /// Last valid day (`e_end + W`).
         expires_day: u64,
-        /// The finalized public sharing (`PK_e` + each `Y_{e,i}`).
+        /// The finalized public OPRF sharing (`PK_e` + each `Y_{e,i}`).
         sharing: Sharing<S::Variant>,
+        /// The finalized public attestation sharing (`PK_att` + each `Y_att_{e,i}`), dealt in
+        /// the same ceremony and resharded with it.
+        att_sharing: Sharing<S::Variant>,
         /// Committee members `(node_id, endpoint, ed25519 p2p public key)`. The p2p key is
         /// published so a storage-less light node can gateway to the committee.
         members: Vec<(u32, String, IdentityPublic<S>)>,
@@ -93,13 +96,14 @@ pub enum Command<S: FpSuite> {
 impl<S: FpSuite> Clone for Command<S> {
     fn clone(&self) -> Self {
         match self {
-            Command::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
+            Command::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
                 Command::Finalize {
                     epoch: *epoch,
                     generation: *generation,
                     opens_day: *opens_day,
                     expires_day: *expires_day,
                     sharing: sharing.clone(),
+                    att_sharing: att_sharing.clone(),
                     members: members.clone(),
                 }
             }
@@ -119,13 +123,14 @@ impl<S: FpSuite> Clone for Command<S> {
 impl<S: FpSuite> Write for Command<S> {
     fn write(&self, buf: &mut impl BufMut) {
         match self {
-            Command::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
+            Command::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
                 TAG_FINALIZE.write(buf);
                 epoch.write(buf);
                 generation.write(buf);
                 opens_day.write(buf);
                 expires_day.write(buf);
                 sharing.write(buf);
+                att_sharing.write(buf);
                 write_members::<S>(members, buf);
             }
             Command::DestructionAck { epoch, node_id } => {
@@ -145,12 +150,13 @@ impl<S: FpSuite> Write for Command<S> {
 impl<S: FpSuite> EncodeSize for Command<S> {
     fn encode_size(&self) -> usize {
         1 + match self {
-            Command::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
+            Command::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
                 epoch.encode_size()
                     + generation.encode_size()
                     + opens_day.encode_size()
                     + expires_day.encode_size()
                     + sharing.encode_size()
+                    + att_sharing.encode_size()
                     + members_size::<S>(members)
             }
             Command::DestructionAck { epoch, node_id } => epoch.encode_size() + node_id.encode_size(),
@@ -168,12 +174,11 @@ impl<S: FpSuite> Read for Command<S> {
                 let generation = u32::read(buf)?;
                 let opens_day = u64::read(buf)?;
                 let expires_day = u64::read(buf)?;
-                let sharing = Sharing::<S::Variant>::read_cfg(
-                    buf,
-                    &(NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"), ModeVersion::v0()),
-                )?;
+                let cfg = (NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"), ModeVersion::v0());
+                let sharing = Sharing::<S::Variant>::read_cfg(buf, &cfg)?;
+                let att_sharing = Sharing::<S::Variant>::read_cfg(buf, &cfg)?;
                 let members = read_members::<S>(buf, "Command")?;
-                Ok(Command::Finalize { epoch, generation, opens_day, expires_day, sharing, members })
+                Ok(Command::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members })
             }
             TAG_DESTRUCTION_ACK => {
                 let epoch = u32::read(buf)?;
@@ -253,8 +258,8 @@ impl<S: FpSuite> ManagementState<S> {
     /// so `Err` implies no snapshot is owed either.
     pub fn apply(&mut self, command: Command<S>) -> Result<Changed, CommitteeError> {
         match command {
-            Command::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
-                self.directory.finalize_epoch(epoch, generation, &sharing, &members, opens_day, expires_day)
+            Command::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
+                self.directory.finalize_epoch(epoch, generation, &sharing, &att_sharing, &members, opens_day, expires_day)
             }
             Command::DestructionAck { epoch, node_id } => {
                 // `BTreeSet::insert` reports whether this node had already acked — a duplicate
@@ -328,6 +333,7 @@ impl<S: FpSuite> ManagementState<S> {
                     e.epoch,
                     g.generation,
                     &g.sharing,
+                    &g.att_sharing,
                     &g.members,
                     g.opens_day,
                     g.expires_day,
@@ -405,7 +411,7 @@ mod tests {
             generation: 1,
             opens_day: 10,
             expires_day: 40,
-            sharing: d.sharing.clone(),
+            sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
             members,
         };
         let bytes = cmd.encode();

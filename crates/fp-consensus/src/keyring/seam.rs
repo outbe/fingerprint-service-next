@@ -29,9 +29,11 @@ use super::channel::RoundReceiver;
 /// monomorphic, like the driver they serve).
 pub type Variant = <PsoFpV1 as FpSuite>::Variant;
 
-/// The full Feldman–Desmedt round output for our suite: carries `PK_e` + the players.
-/// Feed a round's `output` back as [`RoundParams::previous`] (with its share as
-/// [`RoundParams::prior_share`]) to reshare the same `k_e`.
+/// The full Feldman–Desmedt output of one lane for our suite: carries that lane's public
+/// key + the players. Feed a round's `output` / `att_output` back as
+/// [`RoundParams::previous`] / [`RoundParams::previous_att`] (with its shares as
+/// [`RoundParams::prior_share`] / [`RoundParams::prior_att_share`]) to reshare the same
+/// `k_e` and `s_e`.
 pub type RoundDkgOutput = Output<Variant, PublicKey>;
 
 /// The generation sink is gone (the host's Evaluate actor closed) — a reliable install can
@@ -53,20 +55,22 @@ pub struct SinkClosed;
 ///   `(epoch, generation)` this host's own gathers pin, and if the sink is gone the host is
 ///   dead anyway and every round fails loudly on its own.
 pub trait GenerationSink {
-    /// Install a freshly-dealt share for `(epoch, generation)` into the host's share ring.
-    /// Reliable: `Err(SinkClosed)` only when the sink is gone.
+    /// Install a freshly-dealt OPRF `share` and attestation `att_share` for
+    /// `(epoch, generation)` into the host's share ring. Reliable: `Err(SinkClosed)` only
+    /// when the sink is gone.
     fn install_generation(
         &mut self,
         epoch: u32,
         generation: u32,
         share: Share,
+        att_share: Share,
     ) -> impl Future<Output = Result<(), SinkClosed>> + Send;
 
     /// Publish the pinned members-view for `(epoch, generation)` — the public `sharing`
-    /// (`PK_e` + each `Y_{e,i}`); the sink pairs it with its own retained committee list.
-    /// Called only after the crossover grace that follows a successful
-    /// [`install_generation`](Self::install_generation).
-    fn install_view(&mut self, epoch: u32, generation: u32, sharing: Sharing<Variant>);
+    /// (`PK_e` + each `Y_{e,i}`) and `att_sharing` (`PK_att` + each `Y_att_{e,i}`); the sink
+    /// pairs them with its own retained committee list. Called only after the crossover
+    /// grace that follows a successful [`install_generation`](Self::install_generation).
+    fn install_view(&mut self, epoch: u32, generation: u32, sharing: Sharing<Variant>, att_sharing: Sharing<Variant>);
 }
 
 /// One ceremony round's inputs — the exact payload the driver hands the round executor
@@ -88,16 +92,21 @@ pub struct RoundParams<S, A> {
     pub dealer_set: Set<PublicKey>,
     /// The player committee (public, identical across nodes; == dealers for our fleet).
     pub player_set: Set<PublicKey>,
-    /// `Some` only for a reshare: this node's share of the prior generation.
+    /// `Some` only for a reshare: this node's OPRF share of the prior generation.
     pub prior_share: Option<Share>,
+    /// `Some` only for a reshare: this node's attestation share of the prior generation.
+    pub prior_att_share: Option<Share>,
     /// The round number: the packed [`fp_types::key_round`]`(epoch, generation)` namespace
     /// (D1) — commits into the ceremony's round transcript AND tags the channel frames.
     pub round: u64,
     /// The DKG namespace (`P2P_NAMESPACE`).
     pub namespace: Vec<u8>,
-    /// `Some` only for a reshare: the prior round's full output (same `k_e` carried
-    /// forward). A fresh-key round (gen-0 boot, rollover) passes `None`.
+    /// `Some` only for a reshare: the prior round's full OPRF-lane output (same `k_e`
+    /// carried forward). A fresh-key round (gen-0 boot, rollover) passes `None`.
     pub previous: Option<RoundDkgOutput>,
+    /// `Some` only for a reshare: the prior round's attestation-lane output (same `s_e`
+    /// carried forward).
+    pub previous_att: Option<RoundDkgOutput>,
     /// Per-phase deadline inside the ceremony.
     pub phase_timeout: Duration,
     /// The agreement seam settling the round's canonical qualified-log set (the driver
@@ -114,10 +123,17 @@ pub struct RoundParams<S, A> {
 pub struct RoundOutput {
     /// `PK_e` + each `Y_{e,i}` (identical across honest nodes).
     pub sharing: Sharing<Variant>,
-    /// This node's secret share `s_{e,i}`.
+    /// This node's secret OPRF share of `k_e`.
     pub share: Share,
-    /// The full round output — feeds the next reshare as [`RoundParams::previous`].
+    /// The full OPRF-lane output — feeds the next reshare as [`RoundParams::previous`].
     pub output: RoundDkgOutput,
+    /// `PK_att` + each `Y_att_{e,i}` (identical across honest nodes).
+    pub att_sharing: Sharing<Variant>,
+    /// This node's secret attestation share of `s_e`.
+    pub att_share: Share,
+    /// The full attestation-lane output — feeds the next reshare as
+    /// [`RoundParams::previous_att`].
+    pub att_output: RoundDkgOutput,
 }
 
 /// Why a round failed for this node. Every variant is retryable from the driver's point of

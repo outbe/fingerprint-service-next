@@ -1844,6 +1844,7 @@ dependencies = [
  "fp-core",
  "fp-node",
  "fp-state",
+ "fp-types",
  "futures",
  "num-traits",
  "rand 0.10.2",

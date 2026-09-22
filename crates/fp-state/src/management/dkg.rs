@@ -2,7 +2,10 @@
 //! (spec-0004 §4 "Birth" / "Resharing").
 //!
 //! Drives commonware's synchronous **Feldman–Desmedt** protocol to mint a
-//! per-epoch key `k_e` as Shamir shares — `k_e` is **never reconstructed** (S1).
+//! per-epoch key `k_e` as Shamir shares — `k_e` is **never reconstructed** (S1) —
+//! and, in the same ceremony, the independent **attestation key** `s_e`
+//! (`PK_att = s_e·g2`, the key seal handles and epoch entries are signed with): a
+//! second polynomial dealt under the namespace suffix [`ATT_NAMESPACE_SUFFIX`].
 //! One round helper serves both:
 //!
 //! - **Initial DKG** ([`LocalCommittee::generate`]): `previous = None`, every
@@ -40,14 +43,28 @@ use super::error::CommitteeError;
 /// The commonware DKG output for a suite's variant + identity scheme.
 type Out<S> = Output<<S as FpSuite>::Variant, IdentityPublic<S>>;
 
+/// Appended to the DKG namespace for the attestation lane, so the two polynomials of one
+/// ceremony commit to distinct transcripts (`Info::new` binds the namespace) and a dealing,
+/// ack or log of one lane can never be mistaken for the other's.
+pub const ATT_NAMESPACE_SUFFIX: &[u8] = b"/att";
+
+/// The attestation lane's DKG namespace: `namespace ‖ "/att"`.
+pub fn att_namespace(namespace: &[u8]) -> Vec<u8> {
+    [namespace, ATT_NAMESPACE_SUFFIX].concat()
+}
+
 /// The finalized **public** view of a committee round: the network-wide sharing
 /// (`PK_e` + each `Y_{e,i}`) and the per-node shares. Co-locating the shares is a
 /// simulation convenience; in a real committee each node holds exactly one.
 pub struct DealtKey<S: FpSuite> {
     /// `PK_e` (`sharing.public()`) and each `Y_{e,i}` (`sharing.partial_public(i)`).
     pub sharing: Sharing<S::Variant>,
-    /// Per-node secret shares `s_{e,i}`, sorted by participant index.
+    /// Per-node secret shares of `k_e`, sorted by participant index.
     pub shares: Vec<Share>,
+    /// The attestation sharing: `PK_att` (`att_sharing.public()`) and each `Y_att_{e,i}`.
+    pub att_sharing: Sharing<S::Variant>,
+    /// Per-node secret shares of `s_e`, sorted by participant index (aligned with `shares`).
+    pub att_shares: Vec<Share>,
     /// The committee member identities (ordered).
     pub members: Set<IdentityPublic<S>>,
 }
@@ -67,13 +84,21 @@ pub enum MemberSpec {
 struct Node<S: FpSuite> {
     key: S::Identity,
     share: Share,
+    att_share: Share,
 }
 
 /// The local simulation state of a committee after a DKG / reshare round —
-/// retains the commonware [`Output`] and per-node secrets, so it can reshare.
+/// retains the commonware [`Output`]s of both lanes and per-node secrets, so it can reshare.
 pub struct LocalCommittee<S: FpSuite> {
     output: Out<S>,
+    att_output: Out<S>,
     nodes: Vec<Node<S>>,
+}
+
+/// One lane's finalized round: the [`Output`] and each player's share, keyed by identity.
+struct Lane<S: FpSuite> {
+    output: Out<S>,
+    shares: BTreeMap<IdentityPublic<S>, Share>,
 }
 
 impl<S: FpSuite> LocalCommittee<S> {
@@ -86,9 +111,9 @@ impl<S: FpSuite> LocalCommittee<S> {
         n: usize,
     ) -> Result<Self, CommitteeError> {
         let keys: Vec<S::Identity> = (0..n).map(|_| S::Identity::random(&mut *rng)).collect();
-        let dealers: Vec<(S::Identity, Option<Share>)> =
-            keys.iter().cloned().map(|k| (k, None)).collect();
-        Self::run_round(rng, namespace, 0, None, &dealers, &keys)
+        let dealers: Vec<(S::Identity, Option<Share>, Option<Share>)> =
+            keys.iter().cloned().map(|k| (k, None, None)).collect();
+        Self::run_round(rng, namespace, 0, None, None, &dealers, &keys)
     }
 
     /// **Reshare** the same `k_e` to a new committee described by `spec`:
@@ -104,7 +129,7 @@ impl<S: FpSuite> LocalCommittee<S> {
         spec: &[MemberSpec],
     ) -> Result<Self, CommitteeError> {
         let mut player_keys: Vec<S::Identity> = Vec::with_capacity(spec.len());
-        let mut dealers: Vec<(S::Identity, Option<Share>)> = Vec::new();
+        let mut dealers: Vec<(S::Identity, Option<Share>, Option<Share>)> = Vec::new();
         for m in spec {
             match m {
                 MemberSpec::Continuing(i) => {
@@ -112,7 +137,7 @@ impl<S: FpSuite> LocalCommittee<S> {
                         CommitteeError::Dkg(format!("reshare: no current member at index {i}"))
                     })?;
                     player_keys.push(node.key.clone());
-                    dealers.push((node.key.clone(), Some(node.share.clone())));
+                    dealers.push((node.key.clone(), Some(node.share.clone()), Some(node.att_share.clone())));
                 }
                 MemberSpec::New => player_keys.push(S::Identity::random(&mut *rng)),
             }
@@ -121,7 +146,15 @@ impl<S: FpSuite> LocalCommittee<S> {
         if dealers.len() < need {
             return Err(CommitteeError::NotEnoughContinuingMembers { have: dealers.len(), need });
         }
-        Self::run_round(rng, namespace, round, Some(self.output.clone()), &dealers, &player_keys)
+        Self::run_round(
+            rng,
+            namespace,
+            round,
+            Some(self.output.clone()),
+            Some(self.att_output.clone()),
+            &dealers,
+            &player_keys,
+        )
     }
 
     /// The full commonware round [`Output`] — the transcript half of a durable share
@@ -133,26 +166,64 @@ impl<S: FpSuite> LocalCommittee<S> {
         &self.output
     }
 
-    /// The public [`DealtKey`] view (sharing + shares + members).
+    /// The attestation lane's round [`Output`] — the `previous` of the next reshare's
+    /// attestation lane, exactly as [`output`](Self::output) is for the OPRF lane.
+    pub fn att_output(&self) -> &Out<S> {
+        &self.att_output
+    }
+
+    /// The public [`DealtKey`] view (both sharings + shares + members).
     pub fn dealt_key(&self) -> DealtKey<S> {
         DealtKey {
             sharing: self.output.public().clone(),
             shares: self.nodes.iter().map(|n| n.share.clone()).collect(),
+            att_sharing: self.att_output.public().clone(),
+            att_shares: self.nodes.iter().map(|n| n.att_share.clone()).collect(),
             members: self.output.players().clone(),
         }
     }
 
-    /// One Feldman–Desmedt round: deal → ack → signed logs → player finalize.
-    /// `dealers` carries each dealer's prior share (`Some` for a reshare, `None`
-    /// for the initial DKG); `players` is the new committee.
+    /// One ceremony: the OPRF lane and the attestation lane, each a Feldman–Desmedt round
+    /// (deal → ack → signed logs → player finalize) over the same committee. `dealers`
+    /// carries each dealer's prior shares (`Some` for a reshare, `None` for the initial DKG);
+    /// `players` is the new committee.
     fn run_round<R: CryptoRng>(
+        rng: &mut R,
+        namespace: &[u8],
+        round: u64,
+        previous: Option<Out<S>>,
+        previous_att: Option<Out<S>>,
+        dealers: &[(S::Identity, Option<Share>, Option<Share>)],
+        players: &[S::Identity],
+    ) -> Result<Self, CommitteeError> {
+        let oprf_dealers: Vec<(S::Identity, Option<Share>)> =
+            dealers.iter().map(|(k, s, _)| (k.clone(), s.clone())).collect();
+        let att_dealers: Vec<(S::Identity, Option<Share>)> =
+            dealers.iter().map(|(k, _, a)| (k.clone(), a.clone())).collect();
+        let oprf = Self::run_lane(rng, namespace, round, previous, &oprf_dealers, players)?;
+        let att = Self::run_lane(rng, &att_namespace(namespace), round, previous_att, &att_dealers, players)?;
+
+        let mut nodes: Vec<Node<S>> = players
+            .iter()
+            .filter_map(|k| {
+                let pk = k.public_key();
+                Some(Node { key: k.clone(), share: oprf.shares.get(&pk)?.clone(), att_share: att.shares.get(&pk)?.clone() })
+            })
+            .collect();
+        nodes.sort_by_key(|n| n.share.index);
+
+        Ok(Self { output: oprf.output, att_output: att.output, nodes })
+    }
+
+    /// One lane's Feldman–Desmedt round.
+    fn run_lane<R: CryptoRng>(
         rng: &mut R,
         namespace: &[u8],
         round: u64,
         previous: Option<Out<S>>,
         dealers: &[(S::Identity, Option<Share>)],
         players: &[S::Identity],
-    ) -> Result<Self, CommitteeError> {
+    ) -> Result<Lane<S>, CommitteeError> {
         let dealer_set: Set<IdentityPublic<S>> = dealers
             .iter()
             .map(|(k, _)| k.public_key())
@@ -229,18 +300,7 @@ impl<S: FpSuite> LocalCommittee<S> {
             share_by_pk.insert(pk, share);
         }
         let output = output.ok_or_else(|| CommitteeError::Dkg("no players finalized".into()))?;
-
-        let mut nodes: Vec<Node<S>> = players
-            .iter()
-            .filter_map(|k| {
-                share_by_pk
-                    .get(&k.public_key())
-                    .map(|s| Node { key: k.clone(), share: s.clone() })
-            })
-            .collect();
-        nodes.sort_by_key(|n| n.share.index);
-
-        Ok(Self { output, nodes })
+        Ok(Lane { output, shares: share_by_pk })
     }
 }
 

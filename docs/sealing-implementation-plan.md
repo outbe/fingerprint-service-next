@@ -279,13 +279,18 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
 5. Maintain the commutative F-accumulator per `(ctx, fs_epoch)` at claim time; on
    `ProposeSeal`, compare against the message and finalize the `PROPOSED` record;
    `ConfirmSeal` command + L2-event verification; release-by-height. The certificate is
-   **signed under `PK_e` with `DST_SEAL` — implemented**: no `PK_att` ceremony, no second
-   key. Per-ctx state grows by one accumulator (32 bytes) — still no `C`.
+   **signed with the epoch's attestation shares `s_e` under `PK_att` with `DST_SEAL` —
+   implemented**: `PK_att` is a second polynomial dealt in the same DKG ceremony as the OPRF
+   key, reshared with `k_e`, and never evaluated. Per-ctx state grows by one accumulator
+   (32 bytes) — still no `C`.
 
-   **What landed (the certificate half).** The committee signs the handle with the epoch OPRF
-   key it already holds as shares. The math is the OPRF's — a shard is `[s_i]·P` — so the
-   whole path is the existing Evaluate plane: a new `"H"` frame, the gather verifying each
-   shard against `Y_{e,i}` exactly as an OPRF round does, and the same Lagrange recovery.
+   **What landed (the certificate half).** The committee signs the handle with the epoch's
+   attestation shares, never the OPRF shares: the OPRF multiplies `k_e` into a point the
+   caller chooses, so a caller that submits `H2C(m, DST_SEAL)` as its blinded point walks
+   away with a valid signature over any `m` under `PK_e`. The math is the OPRF's — a shard is
+   `[s_i]·P` — so the whole path is the existing Evaluate plane: a new `"H"` frame, the gather
+   verifying each shard against the attestation lane's `Y_att_{e,i}` exactly as an OPRF round
+   does against `Y_{e,i}`, and the same Lagrange recovery.
    `DST_SEAL = "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_"` is a protocol constant here
    and is **delivered** on every seal, so the BDP hardcodes nothing.
 
@@ -314,7 +319,7 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
      construction is the one an **arkworks** vector established agreement with; `v3` changes
      only the preimage.
    - `fp-p2p`: `CombineHandle::{sign_handle, signing_epoch}` / `DirectGateway::sign_seal_handle`,
-     which re-verifies under `PK_e` before the certificate leaves the process. The eval actor
+     which re-verifies under `PK_att` before the certificate leaves the process. The eval actor
      takes a `SealLookup` read of this host's finalized seal state — the same read
      `GetSealedBatch` serves — and answers `"H"` only from it; a host with none (a light front
      door) answers no `"H"` at all. One frame per seal, so it rides the EVAL channel and its
@@ -334,7 +339,7 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
      is deterministic on every replica: the cursor must be sealed; a record that already holds
      a certificate is left alone (**first write wins**, and a duplicate is an idempotent no-op,
      not an error); `group_key` must be **the key replicated state knows for `fs_epoch`** — the
-     finalized directory's `PK_e`, published by the `Finalize` every replica applied — and the
+     finalized directory's `PK_att`, published by the `Finalize` every replica applied — and the
      signature must verify over the handle message rebuilt from the record. The key check is
      the load-bearing one: a signature verifies under whatever key travels with it, so without
      it any party could mint a key pair, sign the handle, and have consensus record the result

@@ -204,9 +204,11 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                     dealer_set: dset.clone(),
                     player_set: dset.clone(),
                     prior_share: None,
+                    prior_att_share: None,
                     round: fp_types::key_round(e, 0),
                     namespace: nsc.clone(),
                     previous: None,
+                    previous_att: None,
                     phase_timeout: PHASE_TIMEOUT,
                     agreement: LocalAgreement,
                     store: common::MemShareStore::default(),
@@ -299,6 +301,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         let mut node = FpNode::<Suite>::new(); // default ring = 3 generations
         for (&e, s) in shares {
             node.install_epoch(e, 0, s.share.clone(), EpochStatus::Pending);
+            node.install_att_share(e, 0, s.att_share.clone());
         }
         let (mailbox, combine, mut erased_rx) = EvalActor::start(
             context.child("eval").with_attribute("node", idx),
@@ -308,7 +311,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                 me: node_pks[idx].clone(),
                 node,
                 epoch: EPOCH_CUR,
-                sharing: shares[&EPOCH_CUR].sharing.clone(),
+                sharing: shares[&EPOCH_CUR].sharing.clone(), att_sharing: shares[&EPOCH_CUR].att_sharing.clone(),
                 members: members.clone(),
                 need: N,
                 timeout: COMBINE_TIMEOUT,
@@ -320,7 +323,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         if idx == 0 {
             for &e in &boot_epochs {
                 if e != EPOCH_CUR {
-                    mailbox.install_view(e, 0, shares[&e].sharing.clone());
+                    mailbox.install_view(e, 0, shares[&e].sharing.clone(), shares[&e].att_sharing.clone());
                 }
             }
             node0_combine = Some(combine);
@@ -345,7 +348,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
             generation: 0,
             opens_day,
             expires_day,
-            sharing: node_shares[0][&e].sharing.clone(),
+            sharing: node_shares[0][&e].sharing.clone(), att_sharing: node_shares[0][&e].att_sharing.clone(),
             members: finalize_members.clone(),
         });
     }

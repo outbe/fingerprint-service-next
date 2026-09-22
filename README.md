@@ -181,6 +181,15 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   does not depend on nodes behaving well.
 - **No single holder of the key.** `k_e` exists only as a `t`-of-`n` sharing,
   produced by a dealerless DKG. Compromising fewer than `t` nodes yields nothing.
+- **Two keys per epoch, one ceremony.** Every DKG (and every reshare) deals two
+  independent polynomials: the OPRF key `k_e` (`PK_e`), which only ever
+  evaluates caller-supplied blinded points, and the attestation key `s_e`
+  (`PK_att`), which only ever signs statements the committee's own state
+  establishes — seal handles and epoch directory entries. The OPRF cannot sign:
+  a client that submits `H2C(m, DST_SEAL)` as its "blinded point" walks away
+  with `k_e·H2C(m, DST_SEAL)`, a valid signature under `PK_e` over any `m` of
+  its choosing. That is why certificates verify under `PK_att` and never under
+  `PK_e`, and why no tag alone could separate the two roles.
 - **Untrusted aggregation.** The gateway that fans work out and combines shards
   is a liveness dependency only — every result is re-verified against the
   consensus-finalized public key, so a forged or under-threshold result is
@@ -211,10 +220,10 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   resolve first-wins by consensus order.
 - **Two-step seal, with a committee certificate.** A batch's declared contents
   are bound to the records it actually won and finalized in the replicated
-  store, and the committee threshold-signs the resulting handle — under the
-  **same epoch key it already holds as shares**, separated from the fingerprint
-  evaluation by a seal-specific hash-to-curve tag, so there is no second key and
-  no second ceremony. The signature covers the batch's own count and fold as
+  store, and the committee threshold-signs the resulting handle with the
+  epoch's **attestation shares** (`s_e`, dealt in the same ceremony as the OPRF
+  key, reshared with it, and never used for an evaluation), under the seal
+  hash-to-curve tag. The signature covers the batch's own count and fold as
   well as the committee's epoch and day, so a certificate states *what* was
   sealed rather than merely that something was; the key and the tag are
   delivered with every seal, so no consumer configures a committee.
@@ -255,6 +264,13 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
 
 **Alpha.** Research code under active development — unaudited, with no stability
 guarantees. Not for production or real value.
+
+**Persisted formats are cut over, never migrated.** A node refuses a share file
+or a management snapshot written under another format version with an operator
+message; there is no in-place upgrade. A format change (the two-key share file
+is format 2) deploys from a fresh genesis: stop every node, delete the data
+directories — the share files and the FS store — and re-key the network with a
+new DKG.
 
 ## License
 

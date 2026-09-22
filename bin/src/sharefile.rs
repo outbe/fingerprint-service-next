@@ -41,13 +41,16 @@
 //! # Format
 //!
 //! ```text
-//! [u8 format_version = 1][u32 epoch][u32 generation][Share][Output<Var, ed25519::PublicKey>]
+//! [u8 format_version = 2][u32 epoch][u32 generation]
+//! [Share][Output<Var, ed25519::PublicKey>]            — the OPRF lane (k_e)
+//! [Share][Output<Var, ed25519::PublicKey>]            — the attestation lane (s_e)
 //! ```
 //!
-//! All commonware codec, no bespoke serialization. `sharing` is **not** stored: it is
-//! `output.public().clone()`, exactly how `dkg_run` builds its `DkgShare`, so storing it would
-//! create a second, divergeable copy of `PK_e`. `Share` is a fixed 36 bytes and its `Read` rejects
-//! a zero scalar. `Output`'s read cfg is `(NonZeroU32(committee size), ModeVersion::v0())` — the
+//! All commonware codec, no bespoke serialization. Both lanes of one generation live in ONE
+//! record, so a host never rejoins holding one key without the other. Neither sharing is
+//! stored: each is its `output.public().clone()`, exactly how the ceremony builds its
+//! `DkgShare`, so storing it would create a second, divergeable copy of the key. `Share` is a
+//! fixed 36 bytes and its `Read` rejects a zero scalar. `Output`'s read cfg is `(NonZeroU32(committee size), ModeVersion::v0())` — the
 //! size **this process resolved** — so a file from a differently-sized committee fails to decode
 //! rather than decoding into something plausible. `epoch`/`generation` sit in the body as well as
 //! the name, so a renamed or hand-copied file is caught. The version byte is judged on the read
@@ -75,9 +78,10 @@
 //! byte-for-byte.
 //!
 //! Transcripts retire with their **epoch**, never with their round: `round` is the packed
-//! `fp_types::key_round(epoch, generation)` (epoch in the high 32 bits), so [`delete_epoch`]
-//! parses the epoch back out of every transcript name and sweeps them together with the epoch's
-//! share files in the one S4 erase call.
+//! `fp_types::key_round(epoch, generation)` (epoch in the high 32 bits), on either lane (the
+//! attestation lane sets `fp_types::ATT_LANE_BIT`), so [`delete_epoch`] recovers the epoch from
+//! every transcript name with `fp_types::round_epoch` and sweeps both lanes together with the
+//! epoch's share files in the one S4 erase call.
 
 use std::fs;
 use std::io::Write as _;
@@ -99,7 +103,9 @@ type Var = <Suite as FpSuite>::Variant;
 /// The body format this build writes and understands. **Never renumber** — it names durable
 /// bytes. A body carrying any other version is refused with an operator message rather than
 /// decoded on a best-effort basis.
-pub const SHARE_FORMAT: u8 = 1;
+///
+/// Version 2 carries the attestation lane's share and output after the OPRF lane's.
+pub const SHARE_FORMAT: u8 = 2;
 
 /// Filename prefix of a persisted share, and the `.tmp` suffix an interrupted write leaves.
 const NAME_PREFIX: &str = "share-e";
@@ -115,19 +121,24 @@ const PROBE_NAME: &str = ".share-write-probe";
 
 /// This node's durable DKG record for one `(epoch, generation)`.
 ///
-/// `(share, output)` is the minimum that reconstructs a full `fp_p2p::DkgShare`: `dkg_run` builds
-/// that struct as `DkgShare { sharing: output.public().clone(), share, output }`. The `output` is
-/// not optional even though only the secret `share` is needed to *serve*: the reshare driver feeds
-/// it forward as `previous`, which also gates dealer legitimacy in the next round.
+/// `(share, output)` per lane is the minimum that reconstructs a full `fp_p2p::DkgShare`:
+/// the ceremony builds that struct as `sharing: output.public().clone()` per lane. The
+/// outputs are not optional even though only the secret shares are needed to *serve*: the
+/// reshare driver feeds them forward as `previous` / `previous_att`, which also gates dealer
+/// legitimacy in the next round.
 pub struct PersistedShare {
     /// The key epoch this share belongs to.
     pub epoch: u32,
     /// The reshare generation (0 = the boot DKG).
     pub generation: u32,
-    /// This node's secret share `s_{e,g,i}`.
+    /// This node's secret OPRF share of `k_e`.
     pub share: Share,
-    /// The full DKG round output — `PK_e`, the sharing, and the transcript the next reshare needs.
+    /// The full OPRF-lane output — `PK_e`, the sharing, and the transcript the next reshare needs.
     pub output: DkgOutput,
+    /// This node's secret attestation share of `s_e`.
+    pub att_share: Share,
+    /// The full attestation-lane output — `PK_att`, its sharing, its transcript.
+    pub att_output: DkgOutput,
 }
 
 impl PersistedShare {
@@ -135,6 +146,11 @@ impl PersistedShare {
     /// derived from `output` rather than stored beside it.
     pub fn sharing(&self) -> &Sharing<Var> {
         self.output.public()
+    }
+
+    /// The attestation sharing (`PK_att` + every `Y_att_{e,i}`), derived from `att_output`.
+    pub fn att_sharing(&self) -> &Sharing<Var> {
+        self.att_output.public()
     }
 
     /// This node's participant index for the epoch.
@@ -147,13 +163,17 @@ impl PersistedShare {
     fn to_body(&self) -> Zeroizing<Vec<u8>> {
         let size = 1 + self.epoch.encode_size() + self.generation.encode_size()
             + self.share.encode_size()
-            + self.output.encode_size();
+            + self.output.encode_size()
+            + self.att_share.encode_size()
+            + self.att_output.encode_size();
         let mut buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(size));
         SHARE_FORMAT.write(&mut *buf);
         self.epoch.write(&mut *buf);
         self.generation.write(&mut *buf);
         self.share.write(&mut *buf);
         self.output.write(&mut *buf);
+        self.att_share.write(&mut *buf);
+        self.att_output.write(&mut *buf);
         buf
     }
 
@@ -192,29 +212,35 @@ impl PersistedShare {
                 expect.1,
             );
         }
-        let share = Share::read(&mut buf).map_err(|_| {
-            anyhow::anyhow!(
-                "the DKG share file {} does not hold a valid BLS share (a zero scalar is refused).",
-                path.display()
-            )
-        })?;
         let n = NonZeroU32::new(u32::try_from(committee_size).unwrap_or(u32::MAX)).ok_or_else(|| {
             anyhow::anyhow!(
                 "cannot read the DKG share file {}: this process resolved an EMPTY committee.",
                 path.display()
             )
         })?;
-        let output = DkgOutput::read_cfg(&mut buf, &(n, ModeVersion::v0())).map_err(|_| {
-            anyhow::anyhow!(
-                "the DKG share file {} does not hold a DKG output for a committee of {committee_size} \
-                 participants — it was written by a differently-sized committee, or it is corrupt.",
-                path.display()
-            )
-        })?;
+        let mut lane = |what: &str| -> anyhow::Result<(Share, DkgOutput)> {
+            let share = Share::read(&mut buf).map_err(|_| {
+                anyhow::anyhow!(
+                    "the DKG share file {} does not hold a valid BLS {what} share (a zero scalar is refused).",
+                    path.display()
+                )
+            })?;
+            let output = DkgOutput::read_cfg(&mut buf, &(n, ModeVersion::v0())).map_err(|_| {
+                anyhow::anyhow!(
+                    "the DKG share file {} does not hold a {what} DKG output for a committee of \
+                     {committee_size} participants — it was written by a differently-sized \
+                     committee, or it is corrupt.",
+                    path.display()
+                )
+            })?;
+            Ok((share, output))
+        };
+        let (share, output) = lane("OPRF")?;
+        let (att_share, att_output) = lane("attestation")?;
         if !buf.is_empty() {
             anyhow::bail!("the DKG share file {} has trailing bytes after the record.", path.display());
         }
-        Ok(Self { epoch, generation, share, output })
+        Ok(Self { epoch, generation, share, output, att_share, att_output })
     }
 }
 
@@ -514,7 +540,7 @@ fn sweep_epoch_transcripts(dir: &Path, epoch: u32) -> bool {
         // An interrupted transcript write retires with its epoch too.
         let clean = name.strip_suffix(TMP_SUFFIX).unwrap_or(name);
         let Some((round, _)) = parse_transcript_name(clean) else { continue };
-        if (round >> 32) as u32 != epoch {
+        if fp_types::round_epoch(round) != epoch {
             continue;
         }
         let path = entry.path();
@@ -732,10 +758,18 @@ impl fp_p2p::ShareStore for ShareFileStore {
         generation: u32,
         share: &Share,
         output: &DkgOutput,
+        att_share: &Share,
+        att_output: &DkgOutput,
         keep: usize,
     ) -> Result<(), String> {
-        let record =
-            PersistedShare { epoch, generation, share: share.clone(), output: output.clone() };
+        let record = PersistedShare {
+            epoch,
+            generation,
+            share: share.clone(),
+            output: output.clone(),
+            att_share: att_share.clone(),
+            att_output: att_output.clone(),
+        };
         write_share(&self.dir, &record).map_err(|e| format!("{e:#}"))?;
         // The disk is the FOURTH consumer of the one retention number `N = active_generations` (the
         // others: this host's share ring, the directory's `keep_generations`, and the Evaluate
@@ -803,9 +837,12 @@ mod tests {
         )
         .expect("distinct player keys");
         let (output, shares) =
+            deal::<Var, ed25519::PublicKey, N3f1>(&mut rng, Mode::default(), players.clone()).expect("deal");
+        let (att_output, att_shares) =
             deal::<Var, ed25519::PublicKey, N3f1>(&mut rng, Mode::default(), players).expect("deal");
         let share = shares.values()[0].clone();
-        PersistedShare { epoch, generation, share, output }
+        let att_share = att_shares.values()[0].clone();
+        PersistedShare { epoch, generation, share, output, att_share, att_output }
     }
 
     #[test]
@@ -828,6 +865,17 @@ mod tests {
             rec.sharing().public().encode(),
             "round-trip changed PK_e"
         );
+        assert_eq!(
+            back.att_share.public::<Var>().encode(),
+            rec.att_share.public::<Var>().encode(),
+            "round-trip changed the attestation share"
+        );
+        assert_eq!(
+            back.att_sharing().public().encode(),
+            rec.att_sharing().public().encode(),
+            "round-trip changed PK_att"
+        );
+        assert_ne!(back.sharing().public().encode(), back.att_sharing().public().encode(), "two keys");
         assert_eq!(list_shares(&dir, 7).expect("list"), vec![2]);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1049,7 +1097,7 @@ mod tests {
     }
 
     /// **S4 sweeps transcripts with the epoch**: `delete_epoch` removes every transcript whose
-    /// round's high 32 bits name the epoch (all generations, and `.tmp` stragglers too),
+    /// round names the epoch (all generations, both lanes, and `.tmp` stragglers too),
     /// leaving other epochs' transcripts untouched. `prune_round` clears exactly one round.
     #[test]
     fn delete_epoch_sweeps_the_epochs_transcripts() {
@@ -1058,6 +1106,8 @@ mod tests {
         write_share(&dir, &a_record(5, 0, 4)).expect("share fixture");
         store.persist_log(fp_types::key_round(5, 0), &a_digest(1), b"gen-0 log").expect("persist");
         store.persist_log(fp_types::key_round(5, 2), &a_digest(2), b"gen-2 log").expect("persist");
+        let att = fp_types::att_round(fp_types::key_round(5, 0));
+        store.persist_log(att, &a_digest(5), b"attestation-lane log").expect("persist");
         store.persist_log(fp_types::key_round(6, 0), &a_digest(3), b"other epoch").expect("persist");
         // An interrupted transcript write of the expiring epoch retires with it.
         let stray = dir.join(format!(
@@ -1070,6 +1120,7 @@ mod tests {
         assert_eq!(delete_epoch(&dir, 5).expect("delete"), vec![0]);
         assert!(store.load_logs(fp_types::key_round(5, 0)).is_empty(), "gen-0 transcript survives");
         assert!(store.load_logs(fp_types::key_round(5, 2)).is_empty(), "gen-2 transcript survives");
+        assert!(store.load_logs(att).is_empty(), "the attestation lane's transcript survives");
         assert!(!stray.exists(), "the epoch's .tmp straggler must be swept");
         assert_eq!(
             store.load_logs(fp_types::key_round(6, 0)).len(),

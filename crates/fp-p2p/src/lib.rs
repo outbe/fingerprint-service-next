@@ -15,9 +15,9 @@
 //!   [`CombineHandle`]: blind → gather+combine → **verify `σ` against `PK_e`** (the trust
 //!   anchor; the aggregator stays untrusted even though it is co-resident with a share holder)
 //!   → unblind → finalize, via its inherent `fingerprint_batch`. It also runs the **seal
-//!   certificate** path (`sign_seal_handle`): the same gather round over a `"H"` fan-out,
-//!   combining to `[k_e]·H_seal(message)` and re-verifying it under `PK_e` before it leaves
-//!   the process.
+//!   certificate** path (`sign_seal_handle`): the same gather round over a `"H"` fan-out of
+//!   the attestation shares, combining to `[s_e]·H_seal(message)` and re-verifying it under
+//!   `PK_att` before it leaves the process.
 //! - [`GatewayClient`] — the **remote** OPRF backend for a host that gathers nothing itself:
 //!   blinds, sends `"C"` to one serving host, verifies the returned `σ` against `PK_e`,
 //!   unblinds, finalizes. Its `fingerprint_batch` mirrors [`DirectGateway`]'s, so the gRPC
@@ -58,7 +58,7 @@ pub use directory::{
 pub mod dkg;
 pub use dkg::{
     decode_fetch_request, encode_fetch_response, Ceremony, DkgError, DkgOutput, DkgShare,
-    ShareStore,
+    KeyLane, ShareStore,
 };
 
 pub mod eval;

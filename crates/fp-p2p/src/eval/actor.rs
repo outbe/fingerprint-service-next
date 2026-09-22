@@ -26,16 +26,22 @@ use crate::{Suite, Var};
 use super::ingress::{CombineHandle, EvalConfig, EvalMailbox, EvalMessage, RoundStart, SealLookup};
 use fp_state::dedup::LoaderContext;
 
-/// One reshare generation's public view: its `sharing` (`PK_e` + each `Y_{e,i}`) and the
-/// committee's authenticated `membership` (share index + endpoint per node PK).
+/// One reshare generation's public view: its OPRF `sharing` (`PK_e` + each `Y_{e,i}`), its
+/// `att_sharing` (`PK_att` + each `Y_att_{e,i}`) and the committee's authenticated
+/// `membership` (share index + endpoint + both verification keys per node PK).
 pub(crate) struct GenView {
     pub(crate) sharing: Arc<Sharing<Var>>,
+    pub(crate) att_sharing: Arc<Sharing<Var>>,
     pub(crate) membership: Arc<Membership>,
 }
 
 impl GenView {
-    pub(crate) fn new(sharing: Sharing<Var>, members: &[(PublicKey, u32)]) -> Self {
-        Self { membership: Arc::new(Membership::new(&sharing, members)), sharing: Arc::new(sharing) }
+    pub(crate) fn new(sharing: Sharing<Var>, att_sharing: Sharing<Var>, members: &[(PublicKey, u32)]) -> Self {
+        Self {
+            membership: Arc::new(Membership::new(&sharing, &att_sharing, members)),
+            sharing: Arc::new(sharing),
+            att_sharing: Arc::new(att_sharing),
+        }
     }
 }
 
@@ -113,14 +119,17 @@ impl<S, R, E> EvalActor<S, R, E> {
         // Pin the LATEST generation of this epoch (an epoch present in `views` always has ≥ 1
         // generation — `InstallView` inserts before pruning, `RetireEpoch` removes the whole key).
         let (&generation, view) = gens.iter().next_back().expect("epoch present ⇒ non-empty generation map");
-        let local =
-            view.membership.contains(me).then(|| node.live_share_cloned(epoch, generation).ok()).flatten();
+        let member = view.membership.contains(me);
+        let local = member.then(|| node.live_share_cloned(epoch, generation).ok()).flatten();
+        let local_att = member.then(|| node.live_att_share_cloned(epoch, generation).ok()).flatten();
         Some(RoundStart {
             rid,
             generation,
             sharing: view.sharing.clone(),
+            att_sharing: view.att_sharing.clone(),
             membership: view.membership.clone(),
             local,
+            local_att,
             me: me.clone(),
         })
     }
@@ -161,13 +170,15 @@ where
             node,
             epoch,
             sharing,
+            att_sharing,
             members,
             need,
             timeout,
             active_generations,
             seals,
         } = config;
-        let views = BTreeMap::from([(epoch, BTreeMap::from([(0u32, GenView::new(sharing, &members))]))]);
+        let views =
+            BTreeMap::from([(epoch, BTreeMap::from([(0u32, GenView::new(sharing, att_sharing, &members))]))]);
         // Erased-share feed — UNBOUNDED by contract: it carries at most ONE event per
         // (epoch, node) per process life (a share is erased exactly once), so depth is bounded
         // by the number of epochs the process ever holds. The receiver may be dropped (tests, a
@@ -269,16 +280,17 @@ where
                             let _ = erased_tx.unbounded_send((epoch, node_id));
                         }
                     }
-                    Some(EvalMessage::InstallGeneration { epoch, generation, share }) => {
+                    Some(EvalMessage::InstallGeneration { epoch, generation, share, att_share }) => {
                         // A reshare's new share for a Live epoch keeps its status (`or_insert`
                         // semantics — the passed Pending is ignored); a rollover's brand-new
                         // epoch is genuinely installed Pending and promoted Live by the next
-                        // verdict at its `opens_day`.
+                        // verdict at its `opens_day`. The attestation share rides beside it.
                         node.install_epoch(epoch, generation, share, EpochStatus::Pending);
+                        node.install_att_share(epoch, generation, att_share);
                     }
-                    Some(EvalMessage::InstallView { epoch, generation, sharing }) => {
+                    Some(EvalMessage::InstallView { epoch, generation, sharing, att_sharing }) => {
                         let gens = views.entry(epoch).or_default();
-                        gens.insert(generation, GenView::new(sharing, &members));
+                        gens.insert(generation, GenView::new(sharing, att_sharing, &members));
                         // Generation pruning is PER EPOCH — concurrent epochs each keep their
                         // own `active_generations` window.
                         if let Some(&newest) = gens.keys().next_back() {
@@ -364,12 +376,13 @@ where
                         // other contents.
                         Some((TAG_SIGN_HANDLE, rid)) => {
                             let Some((epoch, generation)) = peek_eval_header(bytes.as_ref()) else { continue };
-                            let share = match node.live_share_cloned(epoch, generation) {
+                            // The ATTESTATION share: a handle is never made with the OPRF share.
+                            let share = match node.live_att_share_cloned(epoch, generation) {
                                 Ok(share) => share,
                                 Err(err) => {
                                     // Silent, exactly as `"Q"`: a host that cannot answer must
                                     // not be counted toward anyone's threshold.
-                                    tracing::debug!(rid, epoch, generation, ?err, "node SignHandle: no live share, not replying");
+                                    tracing::debug!(rid, epoch, generation, ?err, "node SignHandle: no live attestation share, not replying");
                                     continue;
                                 }
                             };
@@ -524,7 +537,7 @@ where
             client,
             client_req_id,
         } = round;
-        let RoundStart { rid, generation, sharing, membership, local, me } = start;
+        let RoundStart { rid, generation, sharing, membership, local, me, .. } = start;
         // Decode HERE, not on the actor loop. `Frame::Combine.points` is a `Vec<Point<Suite>>`,
         // so the codec decompresses and S2-subgroup-checks every point serially — and a peer
         // chooses that vector's length (bounded only by `MAX_POINTS` / the p2p frame cap). Doing

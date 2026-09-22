@@ -38,10 +38,10 @@ fn sample_log(rng: &mut StdRng) -> (Vec<Command<PsoFpV1>>, GroupKey<PsoFpV1>) {
     let (ao, ax) = canonical_window(A);
     let (bo, bx) = canonical_window(B);
     let log = vec![
-        Command::Finalize { epoch: A, generation: 0, opens_day: ao, expires_day: ax, sharing: dealt_a.sharing.clone(), members: members(&dealt_a) },
-        Command::Finalize { epoch: B, generation: 0, opens_day: bo, expires_day: bx, sharing: dealt_b.sharing.clone(), members: members(&dealt_b) },
+        Command::Finalize { epoch: A, generation: 0, opens_day: ao, expires_day: ax, sharing: dealt_a.sharing.clone(), att_sharing: dealt_a.att_sharing.clone(), members: members(&dealt_a) },
+        Command::Finalize { epoch: B, generation: 0, opens_day: bo, expires_day: bx, sharing: dealt_b.sharing.clone(), att_sharing: dealt_b.att_sharing.clone(), members: members(&dealt_b) },
         // Reshare A as generation 1 (same PK_e, refreshed Y_i) — coexists with gen 0.
-        Command::Finalize { epoch: A, generation: 1, opens_day: ao, expires_day: ax, sharing: dealt_a2.sharing.clone(), members: members(&dealt_a2) },
+        Command::Finalize { epoch: A, generation: 1, opens_day: ao, expires_day: ax, sharing: dealt_a2.sharing.clone(), att_sharing: dealt_a2.att_sharing.clone(), members: members(&dealt_a2) },
     ];
     let mut log = log;
     // 5 of B's nodes confirm erasure (t=5 ⇒ destroyed).
@@ -98,12 +98,12 @@ fn split_brain_finalize_is_rejected() {
 
     let mut state = ManagementState::<PsoFpV1>::new();
     assert!(state
-        .apply(Command::Finalize { epoch: A, generation: 0, opens_day: o, expires_day: x, sharing: a.sharing.clone(), members: members(&a) })
+        .apply(Command::Finalize { epoch: A, generation: 0, opens_day: o, expires_day: x, sharing: a.sharing.clone(), att_sharing: a.att_sharing.clone(), members: members(&a) })
         .unwrap()
         .is_yes());
 
     // Different PK_e, same epoch ⇒ rejected; state unchanged.
-    let err = state.apply(Command::Finalize { epoch: A, generation: 0, opens_day: o, expires_day: x, sharing: b.sharing.clone(), members: members(&b) });
+    let err = state.apply(Command::Finalize { epoch: A, generation: 0, opens_day: o, expires_day: x, sharing: b.sharing.clone(), att_sharing: b.att_sharing.clone(), members: members(&b) });
     assert!(matches!(err, Err(CommitteeError::SplitBrain(A))));
     assert_eq!(state.directory().get(A, o).unwrap().pk_e, *a.sharing.public());
 }
@@ -117,7 +117,7 @@ fn destruction_acks_need_threshold() {
     let (o, x) = canonical_window(A);
     let mut state = ManagementState::<PsoFpV1>::new();
     assert!(state
-        .apply(Command::Finalize { epoch: A, generation: 0, opens_day: o, expires_day: x, sharing: dealt.sharing.clone(), members: members(&dealt) })
+        .apply(Command::Finalize { epoch: A, generation: 0, opens_day: o, expires_day: x, sharing: dealt.sharing.clone(), att_sharing: dealt.att_sharing.clone(), members: members(&dealt) })
         .unwrap()
         .is_yes());
 
@@ -164,7 +164,7 @@ fn restore_replays_ascending_so_retention_drops_the_oldest_generation() {
                 generation: g,
                 opens_day: o,
                 expires_day: x,
-                sharing: dealt.sharing.clone(),
+                sharing: dealt.sharing.clone(), att_sharing: dealt.att_sharing.clone(),
                 members: members(&dealt),
             })
             .unwrap()
@@ -215,7 +215,7 @@ fn restore_keeps_destruction_bookkeeping_verbatim() {
             generation: 0,
             opens_day: o,
             expires_day: x,
-            sharing: dealt.sharing.clone(),
+            sharing: dealt.sharing.clone(), att_sharing: dealt.att_sharing.clone(),
             members: members(&dealt),
         })
         .unwrap()
@@ -251,7 +251,7 @@ fn a_member_outside_the_sharing_fails_the_restore_loudly() {
                 generation: 0,
                 opens_day: o,
                 expires_day: x,
-                sharing: dealt.sharing.clone(),
+                sharing: dealt.sharing.clone(), att_sharing: dealt.att_sharing.clone(),
                 members: tampered,
             }],
         }],

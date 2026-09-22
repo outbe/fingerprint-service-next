@@ -103,7 +103,7 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
             .zip(dealt.shares.iter())
             .map(|(pk, s)| (s.index.get(), format!("node-{}.fp:9000", s.index.get()), pk))
             .collect();
-        assert!(dir.finalize_epoch(epoch, 0, &dealt.sharing, &dir_members, opens, expires).unwrap().is_yes());
+        assert!(dir.finalize_epoch(epoch, 0, &dealt.sharing, &dealt.att_sharing, &dir_members, opens, expires).unwrap().is_yes());
         let (dir_tx, dir_rx) = oracle.control(dir_pk.clone()).register(DIR_CH, quota).await.unwrap();
         context.child("dir").spawn(move |_| DirectoryServer::serve_static(dir_tx, dir_rx, dir));
 
@@ -127,7 +127,7 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
                     me: pk.clone(),
                     node,
                     epoch,
-                    sharing: dealt.sharing.clone(),
+                    sharing: dealt.sharing.clone(), att_sharing: dealt.att_sharing.clone(),
                     members: committee.clone(),
                     need,
                     timeout: Duration::from_secs(5),
@@ -185,7 +185,7 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
                 me: light_pk.clone(),
                 node: FpNode::<Suite>::new(),
                 epoch,
-                sharing: fetched.sharing.clone(),
+                sharing: fetched.sharing.clone(), att_sharing: fetched.att_sharing.clone(),
                 members,
                 need: fetched_need,
                 timeout: Duration::from_secs(5),
@@ -293,7 +293,7 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
                     me: pk.clone(),
                     node,
                     epoch: 0,
-                    sharing: dealt[0].sharing.clone(),
+                    sharing: dealt[0].sharing.clone(), att_sharing: dealt[0].att_sharing.clone(),
                     members: committee.clone(),
                     need,
                     timeout: Duration::from_secs(5),
@@ -317,12 +317,12 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
         let mut dir = EpochDirectory::<Suite>::new();
         for (e, d) in dealt.iter().enumerate().take(4) {
             let (opens, expires) = canonical_window(e as u32);
-            let _ = dir.finalize_epoch(e as u32, 0, &d.sharing, &members_of(e), opens, expires).unwrap();
+            let _ = dir.finalize_epoch(e as u32, 0, &d.sharing, &d.att_sharing, &members_of(e), opens, expires).unwrap();
         }
         // The rolled-forward picture: the same directory plus epoch 4.
         let mut dir_rolled = dir.clone();
         let (o4, x4) = canonical_window(4);
-        let _ = dir_rolled.finalize_epoch(4, 0, &dealt[4].sharing, &members_of(4), o4, x4).unwrap();
+        let _ = dir_rolled.finalize_epoch(4, 0, &dealt[4].sharing, &dealt[4].att_sharing, &members_of(4), o4, x4).unwrap();
 
         let (srv_tx, srv_rx) = oracle.control(dir_pk.clone()).register(DIR_CH, quota).await.unwrap();
         let (mut refresh_tx, refresh_rx) = directory_refresh_channel();
@@ -354,7 +354,7 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
                 me: light_pk.clone(),
                 node: FpNode::<Suite>::new(),
                 epoch: 3,
-                sharing: dealt[3].sharing.clone(),
+                sharing: dealt[3].sharing.clone(), att_sharing: dealt[3].att_sharing.clone(),
                 members: gw_members(3),
                 need,
                 timeout: Duration::from_secs(5),
@@ -363,7 +363,7 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
             },
         );
         for (e, d) in dealt.iter().enumerate().take(3) {
-            mailbox.install_view(e as u32, 0, d.sharing.clone());
+            mailbox.install_view(e as u32, 0, d.sharing.clone(), d.att_sharing.clone());
         }
         let backend = DirectGateway::new(combine);
         let held: std::collections::BTreeMap<u32, u32> = (0..=3u32).map(|e| (e, 0)).collect();

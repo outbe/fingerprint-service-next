@@ -113,6 +113,9 @@ pub struct FetchedEpoch {
     /// this to its own Evaluate actor ([`EvalActor`](crate::EvalActor)) to Lagrange-combine
     /// the committee's shards. Public data (no secret share).
     pub sharing: Sharing<Var>,
+    /// The finalized attestation sharing (`PK_att` + commitment polynomial), served beside
+    /// the OPRF one so a light node's actor holds the complete view of the generation.
+    pub att_sharing: Sharing<Var>,
 }
 
 impl FetchedEpoch {
@@ -135,7 +138,7 @@ impl FetchedEpoch {
                 .collect(),
             opens_day: info.opens_day,
             expires_day: info.expires_day,
-            sharing: info.sharing.clone(),
+            sharing: info.sharing.clone(), att_sharing: info.att_sharing.clone(),
         }
     }
 }
@@ -195,7 +198,8 @@ impl Write for DirFrame {
                 fe.expires_day.write(buf);
                 fe.pk_e.write(buf);
                 fe.members.write(buf);
-                fe.sharing.write(buf); // variable-length, LAST
+                fe.sharing.write(buf); // variable-length
+                fe.att_sharing.write(buf); // variable-length, LAST
             }
             DirFrame::Unknown { epoch } => {
                 TAG_UNKNOWN.write(buf);
@@ -218,6 +222,7 @@ impl EncodeSize for DirFrame {
                     + fe.pk_e.encode_size()
                     + fe.members.encode_size()
                     + fe.sharing.encode_size()
+                    + fe.att_sharing.encode_size()
             }
             DirFrame::Unknown { epoch } => epoch.encode_size(),
         }
@@ -241,7 +246,18 @@ impl Read for DirFrame {
                 let participants =
                     NonZeroU32::new(MAX_PARTICIPANTS).ok_or(CodecError::Invalid("DirFrame", "participants"))?;
                 let sharing = Sharing::<Var>::read_cfg(buf, &(participants, ModeVersion::v0()))?;
-                DirFrame::Found(Box::new(FetchedEpoch { epoch, generation, status, pk_e, members, opens_day, expires_day, sharing }))
+                let att_sharing = Sharing::<Var>::read_cfg(buf, &(participants, ModeVersion::v0()))?;
+                DirFrame::Found(Box::new(FetchedEpoch {
+                    epoch,
+                    generation,
+                    status,
+                    pk_e,
+                    members,
+                    opens_day,
+                    expires_day,
+                    sharing,
+                    att_sharing,
+                }))
             }
             _ => return Err(CodecError::Invalid("DirFrame", "unknown frame tag")),
         })
@@ -433,7 +449,7 @@ mod frame_tests {
 
         let (opens, expires) = canonical_window(2907);
         let mut dir = EpochDirectory::<Suite>::new();
-        assert!(dir.finalize_epoch(2907, 0, &dealt.sharing, &members, opens, expires).unwrap().is_yes());
+        assert!(dir.finalize_epoch(2907, 0, &dealt.sharing, &dealt.att_sharing, &members, opens, expires).unwrap().is_yes());
         let info = dir.get(2907, opens + 1).expect("finalized");
 
         // Round-trip through the commonware-codec wire frame.
@@ -452,8 +468,10 @@ mod frame_tests {
             assert_eq!(m.endpoint, want.1);
             assert_eq!(m.p2p_key, want.2, "the ed25519 p2p key survived the frame");
         }
-        // The decoded sharing reconstructs PK_e and every Y_i (what a light node combines with).
+        // The decoded sharings reconstruct PK_e / PK_att and every Y_i (what a light node
+        // combines with).
         assert_eq!(back.sharing.public().encode().to_vec(), dealt.sharing.public().encode().to_vec());
+        assert_eq!(back.att_sharing.public().encode().to_vec(), dealt.att_sharing.public().encode().to_vec());
         for m in &back.members {
             let y = back.sharing.partial_public(Participant::new(m.node_id)).unwrap();
             assert_eq!(m.verification_key.encode().to_vec(), y.encode().to_vec(), "Y_i from decoded sharing");

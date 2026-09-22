@@ -775,9 +775,11 @@ where
                 dealer_set: params.node_set.clone(),
                 player_set: params.node_set.clone(),
                 prior_share: prior.map(|p| p.share.clone()),
+                prior_att_share: prior.map(|p| p.att_share.clone()),
                 round,
                 namespace: params.namespace.clone(),
                 previous: prior.map(|p| p.output.clone()),
+                previous_att: prior.map(|p| p.att_output.clone()),
                 phase_timeout: params.phase_timeout,
                 agreement,
                 // The same full-committee knob as the agreement gate: a boot round must
@@ -795,15 +797,18 @@ where
             }
         };
         let sharing: Sharing<Var> = new.sharing.clone();
+        let att_sharing: Sharing<Var> = new.att_sharing.clone();
 
         // 3. Record the epoch/generation directory THROUGH consensus. Byte-identical across nodes
-        //    (canonical PK_e + Y_i, fixed members + window, same generation) → command-id-deduped.
+        //    (canonical PK_e + Y_i, PK_att + Y_att_i, fixed members + window, same generation)
+        //    → command-id-deduped.
         fs_handle.submit(FsCommand::Finalize {
             epoch,
             generation,
             opens_day,
             expires_day,
             sharing: sharing.clone(),
+            att_sharing: att_sharing.clone(),
             members: params.finalize_members.clone(),
         });
 
@@ -814,7 +819,7 @@ where
         //    whatever status `apply_statuses` next reports (Pending until `opens_day`); a
         //    reshare's epoch keeps its already-Live status (`or_insert` semantics inside the
         //    sink's install).
-        if sink.install_generation(epoch, generation, new.share.clone()).await.is_err() {
+        if sink.install_generation(epoch, generation, new.share.clone(), new.att_share.clone()).await.is_err() {
             tracing::warn!(epoch, generation, "generation sink gone — cannot install new share");
             return None;
         }
@@ -826,7 +831,7 @@ where
         //    mid-crossover never sees an OPRF outage; a rollover's epoch isn't Live before
         //    `opens_day` anyway.
         ctx.sleep(params.crossover_grace).await;
-        sink.install_view(epoch, generation, sharing);
+        sink.install_view(epoch, generation, sharing, att_sharing);
 
         Some(new)
     }
