@@ -40,7 +40,7 @@ use commonware_math::algebra::Random as _;
 use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
 use commonware_runtime::{deterministic, Quota, Runner, Supervisor};
 
-use fp_core::{ed25519, EpochStatus, FpSuite, PsoFpV1, N3f1};
+use fp_core::{ed25519, EpochStatus, FpSuite, PsoFpV1};
 use fp_node::FpNode;
 use fp_p2p::{DirectGateway, EvalActor, EvalConfig, ShareStore as _};
 use fp_state::management::dkg::{LocalCommittee, MemberSpec};
@@ -83,12 +83,17 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
             let gen1 = gen0.reshare(&mut context, b"rejoin-dkg", 1, &spec).unwrap();
             let d0 = gen0.dealt_key();
             let d1 = gen1.dealt_key();
-            assert_eq!(d1.sharing.public(), d0.sharing.public(), "a reshare must preserve PK_e");
-            let need = d1.sharing.required::<N3f1>() as usize;
+            assert_eq!(
+                d1.sharing.public(),
+                d0.sharing.public(),
+                "a reshare must preserve PK_e"
+            );
+            let need = d1.sharing.required() as usize;
 
             // ---- p2p identities: host `i` owns share index `d0.shares[i].index` ----
-            let node_pks: Vec<ed25519::PublicKey> =
-                (0..N).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+            let node_pks: Vec<ed25519::PublicKey> = (0..N)
+                .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+                .collect();
 
             // ---- 1. persist BOTH generations through the ceremony's own ShareStore ----
             // Alongside each completed round's share, the ceremony leaves the round's
@@ -102,10 +107,26 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
             for i in 0..N {
                 let store = ShareFileStore::new(root.join(format!("node{i}")));
                 store
-                    .persist(EPOCH, 0, &d0.shares[i], gen0.output(), &d0.att_shares[i], gen0.att_output(), KEEP)
+                    .persist(
+                        EPOCH,
+                        0,
+                        &d0.shares[i],
+                        gen0.output(),
+                        &d0.att_shares[i],
+                        gen0.att_output(),
+                        KEEP,
+                    )
                     .expect("persist generation 0");
                 store
-                    .persist(EPOCH, 1, &d1.shares[i], gen1.output(), &d1.att_shares[i], gen1.att_output(), KEEP)
+                    .persist(
+                        EPOCH,
+                        1,
+                        &d1.shares[i],
+                        gen1.output(),
+                        &d1.att_shares[i],
+                        gen1.att_output(),
+                        KEEP,
+                    )
                     .expect("persist generation 1");
                 store
                     .persist_log(round_g0, &[0xD0; 32], b"gen-0 pinned dealer log")
@@ -124,12 +145,14 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
                     (round_g1, [0xD1u8; 32], &b"gen-1 pinned dealer log"[..]),
                 ] {
                     let path = sharefile::transcript_path(&node_dir, round, &digest);
-                    assert!(path.exists(), "node {i} lost the transcript of a completed round: {path:?}");
+                    assert!(
+                        path.exists(),
+                        "node {i} lost the transcript of a completed round: {path:?}"
+                    );
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt as _;
-                        let mode =
-                            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
                         assert_eq!(mode, 0o600, "node {i}'s transcript must be owner-only");
                     }
                     assert_eq!(
@@ -145,15 +168,37 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
             let members: Vec<(u32, String, ed25519::PublicKey)> = node_pks
                 .iter()
                 .zip(d0.shares.iter())
-                .map(|(pk, s)| (s.index.get(), format!("node-{}.fp:9000", s.index.get()), pk.clone()))
+                .map(|(pk, s)| {
+                    (
+                        s.index.get(),
+                        format!("node-{}.fp:9000", s.index.get()),
+                        pk.clone(),
+                    )
+                })
                 .collect();
             let mut dir = EpochDirectory::<Suite>::new().with_keep_generations(KEEP);
             assert!(dir
-                .finalize_epoch(EPOCH, 0, &d0.sharing, &d0.att_sharing, &members, opens, expires)
+                .finalize_epoch(
+                    EPOCH,
+                    0,
+                    &d0.sharing,
+                    &d0.att_sharing,
+                    &members,
+                    opens,
+                    expires
+                )
                 .expect("finalize 0")
                 .is_yes());
             assert!(dir
-                .finalize_epoch(EPOCH, 1, &d1.sharing, &d1.att_sharing, &members, opens, expires)
+                .finalize_epoch(
+                    EPOCH,
+                    1,
+                    &d1.sharing,
+                    &d1.att_sharing,
+                    &members,
+                    opens,
+                    expires
+                )
                 .expect("finalize 1")
                 .is_yes());
             assert_eq!(dir.list_generations(EPOCH), vec![0, 1]);
@@ -174,7 +219,11 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
                     "node {i} must hold both generations on disk"
                 );
                 match BootPlan::decide(&persisted, &dir, EPOCH, pk, opens, &artifacts) {
-                    BootPlan::Rejoin { generations, install_view, reshare_from } => {
+                    BootPlan::Rejoin {
+                        generations,
+                        install_view,
+                        reshare_from,
+                    } => {
                         assert_eq!(generations, vec![0, 1], "both generations go into the ring");
                         assert_eq!(install_view, 1, "node {i} must pin the RESHARED generation");
                         assert_eq!(reshare_from, 1, "the reshare chain resumes from max(P)");
@@ -191,6 +240,7 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
                     max_size: 1 << 20,
                     disconnect_on_block: true,
                     tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                    max_peers_per_set: commonware_utils::NZUsize!(64),
                 },
                 node_pks.clone(),
             )
@@ -206,7 +256,11 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
             let mut mailboxes = Vec::with_capacity(N);
             let mut gatherer = None;
             for (i, pk) in node_pks.iter().enumerate() {
-                let (tx, rx) = oracle.control(pk.clone()).register(EVAL_CH, quota).await.unwrap();
+                let (tx, rx) = oracle
+                    .control(pk.clone())
+                    .register(EVAL_CH, quota)
+                    .await
+                    .unwrap();
                 // Exactly the engine's rejoin path: every persisted generation goes into the
                 // share ring, the actor is seeded on the generation-0 view, and the pinned view
                 // then rolls to the one the directory still records via `install_view`.
@@ -221,7 +275,8 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
                     );
                     node.install_att_share(EPOCH, record.generation, record.att_share.clone());
                     if record.generation == 1 {
-                        view_sharing = Some((record.sharing().clone(), record.att_sharing().clone()));
+                        view_sharing =
+                            Some((record.sharing().clone(), record.att_sharing().clone()));
                     }
                 }
                 let seed = restored[i]
@@ -248,7 +303,8 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
                     },
                 );
                 // The restored generation, NOT 0 — the gather must pin the reshared view.
-                let (view_sharing, view_att_sharing) = view_sharing.expect("generation 1 was loaded");
+                let (view_sharing, view_att_sharing) =
+                    view_sharing.expect("generation 1 was loaded");
                 mailbox.install_view(EPOCH, 1, view_sharing, view_att_sharing);
                 mailboxes.push(mailbox);
                 if i == 0 {
@@ -258,12 +314,15 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
             let link = Link {
                 latency: Duration::from_millis(10),
                 jitter: Duration::from_millis(1),
-                success_rate: 1.0,
+                success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
             };
             for a in &node_pks {
                 for b in &node_pks {
                     if a != b {
-                        oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                        oracle
+                            .add_link(a.clone(), b.clone(), link.clone())
+                            .await
+                            .unwrap();
                     }
                 }
             }
@@ -279,8 +338,12 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
             // genuinely correct share of the same secret gets here; a plausible-but-wrong decode
             // would fail the σ-vs-PK_e verify inside the gather.
             let p = Suite::h1(PROBE);
-            let parts: Vec<_> =
-                d0.shares.iter().take(need).map(|s| Suite::node_eval(s, &p)).collect();
+            let parts: Vec<_> = d0
+                .shares
+                .iter()
+                .take(need)
+                .map(|s| Suite::node_eval(s, &p))
+                .collect();
             let sigma = Suite::combine(&d0.sharing, &parts).expect("combine the reference shards");
             let f_ref = Suite::finalize(&sigma).expect("finalize the reference σ");
             assert_eq!(
@@ -293,7 +356,15 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
             let node0 = root.join("node0");
             let store = ShareFileStore::new(node0.clone());
             store
-                .persist(EPOCH, 2, &d1.shares[0], gen1.output(), &d1.att_shares[0], gen1.att_output(), 1)
+                .persist(
+                    EPOCH,
+                    2,
+                    &d1.shares[0],
+                    gen1.output(),
+                    &d1.att_shares[0],
+                    gen1.att_output(),
+                    1,
+                )
                 .expect("persist generation 2");
             assert_eq!(
                 sharefile::list_shares(&node0, EPOCH).expect("list"),
@@ -313,7 +384,9 @@ fn a_node_restarted_after_a_reshare_rejoins_at_a_generation_the_committee_serves
             // verdict; the transcript rounds' epoch is parsed back out of the packed round id.
             sharefile::delete_epoch(&node0, EPOCH).expect("the S4 epoch erase");
             assert!(
-                sharefile::list_shares(&node0, EPOCH).expect("list").is_empty(),
+                sharefile::list_shares(&node0, EPOCH)
+                    .expect("list")
+                    .is_empty(),
                 "no share generation of the expired epoch may remain on disk"
             );
             for round in [round_g0, round_g1] {

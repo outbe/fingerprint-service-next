@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use commonware_codec::Encode;
 use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
-use commonware_cryptography::bls12381::dkg::feldman_desmedt::{Dealer, Info};
+use commonware_cryptography::bls12381::dkg::feldman_desmedt::{Dealer, Info, Reveal};
 use commonware_cryptography::bls12381::primitives::sharing::Mode;
 use commonware_cryptography::ed25519;
 use commonware_cryptography::Signer;
@@ -48,12 +48,12 @@ use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Superviso
 use commonware_utils::ordered::Set;
 use futures::channel::mpsc as fmpsc;
 
+use fp_canonical::Calendar;
 use fp_consensus::keyring::{BootParams, KeyringDriver, KeyringParams};
 use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_node::FpNode;
 use fp_p2p::{DirectGateway, EvalActor, EvalConfig, EvalMailbox};
-use fp_canonical::Calendar;
 use fp_state::dedup::DedupConfig;
 use fp_state::fs::{FsState, MgmtRestore};
 use fp_state::management::dkg::LocalCommittee;
@@ -87,7 +87,6 @@ const CH_KEYRING: u64 = 6;
 const SEED_PLACEHOLDER_EPOCH: u32 = 1_000_000;
 
 const PROBE: &[u8] = b"PSO-FP-v1 boot-round probe";
-
 
 /// The happy path: a fully-linked cold boot where the driver-owned gen-0 rounds complete
 /// for every in-window epoch — no external boot loop, no `mesh_warmup_secs`.
@@ -131,7 +130,8 @@ fn live_boot_ignores_wrong_round_frames() {
         .with_test_writer()
         .try_init();
     let executor = deterministic::Runner::timed(Duration::from_secs(1800));
-    executor.start(|context| boot_scenario(context, false, /* inject wrong-round frames */ true));
+    executor
+        .start(|context| boot_scenario(context, false, /* inject wrong-round frames */ true));
 }
 
 /// The shared scenario. `delay_last_links = false`: all links up front.
@@ -140,7 +140,11 @@ fn live_boot_ignores_wrong_round_frames() {
 /// with valid-looking frames tagged for a foreign round throughout the boot window. In
 /// every variant the boot set is exactly `{0}` — genesis-relative time makes epoch 0 the
 /// only epoch alive at genesis.
-async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bool, inject_wrong_round: bool) {
+async fn boot_scenario(
+    mut context: deterministic::Context,
+    delay_last_links: bool,
+    inject_wrong_round: bool,
+) {
     let namespace = if delay_last_links {
         b"pso-fp-boot-live-retry".to_vec()
     } else if inject_wrong_round {
@@ -158,8 +162,9 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
 
     // ---- identities: N peers, ONE per host (node 0's own Evaluate actor is the front
     // door, exactly as in `node-full`) ----
-    let node_keys: Vec<ed25519::PrivateKey> =
-        (0..N).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+    let node_keys: Vec<ed25519::PrivateKey> = (0..N)
+        .map(|_| ed25519::PrivateKey::random(&mut context))
+        .collect();
     let node_pks: Vec<ed25519::PublicKey> = node_keys.iter().map(|k| k.public_key()).collect();
     let node_set: Set<ed25519::PublicKey> = Set::from_iter_dedup(node_pks.iter().cloned());
     let all_peers = node_pks.clone();
@@ -170,6 +175,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
             max_size: 1 << 20,
             disconnect_on_block: true,
             tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+            max_peers_per_set: commonware_utils::NZUsize!(64),
         },
         all_peers.clone(),
     )
@@ -178,7 +184,9 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
 
     let quota = Quota::per_second(NonZeroU32::MAX);
     let schemes: Vec<_> = (0..N)
-        .map(|i| ed_scheme::Scheme::signer(&namespace, node_set.clone(), node_keys[i].clone()).unwrap())
+        .map(|i| {
+            ed_scheme::Scheme::signer(&namespace, node_set.clone(), node_keys[i].clone()).unwrap()
+        })
         .collect();
 
     // ---- per node: register ALL channels up front (receivers are single-use) ----
@@ -203,12 +211,19 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
     // ---- links: all-to-all among {0, 1, 2}; node 3's links only if not delayed. In the
     // delayed scenario {0, 1, 2} is a consensus quorum (N3f1 quorum(4) = 3) but NOT a full
     // DKG committee — exactly the §1.8 half-connected cold boot. ----
-    let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+    let link = Link {
+        latency: Duration::from_millis(10),
+        jitter: Duration::from_millis(1),
+        success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+    };
     let linked = if delay_last_links { N - 1 } else { N };
     for a in 0..linked {
         for b in 0..linked {
             if a != b {
-                oracle.add_link(all_peers[a].clone(), all_peers[b].clone(), link.clone()).await.unwrap();
+                oracle
+                    .add_link(all_peers[a].clone(), all_peers[b].clone(), link.clone())
+                    .await
+                    .unwrap();
             }
         }
     }
@@ -266,8 +281,12 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
         .enumerate()
         .map(|(i, pk)| (i as u32, format!("node-{i}"), pk))
         .collect();
-    let members: Vec<(ed25519::PublicKey, u32)> =
-        node_set.iter().cloned().enumerate().map(|(i, pk)| (pk, i as u32)).collect();
+    let members: Vec<(ed25519::PublicKey, u32)> = node_set
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, pk)| (pk, i as u32))
+        .collect();
 
     // A placeholder seed view (see [`SEED_PLACEHOLDER_EPOCH`]): locally dealt, test-support
     // only, never Live/gathered — every REAL epoch reaches the actors via the driver.
@@ -308,17 +327,24 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
         // The lifecycle bridge (verdict feed): Pending → Live at window open.
         let bridge_handle = fs_handles[idx].clone();
         let bridge_mailbox = mailbox.clone();
-        context.child("bridge").with_attribute("node", idx).spawn(move |_| async move {
-            let Some(mut pings) = bridge_handle.subscribe().await else { return };
-            while let Some((_h, now_secs)) = pings.recv().await {
-                let day = calendar.day_of(now_secs);
-                let Some(verdicts) = bridge_handle.epoch_statuses(day).await else { break };
-                if verdicts.is_empty() {
-                    continue;
+        context
+            .child("bridge")
+            .with_attribute("node", idx)
+            .spawn(move |_| async move {
+                let Some(mut pings) = bridge_handle.subscribe().await else {
+                    return;
+                };
+                while let Some((_h, now_secs)) = pings.recv().await {
+                    let day = calendar.day_of(now_secs);
+                    let Some(verdicts) = bridge_handle.epoch_statuses(day).await else {
+                        break;
+                    };
+                    if verdicts.is_empty() {
+                        continue;
+                    }
+                    bridge_mailbox.apply_statuses(verdicts);
                 }
-                bridge_mailbox.apply_statuses(verdicts);
-            }
-        });
+            });
         mailboxes.push(mailbox);
     }
     let backend = DirectGateway::new(node0_combine.expect("node 0 combine handle"));
@@ -354,25 +380,34 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
             next_epoch_floor: 0, // nothing recovered — a fresh deployment
         };
         let exit = exit_tx.clone();
-        context.child("keyring").with_attribute("node", idx).spawn(move |c| async move {
-            let dkg = common::CeremonyRound { ctx: c.child("dkg_round"), store: common::MemShareStore::default(), keep: 2 };
-            KeyringDriver {
-                ctx: c,
-                fs_handle: handle,
-                keyring_sender: ktx,
-                keyring_receiver: krx,
-                sink: common::EvalSink(mailbox),
-                dkg,
-                params,
-                initial: BTreeMap::new(), // no pre-run ceremonies: the driver births every chain
-                boot: Some(BootParams { agreement_timeout: BOOT_AGREE_TIMEOUT }),
-                stray: (), // no durable transcripts to serve in this harness
-                signer: (), // successor certification is exercised by the rollover gate
-            }
-            .run()
-            .await;
-            let _ = exit.unbounded_send(idx);
-        });
+        context
+            .child("keyring")
+            .with_attribute("node", idx)
+            .spawn(move |c| async move {
+                let dkg = common::CeremonyRound {
+                    ctx: c.child("dkg_round"),
+                    store: common::MemShareStore::default(),
+                    keep: 2,
+                };
+                KeyringDriver {
+                    ctx: c,
+                    fs_handle: handle,
+                    keyring_sender: ktx,
+                    keyring_receiver: krx,
+                    sink: common::EvalSink(mailbox),
+                    dkg,
+                    params,
+                    initial: BTreeMap::new(), // no pre-run ceremonies: the driver births every chain
+                    boot: Some(BootParams {
+                        agreement_timeout: BOOT_AGREE_TIMEOUT,
+                    }),
+                    stray: (),  // no durable transcripts to serve in this harness
+                    signer: (), // successor certification is exercised by the rollover gate
+                }
+                .run()
+                .await;
+                let _ = exit.unbounded_send(idx);
+            });
     }
 
     // ---- the wrong-round injector (isolation case): node 1 deals a WELL-FORMED gen-0
@@ -390,7 +425,8 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
             &namespace,
             wrong_round,
             None,
-            Mode::default(),
+            Mode::NonZeroCounter,
+            Reveal::V1,
             node_set.clone(),
             node_set.clone(),
         )
@@ -433,13 +469,19 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
         // quorum while the gen-0 attempts fail (consensus needs 2f+1 = 3; the boot DKG
         // needs all n = 4).
         let mut pings = fs_handles[0].subscribe().await.expect("fs plane live");
-        let h1 = pings.recv().await.expect("the linked quorum finalizes heights");
+        let h1 = pings
+            .recv()
+            .await
+            .expect("the linked quorum finalizes heights");
         // Long enough for several failed boot attempts (a failed round is bounded by its
         // phase deadlines: settle + ack + log + gather ≈ 4 × PHASE_TIMEOUT).
         context.sleep(Duration::from_secs(30)).await;
         let mut h2 = h1;
         while h2 <= h1 {
-            h2 = pings.recv().await.expect("heights must keep advancing through the failure window");
+            h2 = pings
+                .recv()
+                .await
+                .expect("heights must keep advancing through the failure window");
         }
         // The failed attempts left nothing behind: no directory entry (and, per the boot
         // gate, no pinned partial agreement — that is what keeps the retry viable).
@@ -463,10 +505,7 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
     for &e in &boot_epochs {
         for (idx, fs) in fs_handles.iter().enumerate() {
             assert!(
-                wait_for(&context, || async {
-                    fs.epoch_status(e, 0).await.is_some()
-                })
-                .await,
+                wait_for(&context, || async { fs.epoch_status(e, 0).await.is_some() }).await,
                 "node {idx} never saw epoch {e}'s gen-0 Finalize in its directory"
             );
         }
@@ -480,7 +519,11 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
     }
     for a in 0..pks.len() {
         for b in (a + 1)..pks.len() {
-            assert_ne!(pks[a].encode(), pks[b].encode(), "epochs must have distinct PK_e");
+            assert_ne!(
+                pks[a].encode(),
+                pks[b].encode(),
+                "epochs must have distinct PK_e"
+            );
         }
     }
 
@@ -496,12 +539,18 @@ async fn boot_scenario(mut context: deterministic::Context, delay_last_links: bo
     }
     // All epochs Live (window already open at genesis — D5).
     for &e in &boot_epochs {
-        assert_eq!(fs_handles[0].epoch_status(e, 0).await, Some(EpochStatus::Live));
+        assert_eq!(
+            fs_handles[0].epoch_status(e, 0).await,
+            Some(EpochStatus::Live)
+        );
     }
 
     // (a) closing check: every driver is STILL running (boot half retired, recurring half
     // idle — the driver never exits while the FS plane lives).
-    assert!(exit_rx.try_recv().is_err(), "a keyring driver exited after boot completed");
+    assert!(
+        exit_rx.try_recv().is_err(),
+        "a keyring driver exited after boot completed"
+    );
     drop(exit_tx);
 }
 
@@ -513,8 +562,14 @@ async fn heal_last_node(
 ) {
     let last = &peers[N - 1];
     for other in peers.iter().take(N - 1) {
-        oracle.add_link(last.clone(), other.clone(), link.clone()).await.unwrap();
-        oracle.add_link(other.clone(), last.clone(), link.clone()).await.unwrap();
+        oracle
+            .add_link(last.clone(), other.clone(), link.clone())
+            .await
+            .unwrap();
+        oracle
+            .add_link(other.clone(), last.clone(), link.clone())
+            .await
+            .unwrap();
     }
 }
 

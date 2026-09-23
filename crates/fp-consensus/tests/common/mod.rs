@@ -50,7 +50,12 @@ impl ShareStore for MemShareStore {
     }
 
     fn persist_log(&self, round: u64, digest: &[u8; 32], raw: &[u8]) -> Result<(), String> {
-        self.logs.lock().unwrap().entry(round).or_default().insert(*digest, raw.to_vec());
+        self.logs
+            .lock()
+            .unwrap()
+            .entry(round)
+            .or_default()
+            .insert(*digest, raw.to_vec());
         Ok(())
     }
 
@@ -77,8 +82,17 @@ where
     S: Sender<PublicKey = PublicKey>,
     E: Spawner + Clock + Send + Sync + 'static,
 {
-    async fn sign_epoch_entry(&self, epoch: u32, target: u32, digest: [u8; 32]) -> Result<Point<PsoFpV1>, String> {
-        self.0.sign_epoch_entry(epoch, target, &digest).await.map(|(sig, _)| sig).map_err(|e| e.to_string())
+    async fn sign_epoch_entry(
+        &self,
+        epoch: u32,
+        target: u32,
+        digest: [u8; 32],
+    ) -> Result<Point<PsoFpV1>, String> {
+        self.0
+            .sign_epoch_entry(epoch, target, &digest)
+            .await
+            .map(|(sig, _)| sig)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -108,10 +122,19 @@ impl GenerationSink for EvalSink {
         share: Share,
         att_share: Share,
     ) -> Result<(), SinkClosed> {
-        self.0.install_generation(epoch, generation, share, att_share).await.map_err(|_| SinkClosed)
+        self.0
+            .install_generation(epoch, generation, share, att_share)
+            .await
+            .map_err(|_| SinkClosed)
     }
 
-    fn install_view(&mut self, epoch: u32, generation: u32, sharing: Sharing<Var>, att_sharing: Sharing<Var>) {
+    fn install_view(
+        &mut self,
+        epoch: u32,
+        generation: u32,
+        sharing: Sharing<Var>,
+        att_sharing: Sharing<Var>,
+    ) {
         self.0.install_view(epoch, generation, sharing, att_sharing);
     }
 }

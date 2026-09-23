@@ -21,18 +21,18 @@ use pilota::FastStr;
 use volo_grpc::Request;
 
 use fp_canonical::{canonical, epoch_of, Direction};
-use fp_state::management::dkg::LocalCommittee;
-use fp_core::{ed25519, EpochStatus, FpSuite, PsoFpV1, N3f1};
+use fp_core::{ed25519, EpochStatus, FpSuite, PsoFpV1};
 use fp_node::FpNode;
 use fp_p2p::{EvalActor, EvalConfig, GatewayClient};
+use fp_state::management::dkg::LocalCommittee;
 
 use crate::net::pso::transaction_fingerprinting::common::v1 as common;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 // The generated v1 service trait (brings `compute_*` into scope) + our compute-only struct.
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintService as _;
-use fp_core::fr_to_be32;
 use crate::oprf_backend::{HandleCertificate, OprfBackend, OprfBackendError};
 use crate::ComputeService;
+use fp_core::fr_to_be32;
 
 type Suite = PsoFpV1;
 
@@ -50,11 +50,14 @@ impl OprfBackend for P2pOprf {
         epoch: u32,
         preimages: Vec<Vec<u8>>,
     ) -> Result<Vec<ark_bn254::Fr>, OprfBackendError> {
-        self.0.fingerprint_batch(epoch, preimages).await.map_err(|e| match e {
-            fp_p2p::OprfError::UnknownEpoch(epoch) => OprfBackendError::UnknownEpoch { epoch },
-            fp_p2p::OprfError::Transport(msg) => OprfBackendError::Unavailable(msg),
-            other => OprfBackendError::Failed(other.to_string()),
-        })
+        self.0
+            .fingerprint_batch(epoch, preimages)
+            .await
+            .map_err(|e| match e {
+                fp_p2p::OprfError::UnknownEpoch(epoch) => OprfBackendError::UnknownEpoch { epoch },
+                fp_p2p::OprfError::Transport(msg) => OprfBackendError::Unavailable(msg),
+                other => OprfBackendError::Failed(other.to_string()),
+            })
     }
 
     /// The remote-`"C"` client is compute-only: a front door with no committee share of its
@@ -72,15 +75,17 @@ impl OprfBackend for P2pOprf {
         _pool_epoch: u32,
         _message: Vec<u8>,
     ) -> Result<HandleCertificate, OprfBackendError> {
-        Err(OprfBackendError::Failed("the remote gateway client does not sign seal handles".into()))
+        Err(OprfBackendError::Failed(
+            "the remote gateway client does not sign seal handles".into(),
+        ))
     }
 }
 
 #[test]
 fn grpc_front_door_over_p2p_committee() {
     let n = 4usize; // 3f+1, f=1
-    // A settlement instant whose genesis-relative key epoch is 1 (genesis 0:
-    // ⌊(700000 − 0)/604800⌋ = 1).
+                    // A settlement instant whose genesis-relative key epoch is 1 (genesis 0:
+                    // ⌊(700000 − 0)/604800⌋ = 1).
     const SECS: u64 = 700_000;
     let epoch = epoch_of(SECS, 0);
     assert_eq!(epoch, 1);
@@ -88,13 +93,16 @@ fn grpc_front_door_over_p2p_committee() {
     let executor = deterministic::Runner::timed(Duration::from_secs(300));
     executor.start(move |mut context| async move {
         // ----- committee key -----
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
-        let need = dealt.sharing.required::<N3f1>() as usize;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n)
+            .unwrap()
+            .dealt_key();
+        let need = dealt.sharing.required() as usize;
         let pk_e = *dealt.sharing.public();
 
         // ----- p2p identities: n hosts (ONE identity each) + 1 client (the front door) -----
-        let node_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let node_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let client_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let mut peers = node_pks.clone();
         peers.push(client_pk.clone());
@@ -105,6 +113,7 @@ fn grpc_front_door_over_p2p_committee() {
                 max_size: 1 << 20,
                 disconnect_on_block: true,
                 tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
             },
             peers.clone(),
         )
@@ -112,13 +121,20 @@ fn grpc_front_door_over_p2p_committee() {
         network.start();
 
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let (client_tx, client_rx) = oracle.control(client_pk.clone()).register(0, quota).await.unwrap();
+        let (client_tx, client_rx) = oracle
+            .control(client_pk.clone())
+            .register(0, quota)
+            .await
+            .unwrap();
 
         // The committee: one merged Evaluate actor per host, on its ONE p2p identity. Host 0
         // additionally serves the client's remote `"C"` — it is the aggregator AND a share
         // holder, so its own shard comes from the in-process path, not the wire.
-        let g_members: Vec<(ed25519::PublicKey, u32)> =
-            node_pks.iter().cloned().zip(dealt.shares.iter().map(|s| s.index.get())).collect();
+        let g_members: Vec<(ed25519::PublicKey, u32)> = node_pks
+            .iter()
+            .cloned()
+            .zip(dealt.shares.iter().map(|s| s.index.get()))
+            .collect();
         for (i, pk) in node_pks.iter().enumerate() {
             let (tx, rx) = oracle.control(pk.clone()).register(0, quota).await.unwrap();
             let mut node = FpNode::<Suite>::new();
@@ -145,11 +161,18 @@ fn grpc_front_door_over_p2p_committee() {
                 },
             ));
         }
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
         for a in &peers {
             for b in &peers {
                 if a != b {
-                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                    oracle
+                        .add_link(a.clone(), b.clone(), link.clone())
+                        .await
+                        .unwrap();
                 }
             }
         }
@@ -181,11 +204,24 @@ fn grpc_front_door_over_p2p_committee() {
         };
 
         // Reference F: canonical → P → combine the committee's shards (rho=1) → finalize.
-        let preimage =
-            canonical("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, SECS).unwrap();
+        let preimage = canonical(
+            "dbc:GB:NWBK",
+            826,
+            12,
+            340_000_000_000_000_000,
+            Direction::Debit,
+            SECS,
+        )
+        .unwrap();
         let p = Suite::h1(&preimage);
-        let parts: Vec<_> = dealt.shares.iter().take(need).map(|s| Suite::node_eval(s, &p)).collect();
-        let f_ref = fr_to_be32(&Suite::finalize(&Suite::combine(&dealt.sharing, &parts).unwrap()).unwrap());
+        let parts: Vec<_> = dealt
+            .shares
+            .iter()
+            .take(need)
+            .map(|s| Suite::node_eval(s, &p))
+            .collect();
+        let f_ref =
+            fr_to_be32(&Suite::finalize(&Suite::combine(&dealt.sharing, &parts).unwrap()).unwrap());
 
         // ----- gRPC call → drives the p2p committee → F -----
         let resp = service

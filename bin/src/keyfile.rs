@@ -38,7 +38,10 @@ pub fn read_private_key(path: &Path) -> anyhow::Result<PrivateKey> {
     check_permissions(path)?;
     let raw = fs::read_to_string(path)
         .with_context(|| format!("reading the private key file {}", path.display()))?;
-    let text = Zeroizing::new(raw.trim_matches(|c: char| c.is_ascii_whitespace()).to_owned());
+    let text = Zeroizing::new(
+        raw.trim_matches(|c: char| c.is_ascii_whitespace())
+            .to_owned(),
+    );
     if text.len() != HEX_LEN {
         anyhow::bail!(
             "the private key file {} holds {} characters; expected exactly {HEX_LEN} hex \
@@ -59,7 +62,10 @@ pub fn read_private_key(path: &Path) -> anyhow::Result<PrivateKey> {
     // The codec `Read`/`Write` impls are the only public route between `PrivateKey` and raw
     // bytes — `ed25519::core` is crate-private, and there is no `TryFrom`/`FromStr`.
     PrivateKey::decode(bytes.as_slice()).map_err(|_| {
-        anyhow::anyhow!("the private key file {} did not decode as an ed25519 key", path.display())
+        anyhow::anyhow!(
+            "the private key file {} did not decode as an ed25519 key",
+            path.display()
+        )
     })
 }
 
@@ -83,7 +89,8 @@ pub fn write_private_key(path: &Path, key: &PrivateKey) -> anyhow::Result<()> {
              deliberately if that is what you mean.",
             path.display()
         ),
-        _ => anyhow::Error::new(e).context(format!("creating the private key file {}", path.display())),
+        _ => anyhow::Error::new(e)
+            .context(format!("creating the private key file {}", path.display())),
     })?;
     let text = Zeroizing::new(hex::encode(Zeroizing::new(key.encode().to_vec())));
     writeln!(file, "{}", text.as_str())
@@ -152,10 +159,18 @@ mod tests {
         let text = fs::read_to_string(&path).expect("read back");
         assert_eq!(text.len(), HEX_LEN + 1, "64 hex characters and one newline");
         assert!(text.ends_with('\n'));
-        assert_eq!(text.trim_end(), text.trim_end().to_lowercase(), "written hex is lowercase");
+        assert_eq!(
+            text.trim_end(),
+            text.trim_end().to_lowercase(),
+            "written hex is lowercase"
+        );
 
         let loaded = read_private_key(&path).expect("read");
-        assert_eq!(loaded.public_key(), key.public_key(), "round-trip changed the identity");
+        assert_eq!(
+            loaded.public_key(),
+            key.public_key(),
+            "round-trip changed the identity"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -166,9 +181,15 @@ mod tests {
         let path = dir.join("node.key");
         let key = a_key();
         write_private_key(&path, &key).expect("write");
-        let text = fs::read_to_string(&path).expect("read back").trim_end().to_uppercase();
+        let text = fs::read_to_string(&path)
+            .expect("read back")
+            .trim_end()
+            .to_uppercase();
         fs::write(&path, text).expect("rewrite");
-        assert_eq!(read_private_key(&path).expect("read").public_key(), key.public_key());
+        assert_eq!(
+            read_private_key(&path).expect("read").public_key(),
+            key.public_key()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -183,9 +204,15 @@ mod tests {
         };
         let msg = e.to_string();
         assert!(msg.contains("refusing to overwrite"), "got: {msg}");
-        assert!(msg.contains(&path.display().to_string()), "error must name the path, got: {msg}");
+        assert!(
+            msg.contains(&path.display().to_string()),
+            "error must name the path, got: {msg}"
+        );
         // And the original key is untouched.
-        assert_eq!(read_private_key(&path).expect("read").public_key(), key.public_key());
+        assert_eq!(
+            read_private_key(&path).expect("read").public_key(),
+            key.public_key()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -204,10 +231,15 @@ mod tests {
         );
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
-        let Err(e) = read_private_key(&path) else { panic!("0644 must be rejected") };
+        let Err(e) = read_private_key(&path) else {
+            panic!("0644 must be rejected")
+        };
         let msg = e.to_string();
         assert!(msg.contains("readable beyond its owner"), "got: {msg}");
-        assert!(msg.contains(&path.display().to_string()), "error must name the path, got: {msg}");
+        assert!(
+            msg.contains(&path.display().to_string()),
+            "error must name the path, got: {msg}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -215,7 +247,9 @@ mod tests {
     fn a_missing_file_names_the_path() {
         let dir = scratch("missing");
         let path = dir.join("absent.key");
-        let Err(e) = read_private_key(&path) else { panic!("a missing file must be an error") };
+        let Err(e) = read_private_key(&path) else {
+            panic!("a missing file must be an error")
+        };
         assert!(
             format!("{e:#}").contains(&path.display().to_string()),
             "error must name the path, got: {e:#}"
@@ -229,8 +263,16 @@ mod tests {
     fn malformed_contents_are_rejected_without_echoing_them() {
         let dir = scratch("malformed");
         for (name, contents, why) in [
-            ("short.key", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde", "63 chars"),
-            ("long.key", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0", "65 chars"),
+            (
+                "short.key",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+                "63 chars",
+            ),
+            (
+                "long.key",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+                "65 chars",
+            ),
             ("empty.key", "", "empty"),
             (
                 "nonhex.key",
@@ -245,9 +287,14 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt as _;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
             }
-            let Err(e) = read_private_key(&path) else { panic!("{why} must be rejected") };
+            let Err(e) = read_private_key(&path) else {
+                panic!("{why} must be rejected")
+            };
             let msg = format!("{e:#}");
-            assert!(msg.contains(&path.display().to_string()), "{why}: must name the path: {msg}");
+            assert!(
+                msg.contains(&path.display().to_string()),
+                "{why}: must name the path: {msg}"
+            );
             for chunk in [&contents[..contents.len().min(8)], contents] {
                 assert!(
                     chunk.is_empty() || !msg.contains(chunk),
@@ -266,8 +313,14 @@ mod tests {
         let key = a_key();
         let debug = format!("{key:?}");
         let display = format!("{key}");
-        assert!(debug.contains("REDACTED"), "Debug must be redacted, got: {debug}");
-        assert!(display.contains("REDACTED"), "Display must be redacted, got: {display}");
+        assert!(
+            debug.contains("REDACTED"),
+            "Debug must be redacted, got: {debug}"
+        );
+        assert!(
+            display.contains("REDACTED"),
+            "Display must be redacted, got: {display}"
+        );
         let hex_bytes = hex::encode(key.encode());
         assert!(!debug.contains(&hex_bytes) && !display.contains(&hex_bytes));
     }

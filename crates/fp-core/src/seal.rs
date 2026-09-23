@@ -81,7 +81,11 @@ pub fn handle_message(
     out.extend_from_slice(HANDLE_DOMAIN);
     out.extend_from_slice(attester);
     out.extend_from_slice(ctx);
-    out.extend_from_slice(&u32::try_from(seal_id.len()).expect("seal_id length fits u32").to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(seal_id.len())
+            .expect("seal_id length fits u32")
+            .to_le_bytes(),
+    );
     out.extend_from_slice(seal_id);
     out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(f_fold);
@@ -157,7 +161,10 @@ mod tests {
     const SEAL_ID_HEX: &str = "10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b";
 
     fn seal_id() -> [u8; 32] {
-        hex::decode(SEAL_ID_HEX).expect("hex").try_into().expect("32 bytes")
+        hex::decode(SEAL_ID_HEX)
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes")
     }
 
     fn pinned() -> Vec<u8> {
@@ -174,7 +181,11 @@ mod tests {
         assert_eq!(&msg[..16], b"bdp-fs-handle-v3");
         assert_eq!(&msg[16..36], &ATTESTER);
         assert_eq!(&msg[36..68], &CTX);
-        assert_eq!(&msg[68..72], &32u32.to_le_bytes(), "u32le seal_id length prefix");
+        assert_eq!(
+            &msg[68..72],
+            &32u32.to_le_bytes(),
+            "u32le seal_id length prefix"
+        );
         assert_eq!(&msg[72..104], &seal_id());
         assert_eq!(&msg[104..112], &COUNT.to_le_bytes(), "u64le count");
         assert_eq!(&msg[112..144], &F_FOLD, "f_fold");
@@ -209,13 +220,41 @@ mod tests {
     fn every_field_is_bound() {
         let base = pinned();
         let id = seal_id();
-        assert_ne!(base, handle_message(&[0xB0; 20], &CTX, &id, COUNT, &F_FOLD, 9, 20_331), "attester");
-        assert_ne!(base, handle_message(&ATTESTER, &[0xC8; 32], &id, COUNT, &F_FOLD, 9, 20_331), "ctx");
-        assert_ne!(base, handle_message(&ATTESTER, &CTX, &[0u8; 32], COUNT, &F_FOLD, 9, 20_331), "seal_id");
-        assert_ne!(base, handle_message(&ATTESTER, &CTX, &id, COUNT + 1, &F_FOLD, 9, 20_331), "count");
-        assert_ne!(base, handle_message(&ATTESTER, &CTX, &id, COUNT, &[0xF1; 32], 9, 20_331), "f_fold");
-        assert_ne!(base, handle_message(&ATTESTER, &CTX, &id, COUNT, &F_FOLD, 10, 20_331), "fs_epoch");
-        assert_ne!(base, handle_message(&ATTESTER, &CTX, &id, COUNT, &F_FOLD, 9, 20_332), "worldwide_day");
+        assert_ne!(
+            base,
+            handle_message(&[0xB0; 20], &CTX, &id, COUNT, &F_FOLD, 9, 20_331),
+            "attester"
+        );
+        assert_ne!(
+            base,
+            handle_message(&ATTESTER, &[0xC8; 32], &id, COUNT, &F_FOLD, 9, 20_331),
+            "ctx"
+        );
+        assert_ne!(
+            base,
+            handle_message(&ATTESTER, &CTX, &[0u8; 32], COUNT, &F_FOLD, 9, 20_331),
+            "seal_id"
+        );
+        assert_ne!(
+            base,
+            handle_message(&ATTESTER, &CTX, &id, COUNT + 1, &F_FOLD, 9, 20_331),
+            "count"
+        );
+        assert_ne!(
+            base,
+            handle_message(&ATTESTER, &CTX, &id, COUNT, &[0xF1; 32], 9, 20_331),
+            "f_fold"
+        );
+        assert_ne!(
+            base,
+            handle_message(&ATTESTER, &CTX, &id, COUNT, &F_FOLD, 10, 20_331),
+            "fs_epoch"
+        );
+        assert_ne!(
+            base,
+            handle_message(&ATTESTER, &CTX, &id, COUNT, &F_FOLD, 9, 20_332),
+            "worldwide_day"
+        );
     }
 
     /// **Byte-pin of the seal-REQUEST layout**, field by field. This is what the attester's
@@ -248,11 +287,31 @@ mod tests {
     #[test]
     fn every_seal_request_field_is_bound() {
         let base = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32], 7);
-        assert_ne!(base, seal_request_message(&[0xC8; 32], &seal_id(), 42, &[0xF0; 32], 7), "ctx");
-        assert_ne!(base, seal_request_message(&CTX, &[0u8; 32], 42, &[0xF0; 32], 7), "seal_id");
-        assert_ne!(base, seal_request_message(&CTX, &seal_id(), 43, &[0xF0; 32], 7), "count");
-        assert_ne!(base, seal_request_message(&CTX, &seal_id(), 42, &[0xF1; 32], 7), "f_fold");
-        assert_ne!(base, seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32], 8), "fs_epoch");
+        assert_ne!(
+            base,
+            seal_request_message(&[0xC8; 32], &seal_id(), 42, &[0xF0; 32], 7),
+            "ctx"
+        );
+        assert_ne!(
+            base,
+            seal_request_message(&CTX, &[0u8; 32], 42, &[0xF0; 32], 7),
+            "seal_id"
+        );
+        assert_ne!(
+            base,
+            seal_request_message(&CTX, &seal_id(), 43, &[0xF0; 32], 7),
+            "count"
+        );
+        assert_ne!(
+            base,
+            seal_request_message(&CTX, &seal_id(), 42, &[0xF1; 32], 7),
+            "f_fold"
+        );
+        assert_ne!(
+            base,
+            seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32], 8),
+            "fs_epoch"
+        );
     }
 
     /// The two seal-side messages are separated by their domain tags, so neither can be

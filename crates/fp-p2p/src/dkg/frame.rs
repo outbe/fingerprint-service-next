@@ -99,9 +99,7 @@ const LANE_BIT: u8 = 0x20;
 /// SHA-256 of `bytes` as a fixed 32-byte array — the stable identity of a
 /// `SignedDealerLog` that the agreement compares across nodes.
 pub(crate) fn digest32(bytes: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    let d = h.finalize();
+    let d = Sha256::hash(&[bytes]);
     let mut out = [0u8; 32];
     out.copy_from_slice(d.as_ref());
     out
@@ -242,7 +240,12 @@ impl Read for DkgFrame {
             TAG_DEALER_LOG => DkgFrame::DealerLog(SignedDealerLog::read_cfg(buf, n_players)?),
             TAG_FETCH_REQ => DkgFrame::FetchReq(<[u8; 32]>::read(buf)?),
             TAG_FETCH_RESP => DkgFrame::FetchResp(SignedDealerLog::read_cfg(buf, n_players)?),
-            _ => return Err(CodecError::Invalid("fp_p2p::dkg::DkgFrame", "unknown frame tag")),
+            _ => {
+                return Err(CodecError::Invalid(
+                    "fp_p2p::dkg::DkgFrame",
+                    "unknown frame tag",
+                ))
+            }
         })
     }
 }
@@ -257,7 +260,7 @@ mod tests {
     use std::num::NonZeroU32;
 
     use commonware_codec::{Decode, Encode};
-    use commonware_cryptography::bls12381::dkg::feldman_desmedt::{Dealer, Info, Player, Verdict};
+    use commonware_cryptography::bls12381::dkg::feldman_desmedt::{Dealer, Info, Player};
     use commonware_cryptography::bls12381::primitives::sharing::Mode;
     use commonware_cryptography::Signer;
     use commonware_math::algebra::Random as _;
@@ -267,6 +270,7 @@ mod tests {
 
     use super::super::Faults;
     use super::*;
+    use commonware_cryptography::bls12381::dkg::feldman_desmedt::Reveal;
 
     /// The retired hand-rolled encoder (`frame(tag, payload)` — one prefix byte, then the
     /// payload bytes verbatim), kept here as the golden fixture: [`DkgFrame`] must keep
@@ -296,15 +300,20 @@ mod tests {
             b"pso-fp-dkg-frame-vectors",
             0,
             None,
-            Mode::default(),
+            Mode::NonZeroCounter,
+            Reveal::V1,
             set.clone(),
             set,
         )
         .expect("info");
 
-        let (dealer, pub_msg, priv_msgs) =
-            Dealer::<Var, PrivateKey>::start::<Faults>(csprng(), info.clone(), keys[0].clone(), None)
-                .expect("dealer start");
+        let (dealer, pub_msg, priv_msgs) = Dealer::<Var, PrivateKey>::start::<Faults>(
+            csprng(),
+            info.clone(),
+            keys[0].clone(),
+            None,
+        )
+        .expect("dealer start");
         let target = keys[1].public_key();
         let priv_msg = priv_msgs
             .iter()
@@ -313,14 +322,22 @@ mod tests {
             .1
             .clone();
         let mut player = Player::<Var, PrivateKey>::new(info, keys[1].clone()).expect("player new");
-        let Verdict::Valid(ack) =
-            player.dealer_message::<Faults>(keys[0].public_key(), pub_msg.clone(), priv_msg.clone())
-        else {
+        let Ok(Some(ack)) = player.dealer_message::<Faults>(
+            keys[0].public_key(),
+            pub_msg.clone(),
+            priv_msg.clone(),
+        ) else {
             panic!("a correctly-formed deal must be valid");
         };
         let log = dealer.finalize::<Faults>();
 
-        Payloads { n_players: NonZeroU32::new(3).expect("3 > 0"), pub_msg, priv_msg, ack, log }
+        Payloads {
+            n_players: NonZeroU32::new(3).expect("3 > 0"),
+            pub_msg,
+            priv_msg,
+            ack,
+            log,
+        }
     }
 
     #[test]
@@ -328,18 +345,56 @@ mod tests {
         let p = payloads();
         let digest = digest32(p.log.encode().as_ref());
         let cases: Vec<(&str, DkgFrame, u8, Bytes)> = vec![
-            ("DealerPub", DkgFrame::DealerPub(p.pub_msg.clone()), b'P', p.pub_msg.encode()),
-            ("DealerPriv", DkgFrame::DealerPriv(p.priv_msg.clone()), b'V', p.priv_msg.encode()),
-            ("PlayerAck", DkgFrame::PlayerAck(p.ack.clone()), b'A', p.ack.encode()),
-            ("DealerLog", DkgFrame::DealerLog(p.log.clone()), b'L', p.log.encode()),
-            ("FetchReq", DkgFrame::FetchReq(digest), b'Q', Bytes::copy_from_slice(&digest)),
-            ("FetchResp", DkgFrame::FetchResp(p.log.clone()), b'R', p.log.encode()),
+            (
+                "DealerPub",
+                DkgFrame::DealerPub(p.pub_msg.clone()),
+                b'P',
+                p.pub_msg.encode(),
+            ),
+            (
+                "DealerPriv",
+                DkgFrame::DealerPriv(p.priv_msg.clone()),
+                b'V',
+                p.priv_msg.encode(),
+            ),
+            (
+                "PlayerAck",
+                DkgFrame::PlayerAck(p.ack.clone()),
+                b'A',
+                p.ack.encode(),
+            ),
+            (
+                "DealerLog",
+                DkgFrame::DealerLog(p.log.clone()),
+                b'L',
+                p.log.encode(),
+            ),
+            (
+                "FetchReq",
+                DkgFrame::FetchReq(digest),
+                b'Q',
+                Bytes::copy_from_slice(&digest),
+            ),
+            (
+                "FetchResp",
+                DkgFrame::FetchResp(p.log.clone()),
+                b'R',
+                p.log.encode(),
+            ),
         ];
         for (name, new_frame, tag, payload) in cases {
             let legacy = frame(tag, payload.as_ref());
             let got = new_frame.encode();
-            assert_eq!(got.as_ref(), legacy.as_ref(), "{name}: DkgFrame bytes differ from the legacy framing");
-            assert_eq!(got.len(), 1 + payload.len(), "{name}: encode_size dishonest");
+            assert_eq!(
+                got.as_ref(),
+                legacy.as_ref(),
+                "{name}: DkgFrame bytes differ from the legacy framing"
+            );
+            assert_eq!(
+                got.len(),
+                1 + payload.len(),
+                "{name}: encode_size dishonest"
+            );
             assert_eq!(got[0], tag, "{name}: wrong tag byte");
         }
     }
@@ -350,11 +405,14 @@ mod tests {
         let n = p.n_players;
         let digest = digest32(p.log.encode().as_ref());
 
-        match DkgFrame::decode_cfg(frame(b'P', p.pub_msg.encode().as_ref()), &n).expect("P decodes") {
+        match DkgFrame::decode_cfg(frame(b'P', p.pub_msg.encode().as_ref()), &n).expect("P decodes")
+        {
             DkgFrame::DealerPub(m) => assert_eq!(m, p.pub_msg),
             _ => panic!("P routed to the wrong variant"),
         }
-        match DkgFrame::decode_cfg(frame(b'V', p.priv_msg.encode().as_ref()), &n).expect("V decodes") {
+        match DkgFrame::decode_cfg(frame(b'V', p.priv_msg.encode().as_ref()), &n)
+            .expect("V decodes")
+        {
             DkgFrame::DealerPriv(m) => assert_eq!(m, p.priv_msg),
             _ => panic!("V routed to the wrong variant"),
         }
@@ -385,14 +443,32 @@ mod tests {
         let enc = p.log.encode();
         let raw = DkgFrame::fetch_resp_raw(enc.as_ref());
         let typed = DkgFrame::FetchResp(p.log.clone()).encode();
-        assert_eq!(raw.as_ref(), typed.as_ref(), "raw fetch-resp framing diverged from the typed codec");
-        assert_eq!(raw.as_ref(), frame(b'R', enc.as_ref()).as_ref(), "raw fetch-resp framing diverged from legacy");
+        assert_eq!(
+            raw.as_ref(),
+            typed.as_ref(),
+            "raw fetch-resp framing diverged from the typed codec"
+        );
+        assert_eq!(
+            raw.as_ref(),
+            frame(b'R', enc.as_ref()).as_ref(),
+            "raw fetch-resp framing diverged from legacy"
+        );
 
-        let DkgFrame::FetchResp(decoded) = DkgFrame::decode_cfg(raw, &p.n_players).expect("R decodes") else {
+        let DkgFrame::FetchResp(decoded) =
+            DkgFrame::decode_cfg(raw, &p.n_players).expect("R decodes")
+        else {
             panic!("R routed to the wrong variant");
         };
-        assert_eq!(decoded.encode().as_ref(), enc.as_ref(), "SignedDealerLog re-encode not byte-stable");
-        assert_eq!(digest32(decoded.encode().as_ref()), digest32(enc.as_ref()), "digest identity broken");
+        assert_eq!(
+            decoded.encode().as_ref(),
+            enc.as_ref(),
+            "SignedDealerLog re-encode not byte-stable"
+        );
+        assert_eq!(
+            digest32(decoded.encode().as_ref()),
+            digest32(enc.as_ref()),
+            "digest identity broken"
+        );
     }
 
     /// The stray-serve helpers speak the SAME frozen bytes as the typed codec: a fetch
@@ -407,7 +483,11 @@ mod tests {
 
         // Request side: typed encode → helper decode round-trips…
         let req = DkgFrame::FetchReq(digest).encode();
-        assert_eq!(decode_fetch_request(req.as_ref()), Some((KeyLane::Oprf, digest)), "a real FetchReq must decode");
+        assert_eq!(
+            decode_fetch_request(req.as_ref()),
+            Some((KeyLane::Oprf, digest)),
+            "a real FetchReq must decode"
+        );
         let att_req = KeyLane::Attestation.frame(&DkgFrame::FetchReq(digest));
         assert_eq!(att_req[0], b'q', "the attestation lane lowercases the tag");
         assert_eq!(
@@ -417,20 +497,39 @@ mod tests {
         );
         // …and NOTHING else decodes: wrong tag (even with a 32-byte payload), every other
         // frame kind, short/long digests, empty.
-        assert_eq!(decode_fetch_request(frame(b'R', &digest).as_ref()), None, "wrong tag");
-        assert_eq!(decode_fetch_request(frame(b'Q', &digest[..31]).as_ref()), None, "short digest");
+        assert_eq!(
+            decode_fetch_request(frame(b'R', &digest).as_ref()),
+            None,
+            "wrong tag"
+        );
+        assert_eq!(
+            decode_fetch_request(frame(b'Q', &digest[..31]).as_ref()),
+            None,
+            "short digest"
+        );
         let mut trailing = frame(b'Q', &digest).to_vec();
         trailing.push(0);
-        assert_eq!(decode_fetch_request(&trailing), None, "trailing bytes (exact consumption)");
+        assert_eq!(
+            decode_fetch_request(&trailing),
+            None,
+            "trailing bytes (exact consumption)"
+        );
         assert_eq!(decode_fetch_request(&[]), None, "empty");
         for (name, bytes) in [
             ("DealerPub", DkgFrame::DealerPub(p.pub_msg.clone()).encode()),
-            ("DealerPriv", DkgFrame::DealerPriv(p.priv_msg.clone()).encode()),
+            (
+                "DealerPriv",
+                DkgFrame::DealerPriv(p.priv_msg.clone()).encode(),
+            ),
             ("PlayerAck", DkgFrame::PlayerAck(p.ack.clone()).encode()),
             ("DealerLog", DkgFrame::DealerLog(p.log.clone()).encode()),
             ("FetchResp", DkgFrame::FetchResp(p.log.clone()).encode()),
         ] {
-            assert_eq!(decode_fetch_request(bytes.as_ref()), None, "{name} must not decode as a fetch");
+            assert_eq!(
+                decode_fetch_request(bytes.as_ref()),
+                None,
+                "{name} must not decode as a fetch"
+            );
         }
 
         // Response side: byte-equal to the typed FetchResp encoding of the same log.
@@ -442,7 +541,9 @@ mod tests {
         );
         assert_eq!(
             encode_fetch_response(KeyLane::Attestation, enc.as_ref()),
-            KeyLane::Attestation.frame(&DkgFrame::FetchResp(p.log.clone())).to_vec(),
+            KeyLane::Attestation
+                .frame(&DkgFrame::FetchResp(p.log.clone()))
+                .to_vec(),
             "the attestation lane's raw fetch-resp helper diverged from its typed framing"
         );
     }
@@ -464,18 +565,33 @@ mod tests {
         ];
         for f in &frames {
             let plain = f.encode();
-            assert_eq!(KeyLane::Oprf.frame(f).as_ref(), plain.as_ref(), "the OPRF lane is the plain codec");
+            assert_eq!(
+                KeyLane::Oprf.frame(f).as_ref(),
+                plain.as_ref(),
+                "the OPRF lane is the plain codec"
+            );
             let att = KeyLane::Attestation.frame(f);
             assert_eq!(att[0], plain[0] | 0x20, "attestation = lowercase tag");
             assert_eq!(&att[1..], &plain[1..], "the payload is shared");
-            assert_eq!(KeyLane::split(att.as_ref()), Some((KeyLane::Attestation, plain.clone())));
-            assert_eq!(KeyLane::split(plain.as_ref()), Some((KeyLane::Oprf, plain.clone())));
-            assert!(DkgFrame::decode_cfg(KeyLane::split(att.as_ref()).unwrap().1, &p.n_players).is_ok());
+            assert_eq!(
+                KeyLane::split(att.as_ref()),
+                Some((KeyLane::Attestation, plain.clone()))
+            );
+            assert_eq!(
+                KeyLane::split(plain.as_ref()),
+                Some((KeyLane::Oprf, plain.clone()))
+            );
+            assert!(
+                DkgFrame::decode_cfg(KeyLane::split(att.as_ref()).unwrap().1, &p.n_players).is_ok()
+            );
         }
         assert_eq!(KeyLane::split(&[]), None);
         assert_eq!(KeyLane::Attestation.round(7), fp_types::att_round(7));
         assert_eq!(KeyLane::Oprf.round(7), 7);
-        assert_ne!(KeyLane::Attestation.namespace(b"ns"), KeyLane::Oprf.namespace(b"ns"));
+        assert_ne!(
+            KeyLane::Attestation.namespace(b"ns"),
+            KeyLane::Oprf.namespace(b"ns")
+        );
     }
 
     /// Rejection behavior the old per-tag demux enforced: unknown tag, an empty buffer, a
@@ -486,9 +602,18 @@ mod tests {
         let n = p.n_players;
         let digest = digest32(p.log.encode().as_ref());
 
-        assert!(DkgFrame::decode_cfg(frame(b'Z', &digest), &n).is_err(), "unknown tag must not decode");
-        assert!(DkgFrame::decode_cfg(Bytes::new(), &n).is_err(), "empty buffer must not decode");
-        assert!(DkgFrame::decode_cfg(frame(b'Q', &digest[..31]), &n).is_err(), "short digest must not decode");
+        assert!(
+            DkgFrame::decode_cfg(frame(b'Z', &digest), &n).is_err(),
+            "unknown tag must not decode"
+        );
+        assert!(
+            DkgFrame::decode_cfg(Bytes::new(), &n).is_err(),
+            "empty buffer must not decode"
+        );
+        assert!(
+            DkgFrame::decode_cfg(frame(b'Q', &digest[..31]), &n).is_err(),
+            "short digest must not decode"
+        );
         let mut trailing = frame(b'Q', &digest).to_vec();
         trailing.push(0);
         assert!(

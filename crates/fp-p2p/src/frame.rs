@@ -1,7 +1,9 @@
 //! Wire codec: OPRF frames (commonware Write/Read/EncodeSize).
 
 use bytes::{Buf, BufMut};
-use commonware_codec::{DecodeExt, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write};
+use commonware_codec::{
+    DecodeExt, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write,
+};
 use commonware_parallel::Strategy;
 
 use fp_core::{FpSuite, Point};
@@ -39,7 +41,12 @@ pub(crate) enum Frame {
     /// `"Q"` caller → node: blinded points to evaluate for `(epoch, generation)`. Raw
     /// (undecoded) bytes, so the node decodes + subgroup-checks them in parallel, not in the
     /// codec. The gateway pins one reshare generation per round (its `Y_i` polynomial).
-    Evaluate { rid: u64, epoch: u32, generation: u32, points: Vec<PointBytes> },
+    Evaluate {
+        rid: u64,
+        epoch: u32,
+        generation: u32,
+        points: Vec<PointBytes>,
+    },
     /// `"H"` caller → node: sign the seal handle of the batch cursor `ctx` under
     /// `(epoch, generation)`.
     ///
@@ -60,7 +67,13 @@ pub(crate) enum Frame {
     /// with no record for `(ctx, pool_epoch)` (or one already certified under another epoch)
     /// simply does not reply, exactly as a node without the share does not. `pool_epoch` names
     /// which of the cursor's seals: a cursor is sealed once per claim pool (PL-408).
-    SignHandle { rid: u64, epoch: u32, generation: u32, ctx: [u8; 32], pool_epoch: u32 },
+    SignHandle {
+        rid: u64,
+        epoch: u32,
+        generation: u32,
+        ctx: [u8; 32],
+        pool_epoch: u32,
+    },
     /// `"N"` caller → node: sign the canonical directory entry of epoch `target` with the
     /// `(epoch, generation)` share — the epoch `e−1` committee certifying epoch `e`.
     ///
@@ -69,14 +82,28 @@ pub(crate) enum Frame {
     /// `[s_i]·H_seal(digest)`; a node whose directory holds no entry for `target` does not
     /// reply. So a peer can never obtain a partial over an entry the signer's consensus state
     /// did not produce — the one property that makes the chain a committee statement.
-    SignEntry { rid: u64, epoch: u32, generation: u32, target: u32 },
+    SignEntry {
+        rid: u64,
+        epoch: u32,
+        generation: u32,
+        target: u32,
+    },
     /// `"S"` node → gateway: this node's shards for the requested `generation`, raw
     /// (undecoded) bytes so the gateway decodes + subgroup-checks them in parallel. Its share
     /// index is authenticated by the p2p sender, so the wire `node_id` is only advisory; the
     /// `generation` echo lets the gateway reject a wrong-polynomial reply.
-    Shards { rid: u64, node_id: u32, generation: u32, shards: Vec<PointBytes> },
+    Shards {
+        rid: u64,
+        node_id: u32,
+        generation: u32,
+        shards: Vec<PointBytes>,
+    },
     /// `"C"` client → gateway: blinded batch to combine for `epoch`.
-    Combine { rid: u64, epoch: u32, points: Vec<Point<Suite>> },
+    Combine {
+        rid: u64,
+        epoch: u32,
+        points: Vec<Point<Suite>>,
+    },
     /// `"R"` gateway → client: the combined `σ_j = [k_e]B_j`.
     Combined { rid: u64, sigmas: Vec<Point<Suite>> },
     /// `"E"` gateway → client: the round could not gather a quorum.
@@ -86,14 +113,25 @@ pub(crate) enum Frame {
 impl Write for Frame {
     fn write(&self, buf: &mut impl BufMut) {
         match self {
-            Frame::Evaluate { rid, epoch, generation, points } => {
+            Frame::Evaluate {
+                rid,
+                epoch,
+                generation,
+                points,
+            } => {
                 TAG_EVALUATE.write(buf);
                 rid.write(buf);
                 epoch.write(buf);
                 generation.write(buf);
                 points.write(buf);
             }
-            Frame::SignHandle { rid, epoch, generation, ctx, pool_epoch } => {
+            Frame::SignHandle {
+                rid,
+                epoch,
+                generation,
+                ctx,
+                pool_epoch,
+            } => {
                 TAG_SIGN_HANDLE.write(buf);
                 rid.write(buf);
                 epoch.write(buf);
@@ -101,14 +139,24 @@ impl Write for Frame {
                 ctx.write(buf);
                 pool_epoch.write(buf);
             }
-            Frame::SignEntry { rid, epoch, generation, target } => {
+            Frame::SignEntry {
+                rid,
+                epoch,
+                generation,
+                target,
+            } => {
                 TAG_SIGN_ENTRY.write(buf);
                 rid.write(buf);
                 epoch.write(buf);
                 generation.write(buf);
                 target.write(buf);
             }
-            Frame::Shards { rid, node_id, generation, shards } => {
+            Frame::Shards {
+                rid,
+                node_id,
+                generation,
+                shards,
+            } => {
                 TAG_SHARDS.write(buf);
                 rid.write(buf);
                 node_id.write(buf);
@@ -137,23 +185,55 @@ impl Write for Frame {
 impl EncodeSize for Frame {
     fn encode_size(&self) -> usize {
         1 + match self {
-            Frame::Evaluate { rid, epoch, generation, points } => {
-                rid.encode_size() + epoch.encode_size() + generation.encode_size() + points.encode_size()
+            Frame::Evaluate {
+                rid,
+                epoch,
+                generation,
+                points,
+            } => {
+                rid.encode_size()
+                    + epoch.encode_size()
+                    + generation.encode_size()
+                    + points.encode_size()
             }
-            Frame::SignHandle { rid, epoch, generation, ctx, pool_epoch } => {
+            Frame::SignHandle {
+                rid,
+                epoch,
+                generation,
+                ctx,
+                pool_epoch,
+            } => {
                 rid.encode_size()
                     + epoch.encode_size()
                     + generation.encode_size()
                     + ctx.encode_size()
                     + pool_epoch.encode_size()
             }
-            Frame::SignEntry { rid, epoch, generation, target } => {
-                rid.encode_size() + epoch.encode_size() + generation.encode_size() + target.encode_size()
+            Frame::SignEntry {
+                rid,
+                epoch,
+                generation,
+                target,
+            } => {
+                rid.encode_size()
+                    + epoch.encode_size()
+                    + generation.encode_size()
+                    + target.encode_size()
             }
-            Frame::Shards { rid, node_id, generation, shards } => {
-                rid.encode_size() + node_id.encode_size() + generation.encode_size() + shards.encode_size()
+            Frame::Shards {
+                rid,
+                node_id,
+                generation,
+                shards,
+            } => {
+                rid.encode_size()
+                    + node_id.encode_size()
+                    + generation.encode_size()
+                    + shards.encode_size()
             }
-            Frame::Combine { rid, epoch, points } => rid.encode_size() + epoch.encode_size() + points.encode_size(),
+            Frame::Combine { rid, epoch, points } => {
+                rid.encode_size() + epoch.encode_size() + points.encode_size()
+            }
             Frame::Combined { rid, sigmas } => rid.encode_size() + sigmas.encode_size(),
             Frame::Failed { rid } => rid.encode_size(),
         }
@@ -192,8 +272,15 @@ impl Read for Frame {
                 generation: u32::read(buf)?,
                 shards: Vec::read_cfg(buf, &points_cfg)?,
             },
-            TAG_COMBINE => Frame::Combine { rid, epoch: u32::read(buf)?, points: Vec::read_cfg(buf, &points_cfg)? },
-            TAG_COMBINED => Frame::Combined { rid, sigmas: Vec::read_cfg(buf, &points_cfg)? },
+            TAG_COMBINE => Frame::Combine {
+                rid,
+                epoch: u32::read(buf)?,
+                points: Vec::read_cfg(buf, &points_cfg)?,
+            },
+            TAG_COMBINED => Frame::Combined {
+                rid,
+                sigmas: Vec::read_cfg(buf, &points_cfg)?,
+            },
             TAG_FAILED => Frame::Failed { rid },
             _ => return Err(CodecError::Invalid("fp_p2p::Frame", "unknown frame tag")),
         })
@@ -238,7 +325,9 @@ pub(crate) fn peek_combine_epoch(bytes: &[u8]) -> Option<u32> {
 
 /// Compress a blinded point to its raw wire bytes (for the `Evaluate` frame).
 pub(crate) fn compress_point(p: &Point<Suite>) -> PointBytes {
-    Suite::compress(p).try_into().expect("G1 compresses to POINT_LEN bytes")
+    Suite::compress(p)
+        .try_into()
+        .expect("G1 compresses to POINT_LEN bytes")
 }
 
 /// Decode raw compressed point bytes → Points, each S2-subgroup-checked, in parallel.

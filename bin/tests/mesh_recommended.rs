@@ -142,10 +142,13 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> O
         transaction_data: Some(common::tx_data(units, 340_000_000_000_000_000, settle)),
         _unknown_fields: Default::default(),
     };
-    let resp = tokio::time::timeout(Duration::from_secs(15), client.compute_single_fingerprint(req))
-        .await
-        .ok()?
-        .ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.compute_single_fingerprint(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
     Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
 }
 
@@ -196,12 +199,19 @@ async fn try_claim(
         attester: Bytes::new(),
         _unknown_fields: Default::default(),
     };
-    let resp = tokio::time::timeout(Duration::from_secs(25), client.compute_batch_fingerprint(req))
-        .await
-        .ok()?
-        .ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(25),
+        client.compute_batch_fingerprint(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let item = resp.into_inner().results.into_iter().next()?;
-    Some((item.fingerprint?.fingerprint.to_vec(), item.dedup_status, item.winning_context.to_vec()))
+    Some((
+        item.fingerprint?.fingerprint.to_vec(),
+        item.dedup_status,
+        item.winning_context.to_vec(),
+    ))
 }
 
 async fn claim_until(
@@ -225,7 +235,12 @@ async fn claim_until(
 /// seconds-of-day is enough (and pulls in no date library).
 fn log_seconds(line: &str) -> Option<f64> {
     // The timestamp is the first whitespace-delimited field of a new event line.
-    let time = line.split_whitespace().next()?.split_once('T')?.1.strip_suffix('Z')?;
+    let time = line
+        .split_whitespace()
+        .next()?
+        .split_once('T')?
+        .1
+        .strip_suffix('Z')?;
     let mut parts = time.split(':');
     let h: f64 = parts.next()?.parse().ok()?;
     let m: f64 = parts.next()?.parse().ok()?;
@@ -248,7 +263,10 @@ fn mesh_complete_after(dir: &Path, name: &str) -> Option<f64> {
         if !line.contains("peer ready") {
             continue;
         }
-        let Some(peer) = line.split("peer=").nth(1).map(|s| s.split_whitespace().next().unwrap_or(s))
+        let Some(peer) = line
+            .split("peer=")
+            .nth(1)
+            .map(|s| s.split_whitespace().next().unwrap_or(s))
         else {
             continue;
         };
@@ -270,7 +288,10 @@ async fn the_production_handshake_profile_converges_on_shared_loopback() {
     // Consensus days are leader-stamped real-clock timestamps, so genesis is the spawn
     // instant — the cluster boots at day 0 and every settlement below derives from it.
     let genesis = common::now_secs();
-    let opts = ClusterOpts { genesis_secs: genesis, ..OPTS };
+    let opts = ClusterOpts {
+        genesis_secs: genesis,
+        ..OPTS
+    };
     let mut cluster = common::spawn_mesh_cluster_with(&dir, &opts, &RECOMMENDED_MESH);
 
     // 0. Before anything else: every node really is running the production profile WITH the
@@ -302,25 +323,55 @@ async fn the_production_handshake_profile_converges_on_shared_loopback() {
     // halt) into an immediate, named panic rather than a silent wait.
     let started = Instant::now();
     let c0 = opts.client(0);
-    let fp_a = fp_until(&mut cluster, &c0, 12, genesis, SERVE_BUDGET, "node0 (recommended)").await;
+    let fp_a = fp_until(
+        &mut cluster,
+        &c0,
+        12,
+        genesis,
+        SERVE_BUDGET,
+        "node0 (recommended)",
+    )
+    .await;
     let boot = started.elapsed();
     assert_eq!(fp_a.len(), 32, "F is a 32-byte field element");
-    assert_eq!(fp_a, try_fp(&c0, 12, genesis).await.expect("second"), "same tx ⇒ same F");
-    assert_ne!(fp_a, try_fp(&c0, 99, genesis).await.expect("third"), "different tx ⇒ different F");
+    assert_eq!(
+        fp_a,
+        try_fp(&c0, 12, genesis).await.expect("second"),
+        "same tx ⇒ same F"
+    );
+    assert_ne!(
+        fp_a,
+        try_fp(&c0, 99, genesis).await.expect("third"),
+        "different tx ⇒ different F"
+    );
     for i in 1..N {
         let ci = opts.client(i);
-        let fp_i =
-            fp_until(&mut cluster, &ci, 12, genesis, SERVE_BUDGET, &format!("node{i} (recommended)")).await;
-        assert_eq!(fp_i, fp_a, "node {i} computed a different F — the committee did not agree");
+        let fp_i = fp_until(
+            &mut cluster,
+            &ci,
+            12,
+            genesis,
+            SERVE_BUDGET,
+            &format!("node{i} (recommended)"),
+        )
+        .await;
+        assert_eq!(
+            fp_i, fp_a,
+            "node {i} computed a different F — the committee did not agree"
+        );
     }
 
     // 2. Cross-process dedup over the production profile: only possible if all four agreed on one
     // log, i.e. the whole clique authenticated despite the per-IP handshake quota.
     let ctx_a = [0xAA_u8; 32];
     let ctx_b = [0xBB_u8; 32];
-    let (f_a, status_a, _) = claim_until(&opts.client_v2(0), 12, genesis, ctx_a, "first@node0").await;
+    let (f_a, status_a, _) =
+        claim_until(&opts.client_v2(0), 12, genesis, ctx_a, "first@node0").await;
     assert!(
-        matches!(status_a, pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT),
+        matches!(
+            status_a,
+            pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT
+        ),
         "ctx_a must hold F, got {status_a:?}"
     );
     let (f_b, status_b, winner) =
@@ -331,7 +382,11 @@ async fn the_production_handshake_profile_converges_on_shared_loopback() {
         pbv2::DedupStatus::DEDUP_STATUS_DUPLICATE,
         "same F under a different cursor, seen on a DIFFERENT process, must be a duplicate"
     );
-    assert_eq!(winner.as_slice(), &ctx_a[..], "the winning cursor is node 0's first claim");
+    assert_eq!(
+        winner.as_slice(),
+        &ctx_a[..],
+        "the winning cursor is node 0's first claim"
+    );
 
     // 3. **The quota really bit.** Under the shipped 128/s default this cluster connects in
     // under two seconds and never logs a rate-limit rejection; with the pinned 1/s the shared

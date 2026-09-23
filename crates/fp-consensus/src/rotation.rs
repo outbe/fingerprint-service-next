@@ -52,7 +52,9 @@ use std::time::{Duration, SystemTime};
 use commonware_consensus::marshal::core::Mailbox as MarshalMailbox;
 use commonware_consensus::marshal::Identifier;
 use commonware_consensus::simplex::elector::RoundRobin;
-use commonware_consensus::simplex::{Config as SimplexConfig, Engine as SimplexEngine, Floor, ForwardingPolicy};
+use commonware_consensus::simplex::{
+    Config as SimplexConfig, Engine as SimplexEngine, Floor, ForwardPolicy, SkipBudget, SkipPolicy,
+};
 use commonware_consensus::types::{Epoch, Epocher as _, FixedEpocher, Height, ViewDelta};
 use commonware_consensus::Epochable as _;
 use commonware_cryptography::sha256::Digest;
@@ -109,11 +111,19 @@ pub(crate) fn plan_start(epocher: &FixedEpocher, tip: Option<(Height, Digest)>) 
         None => StartPlan::Fresh,
         Some((h, _)) if h == Height::zero() => StartPlan::Fresh,
         Some((h, d)) => {
-            let info = epocher.containing(h).expect("FixedEpocher covers every height");
+            let info = epocher
+                .containing(h)
+                .expect("FixedEpocher covers every height");
             if info.last() == h {
-                StartPlan::NextEpoch { epoch: info.epoch().next(), boundary: d }
+                StartPlan::NextEpoch {
+                    epoch: info.epoch().next(),
+                    boundary: d,
+                }
             } else {
-                StartPlan::MidEpoch { epoch: info.epoch(), tip: h }
+                StartPlan::MidEpoch {
+                    epoch: info.epoch(),
+                    tip: h,
+                }
             }
         }
     }
@@ -235,9 +245,15 @@ where
             // (2) Fresh per-epoch subchannels. `Closed` = the muxers are torn down
             // (process shutdown); an `AlreadyRegistered` would mean the monotone-epoch
             // invariant broke — halt loudly rather than run two instances of one epoch.
-            let Ok(vote_pair) = vote_mux.register(sub).await else { return };
-            let Ok(cert_pair) = certificate.register(sub).await else { return };
-            let Ok(resolver_pair) = resolver.register(sub).await else { return };
+            let Ok(vote_pair) = vote_mux.register(sub).await else {
+                return;
+            };
+            let Ok(cert_pair) = certificate.register(sub).await else {
+                return;
+            };
+            let Ok(resolver_pair) = resolver.register(sub).await else {
+                return;
+            };
 
             // (3) The epoch's Simplex instance — one engine per epoch (upstream contract:
             // "each running engine should have a unique epoch"), its own journal partition
@@ -251,7 +267,10 @@ where
                     blocker: self.blocker.clone(),
                     automaton: self.marshaled.clone(),
                     relay: self.marshaled.clone(),
-                    reporter: FsReporter::<S>::from((self.marshal_mailbox.clone(), Option::<NoopReporter>::None)),
+                    reporter: FsReporter::<S>::from((
+                        self.marshal_mailbox.clone(),
+                        Option::<NoopReporter>::None,
+                    )),
                     strategy: Sequential,
                     partition: partition.clone(),
                     mailbox_size: self.tuning.mailbox_size,
@@ -263,11 +282,20 @@ where
                     leader_timeout: self.tuning.leader_timeout,
                     certification_timeout: self.tuning.certification_timeout,
                     timeout_retry: self.tuning.timeout_retry,
-                    activity_timeout: ViewDelta::new(self.tuning.activity_timeout_views),
-                    skip_timeout: ViewDelta::new(self.tuning.skip_timeout_views),
+                    view_retention: ViewDelta::new(self.tuning.activity_timeout_views),
+                    // 2026.9: skips are a wall-clock timeout with a budget, not a view
+                    // delta. Derived from the certification timeout, which the config
+                    // asserts it must exceed, so a slow deployment cannot panic at startup.
+                    skip: SkipPolicy::Enabled {
+                        timeout: self.tuning.certification_timeout
+                            * self.tuning.skip_timeout_views as u32,
+                        budget: SkipBudget::default(),
+                    },
                     fetch_timeout: self.tuning.fetch_timeout,
-                    fetch_concurrent: self.tuning.fetch_concurrent,
-                    forwarding: ForwardingPolicy::Disabled,
+                    // Vote evidence is released once a certificate exists unless retained;
+                    // this consensus has no slashing reporter, so the default stands.
+                    track_historical_votes: false,
+                    forward: ForwardPolicy::Disabled,
                 },
             );
             let engine_handle = engine.start(vote_pair, cert_pair, resolver_pair);
@@ -290,7 +318,10 @@ where
             // future is held ACROSS iterations and re-armed only after it fires —
             // recreating it per iteration would let steady backup traffic reset the timer
             // forever and starve rotation exactly when catch-up traffic is heaviest.
-            let target = self.epocher.last(epoch).expect("FixedEpocher covers every epoch");
+            let target = self
+                .epocher
+                .last(epoch)
+                .expect("FixedEpocher covers every epoch");
             let mut tick = Box::pin(self.context.sleep(ROTOR_TICK));
             loop {
                 select! {
@@ -318,7 +349,11 @@ where
             // its voter/batcher/resolver, whose dropped `SubReceiver`s deregister the
             // subchannels.
             engine_handle.abort();
-            tracing::info!(epoch = sub, boundary = target.get(), "fs consensus epoch complete; rotating");
+            tracing::info!(
+                epoch = sub,
+                boundary = target.get(),
+                "fs consensus epoch complete; rotating"
+            );
             retired = Some(partition);
         }
     }
@@ -356,13 +391,18 @@ where
                         // epoch's boundary block (or the application genesis in epoch 0).
                         // The instance's own journal + resolver re-cover the epoch's
                         // views from there.
-                        let first = self.epocher.first(epoch).expect("FixedEpocher covers every epoch");
+                        let first = self
+                            .epocher
+                            .first(epoch)
+                            .expect("FixedEpocher covers every epoch");
                         if first == Height::zero() {
                             return Some((epoch, Floor::Genesis(self.genesis_digest)));
                         }
                         let parent = Height::new(first.get() - 1);
-                        let (_, boundary) =
-                            self.marshal_mailbox.get_info(Identifier::Height(parent)).await?;
+                        let (_, boundary) = self
+                            .marshal_mailbox
+                            .get_info(Identifier::Height(parent))
+                            .await?;
                         Some((epoch, Floor::Genesis(boundary)))
                     }
                 }
@@ -396,8 +436,14 @@ where
         let Some(boundary) = self.epocher.last(Epoch::new(claimed - 1)) else {
             return;
         };
-        tracing::debug!(claimed, boundary = boundary.get(), ?from, "epoch-ahead traffic; hinting marshal");
-        self.marshal_mailbox.hint_finalized(boundary, NonEmptyVec::new(from));
+        tracing::debug!(
+            claimed,
+            boundary = boundary.get(),
+            ?from,
+            "epoch-ahead traffic; hinting marshal"
+        );
+        self.marshal_mailbox
+            .hint_finalized(boundary, NonEmptyVec::new(from));
         *last_hint = Some((claimed, now));
     }
 }
@@ -419,7 +465,10 @@ mod tests {
     #[test]
     fn plan_fresh() {
         assert_eq!(plan_start(&epocher(), None), StartPlan::Fresh);
-        assert_eq!(plan_start(&epocher(), Some((Height::zero(), d(1)))), StartPlan::Fresh);
+        assert_eq!(
+            plan_start(&epocher(), Some((Height::zero(), d(1)))),
+            StartPlan::Fresh
+        );
     }
 
     /// A mid-epoch tip resumes that epoch from the tip's certificate.
@@ -427,11 +476,17 @@ mod tests {
     fn plan_mid_epoch() {
         assert_eq!(
             plan_start(&epocher(), Some((Height::new(3), d(1)))),
-            StartPlan::MidEpoch { epoch: Epoch::zero(), tip: Height::new(3) }
+            StartPlan::MidEpoch {
+                epoch: Epoch::zero(),
+                tip: Height::new(3)
+            }
         );
         assert_eq!(
             plan_start(&epocher(), Some((Height::new(25), d(1)))),
-            StartPlan::MidEpoch { epoch: Epoch::new(2), tip: Height::new(25) }
+            StartPlan::MidEpoch {
+                epoch: Epoch::new(2),
+                tip: Height::new(25)
+            }
         );
     }
 
@@ -441,11 +496,17 @@ mod tests {
     fn plan_boundary_rolls_forward() {
         assert_eq!(
             plan_start(&epocher(), Some((Height::new(9), d(7)))),
-            StartPlan::NextEpoch { epoch: Epoch::new(1), boundary: d(7) }
+            StartPlan::NextEpoch {
+                epoch: Epoch::new(1),
+                boundary: d(7)
+            }
         );
         assert_eq!(
             plan_start(&epocher(), Some((Height::new(29), d(9)))),
-            StartPlan::NextEpoch { epoch: Epoch::new(3), boundary: d(9) }
+            StartPlan::NextEpoch {
+                epoch: Epoch::new(3),
+                boundary: d(9)
+            }
         );
     }
 }

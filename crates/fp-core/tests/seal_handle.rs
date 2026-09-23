@@ -55,11 +55,22 @@ const HANDLE_POINT_HEX: &str =
     "b2a65457b260a50c91dc8a9ce8e224b6a922bb9f4d8503d4464ba6304b79a9b1084ef6c22fb0702f20455b4bd7ce9e0e";
 
 fn seal_id() -> [u8; 32] {
-    hex::decode(SEAL_ID_HEX).expect("hex").try_into().expect("32 bytes")
+    hex::decode(SEAL_ID_HEX)
+        .expect("hex")
+        .try_into()
+        .expect("32 bytes")
 }
 
 fn pinned_message() -> Vec<u8> {
-    handle_message(&ATTESTER, &CTX, &seal_id(), COUNT, &F_FOLD, FS_EPOCH, WORLDWIDE_DAY)
+    handle_message(
+        &ATTESTER,
+        &CTX,
+        &seal_id(),
+        COUNT,
+        &F_FOLD,
+        FS_EPOCH,
+        WORLDWIDE_DAY,
+    )
 }
 
 /// The DST is the protocol constant the service delivers to the BDP on every seal; it must
@@ -71,7 +82,11 @@ fn dst_seal_is_a_distinct_well_formed_tag() {
     assert_eq!(dst, b"PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_");
     assert!(!dst.is_empty(), "RFC 9380 forbids an empty DST");
     assert!(dst.is_ascii(), "the BDP refuses a non-ASCII tag");
-    assert_ne!(dst, PsoFpV1::DST_H2C, "the seal tag must not be the OPRF tag");
+    assert_ne!(
+        dst,
+        PsoFpV1::DST_H2C,
+        "the seal tag must not be the OPRF tag"
+    );
 }
 
 /// Cross-library pin: blst (here) and arkworks (the BDP) hash the same message under the
@@ -89,28 +104,52 @@ fn handle_point_matches_the_arkworks_vector() {
 #[test]
 fn threshold_handle_signature_round_trips_and_is_deterministic() {
     let mut rng = StdRng::seed_from_u64(0x5EA1);
-    let (sharing, shares) = dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::default(), NZU32!(7));
+    let (sharing, shares) =
+        dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::NonZeroCounter, NZU32!(7));
     let pk_att = sharing.public();
     let msg = pinned_message();
 
     // Subset {0..5} — the first `t = 5` of the 7 members.
-    let parts: Vec<_> = shares[0..5].iter().map(|s| PsoFpV1::sign_handle_partial(s, &msg)).collect();
+    let parts: Vec<_> = shares[0..5]
+        .iter()
+        .map(|s| PsoFpV1::sign_handle_partial(s, &msg))
+        .collect();
     let sig = PsoFpV1::combine_handle(&sharing, &parts).expect("combine handle");
-    assert!(PsoFpV1::verify_handle(pk_att, &msg, &sig), "combined handle must verify under PK_att");
-    assert_eq!(PsoFpV1::compress(&sig).len(), 48, "a handle signature is a compressed G1 point");
+    assert!(
+        PsoFpV1::verify_handle(pk_att, &msg, &sig),
+        "combined handle must verify under PK_att"
+    );
+    assert_eq!(
+        PsoFpV1::compress(&sig).len(),
+        48,
+        "a handle signature is a compressed G1 point"
+    );
 
     // A different `t`-subset recovers the SAME signature (no nonce in threshold BLS), so
     // re-signing the same handle later returns byte-identical bytes.
-    let other: Vec<_> = shares[2..7].iter().map(|s| PsoFpV1::sign_handle_partial(s, &msg)).collect();
+    let other: Vec<_> = shares[2..7]
+        .iter()
+        .map(|s| PsoFpV1::sign_handle_partial(s, &msg))
+        .collect();
     let sig_other = PsoFpV1::combine_handle(&sharing, &other).expect("combine handle");
-    assert_eq!(PsoFpV1::compress(&sig), PsoFpV1::compress(&sig_other), "signature is deterministic");
+    assert_eq!(
+        PsoFpV1::compress(&sig),
+        PsoFpV1::compress(&sig_other),
+        "signature is deterministic"
+    );
 
     // Each shard verifies against its own `Y_{e,i}` on the hashed message — the check the
     // gather round runs, unchanged from the OPRF path.
     let h = PsoFpV1::handle_point(&msg);
     let shard0 = PsoFpV1::sign_handle_partial(&shares[0], &msg);
-    assert!(PsoFpV1::verify_shard(&shares[0].public::<MinSig>(), &h, &shard0.value), "shard vs Y_0");
-    assert!(!PsoFpV1::verify_shard(&shares[1].public::<MinSig>(), &h, &shard0.value), "shard vs Y_1");
+    assert!(
+        PsoFpV1::verify_shard(&shares[0].public::<MinSig>(), &h, &shard0.value),
+        "shard vs Y_0"
+    );
+    assert!(
+        !PsoFpV1::verify_shard(&shares[1].public::<MinSig>(), &h, &shard0.value),
+        "shard vs Y_1"
+    );
 }
 
 /// A handle signed under one epoch's key does not verify under another's — the reason
@@ -118,20 +157,41 @@ fn threshold_handle_signature_round_trips_and_is_deterministic() {
 #[test]
 fn a_handle_signed_under_another_epoch_key_fails() {
     let mut rng = StdRng::seed_from_u64(0x5EA2);
-    let (sharing_a, shares_a) = dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::default(), NZU32!(7));
-    let (sharing_b, _shares_b) = dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::default(), NZU32!(7));
+    let (sharing_a, shares_a) =
+        dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::NonZeroCounter, NZU32!(7));
+    let (sharing_b, _shares_b) =
+        dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::NonZeroCounter, NZU32!(7));
     let msg = pinned_message();
 
-    let parts: Vec<_> = shares_a[0..5].iter().map(|s| PsoFpV1::sign_handle_partial(s, &msg)).collect();
+    let parts: Vec<_> = shares_a[0..5]
+        .iter()
+        .map(|s| PsoFpV1::sign_handle_partial(s, &msg))
+        .collect();
     let sig = PsoFpV1::combine_handle(&sharing_a, &parts).expect("combine handle");
 
-    assert!(PsoFpV1::verify_handle(sharing_a.public(), &msg, &sig), "its own key accepts");
-    assert!(!PsoFpV1::verify_handle(sharing_b.public(), &msg, &sig), "another epoch's key must not");
+    assert!(
+        PsoFpV1::verify_handle(sharing_a.public(), &msg, &sig),
+        "its own key accepts"
+    );
+    assert!(
+        !PsoFpV1::verify_handle(sharing_b.public(), &msg, &sig),
+        "another epoch's key must not"
+    );
 
     // And the message is bound: the same key over a different day is a different statement.
-    let other_day =
-        handle_message(&ATTESTER, &CTX, &seal_id(), COUNT, &F_FOLD, FS_EPOCH, WORLDWIDE_DAY + 1);
-    assert!(!PsoFpV1::verify_handle(sharing_a.public(), &other_day, &sig), "day is bound");
+    let other_day = handle_message(
+        &ATTESTER,
+        &CTX,
+        &seal_id(),
+        COUNT,
+        &F_FOLD,
+        FS_EPOCH,
+        WORLDWIDE_DAY + 1,
+    );
+    assert!(
+        !PsoFpV1::verify_handle(sharing_a.public(), &other_day, &sig),
+        "day is bound"
+    );
 }
 
 /// The reason the attestation key exists: the OPRF server multiplies `k_e` into whatever
@@ -143,10 +203,16 @@ fn a_handle_signed_under_another_epoch_key_fails() {
 fn an_oprf_evaluation_of_the_seal_point_is_not_a_handle_under_pk_att() {
     let mut rng = StdRng::seed_from_u64(0x5EA3);
     // Two independent polynomials, as the DKG ceremony deals them.
-    let (oprf_sharing, oprf_shares) = dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::default(), NZU32!(7));
-    let (att_sharing, att_shares) = dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::default(), NZU32!(7));
+    let (oprf_sharing, oprf_shares) =
+        dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::NonZeroCounter, NZU32!(7));
+    let (att_sharing, att_shares) =
+        dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::NonZeroCounter, NZU32!(7));
     let (pk_e, pk_att) = (oprf_sharing.public(), att_sharing.public());
-    assert_ne!(PsoFpV1::compress_key(pk_e), PsoFpV1::compress_key(pk_att), "two keys");
+    assert_ne!(
+        PsoFpV1::compress_key(pk_e),
+        PsoFpV1::compress_key(pk_att),
+        "two keys"
+    );
     let msg = pinned_message();
 
     // The attack: submit the seal point itself as a "blinded" OPRF input (rho = 1, or any
@@ -154,9 +220,15 @@ fn an_oprf_evaluation_of_the_seal_point_is_not_a_handle_under_pk_att() {
     let h_seal = PsoFpV1::handle_point(&msg);
     let rho = Scalar::random(&mut rng);
     let b = PsoFpV1::blind(&h_seal, &rho);
-    let oprf_parts: Vec<_> = oprf_shares[0..5].iter().map(|s| PsoFpV1::node_eval(s, &b)).collect();
+    let oprf_parts: Vec<_> = oprf_shares[0..5]
+        .iter()
+        .map(|s| PsoFpV1::node_eval(s, &b))
+        .collect();
     let sigma = PsoFpV1::combine(&oprf_sharing, &oprf_parts).expect("combine oprf");
-    assert!(PsoFpV1::verify_combined(pk_e, &b, &sigma), "the OPRF round itself is sound");
+    assert!(
+        PsoFpV1::verify_combined(pk_e, &b, &sigma),
+        "the OPRF round itself is sound"
+    );
     let forged = PsoFpV1::unblind(&sigma, &rho);
     assert!(
         PsoFpV1::verify_handle(pk_e, &msg, &forged),
@@ -169,10 +241,16 @@ fn an_oprf_evaluation_of_the_seal_point_is_not_a_handle_under_pk_att() {
 
     // The real certificate is made with the attestation shares and verifies under PK_att
     // alone; PK_e accepts nothing the attestation key signed.
-    let handle_parts: Vec<_> = att_shares[0..5].iter().map(|s| PsoFpV1::sign_handle_partial(s, &msg)).collect();
+    let handle_parts: Vec<_> = att_shares[0..5]
+        .iter()
+        .map(|s| PsoFpV1::sign_handle_partial(s, &msg))
+        .collect();
     let handle_sig = PsoFpV1::combine_handle(&att_sharing, &handle_parts).expect("combine handle");
     assert!(PsoFpV1::verify_handle(pk_att, &msg, &handle_sig));
-    assert!(!PsoFpV1::verify_handle(pk_e, &msg, &handle_sig), "a handle is not a statement under PK_e");
+    assert!(
+        !PsoFpV1::verify_handle(pk_e, &msg, &handle_sig),
+        "a handle is not a statement under PK_e"
+    );
     assert!(
         !PsoFpV1::verify_combined(pk_att, &b, &sigma),
         "an OPRF evaluation is not a statement under PK_att"

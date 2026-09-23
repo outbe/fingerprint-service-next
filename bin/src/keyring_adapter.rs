@@ -63,13 +63,23 @@ impl GenerationSink for EvalSink {
         share: Share,
         att_share: Share,
     ) -> Result<(), SinkClosed> {
-        self.mailbox.install_generation(epoch, generation, share, att_share).await.map_err(|_| SinkClosed)?;
+        self.mailbox
+            .install_generation(epoch, generation, share, att_share)
+            .await
+            .map_err(|_| SinkClosed)?;
         let _ = self.installed.unbounded_send(epoch);
         Ok(())
     }
 
-    fn install_view(&mut self, epoch: u32, generation: u32, sharing: Sharing<Var>, att_sharing: Sharing<Var>) {
-        self.mailbox.install_view(epoch, generation, sharing, att_sharing);
+    fn install_view(
+        &mut self,
+        epoch: u32,
+        generation: u32,
+        sharing: Sharing<Var>,
+        att_sharing: Sharing<Var>,
+    ) {
+        self.mailbox
+            .install_view(epoch, generation, sharing, att_sharing);
     }
 }
 
@@ -179,8 +189,17 @@ where
     S: Sender<PublicKey = PublicKey>,
     E: Spawner + Clock + Send + Sync + 'static,
 {
-    async fn sign_epoch_entry(&self, epoch: u32, target: u32, digest: [u8; 32]) -> Result<Point<PsoFpV1>, String> {
-        self.0.sign_epoch_entry(epoch, target, &digest).await.map(|(sig, _)| sig).map_err(|e| e.to_string())
+    async fn sign_epoch_entry(
+        &self,
+        epoch: u32,
+        target: u32,
+        digest: [u8; 32],
+    ) -> Result<Point<PsoFpV1>, String> {
+        self.0
+            .sign_epoch_entry(epoch, target, &digest)
+            .await
+            .map(|(sig, _)| sig)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -211,7 +230,11 @@ pub struct StrayTranscriptServer {
 impl StrayFetchResponder for StrayTranscriptServer {
     fn respond(&self, round: u64, frame: &[u8]) -> Option<Vec<u8>> {
         let (lane, digest) = fp_p2p::decode_fetch_request(frame)?;
-        let (_, raw) = self.store.load_logs(lane.round(round)).into_iter().find(|(d, _)| *d == digest)?;
+        let (_, raw) = self
+            .store
+            .load_logs(lane.round(round))
+            .into_iter()
+            .find(|(d, _)| *d == digest)?;
         Some(fp_p2p::encode_fetch_response(lane, &raw))
     }
 }
@@ -233,11 +256,10 @@ mod tests {
     use commonware_cryptography::Signer as _;
     use commonware_math::algebra::Random as _;
     use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
-    use commonware_runtime::{deterministic, Quota, Runner as _, Spawner as _, Supervisor as _};
+    use commonware_runtime::{deterministic, Quota, Runner as _, Supervisor as _};
     use commonware_utils::ordered::Set;
 
     use fp_consensus::keyring::KeyringDkgChannel;
-    use fp_core::N3f1;
     use fp_p2p::DkgShare;
     use fp_state::management::{AgreementError, QualifiedLogs};
 
@@ -260,15 +282,20 @@ mod tests {
             round: u64,
             mine: QualifiedLogs<Suite>,
         ) -> Result<QualifiedLogs<Suite>, AgreementError> {
-            Ok(self.pinned.lock().unwrap().entry(round).or_insert(mine).clone())
+            Ok(self
+                .pinned
+                .lock()
+                .unwrap()
+                .entry(round)
+                .or_insert(mine)
+                .clone())
         }
     }
 
     /// A per-test storage directory under the system temp dir (same idiom as
     /// `sharefile`'s tests — no `tempfile` dev-dependency).
     fn scratch(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("fp-straggler-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fp-straggler-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
@@ -286,8 +313,9 @@ mod tests {
         let executor = deterministic::Runner::timed(Duration::from_secs(240));
         executor.start(|mut context| async move {
             let n = 4usize;
-            let keys: Vec<ed25519::PrivateKey> =
-                (0..n).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+            let keys: Vec<ed25519::PrivateKey> = (0..n)
+                .map(|_| ed25519::PrivateKey::random(&mut context))
+                .collect();
             let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
 
             let (network, oracle) = Network::new_with_peers(
@@ -296,6 +324,7 @@ mod tests {
                     max_size: 1 << 20,
                     disconnect_on_block: true,
                     tracked_peer_sets: std::num::NonZeroUsize::new(1).unwrap(),
+                    max_peers_per_set: commonware_utils::NZUsize!(64),
                 },
                 pks.clone(),
             )
@@ -305,14 +334,17 @@ mod tests {
             let link = Link {
                 latency: Duration::from_millis(10),
                 jitter: Duration::from_millis(1),
-                success_rate: 1.0,
+                success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
             };
             // Attempt 1 mesh: full links among the committee {0,1,2} ONLY — node 3 is down
             // (its deals-to and acks-from all vanish, so every log reveals it).
             for a in 0..3 {
                 for b in 0..3 {
                     if a != b {
-                        oracle.add_link(pks[a].clone(), pks[b].clone(), link.clone()).await.unwrap();
+                        oracle
+                            .add_link(pks[a].clone(), pks[b].clone(), link.clone())
+                            .await
+                            .unwrap();
                     }
                 }
             }
@@ -324,22 +356,29 @@ mod tests {
             let round = fp_types::key_round(5, 0);
             let timeout = Duration::from_secs(2);
             let agreement = PinningAgreement::default();
-            let stores: Vec<ShareFileStore> =
-                (0..n).map(|i| ShareFileStore::new(scratch(&format!("node{i}")))).collect();
+            let stores: Vec<ShareFileStore> = (0..n)
+                .map(|i| ShareFileStore::new(scratch(&format!("node{i}"))))
+                .collect();
 
             // Every node's ONE keyring channel (registered up front, held for the whole
             // test — dropping it would tear down the standing reader). Peers 0..3 get the
             // production responder over their durable store; the straggler serves nothing.
             let mut channels: Vec<KeyringDkgChannel<_>> = Vec::new();
             for i in 0..n {
-                let (tx, rx) = oracle.control(pks[i].clone()).register(0, quota).await.unwrap();
+                let (tx, rx) = oracle
+                    .control(pks[i].clone())
+                    .register(0, quota)
+                    .await
+                    .unwrap();
                 let ctx = context.child("chan").with_attribute("node", i);
                 channels.push(if i < 3 {
                     KeyringDkgChannel::new(
                         &ctx,
                         tx,
                         rx,
-                        StrayTranscriptServer { store: stores[i].clone() },
+                        StrayTranscriptServer {
+                            store: stores[i].clone(),
+                        },
                     )
                 } else {
                     // The straggler holds nothing to serve; `()` drops stray frames.
@@ -362,52 +401,84 @@ mod tests {
                     agreement.clone(),
                     stores[i].clone(),
                 );
-                handles.push(context.child("a1").with_attribute("node", i).spawn(move |c| {
-                    Ceremony {
-                        sender: tx,
-                        receiver: rx,
-                        context: c,
-                        my_key: k,
-                        dealer_set: ds,
-                        player_set: ps,
-                        prior_share: None,
-                        prior_att_share: None,
-                        round,
-                        namespace: ns,
-                        previous: None,
-                        previous_att: None,
-                        phase_timeout: timeout,
-                        agreement: ag,
-                        store: st,
-                        keep: 2,
-                        min_acks: 0,
-                    }
-                    .run()
-                }));
+                handles.push(
+                    context
+                        .child("a1")
+                        .with_attribute("node", i)
+                        .spawn(move |c| {
+                            Ceremony {
+                                sender: tx,
+                                receiver: rx,
+                                context: c,
+                                my_key: k,
+                                dealer_set: ds,
+                                player_set: ps,
+                                prior_share: None,
+                                prior_att_share: None,
+                                round,
+                                namespace: ns,
+                                previous: None,
+                                previous_att: None,
+                                phase_timeout: timeout,
+                                agreement: ag,
+                                store: st,
+                                keep: 2,
+                                min_acks: 0,
+                            }
+                            .run()
+                        }),
+                );
             }
             let mut committee: Vec<DkgShare> = Vec::new();
             for h in handles {
-                committee.push(h.await.expect("attempt-1 task joined").expect("committee node ok"));
+                committee.push(
+                    h.await
+                        .expect("attempt-1 task joined")
+                        .expect("committee node ok"),
+                );
             }
             let pk_e = *committee[0].sharing.public();
             for s in &committee {
-                assert_eq!(*s.sharing.public(), pk_e, "attempt-1 committee disagrees on PK_e");
+                assert_eq!(
+                    *s.sharing.public(),
+                    pk_e,
+                    "attempt-1 committee disagrees on PK_e"
+                );
             }
             // The residual's precondition: the round is pinned and each completed node
             // holds every pinned transcript DURABLY — but no ceremony is running anywhere
             // (the handles above all returned), so nothing in the old world would serve.
             for lane in fp_p2p::KeyLane::ALL {
-                let pinned = agreement.pinned.lock().unwrap().get(&lane.round(round)).cloned();
-                assert_eq!(pinned.map(|s| s.len()), Some(3), "the full dealer set must be pinned ({lane:?})");
+                let pinned = agreement
+                    .pinned
+                    .lock()
+                    .unwrap()
+                    .get(&lane.round(round))
+                    .cloned();
+                assert_eq!(
+                    pinned.map(|s| s.len()),
+                    Some(3),
+                    "the full dealer set must be pinned ({lane:?})"
+                );
                 for (i, store) in stores.iter().enumerate().take(3) {
-                    assert_eq!(store.load_logs(lane.round(round)).len(), 3, "node {i} holds the {lane:?} transcripts");
+                    assert_eq!(
+                        store.load_logs(lane.round(round)).len(),
+                        3,
+                        "node {i} holds the {lane:?} transcripts"
+                    );
                 }
             }
 
             // ----- Attempt 2: node 3 (wiped store) retries alone -----
             for b in 0..3 {
-                oracle.add_link(pks[3].clone(), pks[b].clone(), link.clone()).await.unwrap();
-                oracle.add_link(pks[b].clone(), pks[3].clone(), link.clone()).await.unwrap();
+                oracle
+                    .add_link(pks[3].clone(), pks[b].clone(), link.clone())
+                    .await
+                    .unwrap();
+                oracle
+                    .add_link(pks[b].clone(), pks[3].clone(), link.clone())
+                    .await
+                    .unwrap();
             }
             let (tx, rx) = channels[3].round(round);
             let (k, ds, ps, ns, ag, st) = (
@@ -448,7 +519,11 @@ mod tests {
 
             // The straggler converged on the PINNED key, and every fetched transcript was
             // persisted on receipt (its wiped store ends the round holding the full set).
-            assert_eq!(*share.sharing.public(), pk_e, "straggler diverged from the pinned PK_e");
+            assert_eq!(
+                *share.sharing.public(),
+                pk_e,
+                "straggler diverged from the pinned PK_e"
+            );
             for lane in fp_p2p::KeyLane::ALL {
                 assert_eq!(
                     stores[3].load_logs(lane.round(round)).len(),
@@ -456,16 +531,23 @@ mod tests {
                     "fetched pinned transcripts must be durable on the straggler ({lane:?})"
                 );
             }
-            assert_eq!(*share.att_sharing.public(), *committee[0].att_sharing.public(), "straggler diverged from the pinned PK_att");
+            assert_eq!(
+                *share.att_sharing.public(),
+                *committee[0].att_sharing.public(),
+                "straggler diverged from the pinned PK_att"
+            );
 
             // And the share is a REAL member of the pinned sharing: t = quorum(4) = 3
             // shards — two committee shares + the straggler's — combine to a σ that
             // verifies against the attempt-1 PK_e.
-            let t = committee[0].sharing.required::<N3f1>() as usize;
+            let t = committee[0].sharing.required() as usize;
             assert_eq!(t, 3, "expected quorum 3 for n=4");
             let p = Suite::h1(b"PSO-FP-v1 straggler probe");
-            let mut parts: Vec<_> =
-                committee.iter().take(2).map(|s| Suite::node_eval(&s.share, &p)).collect();
+            let mut parts: Vec<_> = committee
+                .iter()
+                .take(2)
+                .map(|s| Suite::node_eval(&s.share, &p))
+                .collect();
             parts.push(Suite::node_eval(&share.share, &p));
             let sigma =
                 Suite::combine(&committee[0].sharing, &parts).expect("combine quorum shards");

@@ -72,7 +72,10 @@ impl DedupConfig {
                 self.epoch_len_secs
             ));
         }
-        Ok(fp_canonical::Calendar::new(self.genesis_secs, self.epoch_len_secs / l))
+        Ok(fp_canonical::Calendar::new(
+            self.genesis_secs,
+            self.epoch_len_secs / l,
+        ))
     }
     /// Blocks per marshal epoch (default `1_000_000`).
     fn default_blocks_per_epoch() -> u64 {
@@ -120,7 +123,9 @@ pub struct FingerprintConfig {
 
 impl Default for FingerprintConfig {
     fn default() -> Self {
-        Self { financial_institution_id_schemes: Self::default_financial_institution_id_schemes() }
+        Self {
+            financial_institution_id_schemes: Self::default_financial_institution_id_schemes(),
+        }
     }
 }
 
@@ -177,7 +182,10 @@ pub struct AttestersConfig {
 
 impl Default for AttestersConfig {
     fn default() -> Self {
-        Self { addresses: Vec::new(), authenticate: true }
+        Self {
+            addresses: Vec::new(),
+            authenticate: true,
+        }
     }
 }
 
@@ -195,10 +203,12 @@ impl AttestersConfig {
     pub fn addresses(&self) -> anyhow::Result<Vec<[u8; 20]>> {
         let mut out = Vec::with_capacity(self.addresses.len());
         for entry in &self.addresses {
-            let hex = entry.strip_prefix("0x").or_else(|| entry.strip_prefix("0X")).unwrap_or(entry);
-            let bytes = hex::decode(hex).map_err(|e| {
-                anyhow::anyhow!("attesters.addresses: `{entry}` is not hex ({e})")
-            })?;
+            let hex = entry
+                .strip_prefix("0x")
+                .or_else(|| entry.strip_prefix("0X"))
+                .unwrap_or(entry);
+            let bytes = hex::decode(hex)
+                .map_err(|e| anyhow::anyhow!("attesters.addresses: `{entry}` is not hex ({e})"))?;
             let address: [u8; 20] = bytes.try_into().map_err(|_| {
                 anyhow::anyhow!("attesters.addresses: `{entry}` is not a 20-byte address")
             })?;
@@ -335,7 +345,9 @@ impl LogConfig {
 
 impl Default for LogConfig {
     fn default() -> Self {
-        Self { level: Self::default_level() }
+        Self {
+            level: Self::default_level(),
+        }
     }
 }
 
@@ -391,7 +403,9 @@ fn deserialize_qualified<T: DeserializeOwned>(cfg: &hocon::Config) -> Result<T, 
         // literal dot is not addressable — refuse it rather than silently drop it.
         let value = cfg
             .get(key)
-            .ok_or_else(|| format!("top-level key `{key}` is not addressable (quoted dotted key?)"))?
+            .ok_or_else(|| {
+                format!("top-level key `{key}` is not addressable (quoted dotted key?)")
+            })?
             .clone();
         root.insert(key.to_string(), value);
     }
@@ -448,11 +462,16 @@ mod tests {
         let s: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }, fingerprint { financial_institution_id_schemes = ["dbc", "BIC"] }"#).unwrap();
         let policy = s.fingerprint.scheme_policy().unwrap();
         assert!(policy.accepts("bic"), "configured schemes are lowercased");
-        assert!(!policy.accepts("aba"), "the default set is replaced, not extended");
+        assert!(
+            !policy.accepts("aba"),
+            "the default set is replaced, not extended"
+        );
 
-        let d: Sample =
-            load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap();
-        assert_eq!(d.fingerprint.financial_institution_id_schemes, ["dbc", "aba"]);
+        let d: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap();
+        assert_eq!(
+            d.fingerprint.financial_institution_id_schemes,
+            ["dbc", "aba"]
+        );
         let policy = d.fingerprint.scheme_policy().unwrap();
         assert!(policy.accepts("dbc") && policy.accepts("aba"));
     }
@@ -462,7 +481,10 @@ mod tests {
     fn empty_financial_institution_id_schemes_is_an_error() {
         let s: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }, fingerprint { financial_institution_id_schemes = [] }"#).unwrap();
         let err = s.fingerprint.scheme_policy().unwrap_err().to_string();
-        assert!(err.contains("fingerprint.financial_institution_id_schemes"), "error should name the key, got: {err}");
+        assert!(
+            err.contains("fingerprint.financial_institution_id_schemes"),
+            "error should name the key, got: {err}"
+        );
     }
 
     /// `attesters { addresses = [...] }` parses hex with or without `0x`, in any case, and an
@@ -480,11 +502,22 @@ mod tests {
         let s: Sample = load_str(src).unwrap();
         let parsed = s.attesters.addresses().expect("valid addresses");
         assert_eq!(parsed.len(), 2);
-        assert_eq!(hex::encode(parsed[0]), "7e5f4552091a69125d5dfcb7b8c2659029395bdf", "0x stripped");
-        assert_eq!(hex::encode(parsed[1]), "2b5ad5c4795c026514f8317c7a215e218dccd6cf", "case-insensitive");
+        assert_eq!(
+            hex::encode(parsed[0]),
+            "7e5f4552091a69125d5dfcb7b8c2659029395bdf",
+            "0x stripped"
+        );
+        assert_eq!(
+            hex::encode(parsed[1]),
+            "2b5ad5c4795c026514f8317c7a215e218dccd6cf",
+            "case-insensitive"
+        );
 
         let none: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap();
-        assert!(none.attesters.addresses.is_empty(), "no section ⇒ no attesters");
+        assert!(
+            none.attesters.addresses.is_empty(),
+            "no section ⇒ no attesters"
+        );
         assert!(none.attesters.addresses().unwrap().is_empty());
     }
 
@@ -493,20 +526,41 @@ mod tests {
     #[test]
     fn bad_attester_addresses_are_errors() {
         let cases = [
-            (r#"["0xzz5f4552091a69125d5dfcb7b8c2659029395bdf"]"#, "not hex"),
-            (r#"["0x7e5f4552091a69125d5dfcb7b8c2659029395b"]"#, "not a 20-byte address"),
-            (r#"["0x7e5f4552091a69125d5dfcb7b8c2659029395bdfaa"]"#, "not a 20-byte address"),
+            (
+                r#"["0xzz5f4552091a69125d5dfcb7b8c2659029395bdf"]"#,
+                "not hex",
+            ),
+            (
+                r#"["0x7e5f4552091a69125d5dfcb7b8c2659029395b"]"#,
+                "not a 20-byte address",
+            ),
+            (
+                r#"["0x7e5f4552091a69125d5dfcb7b8c2659029395bdfaa"]"#,
+                "not a 20-byte address",
+            ),
             (
                 r#"["0x7e5f4552091a69125d5dfcb7b8c2659029395bdf", "7E5F4552091A69125D5DFCB7B8C2659029395BDF"]"#,
                 "listed twice",
             ),
         ];
         for (addresses, expected) in cases {
-            let src = format!(r#"grpc {{ listen = "0.0.0.0:1" }}, attesters {{ addresses = {addresses} }}"#);
+            let src = format!(
+                r#"grpc {{ listen = "0.0.0.0:1" }}, attesters {{ addresses = {addresses} }}"#
+            );
             let s: Sample = load_str(&src).unwrap();
-            let err = s.attesters.addresses().expect_err("must reject").to_string();
-            assert!(err.contains("attesters.addresses"), "error should name the key, got: {err}");
-            assert!(err.contains(expected), "error should say `{expected}`, got: {err}");
+            let err = s
+                .attesters
+                .addresses()
+                .expect_err("must reject")
+                .to_string();
+            assert!(
+                err.contains("attesters.addresses"),
+                "error should name the key, got: {err}"
+            );
+            assert!(
+                err.contains(expected),
+                "error should say `{expected}`, got: {err}"
+            );
         }
     }
 
@@ -514,10 +568,9 @@ mod tests {
     /// its presence is what selects the L2 attester source.
     #[test]
     fn hocon_l2_section() {
-        let s: Sample = load_str(
-            r#"grpc { listen = "0.0.0.0:1" }, l2 { rpc_url = "http://127.0.0.1:8546" }"#,
-        )
-        .unwrap();
+        let s: Sample =
+            load_str(r#"grpc { listen = "0.0.0.0:1" }, l2 { rpc_url = "http://127.0.0.1:8546" }"#)
+                .unwrap();
         let l2 = s.l2.expect("the section is present");
         assert_eq!(l2.rpc_url, "http://127.0.0.1:8546");
         assert_eq!(l2.poll_secs, 5);
@@ -534,7 +587,10 @@ mod tests {
         )
         .unwrap();
         let l2 = overridden.l2.expect("present");
-        assert_eq!((l2.poll_secs, l2.max_stale_secs, l2.boot_wait_secs), (2, 60, 5));
+        assert_eq!(
+            (l2.poll_secs, l2.max_stale_secs, l2.boot_wait_secs),
+            (2, 60, 5)
+        );
         l2.validate().expect("valid");
 
         let none: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap();
@@ -549,7 +605,10 @@ mod tests {
             (r#"rpc_url = "ws://127.0.0.1:8546""#, "l2.rpc_url"),
             (r#"rpc_url = "127.0.0.1:8546""#, "l2.rpc_url"),
             (r#"rpc_url = "http://""#, "l2.rpc_url"),
-            (r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 0"#, "l2.poll_secs"),
+            (
+                r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 0"#,
+                "l2.poll_secs",
+            ),
             (
                 r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 60, max_stale_secs = 60"#,
                 "l2.max_stale_secs",
@@ -562,8 +621,15 @@ mod tests {
         for (body, expected) in cases {
             let src = format!(r#"grpc {{ listen = "0.0.0.0:1" }}, l2 {{ {body} }}"#);
             let s: Sample = load_str(&src).unwrap_or_else(|e| panic!("{body} should parse: {e}"));
-            let err = s.l2.expect("present").validate().expect_err("must reject").to_string();
-            assert!(err.contains(expected), "error should name `{expected}`, got: {err}");
+            let err =
+                s.l2.expect("present")
+                    .validate()
+                    .expect_err("must reject")
+                    .to_string();
+            assert!(
+                err.contains(expected),
+                "error should name `{expected}`, got: {err}"
+            );
         }
     }
 
@@ -576,7 +642,10 @@ mod tests {
         )
         .expect_err("must reject")
         .to_string();
-        assert!(err.contains("pol_secs"), "the error names the offending key, got: {err}");
+        assert!(
+            err.contains("pol_secs"),
+            "the error names the offending key, got: {err}"
+        );
     }
 
     /// Every default VALUE pinned on a default-constructed section — the config-default
@@ -591,9 +660,18 @@ mod tests {
         assert_eq!(dedup.reshare_interval_blocks, 0);
         assert_eq!(dedup.rollover_lead_days, 2);
         assert_eq!(dedup.active_generations, 3);
-        assert_eq!(FingerprintConfig::default().financial_institution_id_schemes, ["dbc", "aba"]);
-        assert!(AttestersConfig::default().addresses.is_empty(), "no attesters unless configured");
-        assert!(AttestersConfig::default().authenticate, "seals are authenticated unless switched off");
+        assert_eq!(
+            FingerprintConfig::default().financial_institution_id_schemes,
+            ["dbc", "aba"]
+        );
+        assert!(
+            AttestersConfig::default().addresses.is_empty(),
+            "no attesters unless configured"
+        );
+        assert!(
+            AttestersConfig::default().authenticate,
+            "seals are authenticated unless switched off"
+        );
         assert_eq!(LogConfig::default().level, "info");
     }
 
@@ -603,7 +681,10 @@ mod tests {
         let s: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap();
         assert!(!s.dedup.enabled);
         assert_eq!(s.dedup.reshare_interval_blocks, 0);
-        assert_eq!(s.dedup.rollover_lead_days, 2, "rollover defaults ON with a 2-day lead");
+        assert_eq!(
+            s.dedup.rollover_lead_days, 2,
+            "rollover defaults ON with a 2-day lead"
+        );
         assert_eq!(s.dedup.active_generations, 3);
     }
 }

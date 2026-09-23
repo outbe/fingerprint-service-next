@@ -159,18 +159,41 @@ mod tests {
     /// (`key_round(0, g) == g`), so the packing is backward-readable for epoch 0.
     #[test]
     fn key_round_is_collision_free() {
-        let pairs =
-            [(0u32, 0u32), (0, 1), (0, 2), (1, 0), (1, 1), (2907, 0), (2907, 1), (2908, 0), (i32::MAX as u32, u32::MAX)];
+        let pairs = [
+            (0u32, 0u32),
+            (0, 1),
+            (0, 2),
+            (1, 0),
+            (1, 1),
+            (2907, 0),
+            (2907, 1),
+            (2908, 0),
+            (i32::MAX as u32, u32::MAX),
+        ];
         let rounds: Vec<u64> = pairs.iter().map(|&(e, g)| key_round(e, g)).collect();
         for (i, a) in rounds.iter().enumerate() {
             for (j, b) in rounds.iter().enumerate() {
-                assert_eq!(i == j, a == b, "key_round{:?} vs key_round{:?}", pairs[i], pairs[j]);
-                assert_ne!(*a, super::att_round(*b), "the attestation lane never collides with a base round");
+                assert_eq!(
+                    i == j,
+                    a == b,
+                    "key_round{:?} vs key_round{:?}",
+                    pairs[i],
+                    pairs[j]
+                );
+                assert_ne!(
+                    *a,
+                    super::att_round(*b),
+                    "the attestation lane never collides with a base round"
+                );
             }
         }
         for &(e, g) in &pairs {
             assert_eq!(super::round_epoch(key_round(e, g)), e);
-            assert_eq!(super::round_epoch(super::att_round(key_round(e, g))), e, "the lane bit is not an epoch bit");
+            assert_eq!(
+                super::round_epoch(super::att_round(key_round(e, g))),
+                e,
+                "the lane bit is not an epoch bit"
+            );
         }
         // The epoch-0 slice matches the legacy flat rounds (boot round 0, reshare round = g).
         assert_eq!(key_round(0, 0), 0);

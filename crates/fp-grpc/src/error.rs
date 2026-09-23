@@ -15,8 +15,8 @@
 //! `grpc-status-details-bin` trailer (like the BDP) — so a client can branch on the
 //! concrete error type, not merely the numeric code.
 
-use pilota::pb::{Message, PbMessage};
 use pilota::pb::well_known_types::any::Any;
+use pilota::pb::{Message, PbMessage};
 use pilota::FastStr;
 use volo_grpc::codegen::Bytes;
 use volo_grpc::{Code, Status};
@@ -94,7 +94,11 @@ impl From<DedupBackendError> for FpError {
 /// without a detail rather than panic inside a handler.
 fn build_status(code: Code, message: &str, type_name: &str, detail: &impl Message) -> Status {
     let value = detail.encode_to_vec(&mut Default::default());
-    let any = Any { type_url: format!("{TYPE_URL_PREFIX}{type_name}"), value, ..Default::default() };
+    let any = Any {
+        type_url: format!("{TYPE_URL_PREFIX}{type_name}"),
+        value,
+        ..Default::default()
+    };
     match any.write_to_bytes() {
         Ok(bytes) => Status::with_details(code, message, Bytes::from(bytes)),
         Err(_) => Status::new(code, message),
@@ -112,55 +116,83 @@ pub fn fp_error_to_status(err: FpError) -> Status {
             Code::InvalidArgument,
             &msg,
             "InvalidArgumentError",
-            &errpb::InvalidArgumentError { message: m(), _unknown_fields: Default::default() },
+            &errpb::InvalidArgumentError {
+                message: m(),
+                _unknown_fields: Default::default(),
+            },
         ),
         FpError::KeyUnavailable { epoch } => build_status(
             Code::FailedPrecondition,
             &msg,
             "KeyUnavailableError",
-            &errpb::KeyUnavailableError { epoch, message: m(), _unknown_fields: Default::default() },
+            &errpb::KeyUnavailableError {
+                epoch,
+                message: m(),
+                _unknown_fields: Default::default(),
+            },
         ),
         FpError::CommitteeUnavailable(_) => build_status(
             Code::Unavailable,
             &msg,
             "CommitteeUnavailableError",
-            &errpb::CommitteeUnavailableError { message: m(), _unknown_fields: Default::default() },
+            &errpb::CommitteeUnavailableError {
+                message: m(),
+                _unknown_fields: Default::default(),
+            },
         ),
         FpError::ComputationAborted(_) => build_status(
             Code::Aborted,
             &msg,
             "ComputationAbortedError",
-            &errpb::ComputationAbortedError { message: m(), _unknown_fields: Default::default() },
+            &errpb::ComputationAbortedError {
+                message: m(),
+                _unknown_fields: Default::default(),
+            },
         ),
         FpError::DedupNotConfigured => build_status(
             Code::FailedPrecondition,
             &msg,
             "DedupNotConfiguredError",
-            &errpb::DedupNotConfiguredError { message: m(), _unknown_fields: Default::default() },
+            &errpb::DedupNotConfiguredError {
+                message: m(),
+                _unknown_fields: Default::default(),
+            },
         ),
         FpError::DedupOverloaded => build_status(
             Code::ResourceExhausted,
             &msg,
             "DedupOverloadedError",
-            &errpb::DedupOverloadedError { message: m(), _unknown_fields: Default::default() },
+            &errpb::DedupOverloadedError {
+                message: m(),
+                _unknown_fields: Default::default(),
+            },
         ),
         FpError::DedupRejected(_) => build_status(
             Code::Aborted,
             &msg,
             "DedupRejectedError",
-            &errpb::DedupRejectedError { message: m(), _unknown_fields: Default::default() },
+            &errpb::DedupRejectedError {
+                message: m(),
+                _unknown_fields: Default::default(),
+            },
         ),
         FpError::AttesterRejected(_) => build_status(
             Code::PermissionDenied,
             &msg,
             "AttesterRejectedError",
-            &errpb::AttesterRejectedError { reason: m(), _unknown_fields: Default::default() },
+            &errpb::AttesterRejectedError {
+                reason: m(),
+                _unknown_fields: Default::default(),
+            },
         ),
         FpError::Internal(_) => build_status(
             Code::Internal,
             &msg,
             "InternalError",
-            &errpb::InternalError { message: m(), _unknown_fields: Default::default() },
+            &errpb::InternalError {
+                message: m(),
+                _unknown_fields: Default::default(),
+            },
         ),
     }
 }
@@ -182,13 +214,19 @@ mod tests {
     fn every_variant_maps_to_its_code() {
         let cases = [
             (FpError::InvalidArgument("x".into()), Code::InvalidArgument),
-            (FpError::KeyUnavailable { epoch: 7 }, Code::FailedPrecondition),
+            (
+                FpError::KeyUnavailable { epoch: 7 },
+                Code::FailedPrecondition,
+            ),
             (FpError::CommitteeUnavailable("x".into()), Code::Unavailable),
             (FpError::ComputationAborted("x".into()), Code::Aborted),
             (FpError::DedupNotConfigured, Code::FailedPrecondition),
             (FpError::DedupOverloaded, Code::ResourceExhausted),
             (FpError::DedupRejected("x".into()), Code::Aborted),
-            (FpError::AttesterRejected("x".into()), Code::PermissionDenied),
+            (
+                FpError::AttesterRejected("x".into()),
+                Code::PermissionDenied,
+            ),
             (FpError::Internal("x".into()), Code::Internal),
         ];
         for (err, code) in cases {
@@ -209,14 +247,23 @@ mod tests {
             Code::Unavailable
         );
         // Every non-transport/non-epoch OPRF failure is the "aborted" class.
-        assert_eq!(fp_error_to_status(OprfBackendError::Failed("x".into()).into()).code(), Code::Aborted);
+        assert_eq!(
+            fp_error_to_status(OprfBackendError::Failed("x".into()).into()).code(),
+            Code::Aborted
+        );
     }
 
     // DedupBackendError → FpError → Status codes match the pre-split `dedup_backend_status`.
     #[test]
     fn dedup_error_conversions() {
-        assert_eq!(fp_error_to_status(DedupBackendError::NotConfigured.into()).code(), Code::FailedPrecondition);
-        assert_eq!(fp_error_to_status(DedupBackendError::Busy.into()).code(), Code::ResourceExhausted);
+        assert_eq!(
+            fp_error_to_status(DedupBackendError::NotConfigured.into()).code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(
+            fp_error_to_status(DedupBackendError::Busy.into()).code(),
+            Code::ResourceExhausted
+        );
         assert_eq!(
             fp_error_to_status(DedupBackendError::Failed("boom".into()).into()).code(),
             Code::Aborted

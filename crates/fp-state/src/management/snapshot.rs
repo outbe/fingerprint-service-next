@@ -145,7 +145,10 @@ type AgreementsCfg = (RangeCfg<usize>, ((), (RangeCfg<usize>, ((), ()))));
 
 /// Read config for `acks`: `BTreeMap<u32, BTreeSet<u32>>`.
 fn acks_cfg() -> AcksCfg {
-    (RangeCfg::from(0..=MAX_ACK_EPOCHS), ((), (RangeCfg::from(0..=MAX_ACKS_PER_EPOCH), ())))
+    (
+        RangeCfg::from(0..=MAX_ACK_EPOCHS),
+        ((), (RangeCfg::from(0..=MAX_ACKS_PER_EPOCH), ())),
+    )
 }
 
 /// Read config for `destroyed`: `BTreeSet<u32>`.
@@ -156,7 +159,10 @@ fn destroyed_cfg() -> SetCfg {
 /// Read config for `dkg_agreements` — the qualified-set cfg is the one the mgmt `Command` codec
 /// uses, so a snapshot can hold exactly what a command could carry.
 fn agreements_cfg() -> AgreementsCfg {
-    (RangeCfg::from(0..=MAX_DKG_ROUNDS), ((), (RangeCfg::from(0..=MAX_QUALIFIED), ((), ()))))
+    (
+        RangeCfg::from(0..=MAX_DKG_ROUNDS),
+        ((), (RangeCfg::from(0..=MAX_QUALIFIED), ((), ()))),
+    )
 }
 
 impl<S: FpSuite> Write for MgmtSnapshot<S> {
@@ -231,14 +237,20 @@ impl<S: FpSuite> Read for MgmtSnapshot<S> {
                 let generation = u32::read(buf)?;
                 if let Some(last) = generations.last() {
                     if generation <= last.generation {
-                        return Err(CodecError::Invalid("MgmtSnapshot", "generations not ascending"));
+                        return Err(CodecError::Invalid(
+                            "MgmtSnapshot",
+                            "generations not ascending",
+                        ));
                     }
                 }
                 let opens_day = u64::read(buf)?;
                 let expires_day = u64::read(buf)?;
                 // The `Sharing` cfg is the one the mgmt `Command` codec uses (same bound, same
                 // mode version), so a snapshot can hold exactly what a command could carry.
-                let cfg = (NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"), ModeVersion::v0());
+                let cfg = (
+                    NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"),
+                    ModeVersion::v0(),
+                );
                 let sharing = Sharing::<S::Variant>::read_cfg(buf, &cfg)?;
                 let att_sharing = Sharing::<S::Variant>::read_cfg(buf, &cfg)?;
                 let members = read_members::<S>(buf, "MgmtSnapshot")?;
@@ -252,12 +264,21 @@ impl<S: FpSuite> Read for MgmtSnapshot<S> {
                 });
             }
             let entry = read_entry::<S>(buf, epoch)?;
-            epochs.push(SnapshotEpoch { epoch, generations, entry });
+            epochs.push(SnapshotEpoch {
+                epoch,
+                generations,
+                entry,
+            });
         }
         let acks = Acks::read_cfg(buf, &acks_cfg())?;
         let destroyed = BTreeSet::<u32>::read_cfg(buf, &destroyed_cfg())?;
         let dkg_agreements = BTreeMap::<u64, QualifiedLogs<S>>::read_cfg(buf, &agreements_cfg())?;
-        Ok(Self { epochs, acks, destroyed, dkg_agreements })
+        Ok(Self {
+            epochs,
+            acks,
+            destroyed,
+            dkg_agreements,
+        })
     }
 }
 
@@ -304,7 +325,10 @@ fn entry_size<S: FpSuite>(entry: &Option<EpochEntryRecord<S>>) -> usize {
 /// Inverse of [`write_entry`]. The entry's own rules (`dst` length, `pk_att` shape) are
 /// re-checked through [`EpochEntry::new`], so a corrupt body cannot seed an entry a live node
 /// would never have built.
-fn read_entry<S: FpSuite>(buf: &mut impl Buf, epoch: u32) -> Result<Option<EpochEntryRecord<S>>, CodecError> {
+fn read_entry<S: FpSuite>(
+    buf: &mut impl Buf,
+    epoch: u32,
+) -> Result<Option<EpochEntryRecord<S>>, CodecError> {
     match u8::read(buf)? {
         0 => return Ok(None),
         1 => {}
@@ -325,7 +349,12 @@ fn read_entry<S: FpSuite>(buf: &mut impl Buf, epoch: u32) -> Result<Option<Epoch
     let sig_prev = match u8::read(buf)? {
         0 => None,
         1 => Some(<Point<S>>::read(buf)?),
-        _ => return Err(CodecError::Invalid("MgmtSnapshot", "entry signature presence byte")),
+        _ => {
+            return Err(CodecError::Invalid(
+                "MgmtSnapshot",
+                "entry signature presence byte",
+            ))
+        }
     };
     Ok(Some(EpochEntryRecord { entry, sig_prev }))
 }
@@ -372,11 +401,17 @@ impl<S: FpSuite> MgmtSnapshot<S> {
             .or_else(|| over("dkg rounds", self.dkg_agreements.len(), MAX_DKG_ROUNDS))
             .or_else(|| {
                 self.epochs.iter().find_map(|e| {
-                    over("generations of one epoch", e.generations.len(), MAX_SNAPSHOT_GENERATIONS)
+                    over(
+                        "generations of one epoch",
+                        e.generations.len(),
+                        MAX_SNAPSHOT_GENERATIONS,
+                    )
                 })
             })
             .or_else(|| {
-                self.acks.values().find_map(|a| over("acks of one epoch", a.len(), MAX_ACKS_PER_EPOCH))
+                self.acks
+                    .values()
+                    .find_map(|a| over("acks of one epoch", a.len(), MAX_ACKS_PER_EPOCH))
             })
             .or_else(|| {
                 self.dkg_agreements
@@ -393,7 +428,10 @@ impl<S: FpSuite> MgmtSnapshot<S> {
     /// decoding one on a best-effort basis, and never returning a partial snapshot.
     pub fn from_body(version: u8, body: &Bytes) -> Result<Self, SnapshotError> {
         if version != SNAPSHOT_FORMAT {
-            return Err(SnapshotError::UnsupportedVersion { found: version, supported: SNAPSHOT_FORMAT });
+            return Err(SnapshotError::UnsupportedVersion {
+                found: version,
+                supported: SNAPSHOT_FORMAT,
+            });
         }
         let mut buf = body.clone();
         let snapshot = Self::read_cfg(&mut buf, &())?;
@@ -421,15 +459,17 @@ mod tests {
 
     fn dealt(seed: u64) -> DealtKey<Suite> {
         let mut rng = StdRng::seed_from_u64(seed);
-        LocalCommittee::<Suite>::generate(&mut rng, b"snapshot", 5).unwrap().dealt_key()
+        LocalCommittee::<Suite>::generate(&mut rng, b"snapshot", 5)
+            .unwrap()
+            .dealt_key()
     }
 
     fn members(d: &DealtKey<Suite>) -> Vec<(u32, String, IdentityPublic<Suite>)> {
         d.shares
             .iter()
             .map(|s| {
-                let key =
-                    ed25519::PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                let key = ed25519::PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64))
+                    .public_key();
                 (s.index.get(), format!("node-{}:9000", s.index.get()), key)
             })
             .collect()
@@ -449,7 +489,8 @@ mod tests {
                         generation,
                         opens_day: epoch as u64 * 7,
                         expires_day: epoch as u64 * 7 + 27,
-                        sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
+                        sharing: d.sharing.clone(),
+                        att_sharing: d.att_sharing.clone(),
                         members: members(&d),
                     })
                     .collect(),
@@ -460,7 +501,13 @@ mod tests {
             acks: BTreeMap::from([(0, BTreeSet::from([1, 2, 3])), (2, BTreeSet::from([4]))]),
             destroyed: BTreeSet::from([0]),
             dkg_agreements: BTreeMap::from([
-                (0u64, d.members.iter().map(|id| (id.clone(), [7u8; 32])).collect::<QualifiedLogs<Suite>>()),
+                (
+                    0u64,
+                    d.members
+                        .iter()
+                        .map(|id| (id.clone(), [7u8; 32]))
+                        .collect::<QualifiedLogs<Suite>>(),
+                ),
                 (9u64, vec![(d.members[0].clone(), [9u8; 32])]),
             ]),
         }
@@ -470,9 +517,17 @@ mod tests {
     fn snapshot_round_trips_byte_for_byte() {
         let snap = full_snapshot();
         let bytes = snap.to_body();
-        assert_eq!(bytes.len(), snap.encode_size(), "encode_size must match the encoding");
+        assert_eq!(
+            bytes.len(),
+            snap.encode_size(),
+            "encode_size must match the encoding"
+        );
         let back = MgmtSnapshot::<Suite>::from_body(SNAPSHOT_FORMAT, &bytes).expect("decode");
-        assert_eq!(back.to_body(), bytes, "snapshot round-trip is not byte-stable");
+        assert_eq!(
+            back.to_body(),
+            bytes,
+            "snapshot round-trip is not byte-stable"
+        );
         // The bookkeeping structures come back exactly (they are restored verbatim).
         assert_eq!(back.acks, snap.acks);
         assert_eq!(back.destroyed, snap.destroyed);
@@ -488,7 +543,9 @@ mod tests {
     #[test]
     fn an_unknown_format_version_is_refused() {
         let body = full_snapshot().to_body();
-        let err = MgmtSnapshot::<Suite>::from_body(SNAPSHOT_FORMAT + 1, &body).map(|_| ()).unwrap_err();
+        let err = MgmtSnapshot::<Suite>::from_body(SNAPSHOT_FORMAT + 1, &body)
+            .map(|_| ())
+            .unwrap_err();
         assert!(
             matches!(err, SnapshotError::UnsupportedVersion { found, supported }
                 if found == SNAPSHOT_FORMAT + 1 && supported == SNAPSHOT_FORMAT),
@@ -535,7 +592,8 @@ mod tests {
                 generation: 0,
                 opens_day: 0,
                 expires_day: 27,
-                sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
+                sharing: d.sharing.clone(),
+                att_sharing: d.att_sharing.clone(),
                 members: members(&d),
             }],
         };
@@ -545,22 +603,29 @@ mod tests {
             destroyed: BTreeSet::new(),
             dkg_agreements: BTreeMap::new(),
         };
-        let err =
-            MgmtSnapshot::<Suite>::from_body(SNAPSHOT_FORMAT, &descending.to_body())
+        let err = MgmtSnapshot::<Suite>::from_body(SNAPSHOT_FORMAT, &descending.to_body())
             .map(|_| ())
             .unwrap_err();
-        assert!(err.to_string().contains("epochs not ascending"), "got {err}");
+        assert!(
+            err.to_string().contains("epochs not ascending"),
+            "got {err}"
+        );
 
         // A descending generation pair within one epoch.
         let gen = |generation: u32| SnapshotGeneration::<Suite> {
             generation,
             opens_day: 0,
             expires_day: 27,
-            sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
+            sharing: d.sharing.clone(),
+            att_sharing: d.att_sharing.clone(),
             members: members(&d),
         };
         let bad_gens = MgmtSnapshot::<Suite> {
-            epochs: vec![SnapshotEpoch { epoch: 0, entry: None, generations: vec![gen(3), gen(1)] }],
+            epochs: vec![SnapshotEpoch {
+                epoch: 0,
+                entry: None,
+                generations: vec![gen(3), gen(1)],
+            }],
             acks: BTreeMap::new(),
             destroyed: BTreeSet::new(),
             dkg_agreements: BTreeMap::new(),
@@ -568,7 +633,10 @@ mod tests {
         let err = MgmtSnapshot::<Suite>::from_body(SNAPSHOT_FORMAT, &bad_gens.to_body())
             .map(|_| ())
             .unwrap_err();
-        assert!(err.to_string().contains("generations not ascending"), "got {err}");
+        assert!(
+            err.to_string().contains("generations not ascending"),
+            "got {err}"
+        );
     }
 
     /// The write path must refuse what the read path would reject, at the commit that would have
@@ -584,7 +652,9 @@ mod tests {
             epochs: Vec::new(),
             acks: BTreeMap::new(),
             destroyed: BTreeSet::new(),
-            dkg_agreements: (0..=MAX_DKG_ROUNDS as u64).map(|r| (r, Vec::new())).collect(),
+            dkg_agreements: (0..=MAX_DKG_ROUNDS as u64)
+                .map(|r| (r, Vec::new()))
+                .collect(),
         };
         match over.validate() {
             Err(SnapshotError::TooLarge { what, len, max }) => {
@@ -603,7 +673,10 @@ mod tests {
         );
 
         over.dkg_agreements.pop_last();
-        assert!(over.validate().is_ok(), "back under the bound, it validates again");
+        assert!(
+            over.validate().is_ok(),
+            "back under the bound, it validates again"
+        );
     }
 
     /// An epoch's canonical entry and predecessor signature ride the snapshot verbatim and
@@ -620,23 +693,31 @@ mod tests {
         let k1 = dealt(0xE1);
         let calendar = Calendar::production(1_767_225_600);
         let mut state = ManagementState::<Suite>::with_keep_generations(1).with_calendar(calendar);
-        let finalize = |epoch: u32, generation: u32, d: &DealtKey<Suite>| Command::<Suite>::Finalize {
-            epoch,
-            generation,
-            opens_day: epoch as u64 * 7,
-            expires_day: epoch as u64 * 7 + 27,
-            sharing: d.sharing.clone(),
-            att_sharing: d.att_sharing.clone(),
-            members: members(d),
-        };
+        let finalize =
+            |epoch: u32, generation: u32, d: &DealtKey<Suite>| Command::<Suite>::Finalize {
+                epoch,
+                generation,
+                opens_day: epoch as u64 * 7,
+                expires_day: epoch as u64 * 7 + 27,
+                sharing: d.sharing.clone(),
+                att_sharing: d.att_sharing.clone(),
+                members: members(d),
+            };
         let _ = state.apply(finalize(0, 0, &k0)).unwrap();
         let _ = state.apply(finalize(1, 0, &k1)).unwrap();
         let entry1 = state.directory().entry(1).unwrap().entry.clone();
-        let need = k0.att_sharing.required::<commonware_utils::N3f1>() as usize;
-        let parts: Vec<_> =
-            k0.att_shares[..need].iter().map(|s| PsoFpV1::sign_handle_partial(s, &entry1.digest())).collect();
+        let need = k0.att_sharing.required() as usize;
+        let parts: Vec<_> = k0.att_shares[..need]
+            .iter()
+            .map(|s| PsoFpV1::sign_handle_partial(s, &entry1.digest()))
+            .collect();
         let sig = PsoFpV1::compress(&PsoFpV1::combine_handle(&k0.att_sharing, &parts).unwrap());
-        let _ = state.apply(Command::CertifyEpoch { epoch: 1, signature: sig.clone().try_into().unwrap() }).unwrap();
+        let _ = state
+            .apply(Command::CertifyEpoch {
+                epoch: 1,
+                signature: sig.clone().try_into().unwrap(),
+            })
+            .unwrap();
         // Generation 1 of epoch 1 with the members rotated (a different `Y_i` per node id, as
         // a reshare produces) prunes generation 0 under keep = 1.
         let mut gen1 = finalize(1, 1, &k1);
@@ -644,19 +725,40 @@ mod tests {
             m.rotate_left(1);
         }
         let _ = state.apply(gen1).unwrap();
-        assert_eq!(state.directory().list_generations(1), vec![1], "generation 0 is pruned");
+        assert_eq!(
+            state.directory().list_generations(1),
+            vec![1],
+            "generation 0 is pruned"
+        );
 
         let snap = state.snapshot();
         let body = snap.to_body();
         assert_eq!(body.len(), snap.encode_size());
         let back = MgmtSnapshot::<Suite>::from_body(SNAPSHOT_FORMAT, &body).expect("decode");
-        assert_eq!(back.to_body(), body, "byte-stable with entries and a signature");
+        assert_eq!(
+            back.to_body(),
+            body,
+            "byte-stable with entries and a signature"
+        );
         let restored = ManagementState::<Suite>::restore(back, 1, calendar).expect("restore");
         let rec = restored.directory().entry(1).expect("entry 1 restored");
-        assert_eq!(rec.entry, entry1, "the ORIGINAL entry, not one rebuilt from generation 1");
-        assert_eq!(PsoFpV1::compress(&rec.sig_prev.expect("signature restored")), sig);
-        assert!(PsoFpV1::verify_handle(k0.att_sharing.public(), &rec.entry.digest(), &rec.sig_prev.unwrap()));
-        assert_eq!(restored.directory().entry(0).unwrap().entry, state.directory().entry(0).unwrap().entry);
+        assert_eq!(
+            rec.entry, entry1,
+            "the ORIGINAL entry, not one rebuilt from generation 1"
+        );
+        assert_eq!(
+            PsoFpV1::compress(&rec.sig_prev.expect("signature restored")),
+            sig
+        );
+        assert!(PsoFpV1::verify_handle(
+            k0.att_sharing.public(),
+            &rec.entry.digest(),
+            &rec.sig_prev.unwrap()
+        ));
+        assert_eq!(
+            restored.directory().entry(0).unwrap().entry,
+            state.directory().entry(0).unwrap().entry
+        );
     }
 
     /// The snapshot of an EMPTY half is a valid snapshot — that is what makes "absent" mean
@@ -673,6 +775,9 @@ mod tests {
         assert!(!body.is_empty(), "even an empty half encodes to real bytes");
         let back = MgmtSnapshot::<Suite>::from_body(SNAPSHOT_FORMAT, &body).expect("decode");
         assert!(back.epochs.is_empty() && back.acks.is_empty() && back.dkg_agreements.is_empty());
-        assert_eq!(body.encode().len(), body.len() + UInt(body.len() as u64).encode_size());
+        assert_eq!(
+            body.encode().len(),
+            body.len() + UInt(body.len() as u64).encode_size()
+        );
     }
 }

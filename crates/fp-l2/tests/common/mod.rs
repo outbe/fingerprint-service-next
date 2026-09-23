@@ -45,9 +45,14 @@ pub struct StubL2 {
 impl StubL2 {
     /// Bind on an ephemeral loopback port and serve until the test ends.
     pub async fn spawn(body: String) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind stub");
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind stub");
         let addr = listener.local_addr().expect("stub addr");
-        let reply = Arc::new(Mutex::new(Reply { status: "200 OK", body }));
+        let reply = Arc::new(Mutex::new(Reply {
+            status: "200 OK",
+            body,
+        }));
         let hits = Arc::new(AtomicU64::new(0));
         let (task_reply, task_hits) = (reply.clone(), hits.clone());
         tokio::spawn(async move {
@@ -148,9 +153,12 @@ pub fn not_ready_body() -> String {
 
 /// A registry + a spawned poller against `stub`.
 pub fn start(stub: &StubL2, poll: Duration, max_stale: Duration) -> Arc<L2AttesterRegistry> {
-    let (registry, poller) =
-        L2AttesterRegistry::start(&L2Options { rpc_url: stub.url(), poll, max_stale })
-            .expect("the stub's URL is valid");
+    let (registry, poller) = L2AttesterRegistry::start(&L2Options {
+        rpc_url: stub.url(),
+        poll,
+        max_stale,
+    })
+    .expect("the stub's URL is valid");
     tokio::spawn(poller.run());
     registry
 }

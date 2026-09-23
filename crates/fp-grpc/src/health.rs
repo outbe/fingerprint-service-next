@@ -64,9 +64,13 @@ impl HealthReporter {
 
     /// Build a registry over exactly `names`, all initially `NOT_SERVING`.
     fn with_services(names: impl IntoIterator<Item = &'static str>) -> Self {
-        let services =
-            names.into_iter().map(|name| (name, watch::Sender::new(false))).collect::<HashMap<_, _>>();
-        Self { services: Arc::new(services) }
+        let services = names
+            .into_iter()
+            .map(|name| (name, watch::Sender::new(false)))
+            .collect::<HashMap<_, _>>();
+        Self {
+            services: Arc::new(services),
+        }
     }
 
     /// Flip one service's health. `serving = true` ⇒ `SERVING`, `false` ⇒ `NOT_SERVING`.
@@ -94,7 +98,11 @@ impl HealthReporter {
 
 /// The wire response for a boolean health value.
 fn response(serving: bool) -> HealthCheckResponse {
-    let status = if serving { ServingStatus::SERVING } else { ServingStatus::NOT_SERVING };
+    let status = if serving {
+        ServingStatus::SERVING
+    } else {
+        ServingStatus::NOT_SERVING
+    };
     HealthCheckResponse { status }
 }
 
@@ -108,7 +116,9 @@ impl Health for HealthReporter {
     ) -> Result<Response<HealthCheckResponse>, Status> {
         let reply = match self.services.get(req.get_ref().service.as_str()) {
             Some(tx) => response(*tx.borrow()),
-            None => HealthCheckResponse { status: ServingStatus::SERVICE_UNKNOWN },
+            None => HealthCheckResponse {
+                status: ServingStatus::SERVICE_UNKNOWN,
+            },
         };
         Ok(Response::new(reply))
     }
@@ -141,9 +151,11 @@ impl Health for HealthReporter {
                 Ok(Response::new(Box::pin(stream)))
             }
             None => {
-                let unknown = HealthCheckResponse { status: ServingStatus::SERVICE_UNKNOWN };
-                let stream =
-                    futures::stream::once(async move { Ok(unknown) }).chain(futures::stream::pending());
+                let unknown = HealthCheckResponse {
+                    status: ServingStatus::SERVICE_UNKNOWN,
+                };
+                let stream = futures::stream::once(async move { Ok(unknown) })
+                    .chain(futures::stream::pending());
                 Ok(Response::new(Box::pin(stream)))
             }
         }
@@ -156,11 +168,17 @@ mod tests {
     use pilota::FastStr;
 
     fn req(service: &str) -> Request<HealthCheckRequest> {
-        Request::new(HealthCheckRequest { service: FastStr::from_string(service.to_string()) })
+        Request::new(HealthCheckRequest {
+            service: FastStr::from_string(service.to_string()),
+        })
     }
 
     async fn check_status(h: &HealthReporter, service: &str) -> ServingStatus {
-        h.check(req(service)).await.expect("check answers").into_inner().status
+        h.check(req(service))
+            .await
+            .expect("check answers")
+            .into_inner()
+            .status
     }
 
     /// The service-name constants match what the generated servers actually register as —
@@ -169,18 +187,22 @@ mod tests {
     fn service_names_match_the_generated_servers() {
         use volo_grpc::server::NamedService;
 
+        use crate::grpc::health::v1::HealthServer;
         use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceServer as V1Server;
         use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceServer as V2Server;
-        use crate::grpc::health::v1::HealthServer;
 
-        assert_eq!(V1_COMPUTE, <V1Server<crate::ComputeService<crate::oprf::InProcessOprf>>>::NAME);
+        assert_eq!(
+            V1_COMPUTE,
+            <V1Server<crate::ComputeService<crate::oprf::InProcessOprf>>>::NAME
+        );
         assert_eq!(
             V2_FINGERPRINT,
-            <V2Server<
-                crate::FingerprintService<crate::oprf::InProcessOprf, crate::NoDedup>,
-            >>::NAME
+            <V2Server<crate::FingerprintService<crate::oprf::InProcessOprf, crate::NoDedup>>>::NAME
         );
-        assert_eq!("grpc.health.v1.Health", <HealthServer<HealthReporter>>::NAME);
+        assert_eq!(
+            "grpc.health.v1.Health",
+            <HealthServer<HealthReporter>>::NAME
+        );
     }
 
     /// Check semantics: everything starts NOT_SERVING, an unregistered name answers
@@ -189,20 +211,37 @@ mod tests {
     async fn check_answers_current_value_and_service_unknown() {
         let h = HealthReporter::full();
         for name in [OVERALL, V1_COMPUTE, V2_FINGERPRINT] {
-            assert_eq!(check_status(&h, name).await, ServingStatus::NOT_SERVING, "{name:?} initial");
+            assert_eq!(
+                check_status(&h, name).await,
+                ServingStatus::NOT_SERVING,
+                "{name:?} initial"
+            );
         }
-        assert_eq!(check_status(&h, "no.such.Service").await, ServingStatus::SERVICE_UNKNOWN);
+        assert_eq!(
+            check_status(&h, "no.such.Service").await,
+            ServingStatus::SERVICE_UNKNOWN
+        );
 
         h.set(V1_COMPUTE, true);
         assert_eq!(check_status(&h, V1_COMPUTE).await, ServingStatus::SERVING);
-        assert_eq!(check_status(&h, OVERALL).await, ServingStatus::NOT_SERVING, "flips are per name");
+        assert_eq!(
+            check_status(&h, OVERALL).await,
+            ServingStatus::NOT_SERVING,
+            "flips are per name"
+        );
 
         h.set_all(false);
-        assert_eq!(check_status(&h, V1_COMPUTE).await, ServingStatus::NOT_SERVING);
+        assert_eq!(
+            check_status(&h, V1_COMPUTE).await,
+            ServingStatus::NOT_SERVING
+        );
 
         // The light registry never carries v2 — SERVICE_UNKNOWN, not a false NOT_SERVING.
         let light = HealthReporter::compute_only();
-        assert_eq!(check_status(&light, V2_FINGERPRINT).await, ServingStatus::SERVICE_UNKNOWN);
+        assert_eq!(
+            check_status(&light, V2_FINGERPRINT).await,
+            ServingStatus::SERVICE_UNKNOWN
+        );
     }
 
     /// Watch semantics, per the standard: the CURRENT value first, then one message per change
@@ -210,10 +249,18 @@ mod tests {
     #[tokio::test]
     async fn watch_streams_initial_value_then_changes() {
         let h = HealthReporter::full();
-        let mut stream = h.watch(req(OVERALL)).await.expect("watch opens").into_inner();
+        let mut stream = h
+            .watch(req(OVERALL))
+            .await
+            .expect("watch opens")
+            .into_inner();
 
         let first = stream.next().await.expect("initial value").expect("ok");
-        assert_eq!(first.status, ServingStatus::NOT_SERVING, "current value streams first");
+        assert_eq!(
+            first.status,
+            ServingStatus::NOT_SERVING,
+            "current value streams first"
+        );
 
         h.set(OVERALL, true);
         let second = stream.next().await.expect("flip streams").expect("ok");
@@ -222,7 +269,11 @@ mod tests {
         // A redundant flip does not wake the stream; the NEXT real change is what arrives.
         h.set(OVERALL, true);
         h.set(OVERALL, false);
-        let third = stream.next().await.expect("real change streams").expect("ok");
+        let third = stream
+            .next()
+            .await
+            .expect("real change streams")
+            .expect("ok");
         assert_eq!(third.status, ServingStatus::NOT_SERVING);
     }
 
@@ -230,11 +281,18 @@ mod tests {
     #[tokio::test]
     async fn watch_unregistered_answers_service_unknown_and_stays_open() {
         let h = HealthReporter::compute_only();
-        let mut stream = h.watch(req("no.such.Service")).await.expect("watch opens").into_inner();
+        let mut stream = h
+            .watch(req("no.such.Service"))
+            .await
+            .expect("watch opens")
+            .into_inner();
         let only = stream.next().await.expect("one message").expect("ok");
         assert_eq!(only.status, ServingStatus::SERVICE_UNKNOWN);
         // The stream must PEND (not end): give it one poll's worth of chance to wrongly close.
         let next = tokio::time::timeout(std::time::Duration::from_millis(50), stream.next()).await;
-        assert!(next.is_err(), "the standard keeps the unregistered Watch open");
+        assert!(
+            next.is_err(),
+            "the standard keeps the unregistered Watch open"
+        );
     }
 }

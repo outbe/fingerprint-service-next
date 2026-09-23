@@ -23,12 +23,14 @@ use crate::engine::{FsBlk, FsContext};
 /// every node so the genesis digest — the Simplex/marshal floor — matches. The calendar
 /// parameters are part of the preimage on purpose (see the module doc).
 pub(crate) fn fs_genesis_context(calendar: &Calendar) -> FsContext {
-    let mut h = Sha256::new();
-    h.update(b"PSO-FP-fs-genesis-parent");
-    h.update(&calendar.genesis_secs.to_be_bytes());
-    h.update(&calendar.day_secs.to_be_bytes());
-    h.update(&MAX_AHEAD_DRIFT_SECS.to_be_bytes());
-    let parent = h.finalize();
+    // 2026.9: one-shot multi-part hash. Same concatenation, so the genesis digest —
+    // which every node must agree on — is unchanged.
+    let parent = Sha256::hash(&[
+        b"PSO-FP-fs-genesis-parent",
+        &calendar.genesis_secs.to_be_bytes(),
+        &calendar.day_secs.to_be_bytes(),
+        &MAX_AHEAD_DRIFT_SECS.to_be_bytes(),
+    ]);
     SimplexContext {
         round: Round::new(Epoch::new(0), View::zero()),
         leader: PrivateKey::from_seed(0).public_key(),
@@ -43,5 +45,11 @@ pub(crate) fn fs_genesis_context(calendar: &Calendar) -> FsContext {
 pub fn fs_genesis_block<S: FpSuite>(calendar: &Calendar) -> FsBlk<S> {
     let context = fs_genesis_context(calendar);
     let parent = context.parent.1;
-    FsBlock::new::<Sha256>(context, parent, Height::new(0), calendar.genesis_secs, Vec::new())
+    FsBlock::new::<Sha256>(
+        context,
+        parent,
+        Height::new(0),
+        calendar.genesis_secs,
+        Vec::new(),
+    )
 }

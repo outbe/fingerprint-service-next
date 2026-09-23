@@ -133,7 +133,9 @@ impl<S: FpSuite> SumAccumulator<S> {
 
 impl<S: FpSuite> BucketAccumulator<S> for SumAccumulator<S> {
     fn empty() -> Self {
-        Self { sum: field_zero::<S>() }
+        Self {
+            sum: field_zero::<S>(),
+        }
     }
 
     fn add(&mut self, f: &[u8; 32], ctx: &LoaderContext) {
@@ -145,7 +147,9 @@ impl<S: FpSuite> BucketAccumulator<S> for SumAccumulator<S> {
     }
 
     fn restore_from_bytes(bytes: &[u8; 32]) -> Self {
-        Self { sum: field_of::<S>(bytes) }
+        Self {
+            sum: field_of::<S>(bytes),
+        }
     }
 }
 
@@ -161,7 +165,8 @@ pub fn committed_root<S: FpSuite>(
         inputs.push(field_of::<S>(&fs_epoch.to_be_bytes()));
         inputs.push(root);
     }
-    let root = <S::Hash as FieldHasher<S::Field>>::hash(&inputs).expect("poseidon2 sponge is infallible");
+    let root =
+        <S::Hash as FieldHasher<S::Field>>::hash(&inputs).expect("poseidon2 sponge is infallible");
     field_to_be32(&root)
 }
 

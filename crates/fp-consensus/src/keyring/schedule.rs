@@ -50,7 +50,10 @@ pub fn boot_epochs() -> Vec<u32> {
 /// fresh DKG draws a fresh random `k_e`, and the recovered record already pins the old one);
 /// this decides NOT to attempt it in the first place, so the boot log names the gap plainly
 /// instead of a generic rejection deep in consensus apply.
-pub fn partition_boot_epochs(boot_epochs: &[u32], recovered_epochs: &BTreeSet<u32>) -> (Vec<u32>, Vec<u32>) {
+pub fn partition_boot_epochs(
+    boot_epochs: &[u32],
+    recovered_epochs: &BTreeSet<u32>,
+) -> (Vec<u32>, Vec<u32>) {
     let mut to_dkg = Vec::new();
     let mut already_finalized = Vec::new();
     for &e in boot_epochs {
@@ -77,9 +80,15 @@ mod tests {
         assert_eq!(boot_epochs(), vec![0]);
         let (opens, expires) = canonical_window(0);
         assert_eq!(opens, 0, "epoch 0 opens at genesis (day 0)");
-        assert_eq!(expires, 27, "epoch 0 is retained through day 27 (L − 1 + W)");
+        assert_eq!(
+            expires, 27,
+            "epoch 0 is retained through day 27 (L − 1 + W)"
+        );
         for e in 1..=4u32 {
-            assert!(canonical_window(e).0 > 0, "epoch {e} opens after genesis — never a boot round");
+            assert!(
+                canonical_window(e).0 > 0,
+                "epoch {e} opens after genesis — never a boot round"
+            );
         }
     }
 
@@ -130,18 +139,52 @@ mod tests {
         let cases: &[(u64, u32, u64, bool, &str)] = &[
             // (day, next_epoch, lead, want, note)
             (20, 4, 7, false, "one day before the lead window opens"),
-            (21, 4, 7, true, "due exactly at the window boundary (opens_day − lead)"),
+            (
+                21,
+                4,
+                7,
+                true,
+                "due exactly at the window boundary (opens_day − lead)",
+            ),
             (27, 4, 7, true, "inside the lead window"),
             (28, 4, 7, true, "on opens_day itself"),
-            (10_000, 4, 7, true, "far after: the predicate stays true (the cursor moves on)"),
+            (
+                10_000,
+                4,
+                7,
+                true,
+                "far after: the predicate stays true (the cursor moves on)",
+            ),
             (6, 1, 1, true, "lead 1: due the day before opens_day(1) = 7"),
             (5, 1, 1, false, "lead 1: not due two days before"),
-            (u64::MAX, 4, 0, false, "lead 0 is the kill switch — the window NEVER opens"),
-            (0, 0, 7, true, "epoch 0 clamps: opens_day 0 − lead saturates to day 0"),
-            (0, 1, 30, true, "oversized lead clamps to day 0 instead of underflowing"),
+            (
+                u64::MAX,
+                4,
+                0,
+                false,
+                "lead 0 is the kill switch — the window NEVER opens",
+            ),
+            (
+                0,
+                0,
+                7,
+                true,
+                "epoch 0 clamps: opens_day 0 − lead saturates to day 0",
+            ),
+            (
+                0,
+                1,
+                30,
+                true,
+                "oversized lead clamps to day 0 instead of underflowing",
+            ),
         ];
         for &(day, next_epoch, lead, want, note) in cases {
-            assert_eq!(rollover_due(day, next_epoch, lead), want, "day {day}, e{next_epoch}, lead {lead}: {note}");
+            assert_eq!(
+                rollover_due(day, next_epoch, lead),
+                want,
+                "day {day}, e{next_epoch}, lead {lead}: {note}"
+            );
         }
     }
 
@@ -156,19 +199,53 @@ mod tests {
         let cases: &[(u64, u64, u32, Option<u32>, &str)] = &[
             // (height, origin_height, generation, want, note)
             (99, 0, 0, None, "one block before the gen-1 boundary"),
-            (100, 0, 0, Some(1), "due exactly at the boundary (origin + R)"),
+            (
+                100,
+                0,
+                0,
+                Some(1),
+                "due exactly at the boundary (origin + R)",
+            ),
             (101, 0, 0, Some(1), "just past the boundary"),
-            (550, 0, 0, Some(1), "far after: still gen+1 only — one generation at a time"),
+            (
+                550,
+                0,
+                0,
+                Some(1),
+                "far after: still gen+1 only — one generation at a time",
+            ),
             (550, 0, 5, None, "gen 5 current, within its cadence window"),
             (599, 0, 5, None, "one block before the gen-6 boundary"),
             (600, 0, 5, Some(6), "gen-6 boundary exactly"),
-            (1099, 1000, 0, None, "anchor offset: one block before origin + R"),
-            (1100, 1000, 0, Some(1), "anchor offset: due exactly at origin + R"),
-            (500, 1000, 0, None, "height below the origin saturates to not-due"),
+            (
+                1099,
+                1000,
+                0,
+                None,
+                "anchor offset: one block before origin + R",
+            ),
+            (
+                1100,
+                1000,
+                0,
+                Some(1),
+                "anchor offset: due exactly at origin + R",
+            ),
+            (
+                500,
+                1000,
+                0,
+                None,
+                "height below the origin saturates to not-due",
+            ),
             (0, 0, 0, None, "genesis itself is never due"),
         ];
         for &(height, origin, generation, want, note) in cases {
-            assert_eq!(reshare_due(height, origin, generation, R), want, "h {height}, origin {origin}, gen {generation}: {note}");
+            assert_eq!(
+                reshare_due(height, origin, generation, R),
+                want,
+                "h {height}, origin {origin}, gen {generation}: {note}"
+            );
         }
     }
 
@@ -182,15 +259,28 @@ mod tests {
         let cases: &[(u32, &BTreeMap<u32, ()>, u32, &str)] = &[
             // (next_epoch_floor, initial, want, note)
             (0, &empty, 0, "fresh boot: no chains, no floor → cursor 0"),
-            (5, &empty, 5, "recovered floor with no chains → the floor alone drives the cursor"),
+            (
+                5,
+                &empty,
+                5,
+                "recovered floor with no chains → the floor alone drives the cursor",
+            ),
             (0, &chains, 8, "chains only → max(initial) + 1"),
             (5, &chains, 8, "floor below the chains → chains win"),
             (8, &chains, 8, "floor exactly max + 1 → same cursor"),
-            (10, &chains, 10, "post-boot floor past max in-window → the floor wins"),
+            (
+                10,
+                &chains,
+                10,
+                "post-boot floor past max in-window → the floor wins",
+            ),
         ];
         for &(floor, initial, want, note) in cases {
-            assert_eq!(next_epoch_cursor(floor, initial), want, "floor {floor}: {note}");
+            assert_eq!(
+                next_epoch_cursor(floor, initial),
+                want,
+                "floor {floor}: {note}"
+            );
         }
     }
-
 }

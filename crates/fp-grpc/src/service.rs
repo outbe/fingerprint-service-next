@@ -84,15 +84,17 @@ use volo_grpc::{Request, Response, Status};
 
 use fp_canonical::{Calendar, SchemePolicy};
 use fp_core::epoch_entry::g1_to_eip2537;
-use fp_core::{fr_to_be32, handle_message, recover_attester, seal_request_message, FpSuite, PsoFpV1};
+use fp_core::{
+    fr_to_be32, handle_message, recover_attester, seal_request_message, FpSuite, PsoFpV1,
+};
 use fp_types::dedup::{ClaimEntry, ClaimStatus, LoaderContext, SealCertificate, SealRecord};
 
 use crate::attester::{AttesterRegistry, NoAttesters};
 use crate::convert::{fingerprint_parts, fixed, fixed32, preimage_from, require_loader_context};
 use crate::dedup::{DedupBackend, SignedEpochEntry};
 use crate::error::{fp_error_to_status, invalid_argument, FpError};
-use crate::oprf_backend::OprfBackend;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2 as pb;
+use crate::oprf_backend::OprfBackend;
 
 /// The v2 service: computes fingerprints over any [`OprfBackend`] AND
 /// records/deduplicates them (in the batch's `loader_context`) via any
@@ -189,14 +191,21 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
 
     fn to_fingerprint(be: [u8; 32]) -> pb::Fingerprint {
         let (fingerprint, compact_fingerprint) = fingerprint_parts(be);
-        pb::Fingerprint { fingerprint, compact_fingerprint, _unknown_fields: Default::default() }
+        pb::Fingerprint {
+            fingerprint,
+            compact_fingerprint,
+            _unknown_fields: Default::default(),
+        }
     }
 
     /// The signing epoch's directory entry for a certified seal response, or `None` when
     /// there is no certificate or this node's directory does not hold the entry (a normal
     /// answer — the certificate stands on its own; the entry is what ties its key to the
     /// chain).
-    async fn epoch_entry_of(&self, certificate: Option<&SealCertificate>) -> Option<pb::EpochEntry> {
+    async fn epoch_entry_of(
+        &self,
+        certificate: Option<&SealCertificate>,
+    ) -> Option<pb::EpochEntry> {
         let fs_epoch = certificate?.fs_epoch;
         match self.dedup.get_epoch(fs_epoch).await {
             Ok(entry) => entry.map(epoch_entry),
@@ -232,7 +241,11 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
     /// an empty `handle_sig` means *no certificate*, which the BDP handles as its
     /// `NotServedYet` path. A caller that wants one retries `SealBatch`: the seal apply is
     /// idempotent, and an uncertified record makes this run again.
-    async fn certify_seal(&self, ctx: LoaderContext, record: &SealRecord) -> Option<SealCertificate> {
+    async fn certify_seal(
+        &self,
+        ctx: LoaderContext,
+        record: &SealRecord,
+    ) -> Option<SealCertificate> {
         let Some(fs_epoch) = self.oprf.signing_epoch().await else {
             warn!(
                 pool_epoch = record.fs_epoch,
@@ -252,17 +265,20 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
             fs_epoch,
             record.worldwide_day,
         );
-        let certificate =
-            match self.oprf.sign_seal_handle(fs_epoch, *ctx.as_bytes(), record.fs_epoch, message.clone()).await {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!(
-                        fs_epoch, error = %e,
-                        "SealBatch: the committee could not sign the seal handle; returning no certificate"
-                    );
-                    return None;
-                }
-            };
+        let certificate = match self
+            .oprf
+            .sign_seal_handle(fs_epoch, *ctx.as_bytes(), record.fs_epoch, message.clone())
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(
+                    fs_epoch, error = %e,
+                    "SealBatch: the committee could not sign the seal handle; returning no certificate"
+                );
+                return None;
+            }
+        };
         // Re-verify the exact wire bytes under the exact rule the enclave will apply — decode
         // (which is the S2 validation) then `e(sig, G2) == e(H2C(msg, dst), PK_att)`. The backend
         // verified its own result too; this is the check over the octets that actually leave
@@ -279,14 +295,21 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
             <[u8; 96]>::try_from(certificate.group_key.as_slice()),
             <[u8; 48]>::try_from(certificate.signature.as_slice()),
         ) else {
-            warn!(fs_epoch, "SealBatch: the backend returned a mis-sized key/signature; withholding it");
+            warn!(
+                fs_epoch,
+                "SealBatch: the backend returned a mis-sized key/signature; withholding it"
+            );
             return None;
         };
         // Into the log: replicated state, not this node's memory, is where a certificate has to
         // live — the node a later read reaches is not this one, and the signing epoch's shares
         // will be erased long before the record's retention ends. Await the apply exactly as
         // the seal's was awaited, and answer with what the apply stored.
-        match self.dedup.certify(ctx, record.fs_epoch, fs_epoch, group_key, signature).await {
+        match self
+            .dedup
+            .certify(ctx, record.fs_epoch, fs_epoch, group_key, signature)
+            .await
+        {
             Ok(handle) => handle.record.certificate,
             Err(e) => {
                 warn!(fs_epoch, error = %e, "SealBatch: the certificate could not be recorded; returning none");
@@ -395,9 +418,10 @@ fn dedup_status(status: &ClaimStatus) -> (pb::DedupStatus, Bytes) {
     match status {
         ClaimStatus::Claimed => (pb::DedupStatus::DEDUP_STATUS_FIRST, Bytes::new()),
         ClaimStatus::Idempotent => (pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT, Bytes::new()),
-        ClaimStatus::Duplicate { winning_ctx } => {
-            (pb::DedupStatus::DEDUP_STATUS_DUPLICATE, Bytes::copy_from_slice(winning_ctx.as_bytes()))
-        }
+        ClaimStatus::Duplicate { winning_ctx } => (
+            pb::DedupStatus::DEDUP_STATUS_DUPLICATE,
+            Bytes::copy_from_slice(winning_ctx.as_bytes()),
+        ),
     }
 }
 
@@ -409,7 +433,8 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         let inner = req.into_inner();
         let batch = inner.transaction_batch;
         // v2 always dedups: the batch cursor is required.
-        let ctx = require_loader_context(inner.loader_context.as_ref()).map_err(fp_error_to_status)?;
+        let ctx =
+            require_loader_context(inner.loader_context.as_ref()).map_err(fp_error_to_status)?;
         debug!(items = batch.len(), "gRPC v2 ComputeBatchFingerprint");
 
         // Build every preimage, grouping by key epoch so each epoch is one committee
@@ -429,16 +454,23 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
                 data.direction.inner(),
             )
             .map_err(fp_error_to_status)?;
-            by_epoch.entry(epoch).or_default().push((item.item_id.clone(), preimage));
+            by_epoch
+                .entry(epoch)
+                .or_default()
+                .push((item.item_id.clone(), preimage));
         }
 
         let mut results = Vec::with_capacity(batch.len());
         for (epoch, items) in by_epoch {
             let (ids, preimages): (Vec<FastStr>, Vec<Vec<u8>>) = items.into_iter().unzip();
-            let fingerprints = self.oprf.fingerprint_batch(epoch, preimages).await.map_err(|e| {
-                warn!(epoch, error = %e, "v2 ComputeBatchFingerprint OPRF failed");
-                fp_error_to_status(FpError::from(e))
-            })?;
+            let fingerprints = self
+                .oprf
+                .fingerprint_batch(epoch, preimages)
+                .await
+                .map_err(|e| {
+                    warn!(epoch, error = %e, "v2 ComputeBatchFingerprint OPRF failed");
+                    fp_error_to_status(FpError::from(e))
+                })?;
             let fps: Vec<[u8; 32]> = fingerprints.iter().map(fr_to_be32).collect();
 
             // Record/deduplicate this epoch's F's in context (submit → await
@@ -453,7 +485,11 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
                 warn!(epoch, error = %e, "v2 ComputeBatchFingerprint dedup failed");
                 fp_error_to_status(FpError::from(e))
             })?;
-            debug_assert_eq!(applied.len(), fps.len(), "dedup returns one outcome per entry");
+            debug_assert_eq!(
+                applied.len(),
+                fps.len(),
+                "dedup returns one outcome per entry"
+            );
 
             for ((item_id, f), outcome) in ids.into_iter().zip(fps).zip(applied) {
                 let (status, winning_context) = dedup_status(&outcome.status);
@@ -516,15 +552,22 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         // and is sealed once per pool (PL-408). Inside the attester's signature.
         let fs_epoch = r.fs_epoch;
         if self.authenticate {
-            let signature = fixed::<65>(r.attester_sig.as_ref(), "attester_sig").map_err(fp_error_to_status)?;
-            self.authenticate_seal(ctx, fs_epoch, r.count, &f_fold, &attester, &seal_id, &signature)
-                .map_err(fp_error_to_status)?;
+            let signature =
+                fixed::<65>(r.attester_sig.as_ref(), "attester_sig").map_err(fp_error_to_status)?;
+            self.authenticate_seal(
+                ctx, fs_epoch, r.count, &f_fold, &attester, &seal_id, &signature,
+            )
+            .map_err(fp_error_to_status)?;
         }
         info!(count = r.count, fs_epoch, attester = %hex(&attester), "gRPC v2 SealBatch");
-        let handle = self.dedup.seal(ctx, fs_epoch, r.count, f_fold, attester, seal_id).await.map_err(|e| {
-            warn!(count = r.count, error = %e, "v2 SealBatch failed");
-            fp_error_to_status(FpError::from(e))
-        })?;
+        let handle = self
+            .dedup
+            .seal(ctx, fs_epoch, r.count, f_fold, attester, seal_id)
+            .await
+            .map_err(|e| {
+                warn!(count = r.count, error = %e, "v2 SealBatch failed");
+                fp_error_to_status(FpError::from(e))
+            })?;
         let record = handle.record;
         // Certify unless the record already carries a certificate. That covers both shapes of
         // a repeat: an honest retry of a certified batch answers with the ORIGINAL bytes and
@@ -572,10 +615,14 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
     ) -> Result<Response<pb::GetSealedBatchResponse>, Status> {
         let r = req.into_inner();
         let ctx = require_loader_context(r.loader_context.as_ref()).map_err(fp_error_to_status)?;
-        let record = self.dedup.get_sealed_batch(ctx, r.fs_epoch).await.map_err(|e| {
-            warn!(error = %e, "v2 GetSealedBatch failed");
-            fp_error_to_status(FpError::from(e))
-        })?;
+        let record = self
+            .dedup
+            .get_sealed_batch(ctx, r.fs_epoch)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "v2 GetSealedBatch failed");
+                fp_error_to_status(FpError::from(e))
+            })?;
         let resp = match record {
             Some(r) => {
                 // A pure read of what consensus recorded — no round, no signature.
@@ -601,7 +648,10 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
                 }
             }
             // Unsealed cursor: a normal negative answer, not an error.
-            None => pb::GetSealedBatchResponse { sealed: false, ..Default::default() },
+            None => pb::GetSealedBatchResponse {
+                sealed: false,
+                ..Default::default()
+            },
         };
         Ok(Response::new(resp))
     }
@@ -609,16 +659,25 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
     /// `GetEpoch`: one epoch of the self-certifying directory, from finalized state. `NOT_FOUND`
     /// when this node's directory holds no entry for it — not finalized here, or its chain
     /// back to epoch 0 is incomplete.
-    async fn get_epoch(&self, req: Request<pb::GetEpochRequest>) -> Result<Response<pb::GetEpochResponse>, Status> {
+    async fn get_epoch(
+        &self,
+        req: Request<pb::GetEpochRequest>,
+    ) -> Result<Response<pb::GetEpochResponse>, Status> {
         let epoch = req.into_inner().epoch;
         let entry = self.dedup.get_epoch(epoch).await.map_err(|e| {
             warn!(epoch, error = %e, "v2 GetEpoch failed");
             fp_error_to_status(FpError::from(e))
         })?;
         let Some(entry) = entry else {
-            return Err(Status::new(volo_grpc::Code::NotFound, format!("epoch {epoch} has no directory entry here")));
+            return Err(Status::new(
+                volo_grpc::Code::NotFound,
+                format!("epoch {epoch} has no directory entry here"),
+            ));
         };
-        Ok(Response::new(pb::GetEpochResponse { entry: Some(epoch_entry(entry)), _unknown_fields: Default::default() }))
+        Ok(Response::new(pb::GetEpochResponse {
+            entry: Some(epoch_entry(entry)),
+            _unknown_fields: Default::default(),
+        }))
     }
 }
 
@@ -631,17 +690,17 @@ mod tests {
     use rand::{rngs::StdRng, SeedableRng};
     use volo_grpc::Code;
 
-    use fp_state::management::dkg::LocalCommittee;
-    use fp_types::dedup::{ClaimOutcome, SealHandle};
     use fp_core::attester::{attester_address, sign_as_attester};
     use fp_core::{GroupKey, Point, PsoFpV1, Variant};
+    use fp_state::management::dkg::LocalCommittee;
+    use fp_types::dedup::{ClaimOutcome, SealHandle};
 
     use crate::attester::ConfigAttesterRegistry;
     use crate::dedup::{DedupBackend, DedupBackendError, NoDedup, SignedEpochEntry};
-    use fp_core::epoch_entry::{g1_from_eip2537, g2_to_eip2537, EpochEntry};
     use crate::net::pso::transaction_fingerprinting::common::v1 as common;
     use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintService as _;
     use crate::oprf::InProcessOprf;
+    use fp_core::epoch_entry::{g1_from_eip2537, g2_to_eip2537, EpochEntry};
 
     const SECS_V1: u64 = 20_354 * 86_400;
     const EPOCH_V1: u32 = 2907;
@@ -671,7 +730,12 @@ mod tests {
 
     /// A `SealBatchRequest` signed by `sk` over the values it actually carries — the producer's
     /// side of the wire contract, exercised rather than restated.
-    fn signed_seal(sk: &[u8; 32], ctx: [u8; 32], count: u64, f_fold: [u8; 32]) -> pb::SealBatchRequest {
+    fn signed_seal(
+        sk: &[u8; 32],
+        ctx: [u8; 32],
+        count: u64,
+        f_fold: [u8; 32],
+    ) -> pb::SealBatchRequest {
         let message = fp_core::seal_request_message(&ctx, &SEAL_ID, count, &f_fold, EPOCH_V1);
         pb::SealBatchRequest {
             loader_context: Bytes::copy_from_slice(&ctx),
@@ -706,9 +770,10 @@ mod tests {
     fn bdp_verify(group_key: &[u8], dst: &str, signature: &[u8], message: &[u8]) -> bool {
         use commonware_codec::DecodeExt;
         use commonware_math::algebra::HashToGroup;
-        let (Ok(pk), Ok(sig)) =
-            (<GroupKey<PsoFpV1>>::decode(group_key), <Point<PsoFpV1>>::decode(signature))
-        else {
+        let (Ok(pk), Ok(sig)) = (
+            <GroupKey<PsoFpV1>>::decode(group_key),
+            <Point<PsoFpV1>>::decode(signature),
+        ) else {
             return false;
         };
         let h = <Point<PsoFpV1> as HashToGroup>::hash_to_group(dst.as_bytes(), message);
@@ -766,12 +831,18 @@ mod tests {
         /// and the "a node that did not serve the seal answers it" one.
         fn with_stored_seal(record: SealRecord) -> Self {
             let m = Self::new([]);
-            m.records.lock().unwrap().insert((LoaderContext::new(CTX), record.fs_epoch), record);
+            m.records
+                .lock()
+                .unwrap()
+                .insert((LoaderContext::new(CTX), record.fs_epoch), record);
             m
         }
         /// A mock whose `certify` always fails: the failed-round path.
         fn refusing_certificates() -> Self {
-            Self { certify_fails: true, ..Self::new([]) }
+            Self {
+                certify_fails: true,
+                ..Self::new([])
+            }
         }
     }
     impl DedupBackend for MockDedup {
@@ -783,7 +854,10 @@ mod tests {
             let mut q = self.statuses.lock().unwrap();
             Ok(entries
                 .iter()
-                .map(|e| ClaimOutcome { f: e.f, status: q.pop_front().expect("scripted status") })
+                .map(|e| ClaimOutcome {
+                    f: e.f,
+                    status: q.pop_front().expect("scripted status"),
+                })
                 .collect())
         }
         async fn seal(
@@ -795,22 +869,30 @@ mod tests {
             attester: [u8; 20],
             seal_id: [u8; 32],
         ) -> Result<SealHandle, DedupBackendError> {
-            self.seals.lock().unwrap().push((ctx, fs_epoch, count, f_fold, attester, seal_id));
+            self.seals
+                .lock()
+                .unwrap()
+                .push((ctx, fs_epoch, count, f_fold, attester, seal_id));
             // Idempotent, like the real apply: a re-seal of a sealed pool returns the record
             // as it stands, certificate included.
-            let record = *self.records.lock().unwrap().entry((ctx, fs_epoch)).or_insert(SealRecord {
-                f_fold,
-                count,
-                applied_height: 7,
-                // The pool the request named; the day is the committee's own statement.
-                fs_epoch,
-                worldwide_day: SEAL_DAY,
-                // The two facts the front door verified, recorded as the real state
-                // machine records them (they are what the certificate is built from).
-                attester,
-                seal_id,
-                certificate: None,
-            });
+            let record = *self
+                .records
+                .lock()
+                .unwrap()
+                .entry((ctx, fs_epoch))
+                .or_insert(SealRecord {
+                    f_fold,
+                    count,
+                    applied_height: 7,
+                    // The pool the request named; the day is the committee's own statement.
+                    fs_epoch,
+                    worldwide_day: SEAL_DAY,
+                    // The two facts the front door verified, recorded as the real state
+                    // machine records them (they are what the certificate is built from).
+                    attester,
+                    seal_id,
+                    certificate: None,
+                });
             Ok(SealHandle { ctx, record })
         }
         async fn certify(
@@ -826,13 +908,21 @@ mod tests {
                 return Err(DedupBackendError::Failed("certify refused".into()));
             }
             let mut records = self.records.lock().unwrap();
-            let record =
-                records.get_mut(&(ctx, pool_epoch)).ok_or(DedupBackendError::Failed("not sealed".into()))?;
+            let record = records
+                .get_mut(&(ctx, pool_epoch))
+                .ok_or(DedupBackendError::Failed("not sealed".into()))?;
             // First write wins, exactly as the apply does.
             if record.certificate.is_none() {
-                record.certificate = Some(SealCertificate { fs_epoch, group_key, signature });
+                record.certificate = Some(SealCertificate {
+                    fs_epoch,
+                    group_key,
+                    signature,
+                });
             }
-            Ok(SealHandle { ctx, record: *record })
+            Ok(SealHandle {
+                ctx,
+                record: *record,
+            })
         }
         async fn get_sealed_batch(
             &self,
@@ -841,7 +931,10 @@ mod tests {
         ) -> Result<Option<SealRecord>, DedupBackendError> {
             Ok(self.records.lock().unwrap().get(&(ctx, fs_epoch)).copied())
         }
-        async fn get_epoch(&self, epoch: u32) -> Result<Option<SignedEpochEntry>, DedupBackendError> {
+        async fn get_epoch(
+            &self,
+            epoch: u32,
+        ) -> Result<Option<SignedEpochEntry>, DedupBackendError> {
             Ok(self.entries.get(&epoch).cloned())
         }
     }
@@ -852,9 +945,13 @@ mod tests {
     fn signed_entry() -> SignedEpochEntry {
         let dealt = {
             let mut rng = StdRng::seed_from_u64(0x5e);
-            LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7).unwrap().dealt_key()
+            LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7)
+                .unwrap()
+                .dealt_key()
         };
-        let pk_att: [u8; 96] = PsoFpV1::compress_key(dealt.att_sharing.public()).try_into().unwrap();
+        let pk_att: [u8; 96] = PsoFpV1::compress_key(dealt.att_sharing.public())
+            .try_into()
+            .unwrap();
         let entry = EpochEntry::new(
             EPOCH_V1,
             g2_to_eip2537(&pk_att).unwrap(),
@@ -864,19 +961,35 @@ mod tests {
             [0x22; 32],
         )
         .unwrap();
-        let sig_prev: [u8; 48] = PsoFpV1::compress(&PsoFpV1::handle_point(b"a previous committee's signature"))
-            .try_into()
-            .unwrap();
-        SignedEpochEntry { entry, sig_prev: Some(sig_prev) }
+        let sig_prev: [u8; 48] =
+            PsoFpV1::compress(&PsoFpV1::handle_point(b"a previous committee's signature"))
+                .try_into()
+                .unwrap();
+        SignedEpochEntry {
+            entry,
+            sig_prev: Some(sig_prev),
+        }
     }
 
     /// The wire form of a directory entry against the replicated one: the exact canonical
     /// bytes and digest, the decoded fields, and `sig_prev` widened to the EIP-2537 G1 layout.
     fn assert_entry_matches(wire: &pb::EpochEntry, want: &SignedEpochEntry) {
         assert_eq!(wire.epoch, want.entry.epoch);
-        assert_eq!(wire.canonical.as_ref(), want.entry.canonical().as_slice(), "the exact canonical bytes");
-        assert_eq!(wire.digest.as_ref(), &want.entry.digest(), "keccak256(canonical)");
-        assert_eq!(wire.pk_att.as_ref(), &want.entry.pk_att, "PK_att in the EIP-2537 G2 layout");
+        assert_eq!(
+            wire.canonical.as_ref(),
+            want.entry.canonical().as_slice(),
+            "the exact canonical bytes"
+        );
+        assert_eq!(
+            wire.digest.as_ref(),
+            &want.entry.digest(),
+            "keccak256(canonical)"
+        );
+        assert_eq!(
+            wire.pk_att.as_ref(),
+            &want.entry.pk_att,
+            "PK_att in the EIP-2537 G2 layout"
+        );
         assert_eq!(wire.dst.as_bytes(), want.entry.dst.as_slice());
         assert_eq!(wire.start_wwd, want.entry.start_wwd);
         assert_eq!(wire.members_hash.as_ref(), &want.entry.members_hash);
@@ -885,7 +998,11 @@ mod tests {
             Some(compressed) => {
                 assert_eq!(wire.sig_prev.len(), 128, "EIP-2537 G1");
                 let wide: [u8; 128] = wire.sig_prev.as_ref().try_into().unwrap();
-                assert_eq!(g1_from_eip2537(&wide), Some(compressed), "sig_prev widens the stored signature");
+                assert_eq!(
+                    g1_from_eip2537(&wide),
+                    Some(compressed),
+                    "sig_prev widens the stored signature"
+                );
             }
             None => assert!(wire.sig_prev.is_empty(), "no signature ⇒ empty sig_prev"),
         }
@@ -897,22 +1014,43 @@ mod tests {
     async fn v2_get_epoch_serves_the_entry_and_not_found_otherwise() {
         let want = signed_entry();
         let svc = sealing_service(MockDedup::new([]).with_entry(want.clone()));
-        let req = |epoch| Request::new(pb::GetEpochRequest { epoch, _unknown_fields: Default::default() });
-        let resp = svc.get_epoch(req(EPOCH_V1)).await.expect("found").into_inner();
+        let req = |epoch| {
+            Request::new(pb::GetEpochRequest {
+                epoch,
+                _unknown_fields: Default::default(),
+            })
+        };
+        let resp = svc
+            .get_epoch(req(EPOCH_V1))
+            .await
+            .expect("found")
+            .into_inner();
         assert_entry_matches(resp.entry.as_ref().expect("entry"), &want);
 
-        let status = svc.get_epoch(req(EPOCH_V1 + 1)).await.expect_err("unknown epoch");
+        let status = svc
+            .get_epoch(req(EPOCH_V1 + 1))
+            .await
+            .expect_err("unknown epoch");
         assert_eq!(status.code(), Code::NotFound);
 
         // Epoch 0's shape: no predecessor, so no signature, and the wire says so with an
         // empty field rather than zero bytes.
-        let genesis = SignedEpochEntry { entry: EpochEntry { epoch: 0, ..want.entry.clone() }, sig_prev: None };
+        let genesis = SignedEpochEntry {
+            entry: EpochEntry {
+                epoch: 0,
+                ..want.entry.clone()
+            },
+            sig_prev: None,
+        };
         let svc = sealing_service(MockDedup::new([]).with_entry(genesis.clone()));
         let resp = svc.get_epoch(req(0)).await.expect("found").into_inner();
         assert_entry_matches(resp.entry.as_ref().expect("entry"), &genesis);
 
         // Without dedup wired there is no directory to read.
-        let status = FingerprintService::new(oprf(), NoDedup).get_epoch(req(0)).await.expect_err("no dedup");
+        let status = FingerprintService::new(oprf(), NoDedup)
+            .get_epoch(req(0))
+            .await
+            .expect_err("no dedup");
         assert_eq!(status.code(), Code::FailedPrecondition);
     }
 
@@ -922,14 +1060,27 @@ mod tests {
     async fn v2_certified_seal_responses_carry_the_signing_epochs_entry() {
         let want = signed_entry();
         let svc = sealing_service(MockDedup::new([]).with_entry(want.clone()));
-        let sealed = svc.seal_batch(Request::new(honest_seal())).await.expect("seal").into_inner();
+        let sealed = svc
+            .seal_batch(Request::new(honest_seal()))
+            .await
+            .expect("seal")
+            .into_inner();
         assert!(!sealed.handle_sig.is_empty(), "certified");
-        let entry = sealed.epoch_entry.as_ref().expect("the signing epoch's entry rides the seal response");
+        let entry = sealed
+            .epoch_entry
+            .as_ref()
+            .expect("the signing epoch's entry rides the seal response");
         assert_entry_matches(entry, &want);
-        assert_eq!(entry.epoch, sealed.fs_epoch, "the entry is the certificate's signing epoch's");
+        assert_eq!(
+            entry.epoch, sealed.fs_epoch,
+            "the entry is the certificate's signing epoch's"
+        );
         // The certificate's key IS the entry's key: compressed on the seal, EIP-2537 on the entry.
         let group_key: [u8; 96] = sealed.group_key.as_ref().try_into().unwrap();
-        assert_eq!(g2_to_eip2537(&group_key).unwrap().as_slice(), entry.pk_att.as_ref());
+        assert_eq!(
+            g2_to_eip2537(&group_key).unwrap().as_slice(),
+            entry.pk_att.as_ref()
+        );
 
         let read = svc
             .get_sealed_batch(Request::new(pb::GetSealedBatchRequest {
@@ -940,13 +1091,23 @@ mod tests {
             .await
             .expect("read")
             .into_inner();
-        assert_eq!(read.epoch_entry, sealed.epoch_entry, "the read serves the same entry");
+        assert_eq!(
+            read.epoch_entry, sealed.epoch_entry,
+            "the read serves the same entry"
+        );
 
         // No certificate ⇒ no entry either (nothing states a signing epoch).
         let svc = sealing_service(MockDedup::refusing_certificates().with_entry(want));
-        let uncertified = svc.seal_batch(Request::new(honest_seal())).await.expect("seal").into_inner();
+        let uncertified = svc
+            .seal_batch(Request::new(honest_seal()))
+            .await
+            .expect("seal")
+            .into_inner();
         assert!(uncertified.handle_sig.is_empty());
-        assert!(uncertified.epoch_entry.is_none(), "no certificate ⇒ no signing epoch to name");
+        assert!(
+            uncertified.epoch_entry.is_none(),
+            "no certificate ⇒ no signing epoch to name"
+        );
     }
 
     /// A committee that can no longer sign anything: every share it held has been erased (S4
@@ -969,14 +1130,19 @@ mod tests {
             _ctx: [u8; 32],
             _pool_epoch: u32,
             _message: Vec<u8>,
-        ) -> Result<crate::oprf_backend::HandleCertificate, crate::oprf_backend::OprfBackendError> {
-            Err(crate::oprf_backend::OprfBackendError::Failed("every share is erased".into()))
+        ) -> Result<crate::oprf_backend::HandleCertificate, crate::oprf_backend::OprfBackendError>
+        {
+            Err(crate::oprf_backend::OprfBackendError::Failed(
+                "every share is erased".into(),
+            ))
         }
     }
 
     fn oprf() -> InProcessOprf {
         let mut rng = StdRng::seed_from_u64(0x5e);
-        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7).unwrap().dealt_key();
+        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7)
+            .unwrap()
+            .dealt_key();
         InProcessOprf::from_dealt(EPOCH_V1, &dealt)
     }
 
@@ -1007,7 +1173,9 @@ mod tests {
             oprf(),
             MockDedup::new([
                 ClaimStatus::Claimed,
-                ClaimStatus::Duplicate { winning_ctx: winner },
+                ClaimStatus::Duplicate {
+                    winning_ctx: winner,
+                },
                 ClaimStatus::Idempotent,
             ]),
         );
@@ -1019,13 +1187,34 @@ mod tests {
             attester: Bytes::new(),
             _unknown_fields: Default::default(),
         };
-        let resp = svc.compute_batch_fingerprint(Request::new(req)).await.expect("v2 batch").into_inner();
-        let by_id: HashMap<_, _> = resp.results.into_iter().map(|r| (r.item_id.to_string(), r)).collect();
+        let resp = svc
+            .compute_batch_fingerprint(Request::new(req))
+            .await
+            .expect("v2 batch")
+            .into_inner();
+        let by_id: HashMap<_, _> = resp
+            .results
+            .into_iter()
+            .map(|r| (r.item_id.to_string(), r))
+            .collect();
         assert_eq!(by_id["a"].dedup_status, pb::DedupStatus::DEDUP_STATUS_FIRST);
-        assert_eq!(by_id["b"].dedup_status, pb::DedupStatus::DEDUP_STATUS_DUPLICATE);
-        assert_eq!(by_id["b"].winning_context.as_ref(), winner.as_bytes(), "duplicate echoes winning cursor");
-        assert_eq!(by_id["c"].dedup_status, pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT);
-        assert!(by_id["a"].winning_context.is_empty(), "first claim has no winner");
+        assert_eq!(
+            by_id["b"].dedup_status,
+            pb::DedupStatus::DEDUP_STATUS_DUPLICATE
+        );
+        assert_eq!(
+            by_id["b"].winning_context.as_ref(),
+            winner.as_bytes(),
+            "duplicate echoes winning cursor"
+        );
+        assert_eq!(
+            by_id["c"].dedup_status,
+            pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT
+        );
+        assert!(
+            by_id["a"].winning_context.is_empty(),
+            "first claim has no winner"
+        );
     }
 
     // Two items in ONE batch sharing an F (identical tx fields ⇒ identical F) must keep
@@ -1046,10 +1235,21 @@ mod tests {
             attester: Bytes::new(),
             _unknown_fields: Default::default(),
         };
-        let resp = svc.compute_batch_fingerprint(Request::new(req)).await.expect("v2 batch").into_inner();
-        let by_id: HashMap<_, _> = resp.results.iter().map(|r| (r.item_id.to_string(), r)).collect();
+        let resp = svc
+            .compute_batch_fingerprint(Request::new(req))
+            .await
+            .expect("v2 batch")
+            .into_inner();
+        let by_id: HashMap<_, _> = resp
+            .results
+            .iter()
+            .map(|r| (r.item_id.to_string(), r))
+            .collect();
         assert_eq!(by_id["a"].dedup_status, pb::DedupStatus::DEDUP_STATUS_FIRST);
-        assert_eq!(by_id["b"].dedup_status, pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT);
+        assert_eq!(
+            by_id["b"].dedup_status,
+            pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT
+        );
         assert_eq!(
             by_id["a"].fingerprint.as_ref().unwrap().fingerprint,
             by_id["b"].fingerprint.as_ref().unwrap().fingerprint,
@@ -1069,7 +1269,10 @@ mod tests {
             attester: Bytes::new(),
             _unknown_fields: Default::default(),
         };
-        let status = svc.compute_batch_fingerprint(Request::new(req)).await.expect_err("must reject");
+        let status = svc
+            .compute_batch_fingerprint(Request::new(req))
+            .await
+            .expect_err("must reject");
         assert_eq!(status.code(), Code::InvalidArgument);
     }
 
@@ -1080,7 +1283,11 @@ mod tests {
     async fn v2_seal_batch_returns_handle_and_forwards_fields() {
         let (mock, seals) = MockDedup::with_seal_capture();
         let svc = sealing_service(mock);
-        let resp = svc.seal_batch(Request::new(honest_seal())).await.expect("seal").into_inner();
+        let resp = svc
+            .seal_batch(Request::new(honest_seal()))
+            .await
+            .expect("seal")
+            .into_inner();
         assert!(resp.sealed);
         assert_eq!(resp.applied_height, 7);
         let captured = seals.lock().unwrap();
@@ -1092,7 +1299,11 @@ mod tests {
         assert_eq!(f_fold, [3; 32], "f_fold forwarded");
         // The attester reaches the state machine only after being VERIFIED here, which is what
         // makes it an established fact on the record rather than a relayed claim.
-        assert_eq!(attester, attester_address(&ATTESTER_SK), "the verified attester forwarded");
+        assert_eq!(
+            attester,
+            attester_address(&ATTESTER_SK),
+            "the verified attester forwarded"
+        );
         assert_eq!(seal_id, SEAL_ID, "seal_id forwarded");
     }
 
@@ -1109,44 +1320,102 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_returns_a_verifiable_certificate() {
         let svc = sealing_service(MockDedup::new([]));
-        let resp = svc.seal_batch(Request::new(honest_seal())).await.expect("seal").into_inner();
+        let resp = svc
+            .seal_batch(Request::new(honest_seal()))
+            .await
+            .expect("seal")
+            .into_inner();
 
         assert!(resp.sealed);
-        assert_eq!(resp.fs_epoch, EPOCH_V1, "the epoch the certificate was signed under");
-        assert_eq!(resp.worldwide_day, SEAL_DAY, "the day the committee dated the batch to");
+        assert_eq!(
+            resp.fs_epoch, EPOCH_V1,
+            "the epoch the certificate was signed under"
+        );
+        assert_eq!(
+            resp.worldwide_day, SEAL_DAY,
+            "the day the committee dated the batch to"
+        );
         assert_eq!(resp.group_key.len(), 96, "PK_att is a compressed G2 point");
-        assert_eq!(resp.handle_sig.len(), 48, "the handle signature is a compressed G1 point");
+        assert_eq!(
+            resp.handle_sig.len(),
+            48,
+            "the handle signature is a compressed G1 point"
+        );
         assert_eq!(
             resp.dst.as_str(),
             "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_",
             "the tag is delivered so the BDP hardcodes nothing"
         );
-        assert!(resp.dst.is_ascii() && !resp.dst.is_empty(), "the BDP refuses any other shape");
+        assert!(
+            resp.dst.is_ascii() && !resp.dst.is_empty(),
+            "the BDP refuses any other shape"
+        );
 
         // The consumer's check, over exactly what the wire carries.
         let message = expected_message(resp.fs_epoch);
         assert!(
-            bdp_verify(resp.group_key.as_ref(), resp.dst.as_str(), resp.handle_sig.as_ref(), &message),
+            bdp_verify(
+                resp.group_key.as_ref(),
+                resp.dst.as_str(),
+                resp.handle_sig.as_ref(),
+                &message
+            ),
             "e(handle_sig, G2) == e(H2C(handle_message, dst), group_key) must hold"
         );
         // ...and only over that message: a handle re-dated by an untrusted host does not verify.
-        let redated =
-            handle_message(&attester(), &CTX, &SEAL_ID, 5, &[3; 32], resp.fs_epoch, SEAL_DAY + 1);
+        let redated = handle_message(
+            &attester(),
+            &CTX,
+            &SEAL_ID,
+            5,
+            &[3; 32],
+            resp.fs_epoch,
+            SEAL_DAY + 1,
+        );
         assert!(
-            !bdp_verify(resp.group_key.as_ref(), resp.dst.as_str(), resp.handle_sig.as_ref(), &redated),
+            !bdp_verify(
+                resp.group_key.as_ref(),
+                resp.dst.as_str(),
+                resp.handle_sig.as_ref(),
+                &redated
+            ),
             "the signed day is bound"
         );
         // Nor over other CONTENTS — the `v3` binding: same cursor, same attempt, one record more.
-        let restated =
-            handle_message(&attester(), &CTX, &SEAL_ID, 6, &[3; 32], resp.fs_epoch, SEAL_DAY);
+        let restated = handle_message(
+            &attester(),
+            &CTX,
+            &SEAL_ID,
+            6,
+            &[3; 32],
+            resp.fs_epoch,
+            SEAL_DAY,
+        );
         assert!(
-            !bdp_verify(resp.group_key.as_ref(), resp.dst.as_str(), resp.handle_sig.as_ref(), &restated),
+            !bdp_verify(
+                resp.group_key.as_ref(),
+                resp.dst.as_str(),
+                resp.handle_sig.as_ref(),
+                &restated
+            ),
             "the signed count is bound"
         );
-        let refolded =
-            handle_message(&attester(), &CTX, &SEAL_ID, 5, &[4; 32], resp.fs_epoch, SEAL_DAY);
+        let refolded = handle_message(
+            &attester(),
+            &CTX,
+            &SEAL_ID,
+            5,
+            &[4; 32],
+            resp.fs_epoch,
+            SEAL_DAY,
+        );
         assert!(
-            !bdp_verify(resp.group_key.as_ref(), resp.dst.as_str(), resp.handle_sig.as_ref(), &refolded),
+            !bdp_verify(
+                resp.group_key.as_ref(),
+                resp.dst.as_str(),
+                resp.handle_sig.as_ref(),
+                &refolded
+            ),
             "the signed fold is bound"
         );
         // Nor under the OPRF tag — the domain separation the whole single-key design rests on.
@@ -1169,17 +1438,36 @@ mod tests {
         let certifies = mock.certifies.clone();
         let svc = sealing_service(mock);
 
-        let first = svc.seal_batch(Request::new(honest_seal())).await.expect("seal").into_inner();
+        let first = svc
+            .seal_batch(Request::new(honest_seal()))
+            .await
+            .expect("seal")
+            .into_inner();
         assert!(!first.handle_sig.is_empty(), "the seal certified");
-        assert_eq!(certifies.lock().unwrap().len(), 1, "one certification round");
+        assert_eq!(
+            certifies.lock().unwrap().len(),
+            1,
+            "one certification round"
+        );
 
         // The lost-response retry: the identical tuple, answered from the stored certificate.
-        let retry = svc.seal_batch(Request::new(honest_seal())).await.expect("retry").into_inner();
-        assert_eq!(retry.handle_sig, first.handle_sig, "the ORIGINAL certificate, byte for byte");
+        let retry = svc
+            .seal_batch(Request::new(honest_seal()))
+            .await
+            .expect("retry")
+            .into_inner();
+        assert_eq!(
+            retry.handle_sig, first.handle_sig,
+            "the ORIGINAL certificate, byte for byte"
+        );
         assert_eq!(retry.group_key, first.group_key);
         assert_eq!(retry.fs_epoch, first.fs_epoch);
         assert_eq!(retry.worldwide_day, first.worldwide_day);
-        assert_eq!(certifies.lock().unwrap().len(), 1, "a certified record is never re-signed");
+        assert_eq!(
+            certifies.lock().unwrap().len(),
+            1,
+            "a certified record is never re-signed"
+        );
     }
 
     // A certification that fails leaves the batch SEALED with no certificate — the contracted
@@ -1192,13 +1480,23 @@ mod tests {
         let attempts = failing.certifies.clone();
         let svc = sealing_service(failing);
 
-        let resp = svc.seal_batch(Request::new(honest_seal())).await.expect("seal succeeds").into_inner();
+        let resp = svc
+            .seal_batch(Request::new(honest_seal()))
+            .await
+            .expect("seal succeeds")
+            .into_inner();
         assert!(resp.sealed, "the batch is sealed regardless");
         assert_eq!(resp.applied_height, 7);
-        assert!(resp.handle_sig.is_empty(), "empty handle_sig means no certificate");
+        assert!(
+            resp.handle_sig.is_empty(),
+            "empty handle_sig means no certificate"
+        );
         assert!(resp.group_key.is_empty());
         assert!(resp.dst.is_empty());
-        assert_eq!(resp.fs_epoch, 0, "no certificate ⇒ no signing epoch to state");
+        assert_eq!(
+            resp.fs_epoch, 0,
+            "no certificate ⇒ no signing epoch to state"
+        );
         assert_eq!(attempts.lock().unwrap().len(), 1);
 
         // The replay tries again (the record still carries none) — here it is allowed to
@@ -1206,10 +1504,23 @@ mod tests {
         let healing = MockDedup::new([]);
         let attempts = healing.certifies.clone();
         let svc = sealing_service(healing);
-        svc.seal_batch(Request::new(honest_seal())).await.expect("seal");
-        let replay = svc.seal_batch(Request::new(honest_seal())).await.expect("replay").into_inner();
-        assert!(!replay.handle_sig.is_empty(), "an uncertified record is certified on replay");
-        assert_eq!(attempts.lock().unwrap().len(), 1, "and once certified, never again");
+        svc.seal_batch(Request::new(honest_seal()))
+            .await
+            .expect("seal");
+        let replay = svc
+            .seal_batch(Request::new(honest_seal()))
+            .await
+            .expect("replay")
+            .into_inner();
+        assert!(
+            !replay.handle_sig.is_empty(),
+            "an uncertified record is certified on replay"
+        );
+        assert_eq!(
+            attempts.lock().unwrap().len(),
+            1,
+            "and once certified, never again"
+        );
     }
 
     // The certificate is signed under the LIVE epoch. The stored record is pooled under an
@@ -1228,9 +1539,16 @@ mod tests {
             certificate: None,
         };
         let svc = sealing_service(MockDedup::with_stored_seal(pooled_earlier));
-        let resp = svc.seal_batch(Request::new(honest_seal())).await.expect("seal").into_inner();
+        let resp = svc
+            .seal_batch(Request::new(honest_seal()))
+            .await
+            .expect("seal")
+            .into_inner();
 
-        assert_eq!(resp.fs_epoch, EPOCH_V1, "signed under the epoch the node serves NOW");
+        assert_eq!(
+            resp.fs_epoch, EPOCH_V1,
+            "signed under the epoch the node serves NOW"
+        );
         assert!(
             bdp_verify(
                 resp.group_key.as_ref(),
@@ -1248,17 +1566,30 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_requires_attester_seal_id_and_signature() {
         for (name, mutate) in [
-            ("attester", (|r: &mut pb::SealBatchRequest| r.attester = Bytes::new()) as fn(&mut _)),
-            ("seal_id", |r: &mut pb::SealBatchRequest| r.seal_id = Bytes::new()),
-            ("attester_sig", |r: &mut pb::SealBatchRequest| r.attester_sig = Bytes::new()),
+            (
+                "attester",
+                (|r: &mut pb::SealBatchRequest| r.attester = Bytes::new()) as fn(&mut _),
+            ),
+            ("seal_id", |r: &mut pb::SealBatchRequest| {
+                r.seal_id = Bytes::new()
+            }),
+            ("attester_sig", |r: &mut pb::SealBatchRequest| {
+                r.attester_sig = Bytes::new()
+            }),
         ] {
             let (mock, seals) = MockDedup::with_seal_capture();
             let svc = sealing_service(mock);
             let mut req = honest_seal();
             mutate(&mut req);
-            let status = svc.seal_batch(Request::new(req)).await.expect_err("must reject");
+            let status = svc
+                .seal_batch(Request::new(req))
+                .await
+                .expect_err("must reject");
             assert_eq!(status.code(), Code::InvalidArgument, "missing {name}");
-            assert!(seals.lock().unwrap().is_empty(), "missing {name} must not reach consensus");
+            assert!(
+                seals.lock().unwrap().is_empty(),
+                "missing {name} must not reach consensus"
+            );
         }
     }
 
@@ -1273,19 +1604,26 @@ mod tests {
                 (|r: &mut pb::SealBatchRequest| r.attester = Bytes::copy_from_slice(&[0xA7; 19]))
                     as fn(&mut _),
             ),
-            ("seal_id", |r: &mut pb::SealBatchRequest| r.seal_id = Bytes::copy_from_slice(&[0x5D; 16])),
-            (
-                "attester_sig",
-                |r: &mut pb::SealBatchRequest| r.attester_sig = Bytes::copy_from_slice(&[0u8; 64]),
-            ),
+            ("seal_id", |r: &mut pb::SealBatchRequest| {
+                r.seal_id = Bytes::copy_from_slice(&[0x5D; 16])
+            }),
+            ("attester_sig", |r: &mut pb::SealBatchRequest| {
+                r.attester_sig = Bytes::copy_from_slice(&[0u8; 64])
+            }),
         ] {
             let (mock, seals) = MockDedup::with_seal_capture();
             let svc = sealing_service(mock);
             let mut req = honest_seal();
             mutate(&mut req);
-            let status = svc.seal_batch(Request::new(req)).await.expect_err("must reject");
+            let status = svc
+                .seal_batch(Request::new(req))
+                .await
+                .expect_err("must reject");
             assert_eq!(status.code(), Code::InvalidArgument, "short {name}");
-            assert!(seals.lock().unwrap().is_empty(), "short {name} must not reach consensus");
+            assert!(
+                seals.lock().unwrap().is_empty(),
+                "short {name} must not reach consensus"
+            );
         }
     }
 
@@ -1299,20 +1637,36 @@ mod tests {
         let svc = sealing_service(mock);
         // Correctly signed, self-consistent — and by a party this deployment never heard of.
         let req = signed_seal(&OTHER_SK, CTX, 5, [3; 32]);
-        let status = svc.seal_batch(Request::new(req)).await.expect_err("must refuse");
+        let status = svc
+            .seal_batch(Request::new(req))
+            .await
+            .expect_err("must refuse");
         assert_eq!(status.code(), Code::PermissionDenied);
-        assert!(seals.lock().unwrap().is_empty(), "an unknown attester must not reach consensus");
+        assert!(
+            seals.lock().unwrap().is_empty(),
+            "an unknown attester must not reach consensus"
+        );
         // ...and no committee round ran either. The certification path is reachable ONLY
         // through an authenticated seal, so an unauthenticated caller cannot make this node
         // gather, hash-to-curve or sign anything — there is no signing lever in front of the
         // attester check.
-        assert!(certifies.lock().unwrap().is_empty(), "a refused seal must not certify anything");
+        assert!(
+            certifies.lock().unwrap().is_empty(),
+            "a refused seal must not certify anything"
+        );
 
         // ...and with NO registry at all (the `NoAttesters` default) even the honest attester
         // is refused: a node that was never told its attesters fails closed.
         let bare = FingerprintService::new(oprf(), MockDedup::new([]));
-        let status = bare.seal_batch(Request::new(honest_seal())).await.expect_err("must refuse");
-        assert_eq!(status.code(), Code::PermissionDenied, "no registry ⇒ nobody may seal");
+        let status = bare
+            .seal_batch(Request::new(honest_seal()))
+            .await
+            .expect_err("must refuse");
+        assert_eq!(
+            status.code(),
+            Code::PermissionDenied,
+            "no registry ⇒ nobody may seal"
+        );
     }
 
     // `attesters { authenticate = false }`: an UNSIGNED seal by an address nobody registered
@@ -1325,18 +1679,33 @@ mod tests {
         let svc = FingerprintService::new(oprf(), mock).without_attester_authentication();
         let mut req = signed_seal(&OTHER_SK, CTX, 5, [3; 32]);
         req.attester_sig = Bytes::new();
-        let resp = svc.seal_batch(Request::new(req)).await.expect("unsigned seal accepted").into_inner();
+        let resp = svc
+            .seal_batch(Request::new(req))
+            .await
+            .expect("unsigned seal accepted")
+            .into_inner();
         assert!(resp.sealed);
         {
             let captured = seals.lock().unwrap();
             assert_eq!(captured.len(), 1);
-            assert_eq!(captured[0].4, attester_address(&OTHER_SK), "the declared attester forwarded as-is");
+            assert_eq!(
+                captured[0].4,
+                attester_address(&OTHER_SK),
+                "the declared attester forwarded as-is"
+            );
         }
 
         let mut req = honest_seal();
         req.attester = Bytes::from_static(&[1; 19]);
-        let status = svc.seal_batch(Request::new(req)).await.expect_err("must reject");
-        assert_eq!(status.code(), Code::InvalidArgument, "the attester still has to be 20 bytes");
+        let status = svc
+            .seal_batch(Request::new(req))
+            .await
+            .expect_err("must reject");
+        assert_eq!(
+            status.code(),
+            Code::InvalidArgument,
+            "the attester still has to be 20 bytes"
+        );
     }
 
     // The request declares one attester and the signature recovers another: refused. Without
@@ -1348,9 +1717,15 @@ mod tests {
         // Signed by the OTHER key, but claiming to be the registered attester.
         let mut req = signed_seal(&OTHER_SK, CTX, 5, [3; 32]);
         req.attester = Bytes::copy_from_slice(&attester());
-        let status = svc.seal_batch(Request::new(req)).await.expect_err("must refuse");
+        let status = svc
+            .seal_batch(Request::new(req))
+            .await
+            .expect_err("must refuse");
         assert_eq!(status.code(), Code::PermissionDenied);
-        assert!(seals.lock().unwrap().is_empty(), "a mismatch must not reach consensus");
+        assert!(
+            seals.lock().unwrap().is_empty(),
+            "a mismatch must not reach consensus"
+        );
     }
 
     // Every signed field is bound: tampering with the cursor, the attempt id, the count or the
@@ -1361,20 +1736,31 @@ mod tests {
         for (field, mutate) in [
             (
                 "loader_context",
-                (|r: &mut pb::SealBatchRequest| r.loader_context = Bytes::copy_from_slice(&[0x44; 32]))
-                    as fn(&mut _),
+                (|r: &mut pb::SealBatchRequest| {
+                    r.loader_context = Bytes::copy_from_slice(&[0x44; 32])
+                }) as fn(&mut _),
             ),
-            ("seal_id", |r: &mut pb::SealBatchRequest| r.seal_id = Bytes::copy_from_slice(&[0x11; 32])),
+            ("seal_id", |r: &mut pb::SealBatchRequest| {
+                r.seal_id = Bytes::copy_from_slice(&[0x11; 32])
+            }),
             ("count", |r: &mut pb::SealBatchRequest| r.count += 1),
-            ("f_fold", |r: &mut pb::SealBatchRequest| r.f_fold = Bytes::copy_from_slice(&[4; 32])),
+            ("f_fold", |r: &mut pb::SealBatchRequest| {
+                r.f_fold = Bytes::copy_from_slice(&[4; 32])
+            }),
         ] {
             let (mock, seals) = MockDedup::with_seal_capture();
             let svc = sealing_service(mock);
             let mut req = honest_seal();
             mutate(&mut req);
-            let status = svc.seal_batch(Request::new(req)).await.expect_err("must refuse");
+            let status = svc
+                .seal_batch(Request::new(req))
+                .await
+                .expect_err("must refuse");
             assert_eq!(status.code(), Code::PermissionDenied, "tampered {field}");
-            assert!(seals.lock().unwrap().is_empty(), "tampered {field} must not reach consensus");
+            assert!(
+                seals.lock().unwrap().is_empty(),
+                "tampered {field} must not reach consensus"
+            );
         }
     }
 
@@ -1389,7 +1775,10 @@ mod tests {
         req.attester_sig = elsewhere.attester_sig;
         let svc = sealing_service(MockDedup::new([]));
         assert_eq!(
-            svc.seal_batch(Request::new(req)).await.expect_err("must refuse").code(),
+            svc.seal_batch(Request::new(req))
+                .await
+                .expect_err("must refuse")
+                .code(),
             Code::PermissionDenied,
             "a signature over another cursor authorises nothing here"
         );
@@ -1400,7 +1789,10 @@ mod tests {
         req.attester_sig = Bytes::copy_from_slice(&sign_as_attester(&ATTESTER_SK, &other_attempt));
         let svc = sealing_service(MockDedup::new([]));
         assert_eq!(
-            svc.seal_batch(Request::new(req)).await.expect_err("must refuse").code(),
+            svc.seal_batch(Request::new(req))
+                .await
+                .expect_err("must refuse")
+                .code(),
             Code::PermissionDenied,
             "a signature over another seal_id authorises nothing here"
         );
@@ -1421,10 +1813,19 @@ mod tests {
 
         let (mock, seals) = MockDedup::with_seal_capture();
         let svc = sealing_service(mock);
-        let req = pb::SealBatchRequest { attester_sig: Bytes::copy_from_slice(&sig), ..honest };
-        let status = svc.seal_batch(Request::new(req)).await.expect_err("must refuse");
+        let req = pb::SealBatchRequest {
+            attester_sig: Bytes::copy_from_slice(&sig),
+            ..honest
+        };
+        let status = svc
+            .seal_batch(Request::new(req))
+            .await
+            .expect_err("must refuse");
         assert_eq!(status.code(), Code::PermissionDenied);
-        assert!(seals.lock().unwrap().is_empty(), "a malleable signature must not reach consensus");
+        assert!(
+            seals.lock().unwrap().is_empty(),
+            "a malleable signature must not reach consensus"
+        );
     }
 
     // seal_batch rejects malformed input: an empty cursor, and a present-but-wrong-length f_fold.
@@ -1432,17 +1833,29 @@ mod tests {
     async fn v2_seal_batch_rejects_bad_input() {
         let svc = sealing_service(MockDedup::new([]));
         // Empty cursor → InvalidArgument.
-        let req = pb::SealBatchRequest { loader_context: Bytes::new(), ..honest_seal() };
+        let req = pb::SealBatchRequest {
+            loader_context: Bytes::new(),
+            ..honest_seal()
+        };
         assert_eq!(
-            svc.seal_batch(Request::new(req)).await.expect_err("empty ctx").code(),
+            svc.seal_batch(Request::new(req))
+                .await
+                .expect_err("empty ctx")
+                .code(),
             Code::InvalidArgument
         );
 
         // A malformed `f_fold` IS rejected — the FS reads it, so a producer's encoder bug should
         // surface here rather than as a binding that fails for no visible reason.
-        let req = pb::SealBatchRequest { f_fold: Bytes::copy_from_slice(&[3; 16]), ..honest_seal() };
+        let req = pb::SealBatchRequest {
+            f_fold: Bytes::copy_from_slice(&[3; 16]),
+            ..honest_seal()
+        };
         assert_eq!(
-            svc.seal_batch(Request::new(req)).await.expect_err("short f_fold").code(),
+            svc.seal_batch(Request::new(req))
+                .await
+                .expect_err("short f_fold")
+                .code(),
             Code::InvalidArgument
         );
     }
@@ -1453,7 +1866,11 @@ mod tests {
     // the seal (it only holds the record) and never signs on this path.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_get_sealed_batch_returns_record_and_certificate() {
-        let certificate = SealCertificate { fs_epoch: 12, group_key: [0x6B; 96], signature: [0x51; 48] };
+        let certificate = SealCertificate {
+            fs_epoch: 12,
+            group_key: [0x6B; 96],
+            signature: [0x51; 48],
+        };
         let record = SealRecord {
             f_fold: [1; 32],
             count: 9,
@@ -1472,21 +1889,38 @@ mod tests {
             loader_context: Bytes::copy_from_slice(&CTX),
             _unknown_fields: Default::default(),
         };
-        let resp = svc.get_sealed_batch(Request::new(req)).await.expect("read").into_inner();
+        let resp = svc
+            .get_sealed_batch(Request::new(req))
+            .await
+            .expect("read")
+            .into_inner();
         assert!(resp.sealed);
-        assert_eq!(resp.f_fold.as_ref(), &[1; 32], "the read returns the stored, FS-computed fold");
+        assert_eq!(
+            resp.f_fold.as_ref(),
+            &[1; 32],
+            "the read returns the stored, FS-computed fold"
+        );
         assert_eq!(resp.count, 9);
         assert_eq!(resp.applied_height, 42);
         assert_eq!(resp.worldwide_day, SEAL_DAY);
         // The certificate, verbatim — epoch, key and signature as stored.
-        assert_eq!(resp.fs_epoch, 12, "the CERTIFICATE's signing epoch, not the pool epoch");
+        assert_eq!(
+            resp.fs_epoch, 12,
+            "the CERTIFICATE's signing epoch, not the pool epoch"
+        );
         assert_eq!(resp.group_key.as_ref(), &[0x6B; 96]);
         assert_eq!(resp.handle_sig.as_ref(), &[0x51; 48]);
-        assert_eq!(resp.dst.as_str(), "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_");
+        assert_eq!(
+            resp.dst.as_str(),
+            "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_"
+        );
         // ...and the two remaining inputs of the signed message.
         assert_eq!(resp.attester.as_ref(), &attester());
         assert_eq!(resp.seal_id.as_ref(), &SEAL_ID);
-        assert!(certifies.lock().unwrap().is_empty(), "the read path signs nothing");
+        assert!(
+            certifies.lock().unwrap().is_empty(),
+            "the read path signs nothing"
+        );
     }
 
     // The read returns the IDENTICAL certificate `SealBatch` did, for the same sealed batch —
@@ -1495,7 +1929,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_get_sealed_batch_returns_the_same_certificate_as_seal_batch() {
         let svc = sealing_service(MockDedup::new([]));
-        let sealed = svc.seal_batch(Request::new(honest_seal())).await.expect("seal").into_inner();
+        let sealed = svc
+            .seal_batch(Request::new(honest_seal()))
+            .await
+            .expect("seal")
+            .into_inner();
         let read = svc
             .get_sealed_batch(Request::new(pb::GetSealedBatchRequest {
                 fs_epoch: EPOCH_V1,
@@ -1510,8 +1948,14 @@ mod tests {
         assert_eq!(read.worldwide_day, sealed.worldwide_day);
         assert_eq!(read.group_key, sealed.group_key, "the same committee key");
         assert_eq!(read.dst, sealed.dst, "the same tag");
-        assert_eq!(read.handle_sig, sealed.handle_sig, "byte-identical signature");
-        assert!(!read.handle_sig.is_empty(), "and it is a real certificate, not two empties");
+        assert_eq!(
+            read.handle_sig, sealed.handle_sig,
+            "byte-identical signature"
+        );
+        assert!(
+            !read.handle_sig.is_empty(),
+            "and it is a real certificate, not two empties"
+        );
         // The read is self-sufficient: the message can be rebuilt from it alone.
         let message = handle_message(
             &read.attester.as_ref().try_into().expect("20-byte attester"),
@@ -1523,7 +1967,12 @@ mod tests {
             read.worldwide_day,
         );
         assert!(
-            bdp_verify(read.group_key.as_ref(), read.dst.as_str(), read.handle_sig.as_ref(), &message),
+            bdp_verify(
+                read.group_key.as_ref(),
+                read.dst.as_str(),
+                read.handle_sig.as_ref(),
+                &message
+            ),
             "the handle message rebuilt from the READ ALONE must verify"
         );
     }
@@ -1555,10 +2004,16 @@ mod tests {
             .expect("read")
             .into_inner();
         assert!(resp.sealed, "the batch is sealed");
-        assert!(resp.handle_sig.is_empty(), "and simply has no certificate yet");
+        assert!(
+            resp.handle_sig.is_empty(),
+            "and simply has no certificate yet"
+        );
         assert!(resp.group_key.is_empty());
         assert!(resp.dst.is_empty());
-        assert!(certifies.lock().unwrap().is_empty(), "the read must never certify");
+        assert!(
+            certifies.lock().unwrap().is_empty(),
+            "the read must never certify"
+        );
     }
 
     // The certificate outlives the key that made it. This node holds NO shares at all — the
@@ -1567,7 +2022,11 @@ mod tests {
     // which is the concrete reason the certificate is replicated state.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_a_certificate_survives_the_erasure_of_its_signing_epoch() {
-        let certificate = SealCertificate { fs_epoch: 12, group_key: [0x6B; 96], signature: [0x51; 48] };
+        let certificate = SealCertificate {
+            fs_epoch: 12,
+            group_key: [0x6B; 96],
+            signature: [0x51; 48],
+        };
         let record = SealRecord {
             f_fold: [1; 32],
             count: 9,
@@ -1590,9 +2049,16 @@ mod tests {
             .expect("read")
             .into_inner();
         assert!(resp.sealed);
-        assert_eq!(resp.fs_epoch, 12, "the certificate's own epoch, long retired");
+        assert_eq!(
+            resp.fs_epoch, 12,
+            "the certificate's own epoch, long retired"
+        );
         assert_eq!(resp.group_key.as_ref(), &[0x6B; 96]);
-        assert_eq!(resp.handle_sig.as_ref(), &[0x51; 48], "served whole, with nothing re-signed");
+        assert_eq!(
+            resp.handle_sig.as_ref(),
+            &[0x51; 48],
+            "served whole, with nothing re-signed"
+        );
     }
 
     // GetSealedBatch on an unsealed cursor is a normal negative answer (sealed=false), not an error.
@@ -1604,7 +2070,11 @@ mod tests {
             loader_context: Bytes::copy_from_slice(&[0x33; 32]),
             _unknown_fields: Default::default(),
         };
-        let resp = svc.get_sealed_batch(Request::new(req)).await.expect("read").into_inner();
+        let resp = svc
+            .get_sealed_batch(Request::new(req))
+            .await
+            .expect("read")
+            .into_inner();
         assert!(!resp.sealed);
         assert_eq!(resp.count, 0);
         assert_eq!(resp.applied_height, 0);
@@ -1615,8 +2085,15 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_get_sealed_batch_requires_loader_context() {
         let svc = sealing_service(MockDedup::new([]));
-        let req = pb::GetSealedBatchRequest { fs_epoch: EPOCH_V1, loader_context: Bytes::new(), _unknown_fields: Default::default() };
-        let status = svc.get_sealed_batch(Request::new(req)).await.expect_err("must reject");
+        let req = pb::GetSealedBatchRequest {
+            fs_epoch: EPOCH_V1,
+            loader_context: Bytes::new(),
+            _unknown_fields: Default::default(),
+        };
+        let status = svc
+            .get_sealed_batch(Request::new(req))
+            .await
+            .expect_err("must reject");
         assert_eq!(status.code(), Code::InvalidArgument);
     }
 
@@ -1631,7 +2108,10 @@ mod tests {
             loader_context: Bytes::copy_from_slice(&[0x33; 32]),
             _unknown_fields: Default::default(),
         };
-        let status = svc.get_sealed_batch(Request::new(req)).await.expect_err("no dedup");
+        let status = svc
+            .get_sealed_batch(Request::new(req))
+            .await
+            .expect_err("no dedup");
         assert_eq!(status.code(), Code::FailedPrecondition);
     }
 }

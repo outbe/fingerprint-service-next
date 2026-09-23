@@ -11,9 +11,9 @@ use bytes::Bytes;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::Sender;
 use commonware_runtime::{Clock, Spawner};
-use futures::channel::{mpsc, oneshot};
 use fp_core::{EpochStatus, FpSuite, GroupKey, Point, Share, Sharing};
 use fp_node::FpNode;
+use futures::channel::{mpsc, oneshot};
 
 use fp_state::dedup::{LoaderContext, SealRecord};
 use futures::future::BoxFuture;
@@ -110,15 +110,27 @@ pub enum EvalMessage {
     /// map is treated as `Pending`, never `Expired` — a just-installed rollover share whose
     /// `Finalize` hasn't applied yet must not be erased. Idempotent and re-sent per height
     /// ping.
-    ApplyStatuses { verdicts: BTreeMap<u32, EpochStatus> },
+    ApplyStatuses {
+        verdicts: BTreeMap<u32, EpochStatus>,
+    },
     /// Install a freshly-dealt OPRF share and attestation share for `(epoch, generation)`
     /// into the ring. One-shot: unlike a status verdict it is never re-sent, so it must be
     /// delivered reliably.
-    InstallGeneration { epoch: u32, generation: u32, share: Share, att_share: Share },
+    InstallGeneration {
+        epoch: u32,
+        generation: u32,
+        share: Share,
+        att_share: Share,
+    },
     /// Roll `epoch`'s PINNED gather generation to `generation` (the reshare crossover, or a
     /// rollover's first install). The actor rebuilds `Membership` from its own stored
     /// committee list, so this carries only the new public sharings.
-    InstallView { epoch: u32, generation: u32, sharing: Sharing<Var>, att_sharing: Sharing<Var> },
+    InstallView {
+        epoch: u32,
+        generation: u32,
+        sharing: Sharing<Var>,
+        att_sharing: Sharing<Var>,
+    },
     /// Drop every view of `epoch` (post-expiry) — subsequent rounds for it fail
     /// [`OprfError::UnknownEpoch`]. The gather half of S4: the node ring erases the share
     /// (via `ApplyStatuses`), this stops the serving.
@@ -174,7 +186,9 @@ impl EvalMailbox {
     /// maps are idempotent (latest wins) and re-sent on every height ping, so a send to a
     /// dead actor is simply dropped.
     pub fn apply_statuses(&self, verdicts: BTreeMap<u32, EpochStatus>) {
-        let _ = self.tx.unbounded_send(EvalMessage::ApplyStatuses { verdicts });
+        let _ = self
+            .tx
+            .unbounded_send(EvalMessage::ApplyStatuses { verdicts });
     }
 
     /// Install a freshly-resharded share for `(epoch, generation)`. **Reliable**: unlike a
@@ -192,7 +206,12 @@ impl EvalMailbox {
         att_share: Share,
     ) -> Result<(), ()> {
         self.tx
-            .unbounded_send(EvalMessage::InstallGeneration { epoch, generation, share, att_share })
+            .unbounded_send(EvalMessage::InstallGeneration {
+                epoch,
+                generation,
+                share,
+                att_share,
+            })
             .map_err(|_| ())
     }
 
@@ -201,8 +220,19 @@ impl EvalMailbox {
     /// The actor keeps the last `active_generations` views per epoch, so a round already
     /// pinned to a prior generation still resolves. Fire-and-forget: if the actor is gone the
     /// host is dead anyway and every round fails loudly.
-    pub fn install_view(&self, epoch: u32, generation: u32, sharing: Sharing<Var>, att_sharing: Sharing<Var>) {
-        let _ = self.tx.unbounded_send(EvalMessage::InstallView { epoch, generation, sharing, att_sharing });
+    pub fn install_view(
+        &self,
+        epoch: u32,
+        generation: u32,
+        sharing: Sharing<Var>,
+        att_sharing: Sharing<Var>,
+    ) {
+        let _ = self.tx.unbounded_send(EvalMessage::InstallView {
+            epoch,
+            generation,
+            sharing,
+            att_sharing,
+        });
     }
 
     /// Drop every view of `epoch` (the lifecycle bridge, once the directory reports it
@@ -267,9 +297,21 @@ where
         let (tx, mut inbox) = mpsc::unbounded();
         let (reply_tx, reply_rx) = oneshot::channel();
         self.to_actor
-            .unbounded_send(EvalMessage::BeginRound { epoch, inbox: tx.clone(), reply: reply_tx })
+            .unbounded_send(EvalMessage::BeginRound {
+                epoch,
+                inbox: tx.clone(),
+                reply: reply_tx,
+            })
             .map_err(|_| OprfError::Transport("eval actor closed".into()))?;
-        let RoundStart { rid, generation, sharing, membership, local, me, .. } = reply_rx
+        let RoundStart {
+            rid,
+            generation,
+            sharing,
+            membership,
+            local,
+            me,
+            ..
+        } = reply_rx
             .await
             .map_err(|_| OprfError::Transport("eval actor closed".into()))?
             .ok_or(OprfError::UnknownEpoch(epoch))?;
@@ -305,7 +347,9 @@ where
     /// still be certifiable, and the shares of the pool's epoch may already be erased.
     pub async fn signing_epoch(&self) -> Option<u32> {
         let (reply, rx) = oneshot::channel();
-        self.to_actor.unbounded_send(EvalMessage::SigningEpoch { reply }).ok()?;
+        self.to_actor
+            .unbounded_send(EvalMessage::SigningEpoch { reply })
+            .ok()?;
         rx.await.ok().flatten()
     }
 
@@ -339,7 +383,12 @@ where
         pool_epoch: u32,
         message: &[u8],
     ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
-        self.sign_point(epoch, Suite::handle_point(message), RequestKind::Handle(ctx, pool_epoch)).await
+        self.sign_point(
+            epoch,
+            Suite::handle_point(message),
+            RequestKind::Handle(ctx, pool_epoch),
+        )
+        .await
     }
 
     /// Threshold-sign the canonical directory entry of epoch `target` under this host's
@@ -354,7 +403,12 @@ where
         target: u32,
         digest: &[u8; 32],
     ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
-        self.sign_point(epoch, Suite::handle_point(digest), RequestKind::Entry(target)).await
+        self.sign_point(
+            epoch,
+            Suite::handle_point(digest),
+            RequestKind::Entry(target),
+        )
+        .await
     }
 
     /// One signing round over `point` under `epoch`'s pinned ATTESTATION view: a
@@ -371,9 +425,21 @@ where
         let (tx, mut inbox) = mpsc::unbounded();
         let (reply_tx, reply_rx) = oneshot::channel();
         self.to_actor
-            .unbounded_send(EvalMessage::BeginRound { epoch, inbox: tx.clone(), reply: reply_tx })
+            .unbounded_send(EvalMessage::BeginRound {
+                epoch,
+                inbox: tx.clone(),
+                reply: reply_tx,
+            })
             .map_err(|_| OprfError::Transport("eval actor closed".into()))?;
-        let RoundStart { rid, generation, att_sharing, membership, local_att, me, .. } = reply_rx
+        let RoundStart {
+            rid,
+            generation,
+            att_sharing,
+            membership,
+            local_att,
+            me,
+            ..
+        } = reply_rx
             .await
             .map_err(|_| OprfError::Transport("eval actor closed".into()))?
             .ok_or(OprfError::UnknownEpoch(epoch))?;

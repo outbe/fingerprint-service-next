@@ -33,18 +33,18 @@ use pilota::FastStr;
 use volo_grpc::Request;
 
 use fp_canonical::{canonical, epoch_of, Direction};
-use fp_core::{ed25519, fr_to_be32, EpochStatus, FpSuite, PsoFpV1, N3f1};
+use fp_core::{ed25519, fr_to_be32, EpochStatus, FpSuite, PsoFpV1};
 use fp_grpc::net::pso::transaction_fingerprinting::common::v1 as common;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 // The generated service trait (brings `compute_single_fingerprint` into scope).
+use fp_bin::light_sync;
+use fp_bin::oprf_adapter::OprfBackendAdapter;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintService as _;
 use fp_grpc::ComputeService;
 use fp_node::FpNode;
-use fp_bin::light_sync;
-use fp_bin::oprf_adapter::OprfBackendAdapter;
 use fp_p2p::{
-    directory_refresh_channel, DirectGateway, DirectoryClient, DirectoryServer, EvalActor, EvalConfig,
-    OprfError,
+    directory_refresh_channel, DirectGateway, DirectoryClient, DirectoryServer, EvalActor,
+    EvalConfig, OprfError,
 };
 use fp_state::management::dkg::LocalCommittee;
 use fp_state::management::{canonical_window, EpochDirectory};
@@ -67,13 +67,16 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
     let executor = deterministic::Runner::timed(Duration::from_secs(300));
     executor.start(move |mut context| async move {
         // ----- committee key (a local DKG; the light node never sees the shares) -----
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"light-dkg", n).unwrap().dealt_key();
-        let need = dealt.sharing.required::<N3f1>() as usize;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"light-dkg", n)
+            .unwrap()
+            .dealt_key();
+        let need = dealt.sharing.required() as usize;
         let pk_e = *dealt.sharing.public();
 
         // ----- p2p identities: n committee nodes + 1 directory server + 1 light node -----
-        let node_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let node_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let dir_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let light_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let mut peers = node_pks.clone();
@@ -86,6 +89,7 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
                 max_size: 1 << 20,
                 disconnect_on_block: true,
                 tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
             },
             peers.clone(),
         )
@@ -103,18 +107,43 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
             .zip(dealt.shares.iter())
             .map(|(pk, s)| (s.index.get(), format!("node-{}.fp:9000", s.index.get()), pk))
             .collect();
-        assert!(dir.finalize_epoch(epoch, 0, &dealt.sharing, &dealt.att_sharing, &dir_members, opens, expires).unwrap().is_yes());
-        let (dir_tx, dir_rx) = oracle.control(dir_pk.clone()).register(DIR_CH, quota).await.unwrap();
-        context.child("dir").spawn(move |_| DirectoryServer::serve_static(dir_tx, dir_rx, dir));
+        assert!(dir
+            .finalize_epoch(
+                epoch,
+                0,
+                &dealt.sharing,
+                &dealt.att_sharing,
+                &dir_members,
+                opens,
+                expires
+            )
+            .unwrap()
+            .is_yes());
+        let (dir_tx, dir_rx) = oracle
+            .control(dir_pk.clone())
+            .register(DIR_CH, quota)
+            .await
+            .unwrap();
+        context
+            .child("dir")
+            .spawn(move |_| DirectoryServer::serve_static(dir_tx, dir_rx, dir));
 
         // ----- the committee nodes (Evaluate, ch1), each holding its own share, installed Live.
         // Each runs the merged actor over its ONE identity, exactly as `node-full` does; here
         // only its `"Q"`-answering half is exercised. -----
-        let committee: Vec<(ed25519::PublicKey, u32)> =
-            node_pks.iter().cloned().zip(dealt.shares.iter()).map(|(pk, s)| (pk, s.index.get())).collect();
+        let committee: Vec<(ed25519::PublicKey, u32)> = node_pks
+            .iter()
+            .cloned()
+            .zip(dealt.shares.iter())
+            .map(|(pk, s)| (pk, s.index.get()))
+            .collect();
         let mut node_mailboxes = Vec::with_capacity(n);
         for (i, pk) in node_pks.iter().enumerate() {
-            let (tx, rx) = oracle.control(pk.clone()).register(EVAL_CH, quota).await.unwrap();
+            let (tx, rx) = oracle
+                .control(pk.clone())
+                .register(EVAL_CH, quota)
+                .await
+                .unwrap();
             let mut node = FpNode::<Suite>::new();
             node.install_epoch(epoch, 0, dealt.shares[i].clone(), EpochStatus::Live);
             // No expiry in THIS test (added by a later one below) — the erased feed is
@@ -127,7 +156,8 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
                     me: pk.clone(),
                     node,
                     epoch,
-                    sharing: dealt.sharing.clone(), att_sharing: dealt.att_sharing.clone(),
+                    sharing: dealt.sharing.clone(),
+                    att_sharing: dealt.att_sharing.clone(),
                     members: committee.clone(),
                     need,
                     timeout: Duration::from_secs(5),
@@ -139,14 +169,29 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
         }
 
         // ----- the light node's two channels: Evaluate (to the nodes) + directory (to the server). -----
-        let (light_ev_tx, light_ev_rx) = oracle.control(light_pk.clone()).register(EVAL_CH, quota).await.unwrap();
-        let (light_dir_tx, light_dir_rx) = oracle.control(light_pk.clone()).register(DIR_CH, quota).await.unwrap();
+        let (light_ev_tx, light_ev_rx) = oracle
+            .control(light_pk.clone())
+            .register(EVAL_CH, quota)
+            .await
+            .unwrap();
+        let (light_dir_tx, light_dir_rx) = oracle
+            .control(light_pk.clone())
+            .register(DIR_CH, quota)
+            .await
+            .unwrap();
 
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
         for a in &peers {
             for b in &peers {
                 if a != b {
-                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                    oracle
+                        .add_link(a.clone(), b.clone(), link.clone())
+                        .await
+                        .unwrap();
                 }
             }
         }
@@ -169,14 +214,17 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
         // (for routing), and the public sharing (to combine).
         assert_eq!(fetched.members.len(), n);
         assert_eq!(fetched.pk_e, pk_e, "PK_e from the directory");
-        let fetched_need = fetched.sharing.required::<N3f1>() as usize;
+        let fetched_need = fetched.sharing.required() as usize;
         assert_eq!(fetched_need, need);
 
         // Start the light node's actor over the REMOTE committee from the fetched record — no
         // local key material at all (`FpNode::new()` is the empty ring), so every one of the
         // `fetched_need` shards must arrive over the wire.
-        let members: Vec<(ed25519::PublicKey, u32)> =
-            fetched.members.iter().map(|m| (m.p2p_key.clone(), m.node_id)).collect();
+        let members: Vec<(ed25519::PublicKey, u32)> = fetched
+            .members
+            .iter()
+            .map(|m| (m.p2p_key.clone(), m.node_id))
+            .collect();
         let (_light_mailbox, combine, _light_erased_rx) = EvalActor::start(
             context.child("light_eval"),
             EvalConfig {
@@ -185,7 +233,8 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
                 me: light_pk.clone(),
                 node: FpNode::<Suite>::new(),
                 epoch,
-                sharing: fetched.sharing.clone(), att_sharing: fetched.att_sharing.clone(),
+                sharing: fetched.sharing.clone(),
+                att_sharing: fetched.att_sharing.clone(),
                 members,
                 need: fetched_need,
                 timeout: Duration::from_secs(5),
@@ -211,11 +260,24 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
         };
 
         // Reference F: canonical → P → combine `need` real shards → finalize.
-        let preimage =
-            canonical("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, SECS).unwrap();
+        let preimage = canonical(
+            "dbc:GB:NWBK",
+            826,
+            12,
+            340_000_000_000_000_000,
+            Direction::Debit,
+            SECS,
+        )
+        .unwrap();
         let p = Suite::h1(&preimage);
-        let parts: Vec<_> = dealt.shares.iter().take(need).map(|s| Suite::node_eval(s, &p)).collect();
-        let f_ref = fr_to_be32(&Suite::finalize(&Suite::combine(&dealt.sharing, &parts).unwrap()).unwrap());
+        let parts: Vec<_> = dealt
+            .shares
+            .iter()
+            .take(need)
+            .map(|s| Suite::node_eval(s, &p))
+            .collect();
+        let f_ref =
+            fr_to_be32(&Suite::finalize(&Suite::combine(&dealt.sharing, &parts).unwrap()).unwrap());
 
         // ----- gRPC call → light node → directory-derived Evaluate actor → p2p committee → F -----
         let resp = service
@@ -228,7 +290,11 @@ fn light_node_fetches_directory_and_serves_fingerprint() {
         let fp = resp.into_inner().fingerprint.expect("fingerprint present");
 
         let got: &[u8] = fp.fingerprint.as_ref();
-        assert_eq!(got, &f_ref[..], "light-node F (via fetched directory) != reference OPRF");
+        assert_eq!(
+            got,
+            &f_ref[..],
+            "light-node F (via fetched directory) != reference OPRF"
+        );
     });
 }
 
@@ -245,13 +311,18 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
         // ----- five independent committee keys: epochs 0..=3 (the boot set) + 4 (the
         // rollover target). The light node never sees the shares. -----
         let dealt: Vec<_> = (0..=4u32)
-            .map(|_| LocalCommittee::<Suite>::generate(&mut context, b"sync-dkg", n).unwrap().dealt_key())
+            .map(|_| {
+                LocalCommittee::<Suite>::generate(&mut context, b"sync-dkg", n)
+                    .unwrap()
+                    .dealt_key()
+            })
             .collect();
-        let need = dealt[0].sharing.required::<N3f1>() as usize;
+        let need = dealt[0].sharing.required() as usize;
 
         // ----- p2p identities: n committee nodes + 1 directory server + 1 light node -----
-        let node_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let node_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let dir_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let light_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let mut peers = node_pks.clone();
@@ -264,6 +335,7 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
                 max_size: 1 << 20,
                 disconnect_on_block: true,
                 tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
             },
             peers.clone(),
         )
@@ -276,11 +348,19 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
         // merged actor over its ONE identity, seeded with epoch 0's view (the only one this
         // test's light node ever gathers THROUGH these hosts — epoch 4's view arrives on the
         // light node's own actor via the sync actor, not here). -----
-        let committee: Vec<(ed25519::PublicKey, u32)> =
-            node_pks.iter().cloned().zip(dealt[0].shares.iter()).map(|(pk, s)| (pk, s.index.get())).collect();
+        let committee: Vec<(ed25519::PublicKey, u32)> = node_pks
+            .iter()
+            .cloned()
+            .zip(dealt[0].shares.iter())
+            .map(|(pk, s)| (pk, s.index.get()))
+            .collect();
         let mut node_mailboxes = Vec::with_capacity(n);
         for (i, pk) in node_pks.iter().enumerate() {
-            let (tx, rx) = oracle.control(pk.clone()).register(EVAL_CH, quota).await.unwrap();
+            let (tx, rx) = oracle
+                .control(pk.clone())
+                .register(EVAL_CH, quota)
+                .await
+                .unwrap();
             let mut node = FpNode::<Suite>::new();
             for (e, d) in dealt.iter().enumerate() {
                 node.install_epoch(e as u32, 0, d.shares[i].clone(), EpochStatus::Live);
@@ -293,7 +373,8 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
                     me: pk.clone(),
                     node,
                     epoch: 0,
-                    sharing: dealt[0].sharing.clone(), att_sharing: dealt[0].att_sharing.clone(),
+                    sharing: dealt[0].sharing.clone(),
+                    att_sharing: dealt[0].att_sharing.clone(),
                     members: committee.clone(),
                     need,
                     timeout: Duration::from_secs(5),
@@ -317,25 +398,64 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
         let mut dir = EpochDirectory::<Suite>::new();
         for (e, d) in dealt.iter().enumerate().take(4) {
             let (opens, expires) = canonical_window(e as u32);
-            let _ = dir.finalize_epoch(e as u32, 0, &d.sharing, &d.att_sharing, &members_of(e), opens, expires).unwrap();
+            let _ = dir
+                .finalize_epoch(
+                    e as u32,
+                    0,
+                    &d.sharing,
+                    &d.att_sharing,
+                    &members_of(e),
+                    opens,
+                    expires,
+                )
+                .unwrap();
         }
         // The rolled-forward picture: the same directory plus epoch 4.
         let mut dir_rolled = dir.clone();
         let (o4, x4) = canonical_window(4);
-        let _ = dir_rolled.finalize_epoch(4, 0, &dealt[4].sharing, &dealt[4].att_sharing, &members_of(4), o4, x4).unwrap();
+        let _ = dir_rolled
+            .finalize_epoch(
+                4,
+                0,
+                &dealt[4].sharing,
+                &dealt[4].att_sharing,
+                &members_of(4),
+                o4,
+                x4,
+            )
+            .unwrap();
 
-        let (srv_tx, srv_rx) = oracle.control(dir_pk.clone()).register(DIR_CH, quota).await.unwrap();
+        let (srv_tx, srv_rx) = oracle
+            .control(dir_pk.clone())
+            .register(DIR_CH, quota)
+            .await
+            .unwrap();
         let (mut refresh_tx, refresh_rx) = directory_refresh_channel();
         DirectoryServer::start(context.child("dir"), srv_tx, srv_rx, dir, refresh_rx);
 
         // ----- the light node's channels + links -----
-        let (light_ev_tx, light_ev_rx) = oracle.control(light_pk.clone()).register(EVAL_CH, quota).await.unwrap();
-        let (light_dir_tx, light_dir_rx) = oracle.control(light_pk.clone()).register(DIR_CH, quota).await.unwrap();
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        let (light_ev_tx, light_ev_rx) = oracle
+            .control(light_pk.clone())
+            .register(EVAL_CH, quota)
+            .await
+            .unwrap();
+        let (light_dir_tx, light_dir_rx) = oracle
+            .control(light_pk.clone())
+            .register(DIR_CH, quota)
+            .await
+            .unwrap();
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
         for a in &peers {
             for b in &peers {
                 if a != b {
-                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                    oracle
+                        .add_link(a.clone(), b.clone(), link.clone())
+                        .await
+                        .unwrap();
                 }
             }
         }
@@ -344,7 +464,11 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
         // it, the other boot epochs ride `install_view`, held = {0..=3 → gen 0}. `FpNode::new()`
         // (empty ring): the light node is not a committee member for any epoch. -----
         let gw_members = |e: usize| -> Vec<(ed25519::PublicKey, u32)> {
-            node_pks.iter().cloned().zip(dealt[e].shares.iter().map(|s| s.index.get())).collect()
+            node_pks
+                .iter()
+                .cloned()
+                .zip(dealt[e].shares.iter().map(|s| s.index.get()))
+                .collect()
         };
         let (mailbox, combine, _light_erased_rx) = EvalActor::start(
             context.child("light_eval"),
@@ -354,7 +478,8 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
                 me: light_pk.clone(),
                 node: FpNode::<Suite>::new(),
                 epoch: 3,
-                sharing: dealt[3].sharing.clone(), att_sharing: dealt[3].att_sharing.clone(),
+                sharing: dealt[3].sharing.clone(),
+                att_sharing: dealt[3].att_sharing.clone(),
                 members: gw_members(3),
                 need,
                 timeout: Duration::from_secs(5),
@@ -378,7 +503,9 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
         );
         context.child("dir_sync").spawn({
             let (client, mailbox) = (client.clone(), mailbox.clone());
-            move |c| light_sync::run_directory_sync(c, client, mailbox, held, Duration::from_millis(500))
+            move |c| {
+                light_sync::run_directory_sync(c, client, mailbox, held, Duration::from_millis(500))
+            }
         });
 
         // Baseline: the boot set serves; epoch 4 is unknown to the light node's actor.
@@ -390,7 +517,10 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
             );
         }
         assert!(
-            matches!(backend.fingerprint_batch(4, probe()).await, Err(OprfError::UnknownEpoch(4))),
+            matches!(
+                backend.fingerprint_batch(4, probe()).await,
+                Err(OprfError::UnknownEpoch(4))
+            ),
             "epoch 4 must be unknown before the directory rolls it in"
         );
 
@@ -404,7 +534,11 @@ fn light_directory_sync_installs_rollover_and_retires_expired() {
         );
         // …and RETIRES epoch 0 (4 = 0 + 4 held ⇒ provably past its window): UnknownEpoch.
         assert!(
-            probe_until(&context, &backend, 0, |r| matches!(r, Err(OprfError::UnknownEpoch(0)))).await,
+            probe_until(&context, &backend, 0, |r| matches!(
+                r,
+                Err(OprfError::UnknownEpoch(0))
+            ))
+            .await,
             "the sync actor never retired expired epoch 0"
         );
         // The rest of the window is untouched.
@@ -426,7 +560,10 @@ where
     F: Fn(&Result<(), OprfError>) -> bool,
 {
     for _ in 0..60 {
-        let r = backend.fingerprint_batch(epoch, vec![b"PSO-FP-v1 light sync probe".to_vec()]).await.map(|_| ());
+        let r = backend
+            .fingerprint_batch(epoch, vec![b"PSO-FP-v1 light sync probe".to_vec()])
+            .await
+            .map(|_| ());
         if accept(&r) {
             return true;
         }

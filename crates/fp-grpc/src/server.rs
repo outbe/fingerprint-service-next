@@ -28,9 +28,9 @@ use volo_grpc::BoxError;
 use crate::dedup::DedupBackend;
 use crate::grpc::health::v1::HealthServer;
 use crate::health::HealthReporter;
-use crate::oprf_backend::OprfBackend;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceServer as ComputeServer;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceServer as FingerprintServer;
+use crate::oprf_backend::OprfBackend;
 use crate::{ComputeService, FingerprintService};
 
 /// Serve both v1 (compute-only) and v2 (dedup + seal) on `addr` (plaintext h2c) until
@@ -115,7 +115,7 @@ mod tests {
 
     use fp_canonical::{canonical, Direction, SchemePolicy};
     use fp_core::fr_to_be32;
-    use fp_core::{FpSuite, PsoFpV1, N3f1};
+    use fp_core::{FpSuite, PsoFpV1};
     use fp_state::management::dkg::LocalCommittee;
 
     use crate::net::pso::transaction_fingerprinting::common::v1 as common;
@@ -129,7 +129,11 @@ mod tests {
 
     /// Grab a free localhost port (bind to :0, read it back, release it).
     fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
     }
 
     /// The v1 compute-only edge end to end: bind the volo server, call it with a volo
@@ -137,22 +141,42 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn compute_round_trip_over_tcp() {
         let mut rng = StdRng::seed_from_u64(0x5e);
-        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7).unwrap().dealt_key();
+        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7)
+            .unwrap()
+            .dealt_key();
 
-        let pre = canonical("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, SECS_V1)
-            .unwrap();
-        let t = dealt.sharing.required::<N3f1>() as usize;
-        let parts: Vec<_> =
-            dealt.shares.iter().take(t).map(|s| PsoFpV1::node_eval(s, &PsoFpV1::h1(&pre))).collect();
-        let f_ref =
-            fr_to_be32(&PsoFpV1::finalize(&PsoFpV1::combine(&dealt.sharing, &parts).unwrap()).unwrap());
+        let pre = canonical(
+            "dbc:GB:NWBK",
+            826,
+            12,
+            340_000_000_000_000_000,
+            Direction::Debit,
+            SECS_V1,
+        )
+        .unwrap();
+        let t = dealt.sharing.required() as usize;
+        let parts: Vec<_> = dealt
+            .shares
+            .iter()
+            .take(t)
+            .map(|s| PsoFpV1::node_eval(s, &PsoFpV1::h1(&pre)))
+            .collect();
+        let f_ref = fr_to_be32(
+            &PsoFpV1::finalize(&PsoFpV1::combine(&dealt.sharing, &parts).unwrap()).unwrap(),
+        );
 
         let compute = ComputeService::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
         let addr: SocketAddr = ([127, 0, 0, 1], free_port()).into();
         let health = HealthReporter::compute_only();
-        tokio::spawn(async move { serve_compute(addr, compute, health).await.expect("server run") });
+        tokio::spawn(async move {
+            serve_compute(addr, compute, health)
+                .await
+                .expect("server run")
+        });
 
-        let client = FingerprintServiceClientBuilder::new("fp-front-door").address(addr).build();
+        let client = FingerprintServiceClientBuilder::new("fp-front-door")
+            .address(addr)
+            .build();
         let data = pb::TransactionFingerprintData {
             bank_identifier: FastStr::new("dbc:GB:NWBK"),
             amount: Some(common::Money {
@@ -186,7 +210,11 @@ mod tests {
         }
         let resp = answer.unwrap_or_else(|| panic!("server never answered: {last_err:?}"));
         let fp = resp.fingerprint.expect("fingerprint present");
-        assert_eq!(fp.fingerprint.as_ref(), &f_ref[..], "TCP round-trip F != reference OPRF");
+        assert_eq!(
+            fp.fingerprint.as_ref(),
+            &f_ref[..],
+            "TCP round-trip F != reference OPRF"
+        );
     }
 
     /// The TP's compute path end to end: bind the v1 compute-only server, drive a
@@ -195,23 +223,37 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn compute_batch_round_trip_over_tcp() {
         let mut rng = StdRng::seed_from_u64(0x5e);
-        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7).unwrap().dealt_key();
+        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7)
+            .unwrap()
+            .dealt_key();
 
         // Reference F for a given unit amount (all in EPOCH_V1).
-        let t = dealt.sharing.required::<N3f1>() as usize;
+        let t = dealt.sharing.required() as usize;
         let f_ref = |units: u64| -> [u8; 32] {
             let pre = canonical("dbc:GB:NWBK", 826, units, 0, Direction::Debit, SECS_V1).unwrap();
-            let parts: Vec<_> =
-                dealt.shares.iter().take(t).map(|s| PsoFpV1::node_eval(s, &PsoFpV1::h1(&pre))).collect();
-            fr_to_be32(&PsoFpV1::finalize(&PsoFpV1::combine(&dealt.sharing, &parts).unwrap()).unwrap())
+            let parts: Vec<_> = dealt
+                .shares
+                .iter()
+                .take(t)
+                .map(|s| PsoFpV1::node_eval(s, &PsoFpV1::h1(&pre)))
+                .collect();
+            fr_to_be32(
+                &PsoFpV1::finalize(&PsoFpV1::combine(&dealt.sharing, &parts).unwrap()).unwrap(),
+            )
         };
 
         let compute = ComputeService::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
         let addr: SocketAddr = ([127, 0, 0, 1], free_port()).into();
         let health = HealthReporter::compute_only();
-        tokio::spawn(async move { serve_compute(addr, compute, health).await.expect("server run") });
+        tokio::spawn(async move {
+            serve_compute(addr, compute, health)
+                .await
+                .expect("server run")
+        });
 
-        let client = FingerprintServiceClientBuilder::new("fp-front-door").address(addr).build();
+        let client = FingerprintServiceClientBuilder::new("fp-front-door")
+            .address(addr)
+            .build();
         let mk_item = |id: &str, units: u64| pb::compute_batch_fingerprint_request::Item {
             item_id: FastStr::new(id),
             transaction_data: Some(pb::TransactionFingerprintData {
@@ -249,8 +291,11 @@ mod tests {
         }
         let resp = answer.unwrap_or_else(|| panic!("server never answered: {last_err:?}"));
         assert_eq!(resp.results.len(), 3, "one result per item");
-        let by_id: std::collections::HashMap<_, _> =
-            resp.results.into_iter().map(|r| (r.item_id.to_string(), r.fingerprint.unwrap().fingerprint)).collect();
+        let by_id: std::collections::HashMap<_, _> = resp
+            .results
+            .into_iter()
+            .map(|r| (r.item_id.to_string(), r.fingerprint.unwrap().fingerprint))
+            .collect();
         assert_eq!(by_id["a"].as_ref(), &f_ref(11)[..], "item a");
         assert_eq!(by_id["b"].as_ref(), &f_ref(22)[..], "item b");
         assert_eq!(by_id["c"].as_ref(), &f_ref(33)[..], "item c");
@@ -265,7 +310,9 @@ mod tests {
         use volo_grpc::{Code, Request};
 
         let mut rng = StdRng::seed_from_u64(0x5e);
-        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7).unwrap().dealt_key();
+        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7)
+            .unwrap()
+            .dealt_key();
         let backend = std::sync::Arc::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
 
         let req = |bank: &str| {
@@ -287,18 +334,41 @@ mod tests {
         };
 
         let default_policy = ComputeService::from_arc(backend.clone());
-        assert!(default_policy.compute_single_fingerprint(req("dbc:GB:NWBK")).await.is_ok());
-        assert!(default_policy.compute_single_fingerprint(req("aba:021000021")).await.is_ok());
-        let err = default_policy.compute_single_fingerprint(req("bic:NWBKGB2L")).await.unwrap_err();
+        assert!(default_policy
+            .compute_single_fingerprint(req("dbc:GB:NWBK"))
+            .await
+            .is_ok());
+        assert!(default_policy
+            .compute_single_fingerprint(req("aba:021000021"))
+            .await
+            .is_ok());
+        let err = default_policy
+            .compute_single_fingerprint(req("bic:NWBKGB2L"))
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
-        assert!(err.message().contains("unsupported scheme 'bic'"), "got: {}", err.message());
+        assert!(
+            err.message().contains("unsupported scheme 'bic'"),
+            "got: {}",
+            err.message()
+        );
 
-        let bic_only =
-            ComputeService::from_arc(backend).with_scheme_policy(SchemePolicy::new(["bic"]).unwrap());
-        assert!(bic_only.compute_single_fingerprint(req("bic:NWBKGB2L")).await.is_ok());
-        let err = bic_only.compute_single_fingerprint(req("dbc:GB:NWBK")).await.unwrap_err();
+        let bic_only = ComputeService::from_arc(backend)
+            .with_scheme_policy(SchemePolicy::new(["bic"]).unwrap());
+        assert!(bic_only
+            .compute_single_fingerprint(req("bic:NWBKGB2L"))
+            .await
+            .is_ok());
+        let err = bic_only
+            .compute_single_fingerprint(req("dbc:GB:NWBK"))
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
-        assert!(err.message().contains("unsupported scheme 'dbc'"), "got: {}", err.message());
+        assert!(
+            err.message().contains("unsupported scheme 'dbc'"),
+            "got: {}",
+            err.message()
+        );
     }
 
     /// The standard health service rides the SAME socket as the fingerprint services: a stock
@@ -311,17 +381,23 @@ mod tests {
         use crate::health::OVERALL;
 
         let mut rng = StdRng::seed_from_u64(0x5e);
-        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7).unwrap().dealt_key();
+        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7)
+            .unwrap()
+            .dealt_key();
         let compute = ComputeService::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
         let addr: SocketAddr = ([127, 0, 0, 1], free_port()).into();
         let health = HealthReporter::compute_only();
         let serve_health = health.clone();
-        tokio::spawn(
-            async move { serve_compute(addr, compute, serve_health).await.expect("server run") },
-        );
+        tokio::spawn(async move {
+            serve_compute(addr, compute, serve_health)
+                .await
+                .expect("server run")
+        });
 
         let client = HealthClientBuilder::new("fp-health").address(addr).build();
-        let check = |service: &str| HealthCheckRequest { service: FastStr::new(service) };
+        let check = |service: &str| HealthCheckRequest {
+            service: FastStr::new(service),
+        };
 
         // Retry until the listener is up; the first answer must be the initial NOT_SERVING.
         let mut status = None;
@@ -334,13 +410,29 @@ mod tests {
                 Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
             }
         }
-        assert_eq!(status, Some(ServingStatus::NOT_SERVING), "initial value before any flip");
+        assert_eq!(
+            status,
+            Some(ServingStatus::NOT_SERVING),
+            "initial value before any flip"
+        );
 
         health.set(OVERALL, true);
-        let flipped = client.check(check(OVERALL)).await.expect("server up").into_inner();
-        assert_eq!(flipped.status, ServingStatus::SERVING, "the caller-held reporter's flip");
+        let flipped = client
+            .check(check(OVERALL))
+            .await
+            .expect("server up")
+            .into_inner();
+        assert_eq!(
+            flipped.status,
+            ServingStatus::SERVING,
+            "the caller-held reporter's flip"
+        );
 
-        let unknown = client.check(check("no.such.Service")).await.expect("server up").into_inner();
+        let unknown = client
+            .check(check("no.such.Service"))
+            .await
+            .expect("server up")
+            .into_inner();
         assert_eq!(unknown.status, ServingStatus::SERVICE_UNKNOWN);
     }
 }

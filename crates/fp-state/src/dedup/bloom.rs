@@ -75,7 +75,10 @@ impl NegativeCache for ClaimBloom {
     fn new(log2_bits: u32) -> Self {
         let log2_bits = log2_bits.max(6);
         let words = 1usize << (log2_bits - 6);
-        Self { bits: vec![0u64; words].into_boxed_slice(), mask: (1u64 << log2_bits) - 1 }
+        Self {
+            bits: vec![0u64; words].into_boxed_slice(),
+            mask: (1u64 << log2_bits) - 1,
+        }
     }
 
     #[inline]
@@ -143,9 +146,24 @@ mod tests {
     fn absent_is_authoritative_only_for_a_sound_cache() {
         // (cache_sound, maybe_present, skip_store_probe, why)
         let table: &[(bool, bool, bool, &str)] = &[
-            (true, false, true, "sound + absent: no false negatives ⇒ absence is proof"),
-            (true, true, false, "sound + maybe: could be a false positive ⇒ confirm on store"),
-            (false, false, false, "RECOVERED bucket: empty cache says absent about claims it never saw"),
+            (
+                true,
+                false,
+                true,
+                "sound + absent: no false negatives ⇒ absence is proof",
+            ),
+            (
+                true,
+                true,
+                false,
+                "sound + maybe: could be a false positive ⇒ confirm on store",
+            ),
+            (
+                false,
+                false,
+                false,
+                "RECOVERED bucket: empty cache says absent about claims it never saw",
+            ),
             (false, true, false, "unsound + maybe: store decides"),
         ];
         for &(sound, maybe, expected, why) in table {
@@ -160,7 +178,10 @@ mod tests {
     fn a_recovered_buckets_empty_cache_is_a_liar_the_flag_silences() {
         let pre_restart_f = fbytes(1);
         let recovered = ClaimBloom::new(16); // rebuilt empty: the freezer's claims are not in it
-        assert!(!recovered.contains(&pre_restart_f), "the empty cache reports a pre-restart F absent");
+        assert!(
+            !recovered.contains(&pre_restart_f),
+            "the empty cache reports a pre-restart F absent"
+        );
         assert!(
             !absent_is_authoritative(false, recovered.contains(&pre_restart_f)),
             "…so the unsound flag must force the store probe"

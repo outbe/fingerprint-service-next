@@ -10,14 +10,16 @@ use commonware_p2p::{Receiver, Sender};
 use commonware_runtime::{Clock, Spawner};
 use commonware_utils::ordered::Set;
 
-use fp_core::{FpSuite, PsoFpV1, Sharing};
 use fp_canonical::Calendar;
+use fp_core::{FpSuite, PsoFpV1, Sharing};
 use fp_state::fs::FsCommand;
 use fp_state::management::{canonical_window, AgreementError, DkgAgreement, QualifiedLogs};
 
 use super::channel::KeyringDkgChannel;
 use super::schedule;
-use super::seam::{DkgRound, EpochSigner, GenerationSink, RoundOutput, RoundParams, StrayFetchResponder};
+use super::seam::{
+    DkgRound, EpochSigner, GenerationSink, RoundOutput, RoundParams, StrayFetchResponder,
+};
 use crate::agreement::FsConsensusAgreement;
 use crate::fs_store::FsMailbox;
 
@@ -397,13 +399,24 @@ where
         let restored_generations: BTreeMap<u32, u32> = if initial.is_empty() {
             BTreeMap::new()
         } else {
-            fs_handle.directory().await.map(|d| d.latest_generations()).unwrap_or_default()
+            fs_handle
+                .directory()
+                .await
+                .map(|d| d.latest_generations())
+                .unwrap_or_default()
         };
         let mut chains: BTreeMap<u32, EpochChain> = initial
             .into_iter()
             .map(|(e, share)| {
                 let generation = restored_generations.get(&e).copied().unwrap_or(0);
-                (e, EpochChain { generation, origin_height: 0, prior: share })
+                (
+                    e,
+                    EpochChain {
+                        generation,
+                        origin_height: 0,
+                        prior: share,
+                    },
+                )
             })
             .collect();
 
@@ -412,8 +425,19 @@ where
         // it fails fail-safe (gate/timeout) and the ping loop below carries the retries.
         let started = if let DriverPhase::Booting { rounds, .. } = &mut phase {
             Some(
-                Self::boot_step(&ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, rounds, 0, 0)
-                    .await,
+                Self::boot_step(
+                    &ctx,
+                    &fs_handle,
+                    &mut chains,
+                    &mut channel,
+                    &mut sink,
+                    &mut dkg,
+                    &params,
+                    rounds,
+                    0,
+                    0,
+                )
+                .await,
             )
         } else {
             None
@@ -474,7 +498,11 @@ where
             chains.retain(|&e, _| {
                 let alive = day <= canonical_window(e).1;
                 if !alive {
-                    tracing::info!(epoch = e, day, "keyring: epoch expired — chain pruned (verdicts drive erasure)");
+                    tracing::info!(
+                        epoch = e,
+                        day,
+                        "keyring: epoch expired — chain pruned (verdicts drive erasure)"
+                    );
                 }
                 alive
             });
@@ -483,17 +511,32 @@ where
             //    but unsigned gets one gather round for the epoch-`e` committee's signature
             //    over entry(e+1). A gather is bounded by the combine timeout (not a DKG round),
             //    so it does not count as this ping's round.
-            if height >= entry_floor && !Self::certify_successors(&fs_handle, &chains, &signer).await {
+            if height >= entry_floor
+                && !Self::certify_successors(&fs_handle, &chains, &signer).await
+            {
                 entry_floor = (height / ENTRY_RETRY_GRID + 1) * ENTRY_RETRY_GRID;
             }
 
             // 3. Boot (on its interleave turn — every pass from here is a fresh live-edge
             //    ping, per the anchor above): at most ONE gen-0 attempt per ping, so a
             //    still-failing boot round can never starve the recurring half below.
-            let step = if let DriverPhase::Booting { rounds, turn: Turn::Boot } = &mut phase {
+            let step = if let DriverPhase::Booting {
+                rounds,
+                turn: Turn::Boot,
+            } = &mut phase
+            {
                 Some(
                     Self::boot_step(
-                        &ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, rounds, height, day,
+                        &ctx,
+                        &fs_handle,
+                        &mut chains,
+                        &mut channel,
+                        &mut sink,
+                        &mut dkg,
+                        &params,
+                        rounds,
+                        height,
+                        day,
                     )
                     .await,
                 )
@@ -517,18 +560,42 @@ where
                 // deterministic up to retry skew), held across retries — NOT this node's
                 // local completion height.
                 let origin_height = *rollover_origin.get_or_insert(height);
-                tracing::info!(height, day, epoch, "rollover window open — driving the next epoch's DKG");
+                tracing::info!(
+                    height,
+                    day,
+                    epoch,
+                    "rollover window open — driving the next epoch's DKG"
+                );
                 match Self::run_round(
-                    &ctx, &fs_handle, &mut channel, &mut sink, &mut dkg, &params, epoch, 0, None,
-                    params.agreement_timeout, 0,
+                    &ctx,
+                    &fs_handle,
+                    &mut channel,
+                    &mut sink,
+                    &mut dkg,
+                    &params,
+                    epoch,
+                    0,
+                    None,
+                    params.agreement_timeout,
+                    0,
                 )
                 .await
                 {
                     Some(share) => {
-                        chains.insert(epoch, EpochChain { generation: 0, origin_height, prior: share });
+                        chains.insert(
+                            epoch,
+                            EpochChain {
+                                generation: 0,
+                                origin_height,
+                                prior: share,
+                            },
+                        );
                         rollover_origin = None;
                         next_epoch += 1;
-                        tracing::info!(epoch, "rollover complete — new epoch installed (Live at opens_day)");
+                        tracing::info!(
+                            epoch,
+                            "rollover complete — new epoch installed (Live at opens_day)"
+                        );
                     }
                     None => {
                         // Retryable (e.g. agreement timeout): the cursor stays, so the next ping
@@ -552,19 +619,34 @@ where
                 None
             } else {
                 chains.iter().find_map(|(&e, chain)| {
-                    schedule::reshare_due(height, chain.origin_height, chain.generation, r).map(|g| (e, g))
+                    schedule::reshare_due(height, chain.origin_height, chain.generation, r)
+                        .map(|g| (e, g))
                 })
             };
             if let Some((epoch, generation)) = due {
-                tracing::info!(height, epoch, generation, "reshare boundary — driving generation rollover");
+                tracing::info!(
+                    height,
+                    epoch,
+                    generation,
+                    "reshare boundary — driving generation rollover"
+                );
                 // Borrow the chain's prior output only for the round ([`RoundOutput`] is
                 // deliberately not `Clone` — the secret share is cloned field-wise inside
                 // `run_round` where needed).
                 let result = {
                     let prior = &chains.get(&epoch).expect("due chain exists").prior;
                     Self::run_round(
-                        &ctx, &fs_handle, &mut channel, &mut sink, &mut dkg, &params, epoch, generation,
-                        Some(prior), params.agreement_timeout, 0,
+                        &ctx,
+                        &fs_handle,
+                        &mut channel,
+                        &mut sink,
+                        &mut dkg,
+                        &params,
+                        epoch,
+                        generation,
+                        Some(prior),
+                        params.agreement_timeout,
+                        0,
                     )
                     .await
                 };
@@ -573,7 +655,11 @@ where
                         let chain = chains.get_mut(&epoch).expect("due chain exists");
                         chain.prior = new_share;
                         chain.generation = generation;
-                        tracing::info!(epoch, generation, "reshare generation installed — PK_e / F unchanged");
+                        tracing::info!(
+                            epoch,
+                            generation,
+                            "reshare generation installed — PK_e / F unchanged"
+                        );
                     }
                     None => {
                         // Retryable (e.g. agreement timeout): leave the chain unchanged and try
@@ -596,7 +682,16 @@ where
             let step = if let DriverPhase::Booting { rounds, .. } = &mut phase {
                 Some(
                     Self::boot_step(
-                        &ctx, &fs_handle, &mut chains, &mut channel, &mut sink, &mut dkg, &params, rounds, height, day,
+                        &ctx,
+                        &fs_handle,
+                        &mut chains,
+                        &mut channel,
+                        &mut sink,
+                        &mut dkg,
+                        &params,
+                        rounds,
+                        height,
+                        day,
                     )
                     .await,
                 )
@@ -631,7 +726,9 @@ where
         chains: &BTreeMap<u32, EpochChain>,
         signer: &C,
     ) -> bool {
-        let Some(dir) = fs_handle.directory().await else { return true };
+        let Some(dir) = fs_handle.directory().await else {
+            return true;
+        };
         let due: Vec<(u32, [u8; 32])> = chains
             .keys()
             .filter_map(|&e| {
@@ -650,14 +747,26 @@ where
                     continue;
                 }
             };
-            if !dir.pk_att(epoch).is_some_and(|pk| Suite::verify_handle(&pk, &digest, &signature)) {
+            if !dir
+                .pk_att(epoch)
+                .is_some_and(|pk| Suite::verify_handle(&pk, &digest, &signature))
+            {
                 tracing::warn!(epoch, target, "epoch entry signature did not verify under the directory's PK_att; withholding it");
                 all_ok = false;
                 continue;
             }
-            let signature: [u8; 48] = Suite::compress(&signature).try_into().expect("a compressed G1 is 48 bytes");
-            fs_handle.submit(FsCommand::CertifyEpoch { epoch: target, signature });
-            tracing::info!(epoch, target, "epoch entry certified by the outgoing committee — CertifyEpoch submitted");
+            let signature: [u8; 48] = Suite::compress(&signature)
+                .try_into()
+                .expect("a compressed G1 is 48 bytes");
+            fs_handle.submit(FsCommand::CertifyEpoch {
+                epoch: target,
+                signature,
+            });
+            tracing::info!(
+                epoch,
+                target,
+                "epoch entry certified by the outgoing committee — CertifyEpoch submitted"
+            );
         }
         all_ok
     }
@@ -709,7 +818,10 @@ where
             if day > canonical_window(e).1 {
                 continue;
             }
-            if !boot.completed.contains(&e) && !chains.contains_key(&e) && boot.shareless_logged.insert(e) {
+            if !boot.completed.contains(&e)
+                && !chains.contains_key(&e)
+                && boot.shareless_logged.insert(e)
+            {
                 tracing::error!(
                     epoch = e,
                     "RESTART GAP: epoch {e} is already finalized in the directory, but this \
@@ -746,7 +858,15 @@ where
             "gen-0 boot round due — driving the D5 ceremony (height-anchored, fail-safe)"
         );
         match Self::run_round(
-            ctx, fs_handle, channel, sink, dkg, params, epoch, 0, None,
+            ctx,
+            fs_handle,
+            channel,
+            sink,
+            dkg,
+            params,
+            epoch,
+            0,
+            None,
             boot.agreement_timeout,
             // The full-committee gate: a gen-0 boot must birth a share on EVERY member, and a
             // partial proposal would pin `key_round(epoch, 0)` unrecoverably (see
@@ -757,8 +877,18 @@ where
         {
             Some(share) => {
                 boot.completed.insert(epoch);
-                chains.insert(epoch, EpochChain { generation: 0, origin_height: 0, prior: share });
-                tracing::info!(epoch, "gen-0 boot round complete — share installed, Finalize submitted");
+                chains.insert(
+                    epoch,
+                    EpochChain {
+                        generation: 0,
+                        origin_height: 0,
+                        prior: share,
+                    },
+                );
+                tracing::info!(
+                    epoch,
+                    "gen-0 boot round complete — share installed, Finalize submitted"
+                );
             }
             None => {
                 // FAIL-SAFE (§6.1): WARN + retry at the next grid height (never an exit).
@@ -890,8 +1020,16 @@ where
         //    whatever status `apply_statuses` next reports (Pending until `opens_day`); a
         //    reshare's epoch keeps its already-Live status (`or_insert` semantics inside the
         //    sink's install).
-        if sink.install_generation(epoch, generation, new.share.clone(), new.att_share.clone()).await.is_err() {
-            tracing::warn!(epoch, generation, "generation sink gone — cannot install new share");
+        if sink
+            .install_generation(epoch, generation, new.share.clone(), new.att_share.clone())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                epoch,
+                generation,
+                "generation sink gone — cannot install new share"
+            );
             return None;
         }
 

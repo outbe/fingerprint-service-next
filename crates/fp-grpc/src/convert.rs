@@ -34,17 +34,27 @@ pub(crate) fn preimage_from(
         .filter(|c| *c != 0)
         .ok_or_else(|| FpError::InvalidArgument("currency unspecified or out of range".into()))?;
     let direction = Direction::from_u8(
-        u8::try_from(direction_raw).map_err(|_| FpError::InvalidArgument("direction out of range".into()))?,
+        u8::try_from(direction_raw)
+            .map_err(|_| FpError::InvalidArgument("direction out of range".into()))?,
     )
     .map_err(|e| FpError::InvalidArgument(e.to_string()))?;
     // `settlement_date` is UTC Unix seconds (full precision, in the preimage); 0
     // (proto default) means unset → pending, not yet fingerprintable (§5).
     if settlement_date == 0 {
-        return Err(FpError::InvalidArgument("settlement_date missing (pending)".into()));
+        return Err(FpError::InvalidArgument(
+            "settlement_date missing (pending)".into(),
+        ));
     }
-    let preimage =
-        canonical_with_policy(schemes, bank_identifier, ccy, amount.units, amount.atto, direction, settlement_date)
-            .map_err(|e| FpError::InvalidArgument(format!("not fingerprintable: {e}")))?;
+    let preimage = canonical_with_policy(
+        schemes,
+        bank_identifier,
+        ccy,
+        amount.units,
+        amount.atto,
+        direction,
+        settlement_date,
+    )
+    .map_err(|e| FpError::InvalidArgument(format!("not fingerprintable: {e}")))?;
     Ok((calendar.epoch_of(settlement_date), preimage))
 }
 
@@ -52,7 +62,10 @@ pub(crate) fn preimage_from(
 /// Base58 compact form (matching the deployed service's compact encoding). The
 /// caller builds its version's `Fingerprint` struct from the pair.
 pub(crate) fn fingerprint_parts(be: [u8; 32]) -> (Bytes, FastStr) {
-    (Bytes::copy_from_slice(&be), FastStr::new(bs58::encode(be).into_string()))
+    (
+        Bytes::copy_from_slice(&be),
+        FastStr::new(bs58::encode(be).into_string()),
+    )
 }
 
 /// A REQUIRED fixed-width wire field: absent (empty) or any length but `N` is an
@@ -64,7 +77,9 @@ pub(crate) fn fingerprint_parts(be: [u8; 32]) -> (Bytes, FastStr) {
 /// signature over something nobody meant, or hashed into a message that then fails to
 /// authenticate for no visible reason.
 pub(crate) fn fixed<const N: usize>(bytes: &[u8], name: &str) -> Result<[u8; N], FpError> {
-    bytes.try_into().map_err(|_| FpError::InvalidArgument(format!("{name} must be {N} bytes")))
+    bytes
+        .try_into()
+        .map_err(|_| FpError::InvalidArgument(format!("{name} must be {N} bytes")))
 }
 
 /// A required fixed 32-byte wire field.

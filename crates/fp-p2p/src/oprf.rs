@@ -25,7 +25,9 @@ use crate::{OprfError, Suite};
 /// a CSPRNG is for.
 pub(crate) fn blind_batch(preimages: &[Vec<u8>]) -> (Vec<Point<Suite>>, Vec<Scalar>) {
     let mut rng = csprng();
-    let rhos: Vec<Scalar> = (0..preimages.len()).map(|_| Scalar::random(&mut rng)).collect();
+    let rhos: Vec<Scalar> = (0..preimages.len())
+        .map(|_| Scalar::random(&mut rng))
+        .collect();
     let blind_one = |(pre, rho): (&Vec<u8>, &Scalar)| -> (Point<Suite>, Scalar) {
         let p = Suite::h1(pre);
         (Suite::blind(&p, rho), rho.clone())
@@ -34,20 +36,30 @@ pub(crate) fn blind_batch(preimages: &[Vec<u8>]) -> (Vec<Point<Suite>>, Vec<Scal
     if preimages.len() < fp_core::OPRF_PARALLEL_THRESHOLD {
         pairs.map(blind_one).unzip()
     } else {
-        fp_core::oprf_pool().map_collect_vec(pairs, blind_one).into_iter().unzip()
+        fp_core::oprf_pool()
+            .map_collect_vec(pairs, blind_one)
+            .into_iter()
+            .unzip()
     }
 }
 
 /// Parallel per-point **unblind + finalize**: (`σ_j`, `ρ_j`) → `F_j`, order-preserving so
 /// the output aligns with the request. The lowest-index finalize error wins (matches the
 /// serial short-circuit). Small batches stay serial.
-pub(crate) fn unblind_finalize(combined: &[Point<Suite>], rhos: &[Scalar]) -> Result<Vec<Fr>, OprfError> {
+pub(crate) fn unblind_finalize(
+    combined: &[Point<Suite>],
+    rhos: &[Scalar],
+) -> Result<Vec<Fr>, OprfError> {
     let fin_one = |(sigma, rho): (&Point<Suite>, &Scalar)| -> Result<Fr, OprfError> {
-        Suite::finalize(&Suite::unblind(sigma, rho)).map_err(|e| OprfError::Finalize(format!("{e:?}")))
+        Suite::finalize(&Suite::unblind(sigma, rho))
+            .map_err(|e| OprfError::Finalize(format!("{e:?}")))
     };
     if combined.len() < fp_core::OPRF_PARALLEL_THRESHOLD {
         combined.iter().zip(rhos).map(fin_one).collect()
     } else {
-        fp_core::oprf_pool().map_collect_vec(combined.iter().zip(rhos.iter()), fin_one).into_iter().collect()
+        fp_core::oprf_pool()
+            .map_collect_vec(combined.iter().zip(rhos.iter()), fin_one)
+            .into_iter()
+            .collect()
     }
 }

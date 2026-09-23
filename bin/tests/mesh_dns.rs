@@ -122,10 +122,13 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> O
         transaction_data: Some(common::tx_data(units, 340_000_000_000_000_000, settle)),
         _unknown_fields: Default::default(),
     };
-    let resp = tokio::time::timeout(Duration::from_secs(15), client.compute_single_fingerprint(req))
-        .await
-        .ok()?
-        .ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.compute_single_fingerprint(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
     Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
 }
 
@@ -167,12 +170,19 @@ async fn try_claim(
         attester: Bytes::new(),
         _unknown_fields: Default::default(),
     };
-    let resp = tokio::time::timeout(Duration::from_secs(25), client.compute_batch_fingerprint(req))
-        .await
-        .ok()?
-        .ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(25),
+        client.compute_batch_fingerprint(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let item = resp.into_inner().results.into_iter().next()?;
-    Some((item.fingerprint?.fingerprint.to_vec(), item.dedup_status, item.winning_context.to_vec()))
+    Some((
+        item.fingerprint?.fingerprint.to_vec(),
+        item.dedup_status,
+        item.winning_context.to_vec(),
+    ))
 }
 
 async fn claim_until(
@@ -216,7 +226,11 @@ fn assert_dns_peer_table(dir: &Path) {
                     address.ingress()
                 );
             };
-            assert_eq!(host.as_str(), "localhost", "node {i} lost the declared hostname for {pk}");
+            assert_eq!(
+                host.as_str(),
+                "localhost",
+                "node {i} lost the declared hostname for {pk}"
+            );
             assert!(
                 (BASE_PORT..BASE_PORT + N as u16).contains(&port),
                 "node {i}: unexpected peer port {port}"
@@ -252,7 +266,10 @@ async fn a_committee_declared_by_hostname_boots_and_dedups_across_processes() {
     // Consensus days are leader-stamped real-clock timestamps, so genesis is the spawn
     // instant — the cluster boots at day 0 and every settlement below derives from it.
     let genesis = common::now_secs();
-    let opts = ClusterOpts { genesis_secs: genesis, ..OPTS };
+    let opts = ClusterOpts {
+        genesis_secs: genesis,
+        ..OPTS
+    };
     let mut cluster = common::spawn_mesh_cluster_with(&dir, &opts, &DNS_MESH);
 
     // 0. Before anything is asserted about behaviour: the peers really are DNS peers.
@@ -266,21 +283,44 @@ async fn a_committee_declared_by_hostname_boots_and_dedups_across_processes() {
     // 3-of-4 mesh, fail at the full-committee boot gate, and be retried a height later.
     let fp_a = fp_until(&mut cluster, &c0, 12, genesis, 900, "node0 (dns mesh)").await;
     assert_eq!(fp_a.len(), 32, "F is a 32-byte field element");
-    assert_eq!(fp_a, try_fp(&c0, 12, genesis).await.expect("second"), "same tx ⇒ same F");
-    assert_ne!(fp_a, try_fp(&c0, 99, genesis).await.expect("third"), "different tx ⇒ different F");
+    assert_eq!(
+        fp_a,
+        try_fp(&c0, 12, genesis).await.expect("second"),
+        "same tx ⇒ same F"
+    );
+    assert_ne!(
+        fp_a,
+        try_fp(&c0, 99, genesis).await.expect("third"),
+        "different tx ⇒ different F"
+    );
     for i in 1..N {
         let ci = opts.client(i);
-        let fp_i = fp_until(&mut cluster, &ci, 12, genesis, 400, &format!("node{i} (dns mesh)")).await;
-        assert_eq!(fp_i, fp_a, "node {i} computed a different F — the committee did not agree");
+        let fp_i = fp_until(
+            &mut cluster,
+            &ci,
+            12,
+            genesis,
+            400,
+            &format!("node{i} (dns mesh)"),
+        )
+        .await;
+        assert_eq!(
+            fp_i, fp_a,
+            "node {i} computed a different F — the committee did not agree"
+        );
     }
 
     // 2. Cross-process dedup, which is only possible if all four agreed on one log — i.e. the
     // DNS-addressed peer list produced ONE committee, not two unauthenticated halves.
     let ctx_a = [0xAA_u8; 32];
     let ctx_b = [0xBB_u8; 32];
-    let (f_a, status_a, _) = claim_until(&opts.client_v2(0), 12, genesis, ctx_a, "first@node0").await;
+    let (f_a, status_a, _) =
+        claim_until(&opts.client_v2(0), 12, genesis, ctx_a, "first@node0").await;
     assert!(
-        matches!(status_a, pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT),
+        matches!(
+            status_a,
+            pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT
+        ),
         "ctx_a must hold F, got {status_a:?}"
     );
     let (f_b, status_b, winner) =
@@ -291,7 +331,11 @@ async fn a_committee_declared_by_hostname_boots_and_dedups_across_processes() {
         pbv2::DedupStatus::DEDUP_STATUS_DUPLICATE,
         "same F under a different cursor, seen on a DIFFERENT process, must be a duplicate"
     );
-    assert_eq!(winner.as_slice(), &ctx_a[..], "the winning cursor is node 0's first claim");
+    assert_eq!(
+        winner.as_slice(),
+        &ctx_a[..],
+        "the winning cursor is node 0's first claim"
+    );
 
     // 3. Every host resolved the same committee table, and it is the DNS one. `committee_fp` is
     // computed over the canonical resolved rows (key | ingress | egress IP), so an all-`localhost`
@@ -338,10 +382,14 @@ async fn a_committee_declared_by_hostname_boots_and_dedups_across_processes() {
         let own = BASE_PORT + i as u16;
         let dialed_socket = |port: u16| {
             let socket = format!("address=127.0.0.1:{port}");
-            log.lines().any(|l| l.contains("dialed peer") && l.contains(&socket))
+            log.lines()
+                .any(|l| l.contains("dialed peer") && l.contains(&socket))
         };
-        let dialed: Vec<u16> =
-            (0..N as u16).map(|j| BASE_PORT + j).filter(|p| *p != own).filter(|p| dialed_socket(*p)).collect();
+        let dialed: Vec<u16> = (0..N as u16)
+            .map(|j| BASE_PORT + j)
+            .filter(|p| *p != own)
+            .filter(|p| dialed_socket(*p))
+            .collect();
         assert!(
             !dialed_socket(own),
             "node {i} logged a dial to its OWN socket, so `mesh.listen` — not resolution — could \
@@ -403,8 +451,17 @@ async fn an_unresolvable_peer_name_is_only_a_debug_log_in_the_dialer() {
     };
     let mut cluster = common::spawn_mesh_cluster_with(&dir, &opts, &mesh);
 
-    // The dialer ticks every 500 ms under `local`, so a few seconds is many attempts per peer.
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    // Wait for the dialer to have taken a swing at every peer rather than guessing how long that
+    // takes: the first dial lands seconds after boot, so a fixed sleep races the last one.
+    common::wait_for_logs(&dir, N, Duration::from_secs(45), |i, log| {
+        (0..N as u16).filter(|j| *j != i as u16).all(|j| {
+            log.contains(&format!(
+                "ingress=Dns {{ host: Hostname(\"fp-node.invalid\"), port: {} }}",
+                PROBE_BASE + j
+            ))
+        })
+    })
+    .await;
     // Nothing rejected the config and nothing died: an unresolvable peer list is not a startup
     // error, which is precisely why it is dangerous.
     cluster.assert_all_running("unresolvable peer names");
@@ -431,10 +488,19 @@ async fn an_unresolvable_peer_name_is_only_a_debug_log_in_the_dialer() {
         }
         // Silent: `debug!` and nothing above it. If a resolution miss ever became a WARN/ERROR,
         // the doc comments on `parse_peer` that call this failure invisible would be stale.
-        for line in log.lines().filter(|l| l.contains("failed to resolve or no valid addresses")) {
-            assert!(line.contains("DEBUG"), "a resolution miss is debug-level only, got: {line}");
+        for line in log
+            .lines()
+            .filter(|l| l.contains("failed to resolve or no valid addresses"))
+        {
+            assert!(
+                line.contains("DEBUG"),
+                "a resolution miss is debug-level only, got: {line}"
+            );
         }
-        assert!(!log.contains("upgraded connection"), "node {i} must not have connected to anyone");
+        assert!(
+            !log.contains("upgraded connection"),
+            "node {i} must not have connected to anyone"
+        );
     }
 
     drop(cluster);
@@ -474,7 +540,10 @@ async fn a_wrong_egress_is_refused_before_the_handshake() {
     };
     let mut cluster = common::spawn_mesh_cluster_with(&dir, &opts, &mesh);
 
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    common::wait_for_logs(&dir, N, Duration::from_secs(45), |_, log| {
+        log.contains("dialed peer") && log.contains("rejecting unregistered address")
+    })
+    .await;
     cluster.assert_all_running("wrong egress");
 
     for i in 0..N {
@@ -517,8 +586,14 @@ fn a_hostname_our_config_must_reject_is_rejected_by_name() {
             );
         };
         let msg = format!("{e:#}");
-        assert!(msg.contains(FIELD), "{label}: the error must name the config key, got: {msg}");
-        assert!(msg.contains(address), "{label}: the error must quote the value, got: {msg}");
+        assert!(
+            msg.contains(FIELD),
+            "{label}: the error must name the config key, got: {msg}"
+        );
+        assert!(
+            msg.contains(address),
+            "{label}: the error must quote the value, got: {msg}"
+        );
         msg
     };
 
@@ -531,15 +606,25 @@ fn a_hostname_our_config_must_reject_is_rejected_by_name() {
         // single most likely bad peer address in a containerised deployment.
         ("an underscore", "fp_node_0:18100", "invalid character"),
         // One label over RFC 1035's 63-character ceiling.
-        ("an over-long label", long_label.as_str(), "label exceeds maximum length"),
+        (
+            "an over-long label",
+            long_label.as_str(),
+            "label exceeds maximum length",
+        ),
         // A fully-qualified name written with the root dot, which is an EMPTY final label.
         ("a trailing dot", "fp0.example.net.:18100", "empty label"),
     ] {
         let msg = reject(label, address);
-        assert!(msg.contains(reason), "{label}: the error must give the reason, got: {msg}");
+        assert!(
+            msg.contains(reason),
+            "{label}: the error must give the reason, got: {msg}"
+        );
     }
     // The neighbouring shape errors, so a name is not being rejected for the wrong reason.
-    for (label, address) in [("no port at all", "fp0.example.net"), ("a non-numeric port", "fp0.example.net:http")] {
+    for (label, address) in [
+        ("no port at all", "fp0.example.net"),
+        ("a non-numeric port", "fp0.example.net:http"),
+    ] {
         let msg = reject(label, address);
         assert!(msg.contains("port"), "{label}: got: {msg}");
     }
@@ -554,14 +639,21 @@ fn a_hostname_our_config_must_reject_is_rejected_by_name() {
 
     // And the names a loopback cluster and a container deployment legitimately use must PASS —
     // otherwise the rules above could be satisfied by rejecting everything.
-    for good in ["localhost:18100", "fp-node-0:18100", "fp0.example.net:18100"] {
+    for good in [
+        "localhost:18100",
+        "fp-node-0:18100",
+        "fp0.example.net:18100",
+    ] {
         assert!(
             matches!(parse_ingress(good, "f").expect(good), Ingress::Dns { .. }),
             "{good} must parse as a DNS ingress, not a socket"
         );
     }
     // An `ip:port` is still a socket and must NOT be routed through hostname validation.
-    assert!(matches!(parse_ingress("127.0.0.1:18100", "f").expect("ip"), Ingress::Socket(_)));
+    assert!(matches!(
+        parse_ingress("127.0.0.1:18100", "f").expect("ip"),
+        Ingress::Socket(_)
+    ));
 }
 
 /// The same three rejections through the WHOLE operator path — `cli keygen --address`, which is
@@ -575,7 +667,10 @@ fn cli_keygen_refuses_an_address_the_peer_list_could_not_load() {
 
     for (label, address) in [
         ("an underscore", "fp_node_0:18100".to_string()),
-        ("an over-long label", format!("{}.example.net:18100", "a".repeat(64))),
+        (
+            "an over-long label",
+            format!("{}.example.net:18100", "a".repeat(64)),
+        ),
         ("a trailing dot", "fp0.example.net.:18100".to_string()),
     ] {
         let key = dir.join("node.key");
@@ -585,9 +680,15 @@ fn cli_keygen_refuses_an_address_the_peer_list_could_not_load() {
             .args(["--address", &address])
             .output()
             .expect("spawn cli");
-        assert!(!out.status.success(), "{label}: `cli keygen --address {address}` must fail");
+        assert!(
+            !out.status.success(),
+            "{label}: `cli keygen --address {address}` must fail"
+        );
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("--address"), "{label}: the error must name the flag, got: {err}");
+        assert!(
+            err.contains("--address"),
+            "{label}: the error must name the flag, got: {err}"
+        );
         assert!(
             !key.exists(),
             "{label}: a rejected keygen must leave no key file behind — an operator who retries \

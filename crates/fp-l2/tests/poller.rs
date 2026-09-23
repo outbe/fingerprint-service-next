@@ -25,7 +25,10 @@ async fn a_polled_snapshot_admits_exactly_its_active_attesters() {
         "the boot wait returns the finalized height of the first snapshot"
     );
     assert!(registry.is_active(&address(A_HEX)), "listed active");
-    assert!(!registry.is_active(&address(B_HEX)), "listed, but suspended");
+    assert!(
+        !registry.is_active(&address(B_HEX)),
+        "listed, but suspended"
+    );
     assert!(!registry.is_active(&[0xCC; 20]), "not listed at all");
     assert_eq!(registry.active_count(), Some(1));
 }
@@ -36,7 +39,10 @@ async fn a_polled_snapshot_admits_exactly_its_active_attesters() {
 async fn a_revocation_takes_effect_on_the_next_poll() {
     let stub = StubL2::spawn(snapshot_body(1, &[(A_HEX, true), (B_HEX, true)])).await;
     let registry = start(&stub, Duration::from_millis(20), Duration::from_secs(600));
-    registry.wait_for_snapshot(Duration::from_secs(5)).await.expect("first snapshot");
+    registry
+        .wait_for_snapshot(Duration::from_secs(5))
+        .await
+        .expect("first snapshot");
     assert!(registry.is_active(&address(A_HEX)) && registry.is_active(&address(B_HEX)));
 
     stub.answer("200 OK", snapshot_body(2, &[(A_HEX, false), (B_HEX, true)]));
@@ -52,7 +58,10 @@ async fn a_revocation_takes_effect_on_the_next_poll() {
 async fn an_error_response_keeps_the_previous_snapshot() {
     let stub = StubL2::spawn(snapshot_body(7, &[(A_HEX, true)])).await;
     let registry = start(&stub, Duration::from_millis(20), Duration::from_secs(600));
-    registry.wait_for_snapshot(Duration::from_secs(5)).await.expect("first snapshot");
+    registry
+        .wait_for_snapshot(Duration::from_secs(5))
+        .await
+        .expect("first snapshot");
 
     for (status, body) in [
         ("200 OK", not_ready_body()),
@@ -62,13 +71,19 @@ async fn an_error_response_keeps_the_previous_snapshot() {
         stub.answer(status, body);
         let before = stub.hits();
         eventually("the poller polled again", || stub.hits() > before + 1).await;
-        assert!(registry.is_active(&address(A_HEX)), "{status}: the snapshot must survive");
+        assert!(
+            registry.is_active(&address(A_HEX)),
+            "{status}: the snapshot must survive"
+        );
         assert_eq!(registry.finalized_height(), Some(7));
     }
 
     // …and the recovery is a poll away, height and all.
     stub.answer("200 OK", snapshot_body(8, &[(A_HEX, true)]));
-    eventually("the snapshot refreshes", || registry.finalized_height() == Some(8)).await;
+    eventually("the snapshot refreshes", || {
+        registry.finalized_height() == Some(8)
+    })
+    .await;
 }
 
 /// A failure that PERSISTS is not survivable: once the installed snapshot is older than
@@ -77,11 +92,17 @@ async fn an_error_response_keeps_the_previous_snapshot() {
 async fn a_persistent_failure_ages_the_snapshot_out() {
     let stub = StubL2::spawn(snapshot_body(3, &[(A_HEX, true)])).await;
     let registry = start(&stub, Duration::from_millis(20), Duration::from_millis(150));
-    registry.wait_for_snapshot(Duration::from_secs(5)).await.expect("first snapshot");
+    registry
+        .wait_for_snapshot(Duration::from_secs(5))
+        .await
+        .expect("first snapshot");
     assert!(registry.is_active(&address(A_HEX)));
 
     stub.answer("200 OK", not_ready_body());
-    eventually("the snapshot goes stale", || !registry.is_active(&address(A_HEX))).await;
+    eventually("the snapshot goes stale", || {
+        !registry.is_active(&address(A_HEX))
+    })
+    .await;
     assert_eq!(
         registry.finalized_height(),
         Some(3),
@@ -90,7 +111,10 @@ async fn a_persistent_failure_ages_the_snapshot_out() {
 
     // A recovered endpoint un-stales it on the next poll.
     stub.answer("200 OK", snapshot_body(4, &[(A_HEX, true)]));
-    eventually("the registry admits again", || registry.is_active(&address(A_HEX))).await;
+    eventually("the registry admits again", || {
+        registry.is_active(&address(A_HEX))
+    })
+    .await;
 }
 
 /// `not ready` for the whole boot wait ⇒ no snapshot ⇒ the caller (the engine's phase 8)
@@ -125,7 +149,10 @@ async fn an_unreachable_endpoint_admits_nobody() {
     .expect("a valid URL");
     tokio::spawn(poller.run());
 
-    assert_eq!(registry.wait_for_snapshot(Duration::from_millis(200)).await, None);
+    assert_eq!(
+        registry.wait_for_snapshot(Duration::from_millis(200)).await,
+        None
+    );
     assert!(!registry.is_active(&address(A_HEX)));
 }
 
@@ -139,6 +166,9 @@ async fn an_unusable_url_is_refused_at_construction() {
     })
     .expect_err("must refuse")
     .to_string();
-    assert!(err.contains("l2.rpc_url"), "the error names the config key: {err}");
+    assert!(
+        err.contains("l2.rpc_url"),
+        "the error names the config key: {err}"
+    );
     assert!(err.contains("not http or https"), "{err}");
 }

@@ -14,7 +14,9 @@ use ark_bn254::Fr;
 use commonware_math::algebra::Random;
 use commonware_utils::Participant;
 
-use fp_core::{csprng, EpochStatus, FpSuite, GroupKey, PartialSignature, Point, PsoFpV1, Scalar, Sharing};
+use fp_core::{
+    csprng, EpochStatus, FpSuite, GroupKey, PartialSignature, Point, PsoFpV1, Scalar, Sharing,
+};
 use fp_node::FpNode;
 use fp_state::management::dkg::DealtKey;
 
@@ -30,8 +32,16 @@ type Var = <Suite as FpSuite>::Variant;
 #[derive(Debug)]
 #[allow(dead_code)]
 enum GatewayError {
-    InsufficientShards { epoch: u32, got: usize, need: usize },
-    ShardCountMismatch { node_id: u32, got: usize, expected: usize },
+    InsufficientShards {
+        epoch: u32,
+        got: usize,
+        need: usize,
+    },
+    ShardCountMismatch {
+        node_id: u32,
+        got: usize,
+        expected: usize,
+    },
     Combine(String),
 }
 
@@ -59,7 +69,10 @@ struct Gateway<S: FpSuite, B: NodeBackend<S>> {
 
 impl<S: FpSuite, B: NodeBackend<S>> Gateway<S, B> {
     fn new(backends: Vec<B>) -> Self {
-        Self { backends, _marker: PhantomData }
+        Self {
+            backends,
+            _marker: PhantomData,
+        }
     }
 
     fn combine(
@@ -68,13 +81,19 @@ impl<S: FpSuite, B: NodeBackend<S>> Gateway<S, B> {
         epoch: u32,
         blinded: &[Point<S>],
     ) -> Result<Vec<Point<S>>, GatewayError> {
-        let need = sharing.required::<S::Faults>() as usize;
+        let need = sharing.required() as usize;
         let m = blinded.len();
         let mut chosen: Vec<NodeResponse<S>> = Vec::with_capacity(need);
         for backend in &self.backends {
-            let Ok(resp) = backend.evaluate(epoch, blinded) else { continue };
+            let Ok(resp) = backend.evaluate(epoch, blinded) else {
+                continue;
+            };
             if resp.shards.len() != m {
-                return Err(GatewayError::ShardCountMismatch { node_id: resp.node_id, got: resp.shards.len(), expected: m });
+                return Err(GatewayError::ShardCountMismatch {
+                    node_id: resp.node_id,
+                    got: resp.shards.len(),
+                    expected: m,
+                });
             }
             chosen.push(resp);
             if chosen.len() == need {
@@ -82,15 +101,23 @@ impl<S: FpSuite, B: NodeBackend<S>> Gateway<S, B> {
             }
         }
         if chosen.len() < need {
-            return Err(GatewayError::InsufficientShards { epoch, got: chosen.len(), need });
+            return Err(GatewayError::InsufficientShards {
+                epoch,
+                got: chosen.len(),
+                need,
+            });
         }
         let mut combined = Vec::with_capacity(m);
         for j in 0..m {
             let partials: Vec<PartialSignature<S::Variant>> = chosen
                 .iter()
-                .map(|r| PartialSignature { index: Participant::new(r.node_id), value: r.shards[j] })
+                .map(|r| PartialSignature {
+                    index: Participant::new(r.node_id),
+                    value: r.shards[j],
+                })
                 .collect();
-            let sigma = S::combine(sharing, &partials).map_err(|e| GatewayError::Combine(format!("{e:?}")))?;
+            let sigma = S::combine(sharing, &partials)
+                .map_err(|e| GatewayError::Combine(format!("{e:?}")))?;
             combined.push(sigma);
         }
         Ok(combined)
@@ -103,9 +130,19 @@ struct LocalNode {
 }
 
 impl NodeBackend<Suite> for LocalNode {
-    fn evaluate(&self, epoch: u32, blinded: &[Point<Suite>]) -> Result<NodeResponse<Suite>, BackendError> {
-        let shards = self.node.evaluate(epoch, 0, blinded).map_err(|e| Box::new(e) as BackendError)?;
-        Ok(NodeResponse { node_id: shards.node_id, shards: shards.shards })
+    fn evaluate(
+        &self,
+        epoch: u32,
+        blinded: &[Point<Suite>],
+    ) -> Result<NodeResponse<Suite>, BackendError> {
+        let shards = self
+            .node
+            .evaluate(epoch, 0, blinded)
+            .map_err(|e| Box::new(e) as BackendError)?;
+        Ok(NodeResponse {
+            node_id: shards.node_id,
+            shards: shards.shards,
+        })
     }
 }
 
@@ -161,9 +198,15 @@ impl InProcessOprf {
     /// One OS-seeded [`csprng`] is minted per call and its stream drives every `rho` in the
     /// batch. Even though this backend is test-only, `rho` must stay unpredictable for it to
     /// be a faithful reference for the deployed path — never seed it deterministically.
-    fn fingerprint_batch_sync(&self, epoch: u32, preimages: &[Vec<u8>]) -> Result<Vec<Fr>, OprfBackendError> {
-        let committee =
-            self.committees.get(&epoch).ok_or(OprfBackendError::UnknownEpoch { epoch })?;
+    fn fingerprint_batch_sync(
+        &self,
+        epoch: u32,
+        preimages: &[Vec<u8>],
+    ) -> Result<Vec<Fr>, OprfBackendError> {
+        let committee = self
+            .committees
+            .get(&epoch)
+            .ok_or(OprfBackendError::UnknownEpoch { epoch })?;
         let mut rng = csprng();
         let mut rhos = Vec::with_capacity(preimages.len());
         let mut blinded = Vec::with_capacity(preimages.len());
@@ -182,11 +225,13 @@ impl InProcessOprf {
         for (j, sigma) in combined.iter().enumerate() {
             // The aggregator is untrusted — re-check σ against the finalized PK_e.
             if !Suite::verify_combined(pk_e, &blinded[j], sigma) {
-                return Err(OprfBackendError::Failed("combined signature failed PK_e verification".into()));
+                return Err(OprfBackendError::Failed(
+                    "combined signature failed PK_e verification".into(),
+                ));
             }
             let kp = Suite::unblind(sigma, &rhos[j]);
-            let f =
-                Suite::finalize(&kp).map_err(|e| OprfBackendError::Failed(format!("finalize failed: {e:?}")))?;
+            let f = Suite::finalize(&kp)
+                .map_err(|e| OprfBackendError::Failed(format!("finalize failed: {e:?}")))?;
             out.push(f);
         }
         Ok(out)
@@ -202,18 +247,29 @@ impl InProcessOprf {
     /// that is the `"H"` frame's whole purpose. The artefact produced is identical; only the
     /// "who derives the message" property is not exercised by this backend, and it is
     /// exercised by fp-p2p's own seal-handle round tests.
-    fn sign_handle_sync(&self, fs_epoch: u32, message: &[u8]) -> Result<HandleCertificate, OprfBackendError> {
-        let committee = self.committees.get(&fs_epoch).ok_or(OprfBackendError::UnknownEpoch { epoch: fs_epoch })?;
+    fn sign_handle_sync(
+        &self,
+        fs_epoch: u32,
+        message: &[u8],
+    ) -> Result<HandleCertificate, OprfBackendError> {
+        let committee = self
+            .committees
+            .get(&fs_epoch)
+            .ok_or(OprfBackendError::UnknownEpoch { epoch: fs_epoch })?;
         let point = Suite::handle_point(message);
         let combined = committee
             .att_gateway
             .combine(&committee.att_sharing, fs_epoch, &[point])
             .map_err(|e| OprfBackendError::Failed(format!("handle combine failed: {e:?}")))?;
-        let signature = *combined.first().ok_or_else(|| OprfBackendError::Failed("no handle signature".into()))?;
+        let signature = *combined
+            .first()
+            .ok_or_else(|| OprfBackendError::Failed("no handle signature".into()))?;
         let pk_att: &GroupKey<Suite> = committee.att_sharing.public();
         // The seam's contract: never return a certificate this node could not verify.
         if !Suite::verify_handle(pk_att, message, &signature) {
-            return Err(OprfBackendError::Failed("handle signature failed PK_att verification".into()));
+            return Err(OprfBackendError::Failed(
+                "handle signature failed PK_att verification".into(),
+            ));
         }
         Ok(HandleCertificate {
             group_key: Suite::compress_key(pk_att),
@@ -226,7 +282,11 @@ impl InProcessOprf {
 impl OprfBackend for InProcessOprf {
     // Wholly synchronous (the in-process gateway needs no I/O); an immediately-ready
     // future satisfies the async seam.
-    async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfBackendError> {
+    async fn fingerprint_batch(
+        &self,
+        epoch: u32,
+        preimages: Vec<Vec<u8>>,
+    ) -> Result<Vec<Fr>, OprfBackendError> {
         self.fingerprint_batch_sync(epoch, &preimages)
     }
 

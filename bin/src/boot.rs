@@ -128,17 +128,14 @@ impl BootPlan {
             // 4. DIRECTORY WITHOUT SHARE — also the migration case.
             (true, false) => BootPlan::Halt(artifacts.halt_directory_without_share(epoch, &d)),
             // 3. SHARE WITHOUT DIRECTORY (or a disjoint pair).
-            (false, true) => {
-                BootPlan::Halt(artifacts.halt_share_without_directory(epoch, &p, &d))
-            }
+            (false, true) => BootPlan::Halt(artifacts.halt_share_without_directory(epoch, &p, &d)),
             (false, false) if both.is_empty() => {
                 BootPlan::Halt(artifacts.halt_share_without_directory(epoch, &p, &d))
             }
             // 2. BOTH AND CONSISTENT — the rejoin path.
             (false, false) => {
                 for record in persisted.iter().filter(|r| both.contains(&r.generation)) {
-                    if let Err(msg) = Self::cross_check(record, dir, epoch, my_pk, day, artifacts)
-                    {
+                    if let Err(msg) = Self::cross_check(record, dir, epoch, my_pk, day, artifacts) {
                         return BootPlan::Halt(msg);
                     }
                 }
@@ -157,7 +154,11 @@ impl BootPlan {
                          becomes usable when that generation finalizes."
                     );
                 }
-                BootPlan::Rejoin { generations: p, install_view, reshare_from }
+                BootPlan::Rejoin {
+                    generations: p,
+                    install_view,
+                    reshare_from,
+                }
             }
         }
     }
@@ -293,29 +294,41 @@ pub struct Artifacts {
 impl Artifacts {
     /// Name the artifacts for node `index` under `storage_dir`.
     pub fn new(storage_dir: impl Into<PathBuf>, index: u32) -> Self {
-        Self { storage_dir: storage_dir.into(), store_prefix: format!("fs-st-{index}") }
+        Self {
+            storage_dir: storage_dir.into(),
+            store_prefix: format!("fs-st-{index}"),
+        }
     }
 
     /// The path of one persisted share (operator text only — reads/writes go through
     /// [`crate::sharefile`]).
     fn share_path(&self, epoch: u32, generation: u32) -> PathBuf {
-        self.storage_dir.join(format!("share-e{epoch}-g{generation}.bin"))
+        self.storage_dir
+            .join(format!("share-e{epoch}-g{generation}.bin"))
     }
 
     /// Operator-facing glob for this epoch's share files.
     fn share_glob(&self, epoch: u32) -> String {
-        self.storage_dir.join(format!("share-e{epoch}-g*.bin")).display().to_string()
+        self.storage_dir
+            .join(format!("share-e{epoch}-g*.bin"))
+            .display()
+            .to_string()
     }
 
     /// Operator-facing glob for the FS store partitions that carry the management snapshot.
     fn store_glob(&self) -> String {
-        self.storage_dir.join(format!("{}_ckpt", self.store_prefix)).display().to_string()
+        self.storage_dir
+            .join(format!("{}_ckpt", self.store_prefix))
+            .display()
+            .to_string()
     }
 
     /// `P` present, `D` absent (or disjoint) — the share has no directory record to serve under.
     fn halt_share_without_directory(&self, epoch: u32, p: &[u32], d: &[u32]) -> String {
-        let found: Vec<String> =
-            p.iter().map(|g| self.share_path(epoch, *g).display().to_string()).collect();
+        let found: Vec<String> = p
+            .iter()
+            .map(|g| self.share_path(epoch, *g).display().to_string())
+            .collect();
         let held = if d.is_empty() {
             "no record at all for this epoch".to_string()
         } else {
@@ -334,7 +347,10 @@ impl Artifacts {
              fresh committee-wide DKG. Do not delete only one.",
             found.join(", "),
             store = self.store_glob(),
-            store_all = self.storage_dir.join(format!("{}_*", self.store_prefix)).display(),
+            store_all = self
+                .storage_dir
+                .join(format!("{}_*", self.store_prefix))
+                .display(),
             dir = self.storage_dir.display(),
             shares = self.share_glob(epoch),
         )
@@ -438,8 +454,7 @@ impl BootDecision {
         artifacts: &Artifacts,
     ) -> Result<Self, String> {
         let recovered: BTreeSet<u32> = dir.latest_generations().keys().copied().collect();
-        let (to_dkg, already_finalized) =
-            schedule::partition_boot_epochs(boot_epochs, &recovered);
+        let (to_dkg, already_finalized) = schedule::partition_boot_epochs(boot_epochs, &recovered);
         let mut rejoins = BTreeMap::new();
         for &epoch in boot_epochs {
             if canonical_window(epoch).1 < day {
@@ -455,10 +470,24 @@ impl BootDecision {
             match BootPlan::decide(&records, dir, epoch, my_pk, day, artifacts) {
                 BootPlan::RunDkg => {
                     // Neither artifact ⇒ not recovered ⇒ the partition's to_dkg half.
-                    debug_assert!(to_dkg.contains(&epoch), "RunDkg outside the to_dkg partition");
+                    debug_assert!(
+                        to_dkg.contains(&epoch),
+                        "RunDkg outside the to_dkg partition"
+                    );
                 }
-                BootPlan::Rejoin { install_view, reshare_from, .. } => {
-                    rejoins.insert(epoch, RejoinEpoch { records, install_view, reshare_from });
+                BootPlan::Rejoin {
+                    install_view,
+                    reshare_from,
+                    ..
+                } => {
+                    rejoins.insert(
+                        epoch,
+                        RejoinEpoch {
+                            records,
+                            install_view,
+                            reshare_from,
+                        },
+                    );
                 }
                 BootPlan::Halt(msg) => return Err(msg),
             }
@@ -746,8 +775,12 @@ pub fn serving_transition(
     held: &[u32],
     relay_only: &BTreeSet<u32>,
 ) -> BTreeMap<u32, EpochServing> {
-    let epochs: BTreeSet<u32> =
-        prev.keys().chain(verdicts.keys()).chain(relay_only.iter()).copied().collect();
+    let epochs: BTreeSet<u32> = prev
+        .keys()
+        .chain(verdicts.keys())
+        .chain(relay_only.iter())
+        .copied()
+        .collect();
     epochs
         .into_iter()
         .map(|e| {
@@ -785,6 +818,7 @@ mod tests {
     use fp_state::management::canonical_window;
     use rand::{rngs::StdRng, SeedableRng};
 
+    use crate::engine::wiring::relay_only_for;
     use crate::sharefile;
 
     type Members = Vec<(u32, String, IdentityPublic<Suite>)>;
@@ -801,15 +835,16 @@ mod tests {
 
     fn committee(seed: u64, n: usize, epoch: u32, generation: u32) -> Committee {
         let mut rng = StdRng::seed_from_u64(seed);
-        let keys: Vec<ed25519::PrivateKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut rng)).collect();
+        let keys: Vec<ed25519::PrivateKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut rng))
+            .collect();
         let players: Set<ed25519::PublicKey> =
             Set::try_from(keys.iter().map(|k| k.public_key()).collect::<Vec<_>>()).expect("set");
         let (output, shares) =
-            deal::<Var, ed25519::PublicKey, N3f1>(&mut rng, Mode::default(), players.clone())
+            deal::<Var, ed25519::PublicKey, N3f1>(&mut rng, Mode::NonZeroCounter, players.clone())
                 .expect("deal");
         let (att_output, att_shares) =
-            deal::<Var, ed25519::PublicKey, N3f1>(&mut rng, Mode::default(), players.clone())
+            deal::<Var, ed25519::PublicKey, N3f1>(&mut rng, Mode::NonZeroCounter, players.clone())
                 .expect("deal");
         // `deal` indexes players by their SORTED position, exactly as `node_set` does, so member
         // `i` here is the holder of share index `i` — the invariant cross-check 3 relies on.
@@ -834,18 +869,32 @@ mod tests {
         // Keys sorted the same way as the members, so `keys_sorted[i]` owns share index `i`.
         let mut by_pk: Vec<ed25519::PrivateKey> = keys;
         by_pk.sort_by_key(|k| k.public_key());
-        Committee { keys: by_pk, records, members, sharing, att_sharing }
+        Committee {
+            keys: by_pk,
+            records,
+            members,
+            sharing,
+            att_sharing,
+        }
     }
 
     fn a_directory(c: &Committee, epoch: u32, generations: &[u32]) -> EpochDirectory<Suite> {
         let (opens, expires) = canonical_window(epoch);
         let mut dir = EpochDirectory::<Suite>::new();
         for g in generations {
-            dir.finalize_epoch(epoch, *g, &c.sharing, &c.att_sharing, &c.members, opens, expires)
-                .expect("finalize")
-                .is_yes()
-                .then_some(())
-                .expect("a fresh generation mutates the directory");
+            dir.finalize_epoch(
+                epoch,
+                *g,
+                &c.sharing,
+                &c.att_sharing,
+                &c.members,
+                opens,
+                expires,
+            )
+            .expect("finalize")
+            .is_yes()
+            .then_some(())
+            .expect("a fresh generation mutates the directory");
         }
         dir
     }
@@ -877,7 +926,11 @@ mod tests {
         let plan = BootPlan::decide(&c.records[2..3], &dir, EPOCH, &me, day(), &artifacts());
         assert_eq!(
             plan,
-            BootPlan::Rejoin { generations: vec![0], install_view: 0, reshare_from: 0 },
+            BootPlan::Rejoin {
+                generations: vec![0],
+                install_view: 0,
+                reshare_from: 0
+            },
             "a share matching the restored directory must rejoin, not re-DKG"
         );
     }
@@ -896,8 +949,14 @@ mod tests {
             msg.contains("holds a DKG SHARE but the management directory has no matching"),
             "{msg}"
         );
-        assert!(msg.contains("share-e11-g0.bin"), "must name the share file: {msg}");
-        assert!(msg.contains("fs-st-0_ckpt"), "must name the FS store partition: {msg}");
+        assert!(
+            msg.contains("share-e11-g0.bin"),
+            "must name the share file: {msg}"
+        );
+        assert!(
+            msg.contains("fs-st-0_ckpt"),
+            "must name the FS store partition: {msg}"
+        );
         assert!(msg.contains("Missing"), "must say which is missing: {msg}");
     }
 
@@ -910,9 +969,18 @@ mod tests {
             panic!("a directory with no share must halt")
         };
         assert!(msg.contains("holds NO DKG SHARE"), "{msg}");
-        assert!(msg.contains("share-e11-g*.bin"), "must name the share files: {msg}");
-        assert!(msg.contains("fs-st-0_ckpt"), "must name the FS store partition: {msg}");
-        assert!(msg.contains("MIGRATION"), "the migration remedy must be spelled out: {msg}");
+        assert!(
+            msg.contains("share-e11-g*.bin"),
+            "must name the share files: {msg}"
+        );
+        assert!(
+            msg.contains("fs-st-0_ckpt"),
+            "must name the FS store partition: {msg}"
+        );
+        assert!(
+            msg.contains("MIGRATION"),
+            "the migration remedy must be spelled out: {msg}"
+        );
         // The two halts must be distinguishable at a glance.
         let other = artifacts().halt_share_without_directory(EPOCH, &[0], &[]);
         assert_ne!(msg, other);
@@ -968,7 +1036,11 @@ mod tests {
         let plan = BootPlan::decide(&persisted, &dir, EPOCH, &me, day(), &artifacts());
         assert_eq!(
             plan,
-            BootPlan::Rejoin { generations: vec![0, 1], install_view: 0, reshare_from: 1 },
+            BootPlan::Rejoin {
+                generations: vec![0, 1],
+                install_view: 0,
+                reshare_from: 1
+            },
             "the pinned view is max(P ∩ D) but the reshare chain resumes from max(P)"
         );
     }
@@ -987,7 +1059,10 @@ mod tests {
             panic!("a share from another DKG must halt")
         };
         assert!(msg.contains("SPLIT BRAIN, caught locally"), "{msg}");
-        assert!(msg.contains("share-e11-g0.bin"), "must name the share file: {msg}");
+        assert!(
+            msg.contains("share-e11-g0.bin"),
+            "must name the share file: {msg}"
+        );
     }
 
     #[test]
@@ -1026,7 +1101,10 @@ mod tests {
             panic!("a sibling host's share must halt")
         };
         assert!(msg.contains("COPIED FROM ANOTHER HOST"), "{msg}");
-        assert!(msg.contains(&me.to_string()), "must name this process's identity: {msg}");
+        assert!(
+            msg.contains(&me.to_string()),
+            "must name this process's identity: {msg}"
+        );
     }
 
     fn a_pk() -> PublicKey {
@@ -1061,7 +1139,10 @@ mod tests {
             vec![EPOCH - 1],
             "the epoch with NEITHER artifact stays a driver boot round"
         );
-        assert_eq!(decision.rejoins.keys().copied().collect::<Vec<_>>(), vec![EPOCH]);
+        assert_eq!(
+            decision.rejoins.keys().copied().collect::<Vec<_>>(),
+            vec![EPOCH]
+        );
         let rejoin = &decision.rejoins[&EPOCH];
         assert_eq!((rejoin.install_view, rejoin.reshare_from), (0, 0));
         assert_eq!(
@@ -1083,9 +1164,14 @@ mod tests {
     fn a_halt_anywhere_in_the_boot_set_halts_the_whole_boot() {
         let c = committee(11, 4, EPOCH, 0);
         let dir = a_directory(&c, EPOCH, &[0]);
-        let Err(err) =
-            BootDecision::decide(&[EPOCH], BTreeMap::new(), &dir, &a_pk(), day(), &artifacts())
-        else {
+        let Err(err) = BootDecision::decide(
+            &[EPOCH],
+            BTreeMap::new(),
+            &dir,
+            &a_pk(),
+            day(),
+            &artifacts(),
+        ) else {
             panic!("a directory-without-share epoch must halt the whole boot")
         };
         assert!(err.contains("holds NO DKG SHARE"), "{err}");
@@ -1113,7 +1199,10 @@ mod tests {
         )
         .expect("a directory tombstone for an EXPIRED epoch must not halt the boot");
         assert!(decision.rejoins.is_empty());
-        assert!(decision.to_dkg.is_empty(), "an expired finalized epoch is never a DKG target");
+        assert!(
+            decision.to_dkg.is_empty(),
+            "an expired finalized epoch is never a DKG target"
+        );
 
         // Both artifacts (expired while the node was down): still skipped — never rejoined.
         let me = c.keys[1].public_key();
@@ -1129,16 +1218,22 @@ mod tests {
         let decision =
             BootDecision::decide(&[EPOCH], persisted, &dir, &me, expired_day, &artifacts())
                 .expect("an expired epoch with both artifacts must not halt either");
-        assert!(decision.rejoins.is_empty(), "an expired epoch is never rejoined");
+        assert!(
+            decision.rejoins.is_empty(),
+            "an expired epoch is never rejoined"
+        );
 
         // …and on the day it expires it is still in-window (the boundary is INCLUSIVE), so
         // the same pair rejoins.
         let last_day = canonical_window(EPOCH).1;
         let persisted = BTreeMap::from([(EPOCH, vec![mine()])]);
-        let decision =
-            BootDecision::decide(&[EPOCH], persisted, &dir, &me, last_day, &artifacts())
-                .expect("in-window through the last day");
-        assert_eq!(decision.rejoins.len(), 1, "expires_day itself is still in-window");
+        let decision = BootDecision::decide(&[EPOCH], persisted, &dir, &me, last_day, &artifacts())
+            .expect("in-window through the last day");
+        assert_eq!(
+            decision.rejoins.len(),
+            1,
+            "expires_day itself is still in-window"
+        );
     }
 
     // ----- the expiry ordering -----
@@ -1195,7 +1290,9 @@ mod tests {
     /// The share files of `epoch` present under `dir`, by name — a plain `read_dir`, so the
     /// assertion is against the filesystem and nothing else.
     fn on_disk(dir: &Path, epoch: u32) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
         let mut names: Vec<String> = entries
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -1226,20 +1323,46 @@ mod tests {
         let att4 = fp_types::att_round(fp_types::key_round(4, 0));
         let t4att = sharefile::transcript_path(&dir, att4, &[0xAD; 32]);
         let t8 = sharefile::transcript_path(&dir, fp_types::key_round(8, 0), &[0xCC; 32]);
-        store.persist_log(fp_types::key_round(4, 0), &[0xAA; 32], b"pinned log").expect("fixture");
-        store.persist_log(fp_types::key_round(4, 1), &[0xBB; 32], b"pinned log").expect("fixture");
-        store.persist_log(att4, &[0xAD; 32], b"pinned attestation log").expect("fixture");
-        store.persist_log(fp_types::key_round(8, 0), &[0xCC; 32], b"pinned log").expect("fixture");
-        assert!(t4a.exists() && t4b.exists() && t4att.exists() && t8.exists(), "transcript fixtures on disk");
-        let rec = Recorder { calls: Rc::default(), dir: dir.clone(), fail: false };
+        store
+            .persist_log(fp_types::key_round(4, 0), &[0xAA; 32], b"pinned log")
+            .expect("fixture");
+        store
+            .persist_log(fp_types::key_round(4, 1), &[0xBB; 32], b"pinned log")
+            .expect("fixture");
+        store
+            .persist_log(att4, &[0xAD; 32], b"pinned attestation log")
+            .expect("fixture");
+        store
+            .persist_log(fp_types::key_round(8, 0), &[0xCC; 32], b"pinned log")
+            .expect("fixture");
+        assert!(
+            t4a.exists() && t4b.exists() && t4att.exists() && t8.exists(),
+            "transcript fixtures on disk"
+        );
+        let rec = Recorder {
+            calls: Rc::default(),
+            dir: dir.clone(),
+            fail: false,
+        };
         let calls = rec.calls.clone();
         let mut expiry = Expiry::new();
 
         let held = expiry.expiry_action(BTreeMap::from([(4, EpochStatus::Live)]), &rec, &rec);
         assert!(held.is_empty(), "Live is forwarded");
-        assert_eq!(&*calls.borrow(), &["mailbox:4:Live"], "no disk touch while Live");
-        assert_eq!(on_disk(&dir, 4).len(), 2, "a Live epoch must not erase anything");
-        assert!(t4a.exists() && t4b.exists() && t4att.exists(), "a Live epoch's transcripts stay");
+        assert_eq!(
+            &*calls.borrow(),
+            &["mailbox:4:Live"],
+            "no disk touch while Live"
+        );
+        assert_eq!(
+            on_disk(&dir, 4).len(),
+            2,
+            "a Live epoch must not erase anything"
+        );
+        assert!(
+            t4a.exists() && t4b.exists() && t4att.exists(),
+            "a Live epoch's transcripts stay"
+        );
 
         let held = expiry.expiry_action(BTreeMap::from([(4, EpochStatus::Expired)]), &rec, &rec);
         assert!(held.is_empty());
@@ -1256,7 +1379,10 @@ mod tests {
             !t4a.exists() && !t4b.exists() && !t4att.exists(),
             "no transcript of an expired epoch's rounds, on either lane, may remain ON DISK"
         );
-        assert!(t8.exists(), "another epoch's transcripts are untouched by the erase");
+        assert!(
+            t8.exists(),
+            "another epoch's transcripts are untouched by the erase"
+        );
 
         // One-shot: the verdict re-fires every height; the glob must not be walked forever and
         // the view is retired exactly once.
@@ -1278,7 +1404,11 @@ mod tests {
     fn a_failed_disk_erase_keeps_the_in_memory_share() {
         let dir = scratch("expiry-fail");
         a_persisted(&dir, 9, 0);
-        let rec = Recorder { calls: Rc::default(), dir: dir.clone(), fail: true };
+        let rec = Recorder {
+            calls: Rc::default(),
+            dir: dir.clone(),
+            fail: true,
+        };
         let calls = rec.calls.clone();
         let mut expiry = Expiry::new();
 
@@ -1308,7 +1438,10 @@ mod tests {
             &["disk:9", "mailbox:8:Live"],
             "the healthy epoch's verdict must not be held hostage by the failing one"
         );
-        assert!(!on_disk(&dir, 9).is_empty(), "the failing epoch's file survives to retry");
+        assert!(
+            !on_disk(&dir, 9).is_empty(),
+            "the failing epoch's file survives to retry"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1350,7 +1483,10 @@ mod tests {
     fn missing_from_verdicts_never_demotes() {
         let prev = served(&[(7, EpochServing::Pending), (8, EpochServing::Live)]);
         let next = serving_transition(&prev, &BTreeMap::new(), &[], &BTreeSet::new());
-        assert_eq!(next, prev, "absence from a verdict map carries no information");
+        assert_eq!(
+            next, prev,
+            "absence from a verdict map carries no information"
+        );
     }
 
     /// The one true back-edge: a relay-only epoch holds RelayOnly even under a Live verdict
@@ -1359,16 +1495,74 @@ mod tests {
     #[test]
     fn relay_only_goes_live_only_on_a_share_install() {
         let live_verdict = BTreeMap::from([(9, EpochStatus::Live)]);
-        let seeded: BTreeSet<u32> = [9].into_iter().collect();
-        let next = serving_transition(&BTreeMap::new(), &live_verdict, &[], &seeded);
+        // Derived the way the bridge derives it — from the share material this host holds —
+        // rather than hand-seeded, so the test covers the derivation and not just the
+        // transition table.
+        let mut have_shares = BTreeSet::new();
+        let relay_only = relay_only_for(&live_verdict, &have_shares);
+        let next = serving_transition(&BTreeMap::new(), &live_verdict, &[], &relay_only);
         assert_eq!(
             next,
             served(&[(9, EpochServing::RelayOnly)]),
             "a Live verdict must not override a missing share"
         );
-        // The driver's reshare round installs a share → the bridge clears the set → Live.
-        let next = serving_transition(&next, &live_verdict, &[], &BTreeSet::new());
+        // The driver's reshare round installs a share → the feed adds it → Live.
+        have_shares.insert(9);
+        let relay_only = relay_only_for(&live_verdict, &have_shares);
+        let next = serving_transition(&next, &live_verdict, &[], &relay_only);
         assert_eq!(next, served(&[(9, EpochServing::Live)]));
+    }
+
+    /// The regression [`relay_only_for`] exists for: an epoch whose window opens AFTER boot.
+    ///
+    /// Boot's decision only covers `boot_epochs`, so a set seeded there could never name a
+    /// later epoch. When the calendar opened one, the directory published a Live verdict for
+    /// it, the transition found it absent from the set and resolved it to `Live`, and the
+    /// node advertised a committee for an epoch it held no share for — every request then
+    /// failed with "no committee serving epoch N" while the node reported itself healthy.
+    ///
+    /// Deriving the set from share material each tick is what makes the later epoch nameable.
+    #[test]
+    fn an_epoch_opening_after_boot_is_relay_only_until_its_share_arrives() {
+        // Boot saw epoch 0 only, and this host holds its share.
+        let mut have_shares: BTreeSet<u32> = [0].into_iter().collect();
+        let mut serving = served(&[(0, EpochServing::Live)]);
+
+        // The day rolls and the directory publishes epoch 1 as Live as well. Nothing about
+        // epoch 1 was known at boot.
+        let verdicts = BTreeMap::from([(0, EpochStatus::Live), (1, EpochStatus::Live)]);
+        let relay_only = relay_only_for(&verdicts, &have_shares);
+        assert_eq!(
+            relay_only,
+            [1].into_iter().collect::<BTreeSet<u32>>(),
+            "the rollover epoch has no share here and must be named relay-only"
+        );
+        serving = serving_transition(&serving, &verdicts, &[], &relay_only);
+        assert_eq!(
+            serving,
+            served(&[(0, EpochServing::Live), (1, EpochServing::RelayOnly)]),
+            "the node must relay for the rollover epoch, never advertise it as served"
+        );
+
+        // A reshare round admits this host: the ShareInstalled feed grows the set → Live.
+        have_shares.insert(1);
+        let relay_only = relay_only_for(&verdicts, &have_shares);
+        serving = serving_transition(&serving, &verdicts, &[], &relay_only);
+        assert_eq!(
+            serving,
+            served(&[(0, EpochServing::Live), (1, EpochServing::Live)])
+        );
+    }
+
+    /// An expired epoch this host never held is Expired, not RelayOnly — `relay_only_for`
+    /// leaves expired verdicts out so the S4 tombstone reads cleanly.
+    #[test]
+    fn relay_only_for_omits_expired_epochs() {
+        let verdicts = BTreeMap::from([(3, EpochStatus::Expired), (4, EpochStatus::Live)]);
+        assert_eq!(
+            relay_only_for(&verdicts, &BTreeSet::new()),
+            [4].into_iter().collect::<BTreeSet<u32>>()
+        );
     }
 
     /// An expired relay-only epoch is Expired, not RelayOnly: nothing was ever held for it
@@ -1400,17 +1594,39 @@ mod tests {
         let on_disk: BTreeSet<u32> = [0u32, 1].into_iter().collect();
         let cases: &[(u64, &[u32], &str)] = &[
             (G, &[], "at genesis nothing is due"),
-            (G + e0_expires * 86_400, &[], "inside epoch 0's expiry day: not due"),
-            (deadline0 - 1, &[], "one second before the deadline: not due"),
-            (deadline0, &[0], "at the deadline exactly: epoch 0 due, epoch 1 not"),
-            (deadline0 + 7 * 86_400, &[0, 1], "a week later epoch 1's deadline passed too"),
+            (
+                G + e0_expires * 86_400,
+                &[],
+                "inside epoch 0's expiry day: not due",
+            ),
+            (
+                deadline0 - 1,
+                &[],
+                "one second before the deadline: not due",
+            ),
+            (
+                deadline0,
+                &[0],
+                "at the deadline exactly: epoch 0 due, epoch 1 not",
+            ),
+            (
+                deadline0 + 7 * 86_400,
+                &[0, 1],
+                "a week later epoch 1's deadline passed too",
+            ),
         ];
         for &(now, want, note) in cases {
-            let got: Vec<u32> =
-                s4_backstop_verdicts(&on_disk, &cal, now, M).keys().copied().collect();
+            let got: Vec<u32> = s4_backstop_verdicts(&on_disk, &cal, now, M)
+                .keys()
+                .copied()
+                .collect();
             assert_eq!(got, want, "{note}");
             for (_, s) in s4_backstop_verdicts(&on_disk, &cal, now, M) {
-                assert_eq!(s, EpochStatus::Expired, "backstop verdicts are always Expired");
+                assert_eq!(
+                    s,
+                    EpochStatus::Expired,
+                    "backstop verdicts are always Expired"
+                );
             }
         }
         // Only what is on disk is ever named: epoch 0 absent from the disk set → absent

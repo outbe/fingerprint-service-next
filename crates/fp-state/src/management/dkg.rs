@@ -28,7 +28,7 @@
 use std::collections::BTreeMap;
 
 use commonware_cryptography::bls12381::{
-    dkg::feldman_desmedt::{Dealer, Info, Logs, Output, Player, Verdict},
+    dkg::feldman_desmedt::{Dealer, Info, Logs, Output, Player, Reveal},
     primitives::{group::Share, sharing::Mode},
 };
 use commonware_cryptography::Signer;
@@ -137,14 +137,21 @@ impl<S: FpSuite> LocalCommittee<S> {
                         CommitteeError::Dkg(format!("reshare: no current member at index {i}"))
                     })?;
                     player_keys.push(node.key.clone());
-                    dealers.push((node.key.clone(), Some(node.share.clone()), Some(node.att_share.clone())));
+                    dealers.push((
+                        node.key.clone(),
+                        Some(node.share.clone()),
+                        Some(node.att_share.clone()),
+                    ));
                 }
                 MemberSpec::New => player_keys.push(S::Identity::random(&mut *rng)),
             }
         }
         let need = self.output.quorum::<S::Faults>() as usize;
         if dealers.len() < need {
-            return Err(CommitteeError::NotEnoughContinuingMembers { have: dealers.len(), need });
+            return Err(CommitteeError::NotEnoughContinuingMembers {
+                have: dealers.len(),
+                need,
+            });
         }
         Self::run_round(
             rng,
@@ -196,23 +203,42 @@ impl<S: FpSuite> LocalCommittee<S> {
         dealers: &[(S::Identity, Option<Share>, Option<Share>)],
         players: &[S::Identity],
     ) -> Result<Self, CommitteeError> {
-        let oprf_dealers: Vec<(S::Identity, Option<Share>)> =
-            dealers.iter().map(|(k, s, _)| (k.clone(), s.clone())).collect();
-        let att_dealers: Vec<(S::Identity, Option<Share>)> =
-            dealers.iter().map(|(k, _, a)| (k.clone(), a.clone())).collect();
+        let oprf_dealers: Vec<(S::Identity, Option<Share>)> = dealers
+            .iter()
+            .map(|(k, s, _)| (k.clone(), s.clone()))
+            .collect();
+        let att_dealers: Vec<(S::Identity, Option<Share>)> = dealers
+            .iter()
+            .map(|(k, _, a)| (k.clone(), a.clone()))
+            .collect();
         let oprf = Self::run_lane(rng, namespace, round, previous, &oprf_dealers, players)?;
-        let att = Self::run_lane(rng, &att_namespace(namespace), round, previous_att, &att_dealers, players)?;
+        let att = Self::run_lane(
+            rng,
+            &att_namespace(namespace),
+            round,
+            previous_att,
+            &att_dealers,
+            players,
+        )?;
 
         let mut nodes: Vec<Node<S>> = players
             .iter()
             .filter_map(|k| {
                 let pk = k.public_key();
-                Some(Node { key: k.clone(), share: oprf.shares.get(&pk)?.clone(), att_share: att.shares.get(&pk)?.clone() })
+                Some(Node {
+                    key: k.clone(),
+                    share: oprf.shares.get(&pk)?.clone(),
+                    att_share: att.shares.get(&pk)?.clone(),
+                })
             })
             .collect();
         nodes.sort_by_key(|n| n.share.index);
 
-        Ok(Self { output: oprf.output, att_output: att.output, nodes })
+        Ok(Self {
+            output: oprf.output,
+            att_output: att.output,
+            nodes,
+        })
     }
 
     /// One lane's Feldman–Desmedt round.
@@ -239,7 +265,10 @@ impl<S: FpSuite> LocalCommittee<S> {
             namespace,
             round,
             previous,
-            Mode::default(),
+            Mode::NonZeroCounter,
+            // Reveal threshold from the contributor set (2026.9 added the
+            // parameter; the deprecated V0 counts the new player set).
+            Reveal::V1,
             dealer_set,
             player_set,
         )
@@ -265,13 +294,13 @@ impl<S: FpSuite> LocalCommittee<S> {
                 .map_err(|e| CommitteeError::Dkg(format!("dealer start: {e:?}")))?;
             for (player_pk, priv_msg) in priv_msgs {
                 if let Some(player) = player_map.get_mut(&player_pk) {
-                    // `Verdict::Valid` is exactly commonware 2026.5's `Some`: that API returned
-                    // `None` for every case 2026.7 now splits into `Skip` (already have this
-                    // dealer's view) and `Fault` (unknown dealer / bad pub_msg / bad priv_msg), so
-                    // ignoring both preserves the prior behaviour precisely. This is a
-                    // single-process trusted-dealer simulation, so neither is reachable here;
-                    // penalising a `Fault` belongs to the real DKG in `fp_p2p::Ceremony`.
-                    if let Verdict::Valid(ack) = player.dealer_message::<S::Faults>(
+                    // 2026.9 went back to `Result<Option<_>, _>`: `Ok(None)` is a
+                    // duplicate view and `Err` a rejected message. Ignoring both
+                    // preserves the prior behaviour. This is a single-process
+                    // trusted-dealer simulation, so neither is reachable here;
+                    // acting on a rejection belongs to the real DKG in
+                    // `fp_p2p::Ceremony`.
+                    if let Ok(Some(ack)) = player.dealer_message::<S::Faults>(
                         dealer_key.public_key(),
                         pub_msg.clone(),
                         priv_msg,
@@ -300,7 +329,10 @@ impl<S: FpSuite> LocalCommittee<S> {
             share_by_pk.insert(pk, share);
         }
         let output = output.ok_or_else(|| CommitteeError::Dkg("no players finalized".into()))?;
-        Ok(Lane { output, shares: share_by_pk })
+        Ok(Lane {
+            output,
+            shares: share_by_pk,
+        })
     }
 }
 

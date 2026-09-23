@@ -22,8 +22,8 @@
 //! `ManagementState::apply` through the unified `FsState`.
 
 pub mod agreement;
-pub mod dkg;
 mod directory;
+pub mod dkg;
 mod error;
 mod snapshot;
 mod state;
@@ -33,7 +33,7 @@ pub use agreement::{AgreementError, DkgAgreement, LocalAgreement};
 // cross-repo window-arithmetic home) — this module deliberately re-exports no local twins.
 pub use directory::{canonical_window, Changed, EpochDirectory, EpochEntryRecord, EpochInfo, Member};
 pub use error::CommitteeError;
-pub use state::{Command, ManagementState, QualifiedLogs};
 pub use snapshot::{
     MgmtSnapshot, SnapshotEpoch, SnapshotError, SnapshotGeneration, SNAPSHOT_FORMAT,
 };
+pub use state::{Command, ManagementState, QualifiedLogs};

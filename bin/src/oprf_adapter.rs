@@ -48,7 +48,10 @@ where
         epoch: u32,
         preimages: Vec<Vec<u8>>,
     ) -> Result<Vec<Fr>, OprfBackendError> {
-        self.0.fingerprint_batch(epoch, preimages).await.map_err(to_backend_error)
+        self.0
+            .fingerprint_batch(epoch, preimages)
+            .await
+            .map_err(to_backend_error)
     }
 
     /// The epoch this host's shares serve right now — what a seal certificate is signed
@@ -74,8 +77,11 @@ where
         pool_epoch: u32,
         message: Vec<u8>,
     ) -> Result<HandleCertificate, OprfBackendError> {
-        let (signature, pk_att) =
-            self.0.sign_seal_handle(fs_epoch, &ctx, pool_epoch, &message).await.map_err(to_backend_error)?;
+        let (signature, pk_att) = self
+            .0
+            .sign_seal_handle(fs_epoch, &ctx, pool_epoch, &message)
+            .await
+            .map_err(to_backend_error)?;
         Ok(HandleCertificate {
             group_key: PsoFpV1::compress_key(&pk_att),
             dst: String::from_utf8(PsoFpV1::DST_SEAL.to_vec()).expect("DST_SEAL is ASCII"),

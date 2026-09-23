@@ -53,7 +53,6 @@ use fp_state::fs::FsCommand;
 /// A pending/finalized command's identity: `sha256(encode(cmd))`. Keys the mempool and the
 /// sync-reply waiters, since `FsCommand` is not `Hash`/`Eq`.
 pub(crate) fn command_id<S: FpSuite>(cmd: &FsCommand<S>) -> Digest {
-    let mut h = Sha256::new();
-    h.update(&cmd.encode());
-    h.finalize()
+    // 2026.9: one-shot multi-part hash; same bytes as the old streaming form.
+    Sha256::hash(&[&cmd.encode()])
 }

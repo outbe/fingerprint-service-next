@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use bytes::{Buf, BufMut};
 use commonware_codec::varint::UInt;
-use commonware_codec::{DecodeExt, Encode, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write};
+use commonware_codec::{
+    DecodeExt, Encode, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write,
+};
 use commonware_cryptography::bls12381::primitives::sharing::ModeVersion;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::{Receiver, Recipients, Sender};
@@ -15,8 +17,8 @@ use commonware_runtime::Clock;
 use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt};
 
-use fp_state::management::{EpochDirectory, EpochInfo};
 use fp_core::{EpochStatus, GroupKey, Sharing};
+use fp_state::management::{EpochDirectory, EpochInfo};
 
 use crate::{OprfError, Suite, Var};
 
@@ -77,16 +79,26 @@ impl Read for DirMember {
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let node_id = u32::read(buf)?;
         let len: u64 = UInt::<u64>::read(buf)?.into();
-        let len = usize::try_from(len).map_err(|_| CodecError::Invalid("DirMember", "endpoint len"))?;
+        let len =
+            usize::try_from(len).map_err(|_| CodecError::Invalid("DirMember", "endpoint len"))?;
         if len > MAX_ENDPOINT_LEN || buf.remaining() < len {
-            return Err(CodecError::Invalid("DirMember", "endpoint too long / truncated"));
+            return Err(CodecError::Invalid(
+                "DirMember",
+                "endpoint too long / truncated",
+            ));
         }
         let mut bytes = vec![0u8; len];
         buf.copy_to_slice(&mut bytes);
-        let endpoint = String::from_utf8(bytes).map_err(|_| CodecError::Invalid("DirMember", "endpoint not utf8"))?;
+        let endpoint = String::from_utf8(bytes)
+            .map_err(|_| CodecError::Invalid("DirMember", "endpoint not utf8"))?;
         let verification_key = GroupKey::<Suite>::read(buf)?;
         let p2p_key = PublicKey::read(buf)?;
-        Ok(Self { node_id, endpoint, verification_key, p2p_key })
+        Ok(Self {
+            node_id,
+            endpoint,
+            verification_key,
+            p2p_key,
+        })
     }
 }
 
@@ -138,7 +150,8 @@ impl FetchedEpoch {
                 .collect(),
             opens_day: info.opens_day,
             expires_day: info.expires_day,
-            sharing: info.sharing.clone(), att_sharing: info.att_sharing.clone(),
+            sharing: info.sharing.clone(),
+            att_sharing: info.att_sharing.clone(),
         }
     }
 }
@@ -233,8 +246,13 @@ impl Read for DirFrame {
     type Cfg = ();
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         Ok(match u8::read(buf)? {
-            TAG_GET => DirFrame::Get { epoch: u32::read(buf)?, day: u64::read(buf)? },
-            TAG_UNKNOWN => DirFrame::Unknown { epoch: u32::read(buf)? },
+            TAG_GET => DirFrame::Get {
+                epoch: u32::read(buf)?,
+                day: u64::read(buf)?,
+            },
+            TAG_UNKNOWN => DirFrame::Unknown {
+                epoch: u32::read(buf)?,
+            },
             TAG_FOUND => {
                 let epoch = u32::read(buf)?;
                 let generation = u32::read(buf)?;
@@ -242,11 +260,13 @@ impl Read for DirFrame {
                 let opens_day = u64::read(buf)?;
                 let expires_day = u64::read(buf)?;
                 let pk_e = GroupKey::<Suite>::read(buf)?;
-                let members = Vec::<DirMember>::read_cfg(buf, &(RangeCfg::from(0..=MAX_MEMBERS), ()))?;
-                let participants =
-                    NonZeroU32::new(MAX_PARTICIPANTS).ok_or(CodecError::Invalid("DirFrame", "participants"))?;
+                let members =
+                    Vec::<DirMember>::read_cfg(buf, &(RangeCfg::from(0..=MAX_MEMBERS), ()))?;
+                let participants = NonZeroU32::new(MAX_PARTICIPANTS)
+                    .ok_or(CodecError::Invalid("DirFrame", "participants"))?;
                 let sharing = Sharing::<Var>::read_cfg(buf, &(participants, ModeVersion::v0()))?;
-                let att_sharing = Sharing::<Var>::read_cfg(buf, &(participants, ModeVersion::v0()))?;
+                let att_sharing =
+                    Sharing::<Var>::read_cfg(buf, &(participants, ModeVersion::v0()))?;
                 DirFrame::Found(Box::new(FetchedEpoch {
                     epoch,
                     generation,
@@ -323,7 +343,13 @@ impl DirectoryClient {
     /// Spawn the client actor reaching `directory` over `(sender, receiver)`; `timeout`
     /// bounds each lookup. Returns the cloneable handle; the actor runs until every handle
     /// is dropped.
-    pub fn start<S, R, E>(context: E, directory: PublicKey, timeout: Duration, sender: S, receiver: R) -> Self
+    pub fn start<S, R, E>(
+        context: E,
+        directory: PublicKey,
+        timeout: Duration,
+        sender: S,
+        receiver: R,
+    ) -> Self
     where
         S: Sender<PublicKey = PublicKey>,
         R: Receiver<PublicKey = PublicKey>,
@@ -335,11 +361,9 @@ impl DirectoryClient {
         let (requests, requests_rx) = futures::channel::mpsc::unbounded();
         // Detached (`Handle` has no abort-on-drop): the actor exits when the request stream
         // closes (all handles dropped) or the p2p channel dies.
-        drop(
-            context
-                .child("dir_client")
-                .spawn(move |ctx| Self::client_actor(ctx, directory, timeout, sender, receiver, requests_rx)),
-        );
+        drop(context.child("dir_client").spawn(move |ctx| {
+            Self::client_actor(ctx, directory, timeout, sender, receiver, requests_rx)
+        }));
         Self { requests }
     }
 
@@ -349,9 +373,13 @@ impl DirectoryClient {
     pub async fn fetch(&self, epoch: u32, day: u64) -> Result<Option<FetchedEpoch>, OprfError> {
         let (tx, rx) = futures::channel::oneshot::channel();
         self.requests
-            .unbounded_send(DirectoryMessage::Fetch { epoch_day: (epoch, day), reply: tx })
+            .unbounded_send(DirectoryMessage::Fetch {
+                epoch_day: (epoch, day),
+                reply: tx,
+            })
             .map_err(|_| OprfError::Transport("directory client actor closed".into()))?;
-        rx.await.map_err(|_| OprfError::Transport("directory client actor closed".into()))?
+        rx.await
+            .map_err(|_| OprfError::Transport("directory client actor closed".into()))?
     }
 
     /// The [`DirectoryClient`] actor body: sole owner of the `(sender, receiver)` pair,
@@ -368,8 +396,21 @@ impl DirectoryClient {
         R: Receiver<PublicKey = PublicKey>,
         E: Clock,
     {
-        while let Some(DirectoryMessage::Fetch { epoch_day: (epoch, day), reply }) = requests.next().await {
-            let result = Self::fetch_round(&clock, &directory, timeout, &mut sender, &mut receiver, epoch, day).await;
+        while let Some(DirectoryMessage::Fetch {
+            epoch_day: (epoch, day),
+            reply,
+        }) = requests.next().await
+        {
+            let result = Self::fetch_round(
+                &clock,
+                &directory,
+                timeout,
+                &mut sender,
+                &mut receiver,
+                epoch,
+                day,
+            )
+            .await;
             let _ = reply.send(result); // a cancelled caller just drops its receiver
         }
     }
@@ -425,8 +466,8 @@ mod frame_tests {
     use commonware_math::algebra::Random as _;
     use commonware_utils::Participant;
     use fp_core::ed25519;
-    use fp_state::management::{canonical_window, EpochDirectory};
     use fp_state::management::dkg::LocalCommittee;
+    use fp_state::management::{canonical_window, EpochDirectory};
     use rand::{rngs::StdRng, SeedableRng};
 
     /// The `"F"` directory frame (`encode_found` → `decode_found`) round-trips every field —
@@ -436,7 +477,9 @@ mod frame_tests {
     #[test]
     fn found_frame_round_trips_p2p_keys_and_sharing() {
         let mut rng = StdRng::seed_from_u64(0xD11);
-        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"dir-frame", 5).unwrap().dealt_key();
+        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"dir-frame", 5)
+            .unwrap()
+            .dealt_key();
         let keys: Vec<PublicKey> = (0..5)
             .map(|i| ed25519::PrivateKey::random(StdRng::seed_from_u64(0x1000 + i)).public_key())
             .collect();
@@ -444,24 +487,45 @@ mod frame_tests {
             .shares
             .iter()
             .zip(keys.iter())
-            .map(|(s, k)| (s.index.get(), format!("node-{}.fp:9000", s.index.get()), k.clone()))
+            .map(|(s, k)| {
+                (
+                    s.index.get(),
+                    format!("node-{}.fp:9000", s.index.get()),
+                    k.clone(),
+                )
+            })
             .collect();
 
         let (opens, expires) = canonical_window(2907);
         let mut dir = EpochDirectory::<Suite>::new();
-        assert!(dir.finalize_epoch(2907, 0, &dealt.sharing, &dealt.att_sharing, &members, opens, expires).unwrap().is_yes());
+        assert!(dir
+            .finalize_epoch(
+                2907,
+                0,
+                &dealt.sharing,
+                &dealt.att_sharing,
+                &members,
+                opens,
+                expires
+            )
+            .unwrap()
+            .is_yes());
         let info = dir.get(2907, opens + 1).expect("finalized");
 
         // Round-trip through the commonware-codec wire frame.
         let bytes = DirFrame::Found(Box::new(FetchedEpoch::from_info(&info))).encode();
-        let DirFrame::Found(back) = DirFrame::decode(bytes.as_ref()).expect("decode the frame") else {
+        let DirFrame::Found(back) = DirFrame::decode(bytes.as_ref()).expect("decode the frame")
+        else {
             panic!("expected a Found frame");
         };
 
         assert_eq!(back.epoch, 2907);
         assert_eq!(back.generation, 0, "the generation rides the frame");
         assert_eq!((back.opens_day, back.expires_day), (opens, expires));
-        assert_eq!(back.pk_e.encode().to_vec(), dealt.sharing.public().encode().to_vec());
+        assert_eq!(
+            back.pk_e.encode().to_vec(),
+            dealt.sharing.public().encode().to_vec()
+        );
         assert_eq!(back.members.len(), 5);
         for (m, want) in back.members.iter().zip(members.iter()) {
             assert_eq!(m.node_id, want.0);
@@ -470,11 +534,24 @@ mod frame_tests {
         }
         // The decoded sharings reconstruct PK_e / PK_att and every Y_i (what a light node
         // combines with).
-        assert_eq!(back.sharing.public().encode().to_vec(), dealt.sharing.public().encode().to_vec());
-        assert_eq!(back.att_sharing.public().encode().to_vec(), dealt.att_sharing.public().encode().to_vec());
+        assert_eq!(
+            back.sharing.public().encode().to_vec(),
+            dealt.sharing.public().encode().to_vec()
+        );
+        assert_eq!(
+            back.att_sharing.public().encode().to_vec(),
+            dealt.att_sharing.public().encode().to_vec()
+        );
         for m in &back.members {
-            let y = back.sharing.partial_public(Participant::new(m.node_id)).unwrap();
-            assert_eq!(m.verification_key.encode().to_vec(), y.encode().to_vec(), "Y_i from decoded sharing");
+            let y = back
+                .sharing
+                .partial_public(Participant::new(m.node_id))
+                .unwrap();
+            assert_eq!(
+                m.verification_key.encode().to_vec(),
+                y.encode().to_vec(),
+                "Y_i from decoded sharing"
+            );
         }
     }
 }

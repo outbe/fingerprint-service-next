@@ -151,7 +151,12 @@ fn collect_proto_files(dir: &Path) -> Vec<String> {
                 walk(root, &path, out);
             } else {
                 let rel = path.strip_prefix(root).expect("under proto root");
-                out.push(rel.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/"));
+                out.push(
+                    rel.iter()
+                        .map(|c| c.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                );
             }
         }
     }
@@ -171,8 +176,10 @@ fn proto_dir_is_frozen() {
             (rel, hex::encode(Sha256::digest(&bytes)))
         })
         .collect();
-    let expected: Vec<(String, String)> =
-        FROZEN.iter().map(|&(p, h)| (p.to_string(), h.to_string())).collect();
+    let expected: Vec<(String, String)> = FROZEN
+        .iter()
+        .map(|&(p, h)| (p.to_string(), h.to_string()))
+        .collect();
     assert_eq!(
         actual, expected,
         "crates/fp-grpc/proto/ differs from the pinned hashes. The gRPC API (v1 AND v2) \

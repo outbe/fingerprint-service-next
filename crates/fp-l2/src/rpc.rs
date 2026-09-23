@@ -89,7 +89,12 @@ impl JsonRpcClient {
             .timeout(timeout)
             .build()
             .map_err(|e| L2Error::Client(e.without_url().to_string()))?;
-        Ok(Self { http, display_url: redacted(&url), url, next_id: AtomicU64::new(1) })
+        Ok(Self {
+            http,
+            display_url: redacted(&url),
+            url,
+            next_id: AtomicU64::new(1),
+        })
     }
 
     /// The endpoint as it may be logged (no userinfo).
@@ -144,7 +149,10 @@ async fn read_bounded(
 ) -> Result<Vec<u8>, L2Error> {
     // The advertised length is checked first so an oversized body is refused before a byte
     // of it is read; a chunked response has none, hence the running check below too.
-    if response.content_length().is_some_and(|n| n > MAX_RESPONSE_BYTES as u64) {
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
+    {
         return Err(L2Error::Transport {
             url: display_url.to_string(),
             reason: format!("response longer than {MAX_RESPONSE_BYTES} bytes"),
@@ -170,8 +178,10 @@ async fn read_bounded(
 /// check at boot and the client build share, so a config that loads is a config this
 /// client can be built from.
 pub(crate) fn validate_rpc_url(rpc_url: &str) -> Result<Url, L2Error> {
-    let url = Url::parse(rpc_url)
-        .map_err(|e| L2Error::BadUrl { url: rpc_url.to_string(), reason: e.to_string() })?;
+    let url = Url::parse(rpc_url).map_err(|e| L2Error::BadUrl {
+        url: rpc_url.to_string(),
+        reason: e.to_string(),
+    })?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(L2Error::BadUrl {
             url: rpc_url.to_string(),
@@ -179,7 +189,10 @@ pub(crate) fn validate_rpc_url(rpc_url: &str) -> Result<Url, L2Error> {
         });
     }
     if url.host().is_none() {
-        return Err(L2Error::BadUrl { url: rpc_url.to_string(), reason: "no host".into() });
+        return Err(L2Error::BadUrl {
+            url: rpc_url.to_string(),
+            reason: "no host".into(),
+        });
     }
     Ok(url)
 }
@@ -205,7 +218,10 @@ fn decode_snapshot(bytes: &[u8]) -> Result<AttesterSnapshot, L2Error> {
     let response: JsonRpcResponse = serde_json::from_slice(bytes)
         .map_err(|e| L2Error::Decode(format!("response is not a JSON-RPC 2.0 answer: {e}")))?;
     if let Some(error) = response.error {
-        return Err(L2Error::Rpc { code: error.code, message: error.message });
+        return Err(L2Error::Rpc {
+            code: error.code,
+            message: error.message,
+        });
     }
     let result = response
         .result
@@ -218,7 +234,11 @@ fn decode_snapshot(bytes: &[u8]) -> Result<AttesterSnapshot, L2Error> {
             active.insert(address);
         }
     }
-    Ok(AttesterSnapshot { finalized_height: result.finalized_height, active, listed })
+    Ok(AttesterSnapshot {
+        finalized_height: result.finalized_height,
+        active,
+        listed,
+    })
 }
 
 /// A 20-byte address from the wire's hex.
@@ -227,7 +247,10 @@ fn decode_snapshot(bytes: &[u8]) -> Result<AttesterSnapshot, L2Error> {
 /// the same latitude the config list takes (addresses are compared as bytes — EIP-55
 /// checksums are neither required nor verified).
 fn parse_address(value: &str) -> Result<[u8; 20], L2Error> {
-    let hex = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
+    let hex = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
     let bytes = hex::decode(hex)
         .map_err(|e| L2Error::Decode(format!("attester address `{value}` is not hex ({e})")))?;
     bytes
@@ -327,7 +350,11 @@ mod tests {
         );
         let snapshot = decode_snapshot(body.as_bytes()).expect("decodes");
         assert_eq!(snapshot.listed, 2, "both rows are listed");
-        assert_eq!(snapshot.active, HashSet::from([addr(B)]), "only the active one may seal");
+        assert_eq!(
+            snapshot.active,
+            HashSet::from([addr(B)]),
+            "only the active one may seal"
+        );
     }
 
     /// A JSON-RPC error — including the node's boot-time `not ready` — is an error, and it
@@ -336,7 +363,10 @@ mod tests {
     fn a_jsonrpc_error_is_an_error() {
         let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"attester index not ready"}}"#;
         let err = decode_snapshot(body.as_bytes()).expect_err("must fail");
-        assert!(matches!(err, L2Error::Rpc { code: -32000, .. }), "got {err}");
+        assert!(
+            matches!(err, L2Error::Rpc { code: -32000, .. }),
+            "got {err}"
+        );
         assert!(err.to_string().contains("not ready"), "got {err}");
     }
 
@@ -373,7 +403,10 @@ mod tests {
             ("file:///tmp/x", "not http or https"),
         ] {
             let err = validate_rpc_url(bad).expect_err("must reject").to_string();
-            assert!(err.contains(expected), "`{bad}`: expected `{expected}`, got: {err}");
+            assert!(
+                err.contains(expected),
+                "`{bad}`: expected `{expected}`, got: {err}"
+            );
         }
     }
 
@@ -382,7 +415,10 @@ mod tests {
     fn userinfo_is_redacted_from_the_logged_url() {
         let url = validate_rpc_url("https://alice:hunter2@l2.example.net/rpc").expect("valid");
         let shown = redacted(&url);
-        assert!(!shown.contains("hunter2") && !shown.contains("alice"), "got {shown}");
+        assert!(
+            !shown.contains("hunter2") && !shown.contains("alice"),
+            "got {shown}"
+        );
         assert!(shown.contains("l2.example.net/rpc"), "got {shown}");
     }
 }

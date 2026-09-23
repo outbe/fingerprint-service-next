@@ -27,9 +27,9 @@ use std::net::SocketAddr;
 /// Shared message types (`Money`, `Currency`, `Timestamp`, and the typed error details).
 pub use fp_grpc::net::pso::transaction_fingerprinting::common::v1 as common;
 /// The v1 (compute-only) messages, service trait, and generated client.
-pub use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as v1;
+pub use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1;
 /// The v2 (dedup + seal) messages, service trait, and generated client.
-pub use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as v2;
+pub use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2;
 
 /// The generated v1 client type (compute-only).
 pub type ComputeClient = v1::FingerprintServiceClient;
@@ -39,10 +39,14 @@ pub type FingerprintClient = v2::FingerprintServiceClient;
 /// Connect a **v1** (compute-only) client to `addr`. `caller` is the volo caller name
 /// used for tracing/routing (e.g. your service name).
 pub fn connect_v1(caller: &'static str, addr: SocketAddr) -> ComputeClient {
-    v1::FingerprintServiceClientBuilder::new(caller).address(addr).build()
+    v1::FingerprintServiceClientBuilder::new(caller)
+        .address(addr)
+        .build()
 }
 
 /// Connect a **v2** (dedup + seal) client to `addr`.
 pub fn connect_v2(caller: &'static str, addr: SocketAddr) -> FingerprintClient {
-    v2::FingerprintServiceClientBuilder::new(caller).address(addr).build()
+    v2::FingerprintServiceClientBuilder::new(caller)
+        .address(addr)
+        .build()
 }

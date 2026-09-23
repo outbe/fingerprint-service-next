@@ -469,7 +469,10 @@ impl Config {
                 Ok(IdentityMode::Seed(SeedParams {
                     seed: self.node.seed.ok_or_else(|| missing("node.seed"))?,
                     size: self.node.size.ok_or_else(|| missing("node.size"))?,
-                    base_port: self.node.base_port.ok_or_else(|| missing("node.base_port"))?,
+                    base_port: self
+                        .node
+                        .base_port
+                        .ok_or_else(|| missing("node.base_port"))?,
                     light_nodes: self.node.light_nodes.unwrap_or(0),
                 }))
             }
@@ -516,16 +519,21 @@ impl Config {
     /// checked when the mesh is resolved) and `node.index` is storage identity, not a position
     /// in the committee.
     fn validate_committee_index(&self) -> anyhow::Result<()> {
-        let IdentityMode::Seed(seed) = self.mode()? else { return Ok(()) };
+        let IdentityMode::Seed(seed) = self.mode()? else {
+            return Ok(());
+        };
         if seed.size < 4 {
             anyhow::bail!("node.size must be >= 4 (3f+1), got {}", seed.size);
         }
         if self.node.index >= seed.size {
-            anyhow::bail!("node.index {} out of range for size {}", self.node.index, seed.size);
+            anyhow::bail!(
+                "node.index {} out of range for size {}",
+                self.node.index,
+                seed.size
+            );
         }
         Ok(())
     }
-
 }
 
 #[cfg(test)]
@@ -547,13 +555,21 @@ mod tests {
         assert_eq!(cfg.node.index, 2);
         assert_eq!(
             cfg.mode().expect("seed mode"),
-            IdentityMode::Seed(SeedParams { seed: 7, size: 4, base_port: 29000, light_nodes: 0 }),
+            IdentityMode::Seed(SeedParams {
+                seed: 7,
+                size: 4,
+                base_port: 29000,
+                light_nodes: 0
+            }),
         );
         assert_eq!(cfg.committee.combine_timeout_ms, 5000);
         assert!(cfg.dedup.enabled);
         assert_eq!(cfg.dedup.genesis_secs, 1_758_628_800);
         assert_eq!(cfg.dedup.reshare_interval_blocks, 0);
-        assert_eq!(cfg.dedup.rollover_lead_days, 2, "rollover defaults ON with a 2-day lead");
+        assert_eq!(
+            cfg.dedup.rollover_lead_days, 2,
+            "rollover defaults ON with a 2-day lead"
+        );
         assert_eq!(cfg.dedup.active_generations, 3);
         assert_eq!(cfg.committee.directory_refresh_secs, 30);
         assert_eq!(cfg.grpc.listen.port(), 53000);
@@ -585,7 +601,10 @@ mod tests {
         let base = "node { seed = 7, size = 4, index = 2, base_port = 29000 }\n\
                     grpc { listen = \"127.0.0.1:53000\" }\n";
         let cfg: Config = fp_config::load_str(base).unwrap();
-        assert_eq!(cfg.fingerprint.financial_institution_id_schemes, ["dbc", "aba"]);
+        assert_eq!(
+            cfg.fingerprint.financial_institution_id_schemes,
+            ["dbc", "aba"]
+        );
 
         let src = format!("{base}fingerprint {{ financial_institution_id_schemes = [\"dbc\"] }}\n");
         let cfg: Config = fp_config::load_str(&src).unwrap();
@@ -602,7 +621,10 @@ mod tests {
                    committee { combine_timeout_m = 5000 }\n\
                    grpc { listen = \"127.0.0.1:53000\" }\n";
         let err = fp_config::load_str::<Config>(src).unwrap_err().to_string();
-        assert!(err.contains("combine_timeout_m"), "error should name the unknown key, got: {err}");
+        assert!(
+            err.contains("combine_timeout_m"),
+            "error should name the unknown key, got: {err}"
+        );
     }
 
     /// The cluster-wide half of a mesh-mode config, shared by the tests below.
@@ -643,10 +665,19 @@ mod tests {
         assert_eq!(mesh.committee_peers.len(), 4);
         assert_eq!(mesh.light_peers.len(), 1);
         assert_eq!(mesh.committee_peers[0].address, "fp0.example.net:18100");
-        assert_eq!(mesh.committee_peers[0].egress.as_deref(), Some("203.0.113.10"));
-        assert_eq!(mesh.committee_peers[2].egress, None, "a plain IP peer omits egress");
+        assert_eq!(
+            mesh.committee_peers[0].egress.as_deref(),
+            Some("203.0.113.10")
+        );
+        assert_eq!(
+            mesh.committee_peers[2].egress, None,
+            "a plain IP peer omits egress"
+        );
         // The optional cluster-wide knobs and their documented defaults.
-        assert_eq!(mesh.profile, "recommended", "the production profile is the mesh-mode default");
+        assert_eq!(
+            mesh.profile, "recommended",
+            "the production profile is the mesh-mode default"
+        );
         assert!(!mesh.allow_private_ips);
         assert!(!mesh.bypass_ip_check);
         assert_eq!(mesh.directory_server, None);
@@ -656,18 +687,30 @@ mod tests {
             mesh.handshakes_per_ip_per_sec,
             crate::mesh::P2pTuning::DEFAULT_HANDSHAKES_PER_IP_PER_SEC,
         );
-        assert_eq!(mesh.handshakes_per_ip_per_sec, 128, "default.conf documents 128");
+        assert_eq!(
+            mesh.handshakes_per_ip_per_sec, 128,
+            "default.conf documents 128"
+        );
         assert_eq!(
             mesh.handshakes_per_subnet_per_sec,
             crate::mesh::P2pTuning::DEFAULT_HANDSHAKES_PER_SUBNET_PER_SEC,
         );
-        assert_eq!(mesh.handshakes_per_subnet_per_sec, 256, "default.conf documents 256");
+        assert_eq!(
+            mesh.handshakes_per_subnet_per_sec, 256,
+            "default.conf documents 256"
+        );
         assert_eq!(
             mesh.peer_connection_cooldown_secs,
             crate::mesh::P2pTuning::DEFAULT_PEER_CONNECTION_COOLDOWN_SECS,
         );
-        assert_eq!(mesh.peer_connection_cooldown_secs, 30, "default.conf documents 30");
-        assert!(matches!(cfg.mode().expect("mesh mode"), IdentityMode::Mesh(_)));
+        assert_eq!(
+            mesh.peer_connection_cooldown_secs, 30,
+            "default.conf documents 30"
+        );
+        assert!(matches!(
+            cfg.mode().expect("mesh mode"),
+            IdentityMode::Mesh(_)
+        ));
         // `node.index` survives as storage identity; the seed scalars are simply absent.
         assert_eq!(cfg.node.index, 0);
         assert_eq!(cfg.node.seed, None);
@@ -686,10 +729,15 @@ mod tests {
             ("node.light_nodes", ", light_nodes = 1"),
         ] {
             let cfg: Config = fp_config::load_str(&mesh_doc("", text)).expect("parses");
-            let Err(e) = cfg.mode() else { panic!("{key} beside `mesh {{ }}` must be rejected") };
+            let Err(e) = cfg.mode() else {
+                panic!("{key} beside `mesh {{ }}` must be rejected")
+            };
             let msg = e.to_string();
             assert!(msg.contains(key), "error should name {key}, got: {msg}");
-            assert!(msg.contains("mesh"), "error should name the other half too, got: {msg}");
+            assert!(
+                msg.contains("mesh"),
+                "error should name the other half too, got: {msg}"
+            );
         }
     }
 
@@ -698,16 +746,27 @@ mod tests {
     #[test]
     fn a_missing_seed_scalar_names_the_field_and_both_modes() {
         for (key, doc) in [
-            ("node.seed", "node { size = 4, index = 0, base_port = 29000 }"),
-            ("node.size", "node { seed = 7, index = 0, base_port = 29000 }"),
+            (
+                "node.seed",
+                "node { size = 4, index = 0, base_port = 29000 }",
+            ),
+            (
+                "node.size",
+                "node { seed = 7, index = 0, base_port = 29000 }",
+            ),
             ("node.base_port", "node { seed = 7, size = 4, index = 0 }"),
         ] {
             let src = format!("{doc}\ngrpc {{ listen = \"127.0.0.1:53000\" }}\n");
             let cfg: Config = fp_config::load_str(&src).expect("parses");
-            let Err(e) = cfg.mode() else { panic!("a seed config without {key} must be rejected") };
+            let Err(e) = cfg.mode() else {
+                panic!("a seed config without {key} must be rejected")
+            };
             let msg = e.to_string();
             assert!(msg.contains(key), "error should name {key}, got: {msg}");
-            assert!(msg.contains("mesh"), "error should offer mesh mode, got: {msg}");
+            assert!(
+                msg.contains("mesh"),
+                "error should offer mesh mode, got: {msg}"
+            );
         }
     }
 
@@ -725,9 +784,13 @@ mod tests {
     /// the only symptom.
     #[test]
     fn a_typo_inside_a_peer_entry_is_path_qualified() {
-        let src = mesh_doc("", "").replace("egress     = \"203.0.113.10\"", "egres = \"203.0.113.10\"");
+        let src =
+            mesh_doc("", "").replace("egress     = \"203.0.113.10\"", "egres = \"203.0.113.10\"");
         let err = fp_config::load_str::<Config>(&src).unwrap_err().to_string();
-        assert!(err.contains("egres"), "error should name the unknown key, got: {err}");
+        assert!(
+            err.contains("egres"),
+            "error should name the unknown key, got: {err}"
+        );
         assert!(
             err.contains("committee_peers"),
             "error should be path-qualified to the peer list, got: {err}"
@@ -739,7 +802,10 @@ mod tests {
     fn a_typoed_mesh_key_is_rejected() {
         let src = mesh_doc("", "").replace("private_key_file", "privatekeyfile");
         let err = fp_config::load_str::<Config>(&src).unwrap_err().to_string();
-        assert!(err.contains("privatekeyfile"), "error should name the unknown key, got: {err}");
+        assert!(
+            err.contains("privatekeyfile"),
+            "error should name the unknown key, got: {err}"
+        );
     }
 
     /// Seed mode's committee-shape checks are unchanged, and they must NOT fire in mesh mode
@@ -750,20 +816,25 @@ mod tests {
         let too_small = "node { seed = 7, size = 3, index = 0, base_port = 29000 }\n\
                          grpc { listen = \"127.0.0.1:53000\" }\n";
         let cfg: Config = fp_config::load_str(too_small).expect("parses");
-        let Err(e) = cfg.validate_committee_index() else { panic!("size 3 is not 3f+1") };
+        let Err(e) = cfg.validate_committee_index() else {
+            panic!("size 3 is not 3f+1")
+        };
         assert!(e.to_string().contains("node.size"), "got: {e}");
 
         let out_of_range = "node { seed = 7, size = 4, index = 4, base_port = 29000 }\n\
                             grpc { listen = \"127.0.0.1:53000\" }\n";
         let cfg: Config = fp_config::load_str(out_of_range).expect("parses");
-        let Err(e) = cfg.validate_committee_index() else { panic!("index 4 is out of range") };
+        let Err(e) = cfg.validate_committee_index() else {
+            panic!("index 4 is out of range")
+        };
         assert!(e.to_string().contains("node.index"), "got: {e}");
 
         // Mesh mode: `index = 9` with a 4-host committee is legal — it names node9's store.
         let cfg: Config = fp_config::load_str(&mesh_doc("", "")).expect("parses");
         let mut cfg = cfg;
         cfg.node.index = 9;
-        cfg.validate_committee_index().expect("mesh mode does not range-check node.index");
+        cfg.validate_committee_index()
+            .expect("mesh mode does not range-check node.index");
     }
 
     /// The minimal document every reference-layer test needs: the fields the reference
@@ -797,8 +868,12 @@ mod tests {
         assert_eq!(none.attester_source().expect("valid"), AttesterSource::None);
 
         let off: Config =
-            fp_config::load_str(&format!("{REQUIRED}attesters {{ authenticate = false }}\n")).unwrap();
-        assert_eq!(off.attester_source().expect("valid"), AttesterSource::Unauthenticated);
+            fp_config::load_str(&format!("{REQUIRED}attesters {{ authenticate = false }}\n"))
+                .unwrap();
+        assert_eq!(
+            off.attester_source().expect("valid"),
+            AttesterSource::Unauthenticated
+        );
     }
 
     /// `authenticate = false` next to a source is a REJECTION — never a silent bypass.
@@ -824,7 +899,10 @@ mod tests {
         let cfg: Config = fp_config::load_str(&src).unwrap();
         let err = cfg.attester_source().expect_err("must reject").to_string();
         assert!(err.contains("l2 {"), "the error names `l2 {{ }}`: {err}");
-        assert!(err.contains("attesters.addresses"), "the error names the list: {err}");
+        assert!(
+            err.contains("attesters.addresses"),
+            "the error names the list: {err}"
+        );
     }
 
     /// An unusable `l2 { }` fails the LOAD, not the first poll — and the message names the
@@ -833,14 +911,16 @@ mod tests {
     fn an_unusable_l2_section_fails_the_load() {
         for (body, expected) in [
             (r#"rpc_url = "ws://127.0.0.1:8546""#, "l2.rpc_url"),
-            (r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 0"#, "l2.poll_secs"),
+            (
+                r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 0"#,
+                "l2.poll_secs",
+            ),
             (
                 r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 30, max_stale_secs = 30"#,
                 "l2.max_stale_secs",
             ),
         ] {
-            let cfg: Config =
-                fp_config::load_str(&format!("{REQUIRED}l2 {{ {body} }}\n")).unwrap();
+            let cfg: Config = fp_config::load_str(&format!("{REQUIRED}l2 {{ {body} }}\n")).unwrap();
             let err = cfg.attester_source().expect_err("must reject").to_string();
             assert!(err.contains(expected), "expected `{expected}`, got: {err}");
         }
@@ -856,25 +936,40 @@ mod tests {
         let eff: Config =
             fp_config::load_str_with_defaults(REQUIRED, DEFAULT_CONFIG).expect("layered config");
         let bare: Config = fp_config::load_str(REQUIRED).expect("bare config");
-        assert_eq!(eff, bare, "a reference default drifted from its serde attribute");
+        assert_eq!(
+            eff, bare,
+            "a reference default drifted from its serde attribute"
+        );
 
         // Mode-selecting shapes must survive the layer untouched: no active `mesh { }`
         // (presence would flip every config to mesh mode), no active `l2 { }` (presence
         // would put every config on the L2 attester source, boot gate and all), and no
         // active seed scalar (each is rejected by name beside an operator's `mesh { }`
         // block).
-        assert!(eff.l2.is_none(), "the reference must never activate `l2 {{ }}`");
-        assert!(eff.mesh.is_none(), "the reference must never activate `mesh {{ }}`");
+        assert!(
+            eff.l2.is_none(),
+            "the reference must never activate `l2 {{ }}`"
+        );
+        assert!(
+            eff.mesh.is_none(),
+            "the reference must never activate `mesh {{ }}`"
+        );
         let mesh: Config = fp_config::load_str_with_defaults(&mesh_doc("", ""), DEFAULT_CONFIG)
             .expect("a mesh-mode config still parses over the reference layer");
-        mesh.mode().expect("the reference must not inject seed scalars beside `mesh {{ }}`");
+        mesh.mode()
+            .expect("the reference must not inject seed scalars beside `mesh {{ }}`");
 
         // The printed reference, fed back through the loader AS a user config, must be a
         // pure default set — its active values are exactly the layer underneath.
-        let roundtrip: Config =
-            fp_config::load_str_with_defaults(&format!("{DEFAULT_CONFIG}\n{REQUIRED}"), DEFAULT_CONFIG)
-                .expect("the printed reference must parse as a user config");
-        assert_eq!(roundtrip, eff, "the printed reference is not a pure default set");
+        let roundtrip: Config = fp_config::load_str_with_defaults(
+            &format!("{DEFAULT_CONFIG}\n{REQUIRED}"),
+            DEFAULT_CONFIG,
+        )
+        .expect("the printed reference must parse as a user config");
+        assert_eq!(
+            roundtrip, eff,
+            "the printed reference is not a pure default set"
+        );
     }
 
     /// The layer's merge direction: a user value wins over the reference, and the rest of
@@ -884,9 +979,18 @@ mod tests {
         let src = format!("{REQUIRED}committee {{ combine_timeout_ms = 1234 }}\n");
         let cfg: Config =
             fp_config::load_str_with_defaults(&src, DEFAULT_CONFIG).expect("layered config");
-        assert_eq!(cfg.committee.combine_timeout_ms, 1234, "the user file must win");
-        assert_eq!(cfg.committee.dkg_phase_timeout_secs, 5, "siblings fill from the reference");
-        assert_eq!(cfg.log.level, "info", "an omitted section fills from the reference");
+        assert_eq!(
+            cfg.committee.combine_timeout_ms, 1234,
+            "the user file must win"
+        );
+        assert_eq!(
+            cfg.committee.dkg_phase_timeout_secs, 5,
+            "siblings fill from the reference"
+        );
+        assert_eq!(
+            cfg.log.level, "info",
+            "an omitted section fills from the reference"
+        );
     }
 
     /// Every field of the config surface must appear in the reference — an option added to
@@ -895,27 +999,57 @@ mod tests {
     fn reference_documents_every_field() {
         const FIELDS: &[&str] = &[
             // node { … }
-            "index", "seed", "size", "base_port", "light_nodes",
+            "index",
+            "seed",
+            "size",
+            "base_port",
+            "light_nodes",
             // mesh { … } (+ peer entries) — documentation-only, commented out
-            "listen", "private_key_file", "committee_peers", "light_peers",
-            "directory_server", "profile", "allow_private_ips", "bypass_ip_check",
-            "handshakes_per_ip_per_sec", "handshakes_per_subnet_per_sec",
+            "listen",
+            "private_key_file",
+            "committee_peers",
+            "light_peers",
+            "directory_server",
+            "profile",
+            "allow_private_ips",
+            "bypass_ip_check",
+            "handshakes_per_ip_per_sec",
+            "handshakes_per_subnet_per_sec",
             "peer_connection_cooldown_secs",
-            "public_key", "address", "egress",
+            "public_key",
+            "address",
+            "egress",
             // committee { … }
-            "combine_timeout_ms", "dkg_phase_timeout_secs", "boot_agreement_timeout_secs",
-            "reshare_agreement_timeout_secs", "directory_fetch_attempts",
-            "directory_fetch_timeout_secs", "directory_refresh_secs",
+            "combine_timeout_ms",
+            "dkg_phase_timeout_secs",
+            "boot_agreement_timeout_secs",
+            "reshare_agreement_timeout_secs",
+            "directory_fetch_attempts",
+            "directory_fetch_timeout_secs",
+            "directory_refresh_secs",
             // dedup { … }
-            "enabled", "genesis_secs", "epoch_len_secs", "blocks_per_epoch",
-            "reshare_interval_blocks", "rollover_lead_days", "active_generations",
+            "enabled",
+            "genesis_secs",
+            "epoch_len_secs",
+            "blocks_per_epoch",
+            "reshare_interval_blocks",
+            "rollover_lead_days",
+            "active_generations",
             // fingerprint / attesters / grpc / log
-            "financial_institution_id_schemes", "addresses", "level",
+            "financial_institution_id_schemes",
+            "addresses",
+            "level",
             // l2 { … } — documentation-only, commented out (presence selects the source)
-            "rpc_url", "poll_secs", "max_stale_secs", "boot_wait_secs",
+            "rpc_url",
+            "poll_secs",
+            "max_stale_secs",
+            "boot_wait_secs",
         ];
         for f in FIELDS {
-            assert!(DEFAULT_CONFIG.contains(f), "the reference config does not document `{f}`");
+            assert!(
+                DEFAULT_CONFIG.contains(f),
+                "the reference config does not document `{f}`"
+            );
         }
     }
 }

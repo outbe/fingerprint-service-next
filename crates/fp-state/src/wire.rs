@@ -47,7 +47,10 @@ pub const MAX_DKG_ROUNDS: usize = 1 << 16;
 /// key. The one implementation both the mgmt `Command` and the unified `FsCommand` codecs
 /// write with, so their byte-compatibility is by construction (and still asserted by the
 /// wire-identity tests).
-pub fn write_members<S: FpSuite>(members: &[(u32, String, IdentityPublic<S>)], buf: &mut impl BufMut) {
+pub fn write_members<S: FpSuite>(
+    members: &[(u32, String, IdentityPublic<S>)],
+    buf: &mut impl BufMut,
+) {
     UInt(members.len() as u64).write(buf);
     for (id, ep, key) in members {
         id.write(buf);
@@ -64,7 +67,10 @@ pub fn members_size<S: FpSuite>(members: &[(u32, String, IdentityPublic<S>)]) ->
         + members
             .iter()
             .map(|(id, ep, key)| {
-                id.encode_size() + UInt(ep.len() as u64).encode_size() + ep.len() + key.encode_size()
+                id.encode_size()
+                    + UInt(ep.len() as u64).encode_size()
+                    + ep.len()
+                    + key.encode_size()
             })
             .sum::<usize>()
 }
@@ -91,7 +97,8 @@ pub fn read_members<S: FpSuite>(
         }
         let mut bytes = vec![0u8; len];
         buf.copy_to_slice(&mut bytes);
-        let ep = String::from_utf8(bytes).map_err(|_| CodecError::Invalid(ctx, "endpoint not utf8"))?;
+        let ep =
+            String::from_utf8(bytes).map_err(|_| CodecError::Invalid(ctx, "endpoint not utf8"))?;
         let key = IdentityPublic::<S>::read(buf)?;
         members.push((id, ep, key));
     }

@@ -1,6 +1,6 @@
 //! The p2p channel registry's usage side: quotas + registration, shared by both binaries.
 //!
-//! The ids, quota values, `MAX_MSG` and `BACKLOG` live in `fp-types` (the single source of
+//! The ids, quota values and `MAX_MSG` live in `fp-types` (the single source of
 //! truth — see `docs/channels.md` §1); this module is the ONE place they are turned into
 //! registered channels, so `node-full` and `node-light` can never diverge on them. The
 //! full-node set is [`NodeChannels::register_all`]; the light-node set is
@@ -12,8 +12,8 @@ use commonware_runtime::{Quota, Spawner, Supervisor};
 
 use fp_core::ed25519::{PrivateKey, PublicKey};
 use fp_types::{
-    BACKLOG, DIRECTORY_CHANNEL, DKG_CHANNEL, EVAL_CHANNEL, FS_BACKFILL_CHANNEL,
-    FS_BROADCAST_CHANNEL, FS_CERT_CHANNEL, FS_RESOLVER_CHANNEL, FS_VOTE_CHANNEL,
+    DIRECTORY_CHANNEL, DKG_CHANNEL, EVAL_CHANNEL, FS_BACKFILL_CHANNEL, FS_BROADCAST_CHANNEL,
+    FS_CERT_CHANNEL, FS_RESOLVER_CHANNEL, FS_VOTE_CHANNEL,
 };
 
 /// The binaries' runtime context — every actor the engine spawns is a child of it.
@@ -107,15 +107,15 @@ impl NodeChannels {
     /// taking the `Evaluate` link down with it.
     pub fn register_all(net: &mut Net, quotas: &ChannelQuotas) -> Self {
         Self {
-            dkg: net.register(DKG_CHANNEL, quotas.dkg, BACKLOG),
-            eval: net.register(EVAL_CHANNEL, quotas.eval, BACKLOG),
-            directory: net.register(DIRECTORY_CHANNEL, quotas.directory, BACKLOG),
+            dkg: net.register(DKG_CHANNEL, quotas.dkg),
+            eval: net.register(EVAL_CHANNEL, quotas.eval),
+            directory: net.register(DIRECTORY_CHANNEL, quotas.directory),
             dedup: DedupChannels {
-                vote: net.register(FS_VOTE_CHANNEL, quotas.vote, BACKLOG),
-                cert: net.register(FS_CERT_CHANNEL, quotas.cert, BACKLOG),
-                resolver: net.register(FS_RESOLVER_CHANNEL, quotas.resolver, BACKLOG),
-                backfill: net.register(FS_BACKFILL_CHANNEL, quotas.backfill, BACKLOG),
-                broadcast: net.register(FS_BROADCAST_CHANNEL, quotas.broadcast, BACKLOG),
+                vote: net.register(FS_VOTE_CHANNEL, quotas.vote),
+                cert: net.register(FS_CERT_CHANNEL, quotas.cert),
+                resolver: net.register(FS_RESOLVER_CHANNEL, quotas.resolver),
+                backfill: net.register(FS_BACKFILL_CHANNEL, quotas.backfill),
+                broadcast: net.register(FS_BROADCAST_CHANNEL, quotas.broadcast),
             },
         }
     }
@@ -136,8 +136,8 @@ impl LightChannels {
     /// uses (compile-time shared via `fp-types` and [`ChannelQuotas`]).
     pub fn register(net: &mut Net, quotas: &ChannelQuotas) -> Self {
         Self {
-            eval: net.register(EVAL_CHANNEL, quotas.eval, BACKLOG),
-            directory: net.register(DIRECTORY_CHANNEL, quotas.directory, BACKLOG),
+            eval: net.register(EVAL_CHANNEL, quotas.eval),
+            directory: net.register(DIRECTORY_CHANNEL, quotas.directory),
         }
     }
 }
@@ -165,10 +165,9 @@ pub fn drain_fs_plane(ctx: &Ctx, net: &mut Net, quotas: &ChannelQuotas) {
         ("drain_backfill", FS_BACKFILL_CHANNEL, quotas.backfill),
         ("drain_broadcast", FS_BROADCAST_CHANNEL, quotas.broadcast),
     ] {
-        let (_drain_tx, mut drain_rx) = net.register(channel, quota, BACKLOG);
-        ctx.child(label).spawn(move |_| async move {
-            while drain_rx.recv().await.is_ok() {}
-        });
+        let (_drain_tx, mut drain_rx) = net.register(channel, quota);
+        ctx.child(label)
+            .spawn(move |_| async move { while drain_rx.recv().await.is_ok() {} });
     }
 }
 

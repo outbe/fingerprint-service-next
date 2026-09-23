@@ -101,7 +101,10 @@ pub fn should_install(held: &BTreeMap<u32, u32>, epoch: u32, generation: u32) ->
 
 /// The held epochs to retire this round (rule 3): every `e` with `e + 4` also held.
 pub fn retirees(held: &BTreeMap<u32, u32>) -> Vec<u32> {
-    held.keys().copied().filter(|e| held.contains_key(&(e + 4))).collect()
+    held.keys()
+        .copied()
+        .filter(|e| held.contains_key(&(e + 4)))
+        .collect()
 }
 
 /// The directory-sync ACTOR: every `period`, apply the three rules through the fetch
@@ -122,7 +125,11 @@ pub async fn run_directory_sync<E: Clock>(
             match client.fetch(e, canonical_window(e).0).await {
                 Ok(Some(f)) => {
                     if should_install(&held, e, f.generation) {
-                        tracing::info!(epoch = e, generation = f.generation, "directory sync: installing");
+                        tracing::info!(
+                            epoch = e,
+                            generation = f.generation,
+                            "directory sync: installing"
+                        );
                         // `install_view` reuses the Evaluate actor's stored `members` — every
                         // epoch shares the SAME committee, only the key material differs — so
                         // no member list needs to be threaded through here.
@@ -131,11 +138,16 @@ pub async fn run_directory_sync<E: Clock>(
                     }
                 }
                 // Routine for the `max+1` probe: it answers Unknown until a rollover lands.
-                Ok(None) => tracing::debug!(epoch = e, "directory sync: epoch not finalized on the server"),
+                Ok(None) => tracing::debug!(
+                    epoch = e,
+                    "directory sync: epoch not finalized on the server"
+                ),
                 // A transport hiccup is non-fatal (re-probed next round) but must be
                 // OBSERVABLE — a permanently failing fetch means this light node silently
                 // stops tracking reshares/rollovers.
-                Err(err) => tracing::warn!(epoch = e, %err, "directory sync: fetch failed; re-probing next round"),
+                Err(err) => {
+                    tracing::warn!(epoch = e, %err, "directory sync: fetch failed; re-probing next round")
+                }
             }
         }
         for e in retirees(&held) {
@@ -156,16 +168,31 @@ mod tests {
     fn rollover_cycle_probes_installs_and_retires() {
         // The steady in-window set after a D5 boot at epoch 3.
         let mut held = BTreeMap::from([(0u32, 0u32), (1, 0), (2, 0), (3, 0)]);
-        assert_eq!(sync_targets(&held), vec![0, 1, 2, 3, 4], "probe held plus the next epoch");
-        assert!(retirees(&held).is_empty(), "nothing to retire while e+4 is absent");
+        assert_eq!(
+            sync_targets(&held),
+            vec![0, 1, 2, 3, 4],
+            "probe held plus the next epoch"
+        );
+        assert!(
+            retirees(&held).is_empty(),
+            "nothing to retire while e+4 is absent"
+        );
 
         // Epoch 4 appears (a rollover): install it; NOW epoch 0 is provably expired
         // (opens_day(4) = 28 > expires_day(0) = 27).
         assert!(should_install(&held, 4, 0), "a brand-new epoch is news");
         held.insert(4, 0);
-        assert_eq!(retirees(&held), vec![0], "e retires exactly when e+4 is held");
+        assert_eq!(
+            retirees(&held),
+            vec![0],
+            "e retires exactly when e+4 is held"
+        );
         held.remove(&0);
-        assert_eq!(sync_targets(&held), vec![1, 2, 3, 4, 5], "the probe window slides");
+        assert_eq!(
+            sync_targets(&held),
+            vec![1, 2, 3, 4, 5],
+            "the probe window slides"
+        );
     }
 
     /// Generation bumps: a newer generation of a held epoch is news (the reshare-refresh
@@ -176,7 +203,10 @@ mod tests {
         let held = BTreeMap::from([(3u32, 1u32)]);
         assert!(should_install(&held, 3, 2), "generation 2 > held 1");
         assert!(!should_install(&held, 3, 1), "same generation is not news");
-        assert!(!should_install(&held, 3, 0), "an older generation must never regress");
+        assert!(
+            !should_install(&held, 3, 0),
+            "an older generation must never regress"
+        );
     }
 
     /// An empty held map (nothing fetched yet) probes nothing and retires nothing — the
@@ -192,10 +222,22 @@ mod tests {
     /// clamped at epoch 0 — never the config epoch itself (already fetched, required).
     #[test]
     fn boot_probe_targets_are_the_window_tail_clamped_at_zero() {
-        assert_eq!(boot_probe_targets(0), Vec::<u32>::new(), "epoch 0 has no past window");
-        assert_eq!(boot_probe_targets(2), vec![0, 1], "clamped, not underflowed");
+        assert_eq!(
+            boot_probe_targets(0),
+            Vec::<u32>::new(),
+            "epoch 0 has no past window"
+        );
+        assert_eq!(
+            boot_probe_targets(2),
+            vec![0, 1],
+            "clamped, not underflowed"
+        );
         assert_eq!(boot_probe_targets(3), vec![0, 1, 2]);
-        assert_eq!(boot_probe_targets(2907), vec![2904, 2905, 2906], "steady state: 3 past weeks");
+        assert_eq!(
+            boot_probe_targets(2907),
+            vec![2904, 2905, 2906],
+            "steady state: 3 past weeks"
+        );
     }
 
     /// The two boot fns end-to-end on the deterministic runtime + simulated p2p, against a
@@ -231,8 +273,9 @@ mod tests {
             let dealt = LocalCommittee::<Suite>::generate(&mut context, b"light-boot", n)
                 .unwrap()
                 .dealt_key();
-            let node_pks: Vec<ed25519::PublicKey> =
-                (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+            let node_pks: Vec<ed25519::PublicKey> = (0..n)
+                .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+                .collect();
 
             // Two peers: the directory server and the light node.
             let dir_pk = ed25519::PrivateKey::random(&mut context).public_key();
@@ -244,6 +287,7 @@ mod tests {
                     max_size: 1 << 20,
                     disconnect_on_block: true,
                     tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                    max_peers_per_set: commonware_utils::NZUsize!(64),
                 },
                 peers.clone(),
             )
@@ -253,12 +297,15 @@ mod tests {
             let link = Link {
                 latency: Duration::from_millis(5),
                 jitter: Duration::from_millis(1),
-                success_rate: 1.0,
+                success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
             };
             for a in &peers {
                 for b in &peers {
                     if a != b {
-                        oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                        oracle
+                            .add_link(a.clone(), b.clone(), link.clone())
+                            .await
+                            .unwrap();
                     }
                 }
             }
@@ -274,15 +321,34 @@ mod tests {
             let mut dir = EpochDirectory::<Suite>::new();
             for e in 1..=3u32 {
                 let (opens, expires) = canonical_window(e);
-                assert!(dir.finalize_epoch(e, 0, &dealt.sharing, &dealt.att_sharing, &members, opens, expires).unwrap().is_yes());
+                assert!(dir
+                    .finalize_epoch(
+                        e,
+                        0,
+                        &dealt.sharing,
+                        &dealt.att_sharing,
+                        &members,
+                        opens,
+                        expires
+                    )
+                    .unwrap()
+                    .is_yes());
             }
-            let (srv_tx, srv_rx) =
-                oracle.control(dir_pk.clone()).register(DIR_CH, quota).await.unwrap();
-            context.child("dir").spawn(move |_| DirectoryServer::serve_static(srv_tx, srv_rx, dir));
+            let (srv_tx, srv_rx) = oracle
+                .control(dir_pk.clone())
+                .register(DIR_CH, quota)
+                .await
+                .unwrap();
+            context
+                .child("dir")
+                .spawn(move |_| DirectoryServer::serve_static(srv_tx, srv_rx, dir));
 
             // The light node's client + (empty-ring) Evaluate actor, as `run_light` builds them.
-            let (dir_tx, dir_rx) =
-                oracle.control(light_pk.clone()).register(DIR_CH, quota).await.unwrap();
+            let (dir_tx, dir_rx) = oracle
+                .control(light_pk.clone())
+                .register(DIR_CH, quota)
+                .await
+                .unwrap();
             let client = DirectoryClient::start(
                 context.child("dir_client"),
                 dir_pk.clone(),
@@ -290,8 +356,11 @@ mod tests {
                 dir_tx,
                 dir_rx,
             );
-            let (ev_tx, ev_rx) =
-                oracle.control(light_pk.clone()).register(EVAL_CH, quota).await.unwrap();
+            let (ev_tx, ev_rx) = oracle
+                .control(light_pk.clone())
+                .register(EVAL_CH, quota)
+                .await
+                .unwrap();
             let (mailbox, _combine, _erased_rx) = EvalActor::start(
                 context.child("light_eval"),
                 EvalConfig {
@@ -300,7 +369,8 @@ mod tests {
                     me: light_pk,
                     node: FpNode::<Suite>::new(),
                     epoch: 3,
-                    sharing: dealt.sharing.clone(), att_sharing: dealt.att_sharing.clone(),
+                    sharing: dealt.sharing.clone(),
+                    att_sharing: dealt.att_sharing.clone(),
                     members: node_pks
                         .iter()
                         .cloned()
@@ -315,7 +385,9 @@ mod tests {
             );
 
             // The required fetch succeeds within its budget…
-            let fetched = fetch_until(&context, &client, 3, 20).await.expect("epoch 3 is served");
+            let fetched = fetch_until(&context, &client, 3, 20)
+                .await
+                .expect("epoch 3 is served");
             assert_eq!((fetched.epoch, fetched.generation), (3, 0));
             // …and gives up cleanly (None, no panic/hang) on an epoch never finalized.
             assert!(

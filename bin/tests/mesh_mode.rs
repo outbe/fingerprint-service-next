@@ -81,10 +81,13 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> O
         transaction_data: Some(common::tx_data(units, 340_000_000_000_000_000, settle)),
         _unknown_fields: Default::default(),
     };
-    let resp = tokio::time::timeout(Duration::from_secs(15), client.compute_single_fingerprint(req))
-        .await
-        .ok()?
-        .ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.compute_single_fingerprint(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
     Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
 }
 
@@ -123,12 +126,19 @@ async fn try_claim(
         attester: Bytes::new(),
         _unknown_fields: Default::default(),
     };
-    let resp = tokio::time::timeout(Duration::from_secs(25), client.compute_batch_fingerprint(req))
-        .await
-        .ok()?
-        .ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(25),
+        client.compute_batch_fingerprint(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let item = resp.into_inner().results.into_iter().next()?;
-    Some((item.fingerprint?.fingerprint.to_vec(), item.dedup_status, item.winning_context.to_vec()))
+    Some((
+        item.fingerprint?.fingerprint.to_vec(),
+        item.dedup_status,
+        item.winning_context.to_vec(),
+    ))
 }
 
 async fn claim_until(
@@ -158,7 +168,11 @@ fn gen0_members(cfg_path: &Path) -> Vec<(u32, String, String)> {
         .iter()
         .enumerate()
         .map(|(i, pk)| {
-            let endpoint = r.endpoint_of.get(pk).cloned().expect("every member has an endpoint");
+            let endpoint = r
+                .endpoint_of
+                .get(pk)
+                .cloned()
+                .expect("every member has an endpoint");
             (i as u32, endpoint, pk.to_string())
         })
         .collect()
@@ -173,7 +187,10 @@ async fn a_declared_mesh_committee_boots_and_dedups_across_processes() {
     // Consensus days are leader-stamped real-clock timestamps, so genesis is the spawn
     // instant — the cluster boots at day 0 and every settlement below derives from it.
     let genesis = common::now_secs();
-    let opts = ClusterOpts { genesis_secs: genesis, ..OPTS };
+    let opts = ClusterOpts {
+        genesis_secs: genesis,
+        ..OPTS
+    };
     let _cluster = common::spawn_mesh_cluster(&dir, &opts);
 
     // 1. The committee boots over DECLARED addresses: four processes that know each other only
@@ -187,15 +204,26 @@ async fn a_declared_mesh_committee_boots_and_dedups_across_processes() {
     // committee serves.
     let fp_a = fp_until(&c0, 12, genesis, 1200, "node0 (mesh mode)").await;
     assert_eq!(fp_a.len(), 32, "F is a 32-byte field element");
-    assert_eq!(fp_a, try_fp(&c0, 12, genesis).await.expect("second"), "same tx ⇒ same F");
-    assert_ne!(fp_a, try_fp(&c0, 99, genesis).await.expect("third"), "different tx ⇒ different F");
+    assert_eq!(
+        fp_a,
+        try_fp(&c0, 12, genesis).await.expect("second"),
+        "same tx ⇒ same F"
+    );
+    assert_ne!(
+        fp_a,
+        try_fp(&c0, 99, genesis).await.expect("third"),
+        "different tx ⇒ different F"
+    );
 
     // Every host serves the SAME F, which it can only do if all four agreed on one `PK_e` — i.e.
     // the declared peer list produced one committee, not two mutually-unauthenticated halves.
     for i in 1..N {
         let ci = opts.client(i);
         let fp_i = fp_until(&ci, 12, genesis, 400, &format!("node{i} (mesh mode)")).await;
-        assert_eq!(fp_i, fp_a, "node {i} computed a different F — the committee did not agree");
+        assert_eq!(
+            fp_i, fp_a,
+            "node {i} computed a different F — the committee did not agree"
+        );
     }
 
     // 2. Cross-process dedup: claim F under ctx_a on node 0's process, then the same F under a
@@ -205,7 +233,10 @@ async fn a_declared_mesh_committee_boots_and_dedups_across_processes() {
     let c0v2 = opts.client_v2(0);
     let (f_a, status_a, _) = claim_until(&c0v2, 12, genesis, ctx_a, "first@node0").await;
     assert!(
-        matches!(status_a, pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT),
+        matches!(
+            status_a,
+            pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT
+        ),
         "ctx_a must hold F, got {status_a:?}"
     );
     let c1v2 = opts.client_v2(1);
@@ -216,7 +247,11 @@ async fn a_declared_mesh_committee_boots_and_dedups_across_processes() {
         pbv2::DedupStatus::DEDUP_STATUS_DUPLICATE,
         "same F under a different cursor, seen on a DIFFERENT process, must be a duplicate"
     );
-    assert_eq!(winner.as_slice(), &ctx_a[..], "the winning cursor is node 0's first claim");
+    assert_eq!(
+        winner.as_slice(),
+        &ctx_a[..],
+        "the winning cursor is node 0's first claim"
+    );
 
     // 3. Every host's gen-0 `Finalize` members are byte-identical. The N submissions dedup to one
     // command only if they are — a per-host peer list (say, each host naming the others but not
@@ -237,7 +272,10 @@ async fn a_declared_mesh_committee_boots_and_dedups_across_processes() {
     let keys: Vec<&String> = node0.iter().map(|(_, _, pk)| pk).collect();
     let mut sorted = keys.clone();
     sorted.sort();
-    assert_eq!(keys, sorted, "share index must be the sorted position of a host's public key");
+    assert_eq!(
+        keys, sorted,
+        "share index must be the sorted position of a host's public key"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -257,7 +295,12 @@ async fn a_key_that_is_not_in_the_peer_list_kills_the_process_at_startup() {
 
     // Four listed hosts, plus a fifth identity that is deliberately NOT published.
     let peers: Vec<String> = (0..N)
-        .map(|i| common::keygen(&dir.join(format!("node{i}.key")), &format!("127.0.0.1:{}", 29_300 + i)))
+        .map(|i| {
+            common::keygen(
+                &dir.join(format!("node{i}.key")),
+                &format!("127.0.0.1:{}", 29_300 + i),
+            )
+        })
         .collect();
     let stranger = dir.join("stranger.key");
     common::keygen(&stranger, "127.0.0.1:29399");
@@ -284,7 +327,10 @@ async fn a_key_that_is_not_in_the_peer_list_kills_the_process_at_startup() {
         .arg(&cfg_path)
         .output()
         .expect("spawn node-full");
-    assert!(!out.status.success(), "an unlisted key must not boot a node");
+    assert!(
+        !out.status.success(),
+        "an unlisted key must not boot a node"
+    );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("mesh.committee_peers"),

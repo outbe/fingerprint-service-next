@@ -259,7 +259,11 @@ impl Read for SealCertificate {
         let fs_epoch = u32::read(buf)?;
         let group_key = <[u8; 96]>::read(buf)?;
         let signature = <[u8; 48]>::read(buf)?;
-        Ok(Self { fs_epoch, group_key, signature })
+        Ok(Self {
+            fs_epoch,
+            group_key,
+            signature,
+        })
     }
 }
 
@@ -310,7 +314,12 @@ impl Read for SealRecord {
         let certificate = match flag {
             0 => None,
             1 => Some(SealCertificate::decode(slot.as_slice())?),
-            _ => return Err(CodecError::Invalid("SealRecord", "certificate flag is not 0 or 1")),
+            _ => {
+                return Err(CodecError::Invalid(
+                    "SealRecord",
+                    "certificate flag is not 0 or 1",
+                ))
+            }
         };
         Ok(Self {
             f_fold,
@@ -426,7 +435,11 @@ mod tests {
         assert_eq!(&bytes[60..80], &[0xA7; 20], "attester address");
         assert_eq!(&bytes[80..112], &[0x5D; 32], "seal_id");
         assert_eq!(bytes[112], 0, "no certificate ⇒ flag byte 0");
-        assert_eq!(&bytes[113..], &[0u8; SealCertificate::SIZE], "and a zeroed slot");
+        assert_eq!(
+            &bytes[113..],
+            &[0u8; SealCertificate::SIZE],
+            "and a zeroed slot"
+        );
         assert_eq!(SealRecord::decode(bytes).unwrap(), r);
     }
 
@@ -436,7 +449,11 @@ mod tests {
     /// readable from any replica, long after the signing epoch's shares are gone.
     #[test]
     fn a_certified_seal_record_pins_the_certificate_slot() {
-        let certificate = SealCertificate { fs_epoch: 12, group_key: [0x6B; 96], signature: [0x51; 48] };
+        let certificate = SealCertificate {
+            fs_epoch: 12,
+            group_key: [0x6B; 96],
+            signature: [0x51; 48],
+        };
         let r = SealRecord {
             f_fold: [1; 32],
             count: 9,
@@ -448,9 +465,17 @@ mod tests {
             certificate: Some(certificate),
         };
         let bytes = r.encode();
-        assert_eq!(bytes.len(), SealRecord::SIZE, "certified and uncertified records are the same width");
+        assert_eq!(
+            bytes.len(),
+            SealRecord::SIZE,
+            "certified and uncertified records are the same width"
+        );
         assert_eq!(bytes[112], 1, "a certificate ⇒ flag byte 1");
-        assert_eq!(&bytes[113..117], &12u32.to_be_bytes(), "the certificate's signing epoch");
+        assert_eq!(
+            &bytes[113..117],
+            &12u32.to_be_bytes(),
+            "the certificate's signing epoch"
+        );
         assert_eq!(&bytes[117..213], &[0x6B; 96], "group_key (compressed G2)");
         assert_eq!(&bytes[213..], &[0x51; 48], "signature (compressed G1)");
         assert_eq!(SealCertificate::SIZE, 148);

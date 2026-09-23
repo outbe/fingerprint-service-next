@@ -50,11 +50,18 @@ fn to_backend_error(e: FsSubmitError) -> DedupBackendError {
 }
 
 impl DedupBackend for FsBackendAdapter {
-    async fn claim(&self, fs_epoch: u32, entries: Vec<ClaimEntry>) -> Result<Vec<ClaimOutcome>, DedupBackendError> {
+    async fn claim(
+        &self,
+        fs_epoch: u32,
+        entries: Vec<ClaimEntry>,
+    ) -> Result<Vec<ClaimOutcome>, DedupBackendError> {
         if !self.enabled {
             return Err(DedupBackendError::NotConfigured);
         }
-        self.handle.claim(fs_epoch, entries).await.map_err(to_backend_error)
+        self.handle
+            .claim(fs_epoch, entries)
+            .await
+            .map_err(to_backend_error)
     }
 
     async fn seal(
@@ -71,7 +78,10 @@ impl DedupBackend for FsBackendAdapter {
         }
         // `attester`/`seal_id` were verified at the front door (the signature recovered that
         // address and the registry holds it); this adapter only forwards them into the log.
-        self.handle.seal(ctx, fs_epoch, count, f_fold, attester, seal_id).await.map_err(to_backend_error)
+        self.handle
+            .seal(ctx, fs_epoch, count, f_fold, attester, seal_id)
+            .await
+            .map_err(to_backend_error)
     }
 
     async fn certify(
@@ -85,7 +95,10 @@ impl DedupBackend for FsBackendAdapter {
         if !self.enabled {
             return Err(DedupBackendError::NotConfigured);
         }
-        self.handle.certify(ctx, pool_epoch, fs_epoch, group_key, signature).await.map_err(to_backend_error)
+        self.handle
+            .certify(ctx, pool_epoch, fs_epoch, group_key, signature)
+            .await
+            .map_err(to_backend_error)
     }
 
     async fn get_sealed_batch(

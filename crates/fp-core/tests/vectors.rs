@@ -59,11 +59,26 @@ fn h1_matches_spec0002_p() {
 fn fp_canonical_preimage_matches_frozen_v1_kat() {
     use fp_canonical::{canonical, Direction};
     // Exactly the V1 transaction (dbc:GB:NWBK, £12.34 debit, settling 2025-09-23).
-    let pre =
-        canonical("dbc:GB:NWBK", 826, 12, 340_000_000_000_000_000, Direction::Debit, 1_758_628_800).unwrap();
-    assert_eq!(hex::encode(&pre), VECTORS[0].0, "live canonical(V1) != frozen V1 preimage");
+    let pre = canonical(
+        "dbc:GB:NWBK",
+        826,
+        12,
+        340_000_000_000_000_000,
+        Direction::Debit,
+        1_758_628_800,
+    )
+    .unwrap();
+    assert_eq!(
+        hex::encode(&pre),
+        VECTORS[0].0,
+        "live canonical(V1) != frozen V1 preimage"
+    );
     let p = PsoFpV1::h1(&pre);
-    assert_eq!(hex::encode(PsoFpV1::compress(&p)), VECTORS[0].1, "H1(canonical(V1)) != frozen P");
+    assert_eq!(
+        hex::encode(PsoFpV1::compress(&p)),
+        VECTORS[0].1,
+        "H1(canonical(V1)) != frozen P"
+    );
     // And it finalizes to a field element through the suite.
     assert!(PsoFpV1::finalize(&p).is_ok());
 }
@@ -76,8 +91,8 @@ fn finalize_matches_spec0002_f() {
     use commonware_codec::DecodeExt;
     use fp_core::Point;
     for (_, _, kp_hex, f_expect) in VECTORS {
-        let kp = <Point<PsoFpV1>>::decode(hex::decode(kp_hex).unwrap().as_slice())
-            .expect("decode [k]P");
+        let kp =
+            <Point<PsoFpV1>>::decode(hex::decode(kp_hex).unwrap().as_slice()).expect("decode [k]P");
         let f = PsoFpV1::finalize(&kp).unwrap();
         assert_eq!(f_hex(&f), *f_expect, "F mismatch");
     }
@@ -91,7 +106,7 @@ fn finalize_matches_spec0002_f() {
 fn threshold_round_trip_is_blind_and_subset_agnostic() {
     let mut rng = StdRng::seed_from_u64(0xF1);
     let (sharing, shares) =
-        dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::default(), NZU32!(7));
+        dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::NonZeroCounter, NZU32!(7));
     assert_eq!(shares.len(), 7);
     let pk_e = sharing.public();
 
@@ -100,21 +115,37 @@ fn threshold_round_trip_is_blind_and_subset_agnostic() {
     // Run A: blind with rho_a, combine shards from nodes {0,1,2,3,4}.
     let rho_a = Scalar::random(&mut rng);
     let b_a = PsoFpV1::blind(&p, &rho_a);
-    let parts_a: Vec<_> = shares[0..5].iter().map(|s| PsoFpV1::node_eval(s, &b_a)).collect();
+    let parts_a: Vec<_> = shares[0..5]
+        .iter()
+        .map(|s| PsoFpV1::node_eval(s, &b_a))
+        .collect();
     let sigma_a = PsoFpV1::combine(&sharing, &parts_a).expect("combine A");
-    assert!(PsoFpV1::verify_combined(pk_e, &b_a, &sigma_a), "PK_e pairing A");
+    assert!(
+        PsoFpV1::verify_combined(pk_e, &b_a, &sigma_a),
+        "PK_e pairing A"
+    );
     let kp_a = PsoFpV1::unblind(&sigma_a, &rho_a);
 
     // Run B: different rho_b, a different t-subset {2,3,4,5,6}.
     let rho_b = Scalar::random(&mut rng);
     let b_b = PsoFpV1::blind(&p, &rho_b);
-    let parts_b: Vec<_> = shares[2..7].iter().map(|s| PsoFpV1::node_eval(s, &b_b)).collect();
+    let parts_b: Vec<_> = shares[2..7]
+        .iter()
+        .map(|s| PsoFpV1::node_eval(s, &b_b))
+        .collect();
     let sigma_b = PsoFpV1::combine(&sharing, &parts_b).expect("combine B");
-    assert!(PsoFpV1::verify_combined(pk_e, &b_b, &sigma_b), "PK_e pairing B");
+    assert!(
+        PsoFpV1::verify_combined(pk_e, &b_b, &sigma_b),
+        "PK_e pairing B"
+    );
     let kp_b = PsoFpV1::unblind(&sigma_b, &rho_b);
 
     // F2: identical unblinded point ⇒ identical fingerprint, across blind+subset.
-    assert_eq!(PsoFpV1::compress(&kp_a), PsoFpV1::compress(&kp_b), "[k_e]P not agnostic");
+    assert_eq!(
+        PsoFpV1::compress(&kp_a),
+        PsoFpV1::compress(&kp_b),
+        "[k_e]P not agnostic"
+    );
     assert_eq!(
         PsoFpV1::finalize(&kp_a).unwrap(),
         PsoFpV1::finalize(&kp_b).unwrap(),
@@ -128,7 +159,7 @@ fn threshold_round_trip_is_blind_and_subset_agnostic() {
 fn per_shard_verification_attributes_nodes() {
     let mut rng = StdRng::seed_from_u64(0x5);
     let (_sharing, shares) =
-        dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::default(), NZU32!(7));
+        dkg::deal_anonymous::<MinSig, N3f1>(&mut rng, Mode::NonZeroCounter, NZU32!(7));
 
     let p = PsoFpV1::h1(&hex::decode(VECTORS[1].0).unwrap());
     let rho = Scalar::random(&mut rng);
@@ -137,6 +168,12 @@ fn per_shard_verification_attributes_nodes() {
     let shard0 = PsoFpV1::node_eval(&shares[0], &b);
     let y0 = shares[0].public::<MinSig>();
     let y1 = shares[1].public::<MinSig>();
-    assert!(PsoFpV1::verify_shard(&y0, &b, &shard0.value), "shard0 vs Y0 should pass");
-    assert!(!PsoFpV1::verify_shard(&y1, &b, &shard0.value), "shard0 vs Y1 should fail");
+    assert!(
+        PsoFpV1::verify_shard(&y0, &b, &shard0.value),
+        "shard0 vs Y0 should pass"
+    );
+    assert!(
+        !PsoFpV1::verify_shard(&y1, &b, &shard0.value),
+        "shard0 vs Y1 should fail"
+    );
 }

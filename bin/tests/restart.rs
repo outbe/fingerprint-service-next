@@ -105,14 +105,16 @@ impl Scratch {
     /// The share files node `i` currently holds for `epoch`, ascending — read straight off DISK.
     fn share_files(&self, i: usize, epoch: u32) -> Vec<PathBuf> {
         let dir = self.node_dir(i);
-        let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
         let mut found: Vec<PathBuf> = entries
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&format!("share-e{epoch}-g")) && n.ends_with(".bin"))
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with(&format!("share-e{epoch}-g")) && n.ends_with(".bin")
+                })
             })
             .collect();
         found.sort();
@@ -130,8 +132,10 @@ impl Scratch {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        let held: Vec<(u32, usize)> =
-            EPOCHS.iter().map(|&e| (e, self.share_files(i, e).len())).collect();
+        let held: Vec<(u32, usize)> = EPOCHS
+            .iter()
+            .map(|&e| (e, self.share_files(i, e).len()))
+            .collect();
         panic!("node {i} never persisted every in-window epoch's share within {secs}s: {held:?}");
     }
 }
@@ -153,10 +157,13 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> O
         transaction_data: Some(fp_data(units, settle)),
         _unknown_fields: Default::default(),
     };
-    let resp = tokio::time::timeout(Duration::from_secs(15), client.compute_single_fingerprint(req))
-        .await
-        .ok()?
-        .ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.compute_single_fingerprint(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
     Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
 }
 
@@ -191,12 +198,19 @@ async fn try_claim(
         attester: Bytes::new(),
         _unknown_fields: Default::default(),
     };
-    let resp = tokio::time::timeout(Duration::from_secs(25), client.compute_batch_fingerprint(req))
-        .await
-        .ok()?
-        .ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(25),
+        client.compute_batch_fingerprint(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let item = resp.into_inner().results.into_iter().next()?;
-    Some((item.fingerprint?.fingerprint.to_vec(), item.dedup_status, item.winning_context.to_vec()))
+    Some((
+        item.fingerprint?.fingerprint.to_vec(),
+        item.dedup_status,
+        item.winning_context.to_vec(),
+    ))
 }
 
 async fn claim_until(
@@ -261,7 +275,11 @@ const APPLIED_COMMANDS: &str = "fs apply_block (commands)";
 /// it.
 async fn settled_past(dir: &Path, i: usize, before: usize, secs: u64) {
     for _ in 0..(secs * 5) {
-        if count(&common::read_log(dir, &format!("node{i}")), APPLIED_COMMANDS) > before {
+        if count(
+            &common::read_log(dir, &format!("node{i}")),
+            APPLIED_COMMANDS,
+        ) > before
+        {
             return;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -309,8 +327,12 @@ const RESTART_WAIT_LINE: &str = "restart detected (recovered directory)";
 #[ignore = "heavy multi-process e2e: spawns N node-full processes twice; run with --ignored"]
 async fn a_restarted_node_rejoins_a_live_committee_and_serves() {
     let s = Scratch::new("rejoin");
-    let opts =
-        ClusterOpts { base_port: 29_100, grpc_base: 53_100, genesis_secs: common::now_secs(), ..BASE };
+    let opts = ClusterOpts {
+        base_port: 29_100,
+        grpc_base: 53_100,
+        genesis_secs: common::now_secs(),
+        ..BASE
+    };
     let mut cluster = common::spawn_cluster_in(&s.cfg, &opts, Some(&s.storage));
 
     // Boot: 4 processes find each other and complete epoch 0's single gen-0 ceremony.
@@ -325,13 +347,23 @@ async fn a_restarted_node_rejoins_a_live_committee_and_serves() {
         s.all_epochs_persisted(i, 120).await;
         for e in EPOCHS {
             let files = s.share_files(i, e);
-            assert_eq!(files.len(), 1, "node {i} must persist exactly generation 0 of {e}, got {files:?}");
-            assert!(files[0].ends_with(format!("share-e{e}-g0.bin")), "{files:?}");
+            assert_eq!(
+                files.len(),
+                1,
+                "node {i} must persist exactly generation 0 of {e}, got {files:?}"
+            );
+            assert!(
+                files[0].ends_with(format!("share-e{e}-g0.bin")),
+                "{files:?}"
+            );
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
                 let mode = std::fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600, "node {i}'s share file must be owner-only, got {mode:04o}");
+                assert_eq!(
+                    mode, 0o600,
+                    "node {i}'s share file must be owner-only, got {mode:04o}"
+                );
             }
         }
     }
@@ -343,7 +375,10 @@ async fn a_restarted_node_rejoins_a_live_committee_and_serves() {
     let (f_claimed, status_a, _) = claim_until(&opts, 0, 12, ctx_a, "first claim").await;
     assert_eq!(f_claimed, f_before, "the claimed F is the computed F");
     assert!(
-        matches!(status_a, pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT),
+        matches!(
+            status_a,
+            pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT
+        ),
         "ctx_a must hold F, got {status_a:?}"
     );
     // The claim opened a brand-new freezer bucket on node 1 too; let its checkpoint commit before
@@ -356,7 +391,10 @@ async fn a_restarted_node_rejoins_a_live_committee_and_serves() {
     log_until_count(&s.cfg, 1, BOOT_ROUND_LINE, EPOCHS.len(), 60).await;
     cluster.kill_one(1);
     let f_degraded = fp_until(&opts, 0, 12, 60, "degraded committee").await;
-    assert_eq!(f_degraded, f_before, "F must be stable while one member is down");
+    assert_eq!(
+        f_degraded, f_before,
+        "F must be stable while one member is down"
+    );
 
     // ---- node 1 comes back against the SAME storage directory. ----
     let child = common::respawn_full_node(&s.cfg, &opts, 1, Some(&s.storage));
@@ -371,13 +409,21 @@ async fn a_restarted_node_rejoins_a_live_committee_and_serves() {
         count(&log, REJOIN_LINE),
         count(&log, BOOT_ROUND_LINE),
     );
-    assert_eq!(count(&log, REJOIN_LINE), 1, "exactly one aggregate rejoin line, on the second boot");
+    assert_eq!(
+        count(&log, REJOIN_LINE),
+        1,
+        "exactly one aggregate rejoin line, on the second boot"
+    );
     assert_eq!(
         count(&log, PERSIST_LINE),
         EPOCHS.len(),
         "every persist happened on the first boot; a rejoin writes nothing"
     );
-    assert_eq!(count(&log, RESTART_GAP_LINE), 0, "a persisted epoch must never be a RESTART GAP");
+    assert_eq!(
+        count(&log, RESTART_GAP_LINE),
+        0,
+        "a persisted epoch must never be a RESTART GAP"
+    );
     assert!(
         log.contains(RESTART_WAIT_LINE),
         "the second boot must date its decision off the first finalized height"
@@ -397,14 +443,19 @@ async fn a_restarted_node_rejoins_a_live_committee_and_serves() {
 
     // The dedup half survived the restart too: the fingerprint claimed before the restart is still
     // a duplicate, resolved to the original cursor, as seen through the RESTARTED node.
-    let (f_dup, status_b, winner) = claim_until(&opts, 1, 12, ctx_b, "duplicate after restart").await;
+    let (f_dup, status_b, winner) =
+        claim_until(&opts, 1, 12, ctx_b, "duplicate after restart").await;
     assert_eq!(f_dup, f_before, "same tx ⇒ same F on the restarted node");
     assert_eq!(
         status_b,
         pbv2::DedupStatus::DEDUP_STATUS_DUPLICATE,
         "a fingerprint claimed BEFORE the restart must still be a duplicate afterwards"
     );
-    assert_eq!(winner.as_slice(), &ctx_a[..], "the winning cursor is the pre-restart claim");
+    assert_eq!(
+        winner.as_slice(),
+        &ctx_a[..],
+        "the winning cursor is the pre-restart claim"
+    );
 
     drop(cluster);
     let _ = std::fs::remove_dir_all(s.cfg.parent().unwrap());
@@ -426,8 +477,12 @@ async fn a_restarted_node_rejoins_a_live_committee_and_serves() {
 #[ignore = "heavy multi-process e2e: spawns N node-full processes twice; run with --ignored"]
 async fn the_whole_cluster_restarts_from_its_share_files_and_serves() {
     let s = Scratch::new("quorum");
-    let opts =
-        ClusterOpts { base_port: 29_180, grpc_base: 53_180, genesis_secs: common::now_secs(), ..BASE };
+    let opts = ClusterOpts {
+        base_port: 29_180,
+        grpc_base: 53_180,
+        genesis_secs: common::now_secs(),
+        ..BASE
+    };
     let mut cluster = common::spawn_cluster_in(&s.cfg, &opts, Some(&s.storage));
 
     let f_before = fp_until(&opts, 0, 12, 300, "first boot").await;
@@ -462,8 +517,16 @@ async fn the_whole_cluster_restarts_from_its_share_files_and_serves() {
             EPOCHS.len(),
             "node {i} re-ran a gen-0 ceremony after the whole-cluster restart"
         );
-        assert_eq!(count(&log, REJOIN_LINE), 1, "node {i}: one aggregate rejoin line");
-        assert_eq!(count(&log, RESTART_GAP_LINE), 0, "node {i}: rejoined epochs are not a gap");
+        assert_eq!(
+            count(&log, REJOIN_LINE),
+            1,
+            "node {i}: one aggregate rejoin line"
+        );
+        assert_eq!(
+            count(&log, RESTART_GAP_LINE),
+            0,
+            "node {i}: rejoined epochs are not a gap"
+        );
     }
     cluster.assert_all_running("after the whole-cluster restart");
 
@@ -554,7 +617,10 @@ async fn an_expired_epoch_erases_the_persisted_share_from_disk() {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.starts_with(&format!("share-e{EPOCH_EXPIRING}-")))
             .collect();
-        assert!(stray.is_empty(), "node {i} left expired share material on disk: {stray:?}");
+        assert!(
+            stray.is_empty(),
+            "node {i} left expired share material on disk: {stray:?}"
+        );
         // The control that makes the deletes meaningful: the erase is PER-EPOCH. The
         // rolled-over epoch 1 — in-window until day 34, well past the boundary — keeps its
         // share file(s).
@@ -586,8 +652,12 @@ async fn an_expired_epoch_erases_the_persisted_share_from_disk() {
 #[ignore = "heavy multi-process e2e: spawns N node-full processes twice; run with --ignored"]
 async fn a_restart_without_the_share_files_halts_naming_both() {
     let s = Scratch::new("no-share");
-    let opts =
-        ClusterOpts { base_port: 29_140, grpc_base: 53_140, genesis_secs: common::now_secs(), ..BASE };
+    let opts = ClusterOpts {
+        base_port: 29_140,
+        grpc_base: 53_140,
+        genesis_secs: common::now_secs(),
+        ..BASE
+    };
     let mut cluster = common::spawn_cluster_in(&s.cfg, &opts, Some(&s.storage));
     fp_until(&opts, 0, 12, 300, "first boot").await;
     for i in 0..N {
@@ -609,10 +679,22 @@ async fn a_restart_without_the_share_files_halts_naming_both() {
         cluster.replace(i, child);
     }
     let log = log_until(&s.cfg, 0, "HALT", 240).await;
-    assert!(log.contains("holds NO DKG SHARE"), "the halt must say the SHARE is what is missing");
-    assert!(log.contains(&format!("share-e{EPOCH_LIVE}-g*.bin")), "must name the share files:\n{log}");
-    assert!(log.contains("fs-st-0_ckpt"), "must name the FS store partition:\n{log}");
-    assert!(log.contains("MIGRATION"), "must give the migration remedy:\n{log}");
+    assert!(
+        log.contains("holds NO DKG SHARE"),
+        "the halt must say the SHARE is what is missing"
+    );
+    assert!(
+        log.contains(&format!("share-e{EPOCH_LIVE}-g*.bin")),
+        "must name the share files:\n{log}"
+    );
+    assert!(
+        log.contains("fs-st-0_ckpt"),
+        "must name the FS store partition:\n{log}"
+    );
+    assert!(
+        log.contains("MIGRATION"),
+        "must give the migration remedy:\n{log}"
+    );
     // It really refused to boot, rather than logging and carrying on.
     for _ in 0..100 {
         if cluster.exited(0).is_some() {
@@ -620,11 +702,19 @@ async fn a_restart_without_the_share_files_halts_naming_both() {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let status = cluster.exited(0).expect("a halted node must EXIT, not keep serving");
-    assert!(!status.success(), "the halt must be a failure exit, got {status}");
+    let status = cluster
+        .exited(0)
+        .expect("a halted node must EXIT, not keep serving");
+    assert!(
+        !status.success(),
+        "the halt must be a failure exit, got {status}"
+    );
     // …and the halt is node 0's alone: the intact members rejoined and stayed up.
     for i in 1..N {
-        assert!(cluster.exited(i).is_none(), "node {i} must survive node 0's halt");
+        assert!(
+            cluster.exited(i).is_none(),
+            "node {i} must survive node 0's halt"
+        );
     }
 
     drop(cluster);
@@ -644,8 +734,12 @@ async fn a_restart_without_the_share_files_halts_naming_both() {
 #[ignore = "heavy multi-process e2e: spawns N node-full processes; run with --ignored"]
 async fn a_restart_without_the_fs_store_halts_naming_both() {
     let s = Scratch::new("no-store");
-    let opts =
-        ClusterOpts { base_port: 29_160, grpc_base: 53_160, genesis_secs: common::now_secs(), ..BASE };
+    let opts = ClusterOpts {
+        base_port: 29_160,
+        grpc_base: 53_160,
+        genesis_secs: common::now_secs(),
+        ..BASE
+    };
     let mut cluster = common::spawn_cluster_in(&s.cfg, &opts, Some(&s.storage));
     fp_until(&opts, 0, 12, 300, "first boot").await;
     for i in 0..N {
@@ -665,7 +759,11 @@ async fn a_restart_without_the_fs_store_halts_naming_both() {
         }
     }
     assert!(wiped > 0, "the fixture needs fs-* partitions to wipe");
-    assert_eq!(s.share_files(0, EPOCH_LIVE).len(), 1, "the share files must survive the wipe");
+    assert_eq!(
+        s.share_files(0, EPOCH_LIVE).len(),
+        1,
+        "the share files must survive the wipe"
+    );
 
     let child = common::respawn_full_node(&s.cfg, &opts, 0, Some(&s.storage));
     cluster.replace(0, child);
@@ -679,16 +777,27 @@ async fn a_restart_without_the_fs_store_halts_naming_both() {
         log.contains(&format!("share-e{}-g0.bin", EPOCHS[0])),
         "must name the share file found:\n{log}"
     );
-    assert!(log.contains("fs-st-0_ckpt"), "must name the FS store partition:\n{log}");
-    assert!(!log.contains("holds NO DKG SHARE"), "the two halts must not be confusable:\n{log}");
+    assert!(
+        log.contains("fs-st-0_ckpt"),
+        "must name the FS store partition:\n{log}"
+    );
+    assert!(
+        !log.contains("holds NO DKG SHARE"),
+        "the two halts must not be confusable:\n{log}"
+    );
     for _ in 0..100 {
         if cluster.exited(0).is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let status = cluster.exited(0).expect("a halted node must EXIT, not keep serving");
-    assert!(!status.success(), "the halt must be a failure exit, got {status}");
+    let status = cluster
+        .exited(0)
+        .expect("a halted node must EXIT, not keep serving");
+    assert!(
+        !status.success(),
+        "the halt must be a failure exit, got {status}"
+    );
 
     drop(cluster);
     let _ = std::fs::remove_dir_all(s.cfg.parent().unwrap());

@@ -78,7 +78,11 @@ pub fn seal_count_binding(
         total = total.saturating_add(p);
     }
     if pools != 1 || pool != declared {
-        return Err(DedupError::SealCountMismatch { ctx, declared, counted: total });
+        return Err(DedupError::SealCountMismatch {
+            ctx,
+            declared,
+            counted: total,
+        });
     }
     Ok(())
 }
@@ -157,7 +161,10 @@ pub fn seal_sum_binding(
     let mut bound: Option<BucketSums> = None;
     for b in live_buckets {
         if !b.pools_sound {
-            return Err(DedupError::SealPoolUnsound { ctx, fs_epoch: b.fs_epoch });
+            return Err(DedupError::SealPoolUnsound {
+                ctx,
+                fs_epoch: b.fs_epoch,
+            });
         }
         if let Some((count, _)) = b.pool {
             pools += 1;
@@ -177,7 +184,11 @@ pub fn seal_sum_binding(
             }
             Ok(())
         }
-        _ => Err(DedupError::SealCountMismatch { ctx, declared, counted }),
+        _ => Err(DedupError::SealCountMismatch {
+            ctx,
+            declared,
+            counted,
+        }),
     }
 }
 
@@ -207,7 +218,11 @@ pub fn seal_fold_binding(
     pool_fold: [u8; 32],
 ) -> Result<(), DedupError> {
     if declared != pool_fold {
-        return Err(DedupError::SealFoldMismatch { ctx, declared, computed: pool_fold });
+        return Err(DedupError::SealFoldMismatch {
+            ctx,
+            declared,
+            computed: pool_fold,
+        });
     }
     Ok(())
 }
@@ -225,7 +240,13 @@ mod tests {
     }
 
     /// One row of the claim table: (existing, claiming ctx, ctx sealed, expected, why).
-    type ClaimRow<'a> = (Option<DedupValue>, u8, bool, Result<ClaimStatus, DedupError>, &'a str);
+    type ClaimRow<'a> = (
+        Option<DedupValue>,
+        u8,
+        bool,
+        Result<ClaimStatus, DedupError>,
+        &'a str,
+    );
 
     /// The claim decision table: every `(existing, sealed)` cell, including the post-seal
     /// freeze and that Idempotent/Duplicate are NOT frozen under a sealed cursor.
@@ -285,21 +306,75 @@ mod tests {
     fn seal_count_binding_table() {
         let c = ctx(7);
         let mismatch = |declared: u64, counted: u64| {
-            Err(DedupError::SealCountMismatch { ctx: c, declared, counted })
+            Err(DedupError::SealCountMismatch {
+                ctx: c,
+                declared,
+                counted,
+            })
         };
         // One row: (live pools, declared, expected, why).
         type SealRow<'a> = (&'a [u64], u64, Result<(), DedupError>, &'a str);
         let table: &[SealRow] = &[
-            (&[3], 3, Ok(()), "declared count matches the single live pool"),
-            (&[3], 5, mismatch(5, 3), "single pool, wrong count: fails closed"),
-            (&[3], 0, mismatch(0, 3), "a zero-count seal can never match a live pool (pools are ≥1)"),
-            (&[], 3, mismatch(3, 0), "no live pool (pre-claim / all-lost / evicted): fails closed"),
-            (&[], 0, mismatch(0, 0), "no pool + zero declared is still rejected, not vacuously bound"),
-            (&[2, 4], 6, mismatch(6, 6), "multi-pool: the CROSS-EPOCH SUM is never accepted (PL-255)"),
-            (&[2, 4], 2, mismatch(2, 6), "multi-pool: the first single pool is a foreign-epoch substitution"),
-            (&[2, 4], 4, mismatch(4, 6), "multi-pool: the other single pool is rejected identically"),
-            (&[2, 4], 0, mismatch(0, 6), "multi-pool: zero is rejected too — no declared count binds"),
-            (&[1, 1, 1], 3, mismatch(3, 3), "three pools: the sum still never binds"),
+            (
+                &[3],
+                3,
+                Ok(()),
+                "declared count matches the single live pool",
+            ),
+            (
+                &[3],
+                5,
+                mismatch(5, 3),
+                "single pool, wrong count: fails closed",
+            ),
+            (
+                &[3],
+                0,
+                mismatch(0, 3),
+                "a zero-count seal can never match a live pool (pools are ≥1)",
+            ),
+            (
+                &[],
+                3,
+                mismatch(3, 0),
+                "no live pool (pre-claim / all-lost / evicted): fails closed",
+            ),
+            (
+                &[],
+                0,
+                mismatch(0, 0),
+                "no pool + zero declared is still rejected, not vacuously bound",
+            ),
+            (
+                &[2, 4],
+                6,
+                mismatch(6, 6),
+                "multi-pool: the CROSS-EPOCH SUM is never accepted (PL-255)",
+            ),
+            (
+                &[2, 4],
+                2,
+                mismatch(2, 6),
+                "multi-pool: the first single pool is a foreign-epoch substitution",
+            ),
+            (
+                &[2, 4],
+                4,
+                mismatch(4, 6),
+                "multi-pool: the other single pool is rejected identically",
+            ),
+            (
+                &[2, 4],
+                0,
+                mismatch(0, 6),
+                "multi-pool: zero is rejected too — no declared count binds",
+            ),
+            (
+                &[1, 1, 1],
+                3,
+                mismatch(3, 3),
+                "three pools: the sum still never binds",
+            ),
         ];
         for (pools, declared, expected, why) in table {
             assert_eq!(
@@ -324,7 +399,13 @@ mod tests {
 
     /// A sound bucket in which the sealing cursor holds NO pool.
     fn sound_foreign_bucket(fs_epoch: u32, root: u8) -> BucketSums {
-        BucketSums { fs_epoch, pools_sound: true, pool: None, pools_root: [root; 32], bucket_root: [root; 32] }
+        BucketSums {
+            fs_epoch,
+            pools_sound: true,
+            pool: None,
+            pools_root: [root; 32],
+            bucket_root: [root; 32],
+        }
     }
 
     /// The seal sum-binding table (Phase 7): binds the single live pool's bucket to a
@@ -335,7 +416,11 @@ mod tests {
     fn seal_sum_binding_table() {
         let c = ctx(7);
         let count_mismatch = |declared: u64, counted: u64| {
-            Err(DedupError::SealCountMismatch { ctx: c, declared, counted })
+            Err(DedupError::SealCountMismatch {
+                ctx: c,
+                declared,
+                counted,
+            })
         };
         // One row: (live buckets, declared, expected, why).
         type Row<'a> = (Vec<BucketSums>, u64, Result<(), DedupError>, &'a str);
@@ -353,7 +438,10 @@ mod tests {
                 "foreign sound buckets (no pool for this cursor) do not disturb the binding",
             ),
             (
-                vec![BucketSums { pools_root: [0xBB; 32], ..sound_bucket(3, 4, 0xAA) }],
+                vec![BucketSums {
+                    pools_root: [0xBB; 32],
+                    ..sound_bucket(3, 4, 0xAA)
+                }],
                 4,
                 Err(DedupError::SealSumMismatch {
                     ctx: c,
@@ -381,21 +469,40 @@ mod tests {
                 count_mismatch(1, 0),
                 "zero visible pools: fails closed (pre-claim / all-lost / evicted)",
             ),
-            (vec![], 1, count_mismatch(1, 0), "no live bucket at all: fails closed"),
             (
-                vec![BucketSums { pools_sound: false, pool: None, ..sound_foreign_bucket(2, 0x11) }],
+                vec![],
                 1,
-                Err(DedupError::SealPoolUnsound { ctx: c, fs_epoch: 2 }),
+                count_mismatch(1, 0),
+                "no live bucket at all: fails closed",
+            ),
+            (
+                vec![BucketSums {
+                    pools_sound: false,
+                    pool: None,
+                    ..sound_foreign_bucket(2, 0x11)
+                }],
+                1,
+                Err(DedupError::SealPoolUnsound {
+                    ctx: c,
+                    fs_epoch: 2,
+                }),
                 "unsound recovery arm: refused even though the cursor holds no VISIBLE pool — \
                  membership in the unsound bucket is unknowable",
             ),
             (
                 vec![
-                    BucketSums { pools_sound: false, pool: None, ..sound_foreign_bucket(2, 0x11) },
+                    BucketSums {
+                        pools_sound: false,
+                        pool: None,
+                        ..sound_foreign_bucket(2, 0x11)
+                    },
                     sound_bucket(3, 4, 0xAA),
                 ],
                 4,
-                Err(DedupError::SealPoolUnsound { ctx: c, fs_epoch: 2 }),
+                Err(DedupError::SealPoolUnsound {
+                    ctx: c,
+                    fs_epoch: 2,
+                }),
                 "an unsound bucket refuses even when a sound single pool would otherwise bind \
                  (the cursor might hold invisible claims in the unsound bucket)",
             ),
@@ -406,7 +513,10 @@ mod tests {
                     ..sound_bucket(3, 4, 0xAA)
                 }],
                 4,
-                Err(DedupError::SealPoolUnsound { ctx: c, fs_epoch: 3 }),
+                Err(DedupError::SealPoolUnsound {
+                    ctx: c,
+                    fs_epoch: 3,
+                }),
                 "unsound precedes the consistency check: never validate garbage",
             ),
         ];
@@ -421,10 +531,18 @@ mod tests {
     #[test]
     fn seal_fold_binding_table() {
         let c = ctx(7);
-        assert_eq!(seal_fold_binding(c, [0xF0; 32], [0xF0; 32]), Ok(()), "an exact match binds");
+        assert_eq!(
+            seal_fold_binding(c, [0xF0; 32], [0xF0; 32]),
+            Ok(()),
+            "an exact match binds"
+        );
         assert_eq!(
             seal_fold_binding(c, [0xF1; 32], [0xF0; 32]),
-            Err(DedupError::SealFoldMismatch { ctx: c, declared: [0xF1; 32], computed: [0xF0; 32] }),
+            Err(DedupError::SealFoldMismatch {
+                ctx: c,
+                declared: [0xF1; 32],
+                computed: [0xF0; 32]
+            }),
             "a different fold means a different record set"
         );
         // The all-zero fold is not special HERE: "absent" is decided by the activation gate in
@@ -443,7 +561,11 @@ mod tests {
         let err = seal_count_binding(ctx(7), 1, [u64::MAX, 2]).unwrap_err();
         assert_eq!(
             err,
-            DedupError::SealCountMismatch { ctx: ctx(7), declared: 1, counted: u64::MAX },
+            DedupError::SealCountMismatch {
+                ctx: ctx(7),
+                declared: 1,
+                counted: u64::MAX
+            },
             "the cross-pool diagnostic saturates instead of wrapping"
         );
     }

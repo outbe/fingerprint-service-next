@@ -37,7 +37,9 @@ use fp_bin::engine::Engine;
 use fp_bin::init_tracing;
 
 fn main() -> anyhow::Result<()> {
-    let path = std::env::args().nth(1).context("usage: node-full <config.toml>")?;
+    let path = std::env::args()
+        .nth(1)
+        .context("usage: node-full <config.toml>")?;
     if path == "--print-default-config" {
         print!("{}", fp_bin::config::DEFAULT_CONFIG);
         return Ok(());
@@ -73,5 +75,8 @@ fn main() -> anyhow::Result<()> {
         rt_cfg = rt_cfg.with_storage_directory(dir);
     }
     let runner = commonware_runtime::tokio::Runner::new(rt_cfg);
-    commonware_runtime::Runner::start(runner, |ctx| async move { Engine::run_full(ctx, cfg).await })
+    commonware_runtime::Runner::start(
+        runner,
+        |ctx| async move { Engine::run_full(ctx, cfg).await },
+    )
 }

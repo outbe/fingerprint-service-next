@@ -33,8 +33,8 @@ futures = "0.3" # the Watch stream (unfold over a watch::Receiver)
 
 [dev-dependencies]
 # One-process wiring test: gRPC front door → p2p committee on the det. runtime.
-commonware-runtime = { version = "2026.7.0", features = ["test-utils"] }
-commonware-p2p = "2026.7.0"
+commonware-runtime = { version = "2026.9.0", features = ["test-utils"] }
+commonware-p2p = "2026.9.0"
 commonware-cryptography.workspace = true
 commonware-utils.workspace = true # Participant, for the folded in-process reference gateway (tests)
 # In-process committee tests (`oprf.rs`, `p2p_wiring.rs`) + `#[tokio::test]` servers.

@@ -64,6 +64,7 @@ fn live_marshal_fs_converges() {
                 max_size: 1 << 20,
                 disconnect_on_block: true,
                 tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
             },
             participants.clone(),
         )
@@ -82,11 +83,18 @@ fn live_marshal_fs_converges() {
             let broadcast = c.register(4, quota).await.unwrap();
             regs.insert(v.clone(), (vote, cert, res, backfill, broadcast));
         }
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
         for v1 in &participants {
             for v2 in &participants {
                 if v1 != v2 {
-                    oracle.add_link(v1.clone(), v2.clone(), link.clone()).await.unwrap();
+                    oracle
+                        .add_link(v1.clone(), v2.clone(), link.clone())
+                        .await
+                        .unwrap();
                 }
             }
         }
@@ -130,7 +138,10 @@ fn live_marshal_fs_converges() {
         // Node 0 SYNCHRONOUSLY claims F1 under cursor 10: submit to the p2p log →
         // await finalization → first-claim outcome (the single-service dedup call).
         let claimed = fs_handles[0]
-            .claim(0, vec![ClaimEntry::new([1; 32], LoaderContext::new([10; 32]))])
+            .claim(
+                0,
+                vec![ClaimEntry::new([1; 32], LoaderContext::new([10; 32]))],
+            )
             .await
             .expect("claim finalized");
         assert_eq!(claimed.len(), 1);
@@ -143,7 +154,10 @@ fn live_marshal_fs_converges() {
         // Node 1 claims the SAME F1 under a DIFFERENT cursor → duplicate (cross-SRA
         // dedup, resolved by the finalized order over the replicated log).
         let dup = fs_handles[1]
-            .claim(0, vec![ClaimEntry::new([1; 32], LoaderContext::new([20; 32]))])
+            .claim(
+                0,
+                vec![ClaimEntry::new([1; 32], LoaderContext::new([20; 32]))],
+            )
             .await
             .expect("claim finalized");
         assert!(
@@ -172,35 +186,60 @@ fn live_marshal_fs_converges() {
             "replicas diverged on the pool sum: {pool_sums:?}"
         );
         assert!(
-            fs_handles[0].pool_sum(LoaderContext::new([20; 32]), 0).await.is_none(),
+            fs_handles[0]
+                .pool_sum(LoaderContext::new([20; 32]), 0)
+                .await
+                .is_none(),
             "the losing cursor holds no pool (its only record lost)"
         );
 
         // Seal count binding (FR-3 weak form), over the replicated log. Seal-before-claims:
         // a cursor with no finalized first-claims is deterministically rejected.
-        let premature = fs_handles[0].seal(LoaderContext::new([30; 32]), 0, 1, [0; 32], ATTESTER, SEAL_ID).await;
+        let premature = fs_handles[0]
+            .seal(
+                LoaderContext::new([30; 32]),
+                0,
+                1,
+                [0; 32],
+                ATTESTER,
+                SEAL_ID,
+            )
+            .await;
         assert!(
             matches!(
                 premature,
-                Err(FsSubmitError::Rejected(FsRejection::Dedup(DedupError::SealCountMismatch {
-                    declared: 1,
-                    counted: 0,
-                    ..
-                })))
+                Err(FsSubmitError::Rejected(FsRejection::Dedup(
+                    DedupError::SealCountMismatch {
+                        declared: 1,
+                        counted: 0,
+                        ..
+                    }
+                )))
             ),
             "seal before claims must be rejected, got {premature:?}"
         );
 
         // The losing cursor's duplicate never entered its pool — its seal is rejected too.
-        let loser = fs_handles[2].seal(LoaderContext::new([20; 32]), 0, 1, [0; 32], ATTESTER, SEAL_ID).await;
+        let loser = fs_handles[2]
+            .seal(
+                LoaderContext::new([20; 32]),
+                0,
+                1,
+                [0; 32],
+                ATTESTER,
+                SEAL_ID,
+            )
+            .await;
         assert!(
             matches!(
                 loser,
-                Err(FsSubmitError::Rejected(FsRejection::Dedup(DedupError::SealCountMismatch {
-                    declared: 1,
-                    counted: 0,
-                    ..
-                })))
+                Err(FsSubmitError::Rejected(FsRejection::Dedup(
+                    DedupError::SealCountMismatch {
+                        declared: 1,
+                        counted: 0,
+                        ..
+                    }
+                )))
             ),
             "a cursor whose only record lost must not seal, got {loser:?}"
         );
@@ -219,16 +258,25 @@ fn live_marshal_fs_converges() {
         // made in epoch 0 — never a declared value, the `Seal` command carries no epoch), and
         // the consensus day of the applying block. Both are FS-established facts, which is
         // what lets the enclave certify a day the committee stated.
-        assert_eq!(sealed.record.fs_epoch, 0, "the pool epoch the claims were made under");
+        assert_eq!(
+            sealed.record.fs_epoch, 0,
+            "the pool epoch the claims were made under"
+        );
         // 1970-01-01: the deterministic runtime's clock starts at the Unix epoch, so every
         // block in it stamps an instant on the first day, and the record carries that instant
         // as the network's YYYYMMDD day. The value is the BLOCK's, not the caller's — nothing
         // in the `Seal` command carries a day.
-        assert_eq!(sealed.record.worldwide_day, 19_700_101, "the applying block's instant as a network day");
+        assert_eq!(
+            sealed.record.worldwide_day, 19_700_101,
+            "the applying block's instant as a network day"
+        );
         // ...and the attester pair the front door established, carried verbatim through
         // consensus onto every replica's record — the remaining two inputs to the handle
         // message, and what makes a read-path certificate possible at all.
-        assert_eq!(sealed.record.attester, ATTESTER, "the verified attester address");
+        assert_eq!(
+            sealed.record.attester, ATTESTER,
+            "the verified attester address"
+        );
         assert_eq!(sealed.record.seal_id, SEAL_ID, "the signed attempt id");
 
         // Replay: an identical re-seal is an idempotent no-op returning the same record —
@@ -237,17 +285,24 @@ fn live_marshal_fs_converges() {
             .seal(ctx_10, 0, 1, fold_10, ATTESTER, SEAL_ID)
             .await
             .expect("re-seal finalized");
-        assert_eq!(replay, sealed, "identical re-seal must return the original record");
+        assert_eq!(
+            replay, sealed,
+            "identical re-seal must return the original record"
+        );
 
         // Equivocation over the replicated log: the SAME cursor, count and fold under a
         // different attempt id is a `SealConflict` on every node — one sealed cursor may not
         // carry two certificates naming different attempts. (The identical tuple above stayed
         // idempotent, so this refusal is about the attester pair and nothing else.)
-        let other_attempt = fs_handles[3].seal(ctx_10, 0, 1, fold_10, ATTESTER, [0x11; 32]).await;
+        let other_attempt = fs_handles[3]
+            .seal(ctx_10, 0, 1, fold_10, ATTESTER, [0x11; 32])
+            .await;
         assert!(
             matches!(
                 other_attempt,
-                Err(FsSubmitError::Rejected(FsRejection::Dedup(DedupError::SealConflict { .. })))
+                Err(FsSubmitError::Rejected(FsRejection::Dedup(
+                    DedupError::SealConflict { .. }
+                )))
             ),
             "a re-seal under another seal_id must conflict, got {other_attempt:?}"
         );
@@ -255,17 +310,28 @@ fn live_marshal_fs_converges() {
         // ClaimAfterSeal freeze (over the replicated log): a NEW claim under the now-SEALED
         // cursor 10 is rejected on every node — submitted on a DIFFERENT node than sealed.
         let frozen = fs_handles[2]
-            .claim(0, vec![ClaimEntry::new([99; 32], LoaderContext::new([10; 32]))])
+            .claim(
+                0,
+                vec![ClaimEntry::new([99; 32], LoaderContext::new([10; 32]))],
+            )
             .await;
         assert!(
-            matches!(frozen, Err(FsSubmitError::Rejected(FsRejection::Dedup(DedupError::ClaimAfterSeal { .. })))),
+            matches!(
+                frozen,
+                Err(FsSubmitError::Rejected(FsRejection::Dedup(
+                    DedupError::ClaimAfterSeal { .. }
+                )))
+            ),
             "a new claim under a sealed ctx must be frozen, got {frozen:?}"
         );
 
         // But an idempotent re-claim of the sealed batch's own record stays allowed — a full
         // replay of a sealed batch is harmless end-to-end.
         let replayed = fs_handles[3]
-            .claim(0, vec![ClaimEntry::new([1; 32], LoaderContext::new([10; 32]))])
+            .claim(
+                0,
+                vec![ClaimEntry::new([1; 32], LoaderContext::new([10; 32]))],
+            )
             .await
             .expect("idempotent re-claim finalized");
         assert!(
@@ -278,9 +344,13 @@ fn live_marshal_fs_converges() {
         // Finalize; every replica finalizes it and can read back the day-derived status via the
         // new `epoch_status` surface (what the keyring bridge polls). The sharing is a local
         // threshold key just for the directory record; the consensus identities are separate.
-        let dk = LocalCommittee::<PsoFpV1>::generate(&mut StdRng::seed_from_u64(7), b"fs-live", N as usize)
-            .unwrap()
-            .dealt_key();
+        let dk = LocalCommittee::<PsoFpV1>::generate(
+            &mut StdRng::seed_from_u64(7),
+            b"fs-live",
+            N as usize,
+        )
+        .unwrap()
+        .dealt_key();
         fs_handles[0].submit(FsCommand::Finalize {
             epoch: 0,
             generation: 0,
@@ -293,9 +363,9 @@ fn live_marshal_fs_converges() {
                 .map(|s| {
                     use commonware_cryptography::Signer as _;
                     use commonware_math::algebra::Random as _;
-                    let key = commonware_cryptography::ed25519::PrivateKey::random(StdRng::seed_from_u64(
-                        s.index.get() as u64,
-                    ))
+                    let key = commonware_cryptography::ed25519::PrivateKey::random(
+                        StdRng::seed_from_u64(s.index.get() as u64),
+                    )
                     .public_key();
                     (s.index.get(), format!("n{}", s.index.get()), key)
                 })
@@ -310,7 +380,10 @@ fn live_marshal_fs_converges() {
             }
             context.sleep(Duration::from_millis(500)).await;
         }
-        assert!(finalized, "generation-0 Finalize never finalized into the directory");
+        assert!(
+            finalized,
+            "generation-0 Finalize never finalized into the directory"
+        );
         // Every replica converges on the finalized epoch status (day 0 ∈ window [0,27] → Live).
         let mut statuses = Vec::new();
         for h in &fs_handles {
@@ -331,7 +404,10 @@ fn live_marshal_fs_converges() {
     });
 
     assert_eq!(roots.len(), N as usize, "one root per validator");
-    assert!(roots.iter().all(|r| *r == roots[0]), "replicas diverged on the committed root");
+    assert!(
+        roots.iter().all(|r| *r == roots[0]),
+        "replicas diverged on the committed root"
+    );
 }
 
 /// **A node restarted mid-run must come back able to SERVE what it served before**, and reconverge
@@ -362,6 +438,7 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
                 max_size: 1 << 20,
                 disconnect_on_block: true,
                 tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
             },
             participants.clone(),
         )
@@ -386,11 +463,18 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         for v in &participants {
             regs.insert(v.clone(), register(v.clone()).await);
         }
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
         for v1 in &participants {
             for v2 in &participants {
                 if v1 != v2 {
-                    oracle.add_link(v1.clone(), v2.clone(), link.clone()).await.unwrap();
+                    oracle
+                        .add_link(v1.clone(), v2.clone(), link.clone())
+                        .await
+                        .unwrap();
                 }
             }
         }
@@ -432,23 +516,30 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         // Pre-restart state, established through consensus on EVERY node: a claim (dedup half) and
         // a generation-0 Finalize (management half).
         let claimed = fs_handles[0]
-            .claim(0, vec![ClaimEntry::new([1; 32], LoaderContext::new([10; 32]))])
+            .claim(
+                0,
+                vec![ClaimEntry::new([1; 32], LoaderContext::new([10; 32]))],
+            )
             .await
             .expect("claim finalized");
         assert!(matches!(claimed[0].status, ClaimStatus::Claimed));
 
-        let dk = LocalCommittee::<PsoFpV1>::generate(&mut StdRng::seed_from_u64(11), b"fs-restart", N as usize)
-            .unwrap()
-            .dealt_key();
+        let dk = LocalCommittee::<PsoFpV1>::generate(
+            &mut StdRng::seed_from_u64(11),
+            b"fs-restart",
+            N as usize,
+        )
+        .unwrap()
+        .dealt_key();
         let members: Vec<(u32, String, _)> = dk
             .shares
             .iter()
             .map(|s| {
                 use commonware_cryptography::Signer as _;
                 use commonware_math::algebra::Random as _;
-                let key = commonware_cryptography::ed25519::PrivateKey::random(StdRng::seed_from_u64(
-                    s.index.get() as u64,
-                ))
+                let key = commonware_cryptography::ed25519::PrivateKey::random(
+                    StdRng::seed_from_u64(s.index.get() as u64),
+                )
                 .public_key();
                 (s.index.get(), format!("n{}:9000", s.index.get()), key)
             })
@@ -463,18 +554,30 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         });
         fs_handles[0].submit(FsCommand::AgreeQualifiedLogs {
             round: 4,
-            qualified: dk.members.iter().map(|id| (id.clone(), [3u8; 32])).collect(),
+            qualified: dk
+                .members
+                .iter()
+                .map(|id| (id.clone(), [3u8; 32]))
+                .collect(),
         });
         let mut finalized = false;
         for _ in 0..120 {
-            if fs_handles[0].epoch_status(0, 0).await.is_some() && fs_handles[0].dkg_qualified(4).await.is_some() {
+            if fs_handles[0].epoch_status(0, 0).await.is_some()
+                && fs_handles[0].dkg_qualified(4).await.is_some()
+            {
                 finalized = true;
                 break;
             }
             context.sleep(Duration::from_millis(500)).await;
         }
-        assert!(finalized, "the pre-restart Finalize never applied on node 0");
-        let before = fs_handles[0].directory().await.expect("node 0 serves its directory");
+        assert!(
+            finalized,
+            "the pre-restart Finalize never applied on node 0"
+        );
+        let before = fs_handles[0]
+            .directory()
+            .await
+            .expect("node 0 serves its directory");
         let info_before = before.get(0, 0).expect("epoch 0 served pre-restart");
 
         // ── CRASH node 0 ─────────────────────────────────────────────────────────────────────
@@ -489,7 +592,10 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         // The surviving quorum (3 of 4) keeps making progress while node 0 is down, so the
         // restarted node must also catch up, not just restore.
         let dup_while_down = fs_handles[0] // formerly node 1
-            .claim(0, vec![ClaimEntry::new([2; 32], LoaderContext::new([20; 32]))])
+            .claim(
+                0,
+                vec![ClaimEntry::new([2; 32], LoaderContext::new([20; 32]))],
+            )
             .await
             .expect("the surviving quorum keeps finalizing while node 0 is down");
         assert!(matches!(dup_while_down[0].status, ClaimStatus::Claimed));
@@ -528,10 +634,22 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         // It SERVES what it served before, with no new `Finalize` anywhere in this test: the
         // directory record (PK_e, members, their Y_i, window, sharing), the derived status the
         // lifecycle bridge polls, and the DKG agreement.
-        let after = restarted.directory().await.expect("the restarted node serves a directory");
-        let info_after = after.get(0, 0).expect("epoch 0 must still be served after the restart");
-        assert_eq!(info_after.pk_e, info_before.pk_e, "PK_e survived the restart");
-        assert_eq!(info_after.status, EpochStatus::Live, "Pending→Live is still derivable");
+        let after = restarted
+            .directory()
+            .await
+            .expect("the restarted node serves a directory");
+        let info_after = after
+            .get(0, 0)
+            .expect("epoch 0 must still be served after the restart");
+        assert_eq!(
+            info_after.pk_e, info_before.pk_e,
+            "PK_e survived the restart"
+        );
+        assert_eq!(
+            info_after.status,
+            EpochStatus::Live,
+            "Pending→Live is still derivable"
+        );
         assert_eq!((info_after.opens_day, info_after.expires_day), (0, 27));
         assert_eq!(info_after.sharing.public(), info_before.sharing.public());
         assert_eq!(info_after.members.len(), info_before.members.len());
@@ -539,7 +657,10 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
             assert_eq!(b.node_id, a.node_id);
             assert_eq!(b.endpoint, a.endpoint);
             assert_eq!(b.p2p_key, a.p2p_key);
-            assert_eq!(b.verification_key, a.verification_key, "Y_i came back identical");
+            assert_eq!(
+                b.verification_key, a.verification_key,
+                "Y_i came back identical"
+            );
         }
         assert_eq!(
             restarted.epoch_status(0, 0).await,
@@ -548,14 +669,22 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         );
         assert_eq!(
             restarted.dkg_qualified(4).await,
-            Some(dk.members.iter().map(|id| (id.clone(), [3u8; 32])).collect::<Vec<_>>()),
+            Some(
+                dk.members
+                    .iter()
+                    .map(|id| (id.clone(), [3u8; 32]))
+                    .collect::<Vec<_>>()
+            ),
             "the DKG agreement survived the restart"
         );
 
         // And it RECONVERGES: a claim submitted through the restarted node is finalized by the
         // whole committee, and a pre-restart fingerprint still loses to its original cursor.
         let dup = restarted
-            .claim(0, vec![ClaimEntry::new([1; 32], LoaderContext::new([99; 32]))])
+            .claim(
+                0,
+                vec![ClaimEntry::new([1; 32], LoaderContext::new([99; 32]))],
+            )
             .await
             .expect("the restarted node finalizes a claim with the live committee");
         assert!(
@@ -578,36 +707,58 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         );
         assert_eq!(
             recovered,
-            fs_handles[0].pool_sum(LoaderContext::new([10; 32]), 0).await,
+            fs_handles[0]
+                .pool_sum(LoaderContext::new([10; 32]), 0)
+                .await,
             "the recovered pool sum must match a node that never restarted"
         );
 
         // A mis-declared seal of the recovered pool is rejected DETERMINISTICALLY — the same
         // typed rejection whether submitted through the restarted node or a survivor (the
         // bindings run inside the replicated apply, so every node computes it identically).
-        let wrong =
-            restarted.seal(LoaderContext::new([10; 32]), 0, 5, [0; 32], ATTESTER, SEAL_ID).await;
+        let wrong = restarted
+            .seal(
+                LoaderContext::new([10; 32]),
+                0,
+                5,
+                [0; 32],
+                ATTESTER,
+                SEAL_ID,
+            )
+            .await;
         assert!(
             matches!(
                 wrong,
-                Err(FsSubmitError::Rejected(FsRejection::Dedup(DedupError::SealCountMismatch {
-                    declared: 5,
-                    counted: 1,
-                    ..
-                })))
+                Err(FsSubmitError::Rejected(FsRejection::Dedup(
+                    DedupError::SealCountMismatch {
+                        declared: 5,
+                        counted: 1,
+                        ..
+                    }
+                )))
             ),
             "a mis-declared seal must be rejected after the restart, got {wrong:?}"
         );
-        let wrong_peer =
-            fs_handles[0].seal(LoaderContext::new([10; 32]), 0, 5, [0; 32], ATTESTER, SEAL_ID).await;
+        let wrong_peer = fs_handles[0]
+            .seal(
+                LoaderContext::new([10; 32]),
+                0,
+                5,
+                [0; 32],
+                ATTESTER,
+                SEAL_ID,
+            )
+            .await;
         assert!(
             matches!(
                 wrong_peer,
-                Err(FsSubmitError::Rejected(FsRejection::Dedup(DedupError::SealCountMismatch {
-                    declared: 5,
-                    counted: 1,
-                    ..
-                })))
+                Err(FsSubmitError::Rejected(FsRejection::Dedup(
+                    DedupError::SealCountMismatch {
+                        declared: 5,
+                        counted: 1,
+                        ..
+                    }
+                )))
             ),
             "a survivor must compute the identical rejection, got {wrong_peer:?}"
         );
@@ -618,7 +769,8 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         // seal was rejected `SealCountMismatch { counted: 0 }`.
         let sealed = restarted
             .seal(
-                LoaderContext::new([10; 32]), 0,
+                LoaderContext::new([10; 32]),
+                0,
                 1,
                 fold_of(&[([1; 32], LoaderContext::new([10; 32]))]),
                 ATTESTER,
@@ -668,6 +820,7 @@ fn live_marshal_epoch_rotation_converges() {
                 max_size: 1 << 20,
                 disconnect_on_block: true,
                 tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
             },
             participants.clone(),
         )
@@ -685,11 +838,18 @@ fn live_marshal_epoch_rotation_converges() {
             let broadcast = c.register(4, quota).await.unwrap();
             regs.insert(v.clone(), (vote, cert, res, backfill, broadcast));
         }
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
         for v1 in &participants {
             for v2 in &participants {
                 if v1 != v2 {
-                    oracle.add_link(v1.clone(), v2.clone(), link.clone()).await.unwrap();
+                    oracle
+                        .add_link(v1.clone(), v2.clone(), link.clone())
+                        .await
+                        .unwrap();
                 }
             }
         }
@@ -730,7 +890,10 @@ fn live_marshal_epoch_rotation_converges() {
 
         // A claim finalized in epoch 0 (heights 1-9).
         let claimed = fs_handles[0]
-            .claim(0, vec![ClaimEntry::new([1; 32], LoaderContext::new([10; 32]))])
+            .claim(
+                0,
+                vec![ClaimEntry::new([1; 32], LoaderContext::new([10; 32]))],
+            )
             .await
             .expect("claim finalized in the first consensus epoch");
         assert!(matches!(claimed[0].status, ClaimStatus::Claimed));
@@ -738,9 +901,15 @@ fn live_marshal_epoch_rotation_converges() {
         // Cross three boundaries: drain applied-height pings until the tip sits in epoch 3.
         // Every ping between here and there rode a chain that only advances if each
         // boundary hand-off (kill instance e → open instance e+1) succeeded on a quorum.
-        let mut pings = fs_handles[0].subscribe().await.expect("subscribe to applied heights");
+        let mut pings = fs_handles[0]
+            .subscribe()
+            .await
+            .expect("subscribe to applied heights");
         loop {
-            let (h, _) = pings.recv().await.expect("the FS actor stays live across rotations");
+            let (h, _) = pings
+                .recv()
+                .await
+                .expect("the FS actor stays live across rotations");
             if h >= TARGET_HEIGHT {
                 break;
             }
@@ -749,12 +918,18 @@ fn live_marshal_epoch_rotation_converges() {
         // Liveness + dedup correctness AFTER the rotations: a fresh claim finalizes, and an
         // epoch-0 fingerprint still loses to its original cursor across the boundary.
         let post = fs_handles[1]
-            .claim(0, vec![ClaimEntry::new([2; 32], LoaderContext::new([30; 32]))])
+            .claim(
+                0,
+                vec![ClaimEntry::new([2; 32], LoaderContext::new([30; 32]))],
+            )
             .await
             .expect("claim finalized after three epoch rotations");
         assert!(matches!(post[0].status, ClaimStatus::Claimed));
         let dup = fs_handles[2]
-            .claim(0, vec![ClaimEntry::new([1; 32], LoaderContext::new([40; 32]))])
+            .claim(
+                0,
+                vec![ClaimEntry::new([1; 32], LoaderContext::new([40; 32]))],
+            )
             .await
             .expect("claim finalized after three epoch rotations");
         assert!(
@@ -772,7 +947,10 @@ fn live_marshal_epoch_rotation_converges() {
     });
 
     assert_eq!(roots.len(), N as usize);
-    assert!(roots.iter().all(|r| *r == roots[0]), "replicas diverged across epoch rotations");
+    assert!(
+        roots.iter().all(|r| *r == roots[0]),
+        "replicas diverged across epoch rotations"
+    );
 }
 
 /// **A node that misses whole consensus epochs must rejoin** — the step-7 catch-up path.
@@ -801,6 +979,7 @@ fn live_marshal_laggard_rejoins_across_epochs() {
                 max_size: 1 << 20,
                 disconnect_on_block: true,
                 tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
             },
             participants.clone(),
         )
@@ -824,11 +1003,18 @@ fn live_marshal_laggard_rejoins_across_epochs() {
         for v in &participants {
             regs.insert(v.clone(), register(v.clone()).await);
         }
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
         for v1 in &participants {
             for v2 in &participants {
                 if v1 != v2 {
-                    oracle.add_link(v1.clone(), v2.clone(), link.clone()).await.unwrap();
+                    oracle
+                        .add_link(v1.clone(), v2.clone(), link.clone())
+                        .await
+                        .unwrap();
                 }
             }
         }
@@ -869,7 +1055,10 @@ fn live_marshal_laggard_rejoins_across_epochs() {
 
         // A claim finalized on everyone (node 0 included) in epoch 0.
         let claimed = fs_handles[0]
-            .claim(0, vec![ClaimEntry::new([1; 32], LoaderContext::new([10; 32]))])
+            .claim(
+                0,
+                vec![ClaimEntry::new([1; 32], LoaderContext::new([10; 32]))],
+            )
             .await
             .expect("claim finalized before the crash");
         assert!(matches!(claimed[0].status, ClaimStatus::Claimed));
@@ -881,9 +1070,15 @@ fn live_marshal_laggard_rejoins_across_epochs() {
         drop(fs_handles.remove(0));
 
         // The surviving quorum (3 of 4) rotates through ≥ 2 epoch boundaries without it.
-        let mut pings = fs_handles[0].subscribe().await.expect("subscribe on a survivor");
+        let mut pings = fs_handles[0]
+            .subscribe()
+            .await
+            .expect("subscribe on a survivor");
         loop {
-            let (h, _) = pings.recv().await.expect("the surviving quorum keeps finalizing");
+            let (h, _) = pings
+                .recv()
+                .await
+                .expect("the surviving quorum keeps finalizing");
             if h >= AHEAD_HEIGHT {
                 break;
             }
@@ -924,9 +1119,15 @@ fn live_marshal_laggard_rejoins_across_epochs() {
         // It catches up: its applied height reaches the committee's, epochs later. The
         // survivors keep producing while it repairs, so just require it to cross what they
         // had already finalized before the restart.
-        let mut lag_pings = restarted.subscribe().await.expect("subscribe on the restarted node");
+        let mut lag_pings = restarted
+            .subscribe()
+            .await
+            .expect("subscribe on the restarted node");
         loop {
-            let (h, _) = lag_pings.recv().await.expect("the restarted node applies repaired blocks");
+            let (h, _) = lag_pings
+                .recv()
+                .await
+                .expect("the restarted node applies repaired blocks");
             if h >= AHEAD_HEIGHT {
                 break;
             }
@@ -935,7 +1136,10 @@ fn live_marshal_laggard_rejoins_across_epochs() {
         // And it participates again: a claim through the restarted node finalizes, and the
         // pre-crash fingerprint still loses to its original cursor.
         let dup = restarted
-            .claim(0, vec![ClaimEntry::new([1; 32], LoaderContext::new([99; 32]))])
+            .claim(
+                0,
+                vec![ClaimEntry::new([1; 32], LoaderContext::new([99; 32]))],
+            )
             .await
             .expect("the rejoined laggard finalizes with the live committee");
         assert!(

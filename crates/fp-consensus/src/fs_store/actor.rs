@@ -20,7 +20,9 @@ use fp_state::fs::{FsCommand, FsOutcome, FsRejection};
 
 use super::applier::{ApplierMailbox, ApplyDone};
 use super::command_id;
-use super::ingress::{FsMailbox, FsStoreMessage, FsSubmitError, MAX_PENDING_COMMANDS, SUBSCRIBER_BUFFER};
+use super::ingress::{
+    FsMailbox, FsStoreMessage, FsSubmitError, MAX_PENDING_COMMANDS, SUBSCRIBER_BUFFER,
+};
 use crate::block::FsBlock;
 use crate::engine::{FsBlk, FsContext};
 
@@ -139,7 +141,13 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
         // Bound the block to the p2p frame limit (see `select_block_commands`): take as many
         // whole pending commands as fit, leaving any remainder for the next block.
         let commands = self.select_block_commands();
-        FsBlock::new::<Sha256>(context, parent_digest, Height::new(height), timestamp_secs, commands)
+        FsBlock::new::<Sha256>(
+            context,
+            parent_digest,
+            Height::new(height),
+            timestamp_secs,
+            commands,
+        )
     }
 
     /// Reply to any sync claim/seal request waiting on command-id `id`, now applied. A
@@ -294,8 +302,8 @@ mod tests {
     use commonware_runtime::{deterministic, Runner, Supervisor};
     use commonware_utils::acknowledgement::Exact;
     use commonware_utils::Acknowledgement as _;
-    use fp_core::{EpochStatus, PsoFpV1};
     use fp_canonical::Calendar;
+    use fp_core::{EpochStatus, PsoFpV1};
     use fp_state::dedup::{ClaimEntry, DedupConfig, LoaderContext};
 
     /// The production calendar at genesis 0 — the unit-test deployment calendar.
@@ -306,7 +314,9 @@ mod tests {
 
     fn dealt(seed: u64) -> DealtKey<PsoFpV1> {
         let mut rng = StdRng::seed_from_u64(seed);
-        LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fs-marshal", 5).unwrap().dealt_key()
+        LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fs-marshal", 5)
+            .unwrap()
+            .dealt_key()
     }
 
     /// Build the front actor + the (unstarted) applier the way [`FsEngine::new`]
@@ -316,11 +326,27 @@ mod tests {
         context: deterministic::Context,
         state: FsState<PsoFpV1, deterministic::Context>,
         genesis: Digest,
-    ) -> (FsStore<PsoFpV1, deterministic::Context>, FsMailbox<PsoFpV1>, FsApplier<PsoFpV1, deterministic::Context>) {
+    ) -> (
+        FsStore<PsoFpV1, deterministic::Context>,
+        FsMailbox<PsoFpV1>,
+        FsApplier<PsoFpV1, deterministic::Context>,
+    ) {
         let (applier_mailbox, applier_rx) = ApplierMailbox::channel();
         let (to_front, from_applier) = mpsc::unbounded_channel();
-        let applier = FsApplier::new(context.child("fs_applier"), state, CAL, applier_rx, to_front);
-        let (store, handle) = FsStore::new(context, applier_mailbox, from_applier, genesis, CAL.genesis_secs);
+        let applier = FsApplier::new(
+            context.child("fs_applier"),
+            state,
+            CAL,
+            applier_rx,
+            to_front,
+        );
+        let (store, handle) = FsStore::new(
+            context,
+            applier_mailbox,
+            from_applier,
+            genesis,
+            CAL.genesis_secs,
+        );
         (store, handle, applier)
     }
 
@@ -335,8 +361,13 @@ mod tests {
             let (applier_mailbox, _applier_rx) = ApplierMailbox::channel();
             let (_to_front, from_applier) = mpsc::unbounded_channel();
             let genesis = fs_genesis_block::<PsoFpV1>(&CAL).digest();
-            let (mut store, _handle) =
-                FsStore::<PsoFpV1, _>::new(context.child("store"), applier_mailbox, from_applier, genesis, CAL.genesis_secs);
+            let (mut store, _handle) = FsStore::<PsoFpV1, _>::new(
+                context.child("store"),
+                applier_mailbox,
+                from_applier,
+                genesis,
+                CAL.genesis_secs,
+            );
 
             // Distinct commands with distinct ids; `ack` is a closure so we can mint the same
             // command bytes (⇒ the same command-id) again for the finalized block.
@@ -349,8 +380,13 @@ mod tests {
             assert_eq!(store.pending.len(), 5);
 
             // Finalize a block carrying acks 0 and 2 (as if another leader proposed them).
-            let block: FsBlk<PsoFpV1> =
-                FsBlock::new::<Sha256>(fs_genesis_context(&CAL), genesis, Height::new(1), CAL.genesis_secs, vec![ack(0), ack(2)]);
+            let block: FsBlk<PsoFpV1> = FsBlock::new::<Sha256>(
+                fs_genesis_context(&CAL),
+                genesis,
+                Height::new(1),
+                CAL.genesis_secs,
+                vec![ack(0), ack(2)],
+            );
             store.prune_committed(&block);
 
             // Exactly the finalized ids are gone (0 twice, 2 once); survivors keep submit order.
@@ -381,7 +417,8 @@ mod tests {
             .await
             .unwrap();
             let genesis = fs_genesis_block::<PsoFpV1>(&CAL).digest();
-            let (mut store, _handle, mut applier) = store_with_applier(context.child("store"), state, genesis);
+            let (mut store, _handle, mut applier) =
+                store_with_applier(context.child("store"), state, genesis);
 
             // Queue a mgmt Finalize + a dedup ClaimBatch, propose a block, apply it.
             store.push(FsCommand::Finalize {
@@ -394,7 +431,8 @@ mod tests {
                     .shares
                     .iter()
                     .map(|s| {
-                        let key = PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                        let key = PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64))
+                            .public_key();
                         (s.index.get(), format!("n{}:0", s.index.get()), key)
                     })
                     .collect(),
@@ -409,27 +447,45 @@ mod tests {
             });
 
             let block = store.build(None, fs_genesis_context(&CAL));
-            assert_eq!(block.commands.len(), 3, "block carries all pending commands");
+            assert_eq!(
+                block.commands.len(),
+                3,
+                "block carries all pending commands"
+            );
             assert_eq!(block.height, Height::new(1));
 
             // State lives in the applier (split off the front actor so heavy applies don't
             // stall propose/submit); drive it directly for this unit test.
-            let done = applier.apply_block(block).await.expect("no storage fault on a healthy store");
+            let done = applier
+                .apply_block(block)
+                .await
+                .expect("no storage fault on a healthy store");
             assert_eq!(done.applied_height, 1);
             assert_eq!(done.outcomes.len(), 3, "one outcome per applied command");
             // All three command families mutated their half.
-            assert!(applier.state.is_claimed(0, &[1; 32]).await.unwrap().is_some());
-            assert_eq!(applier.state.directory().get(0, 0).unwrap().pk_e, *d.sharing.public());
+            assert!(applier
+                .state()
+                .is_claimed(0, &[1; 32])
+                .await
+                .unwrap()
+                .is_some());
+            assert_eq!(
+                applier.state().directory().get(0, 0).unwrap().pk_e,
+                *d.sharing.public()
+            );
             // The Finalize populated the directory through consensus — the new epoch-status
             // read surface (what the keyring bridge polls) sees day 0 inside window [0,27].
             assert_eq!(
-                applier.state.epoch_status(0, 0),
+                applier.state().epoch_status(0, 0),
                 Some(EpochStatus::Live),
                 "finalized epoch 0, day 0 in window [0,27] → Live"
             );
             // The query `FsConsensusAgreement::agree` polls now returns the finalized set.
-            assert!(applier.state.dkg_qualified(3).is_some(), "AgreeQualifiedLogs applied → dkg_qualified");
-            assert_ne!(applier.state.committed_root(), [0u8; 32]);
+            assert!(
+                applier.state().dkg_qualified(3).is_some(),
+                "AgreeQualifiedLogs applied → dkg_qualified"
+            );
+            assert_ne!(applier.state().committed_root(), [0u8; 32]);
             // (Mempool pruning moved to the live loop's `Apply` handler — covered by the live tests.)
         });
     }
@@ -451,7 +507,8 @@ mod tests {
             .await
             .unwrap();
             let genesis = fs_genesis_block::<PsoFpV1>(&CAL).digest();
-            let (mut store, _handle, mut applier) = store_with_applier(context.child("store"), state, genesis);
+            let (mut store, _handle, mut applier) =
+                store_with_applier(context.child("store"), state, genesis);
 
             // Finalize epoch 0 first — `committee_size` (5) is what the quorum derives from.
             store.push(FsCommand::Finalize {
@@ -464,7 +521,8 @@ mod tests {
                     .shares
                     .iter()
                     .map(|s| {
-                        let key = PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                        let key = PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64))
+                            .public_key();
                         (s.index.get(), format!("n{}:0", s.index.get()), key)
                     })
                     .collect(),
@@ -476,17 +534,30 @@ mod tests {
             let block = store.build(None, fs_genesis_context(&CAL));
             let parent = (block.digest(), block.height().get(), block.timestamp_secs);
             applier.apply_block(block).await.expect("apply block 1");
-            assert_eq!(applier.state.ack_count(0), 3, "duplicate ack must not double-count");
-            assert!(!applier.state.is_destroyed(0), "3 distinct acks < quorum(5) = 4");
+            assert_eq!(
+                applier.state().ack_count(0),
+                3,
+                "duplicate ack must not double-count"
+            );
+            assert!(
+                !applier.state().is_destroyed(0),
+                "3 distinct acks < quorum(5) = 4"
+            );
 
             // The 4th distinct ack crosses quorum → provably destroyed. (The mempool still
             // holds block 1's commands — live-loop pruning is out of scope here — and
             // re-applying them is idempotent, exactly as a marshal redelivery would be.)
-            store.push(FsCommand::DestructionAck { epoch: 0, node_id: 3 });
+            store.push(FsCommand::DestructionAck {
+                epoch: 0,
+                node_id: 3,
+            });
             let block2 = store.build(Some(parent), fs_genesis_context(&CAL));
             applier.apply_block(block2).await.expect("apply block 2");
-            assert_eq!(applier.state.ack_count(0), 4);
-            assert!(applier.state.is_destroyed(0), "quorum acks ⇒ is_destroyed");
+            assert_eq!(applier.state().ack_count(0), 4);
+            assert!(
+                applier.state().is_destroyed(0),
+                "quorum acks ⇒ is_destroyed"
+            );
         });
     }
 
@@ -504,19 +575,27 @@ mod tests {
     fn marshal_ack_implies_the_block_is_durably_recoverable() {
         deterministic::Runner::default().start(|context| async move {
             let cfg = || DedupConfig::new("fsm-ack-durable");
-            let state = FsState::<PsoFpV1, deterministic::Context>::open(context.child("boot"), cfg())
-                .await
-                .unwrap()
-                .recover(0)
-                .await
-                .unwrap();
+            let state =
+                FsState::<PsoFpV1, deterministic::Context>::open(context.child("boot"), cfg())
+                    .await
+                    .unwrap()
+                    .recover(0)
+                    .await
+                    .unwrap();
             let genesis = fs_genesis_block::<PsoFpV1>(&CAL).digest();
 
             // The applier task exactly as `FsEngine` wires + spawns it. The front actor is not
             // needed: the ack gate under test lives in the applier's `ApplierMessage::Apply` arm.
             let (mailbox, applier_rx) = ApplierMailbox::channel();
             let (to_front, mut from_applier) = mpsc::unbounded_channel();
-            let handle = FsApplier::new(context.child("fs_applier"), state, CAL, applier_rx, to_front).start();
+            let handle = FsApplier::new(
+                context.child("fs_applier"),
+                state,
+                CAL,
+                applier_rx,
+                to_front,
+            )
+            .start();
 
             // Deliver finalized block 1 the way marshal does: with an `Exact` ack whose waiter
             // is the marshal-side "processed" gate.
@@ -532,8 +611,13 @@ mod tests {
             );
             let (ack, waiter) = Exact::handle();
             mailbox.apply(block, ack);
-            waiter.await.expect("the applier must ack a durably applied block (un-acked = halt)");
-            let done = from_applier.recv().await.expect("the completion report accompanies the ack");
+            waiter
+                .await
+                .expect("the applier must ack a durably applied block (un-acked = halt)");
+            let done = from_applier
+                .recv()
+                .await
+                .expect("the completion report accompanies the ack");
             assert_eq!(done.applied_height, 1);
 
             // Snapshot the root the acked state serves, then tear the applier down — a crash
@@ -546,17 +630,22 @@ mod tests {
 
             // Re-open the SAME partitions at marshal's resume height (acked cursor 1 + 1).
             // Block 1 will never be re-delivered: only the pre-ack `sync` can bring it back.
-            let restarted = FsState::<PsoFpV1, deterministic::Context>::open(context.child("restart"), cfg())
-                .await
-                .unwrap()
-                .recover(2)
-                .await
-                .unwrap();
+            let restarted =
+                FsState::<PsoFpV1, deterministic::Context>::open(context.child("restart"), cfg())
+                    .await
+                    .unwrap()
+                    .recover(2)
+                    .await
+                    .unwrap();
             assert!(
                 restarted.is_claimed(0, &[1; 32]).await.unwrap().is_some(),
                 "the acked block's claim must survive the restart (the ack promised durability)"
             );
-            assert_eq!(restarted.committed_root(), root, "the restart serves the acked committed root");
+            assert_eq!(
+                restarted.committed_root(),
+                root,
+                "the restart serves the acked committed root"
+            );
         });
     }
 }
