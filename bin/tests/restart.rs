@@ -297,7 +297,7 @@ const REJOIN_LINE: &str = "REJOINED on the durable DKG share";
 /// `Ceremony::run` itself now (durability is the ceremony's own invariant, still BEFORE the
 /// driver submits `Finalize` or installs anything), which is why the `RUST_LOG` filter
 /// carries `fp_p2p=info`.
-const PERSIST_LINE: &str = "dkg share persisted";
+const PERSIST_LINE: &str = "dkg shares persisted";
 /// The S4 disk erase (`Expiry::expiry_action`).
 const ERASE_LINE: &str = "erased this host's persisted DKG shares from DISK";
 /// The driver's directory-recovered-but-no-chain warning. A rejoined epoch must NOT trip it —
