@@ -383,15 +383,14 @@ where
             let (p, v) = bufs.remove(&dpk).unwrap();
             let (p, v) = (p.unwrap(), v.unwrap());
             let pub_bytes = p.encode();
-            // Ack only a `Valid` deal. commonware 2026.5 returned `Option` here and `None`
-            // covered every case 2026.7 now splits into `Skip` (we already hold this dealer's
-            // view) and `Fault` (dealer not in the set / bad pub_msg / bad priv_msg), so
-            // withholding the ack for both preserves the prior behaviour exactly. `Fault` is
-            // newly *distinguishable*, but acting on it (reporting/blocking the dealer) would
-            // be a protocol change, not part of this migration. Note the existing design
-            // already denies a faulty dealer the thing that matters: `done.insert` below
-            // retires it either way, and with no ack from us its log cannot reach the
-            // ack threshold needed to enter the qualified set.
+            // Ack only an accepted deal. 2026.9 returns `Result<Option<_>, _>`: `Ok(None)`
+            // means we already hold this dealer's view, and `Err` that the message was
+            // rejected (dealer not in the set / bad pub_msg / bad priv_msg). Withholding the
+            // ack for both is deliberate — a rejection is *distinguishable* here, but acting
+            // on it (reporting/blocking the dealer) would be a protocol change. Note the
+            // existing design already denies a faulty dealer the thing that matters:
+            // `done.insert` below retires it either way, and with no ack from us its log
+            // cannot reach the ack threshold needed to enter the qualified set.
             if let Ok(Some(ack)) = player.dealer_message::<Faults>(dpk.clone(), p, v) {
                 let frame = ctx.frame(DkgFrame::PlayerAck(ack));
                 ctx.sender.send(Recipients::One(dpk.clone()), frame, false);
