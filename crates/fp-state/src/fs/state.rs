@@ -26,6 +26,7 @@
 
 use std::collections::BTreeMap;
 
+use fp_canonical::Calendar;
 use fp_core::{EpochStatus, FpSuite};
 use crate::dedup::{
     ApplyError, ApplyResult, DedupConfig, DedupError, DedupState, DedupValue, LoaderContext,
@@ -207,12 +208,17 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     /// generations per epoch (`N = active_generations`). Threads a non-default `N` into the
     /// mgmt directory so all three retention windows — this directory, the node ring, and the
     /// gateway's pinned-generation window — stay aligned end-to-end.
+    ///
+    /// `calendar` dates the directory's canonical epoch entries (their `start_wwd`); like the
+    /// calendar itself it is consensus-binding, so every node must pass the deployment's.
     pub async fn open_with_keep_generations(
         context: E,
         cfg: DedupConfig,
         keep_generations: usize,
+        calendar: Calendar,
     ) -> Result<UnrecoveredFsState<S, E>, ApplyError> {
-        Self::build(ManagementState::with_keep_generations(keep_generations), context, cfg).await
+        Self::build(ManagementState::with_keep_generations(keep_generations).with_calendar(calendar), context, cfg)
+            .await
     }
 
     async fn build(
@@ -252,6 +258,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     ///   "this network has not finalized an epoch yet".
     fn restore_mgmt(&mut self, resume_height: u64) -> Result<(), ApplyError> {
         let keep_generations = self.mgmt.directory().keep_generations();
+        let calendar = self.mgmt.directory().calendar();
         let Some(record) = self.dedup.sidecar(MGMT_SNAPSHOT_SIDECAR) else {
             if resume_height == 0 {
                 return Ok(());
@@ -276,7 +283,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                  {SNAPSHOT_FORMAT}): {e}"
             ))
         })?;
-        self.mgmt = ManagementState::restore(snapshot, keep_generations).map_err(|e| {
+        self.mgmt = ManagementState::restore(snapshot, keep_generations, calendar).map_err(|e| {
             ApplyError::Storage(format!(
                 "the durable management snapshot does not replay into a valid directory ({e}); \
                  refusing to serve a partially restored epoch directory"
@@ -370,13 +377,16 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                 .await
                 .map(FsOutcome::Dedup)
                 .map_err(FsApplyError::from),
-            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => self
-                .apply_mgmt(Command::Finalize { epoch, generation, opens_day, expires_day, sharing, members }),
+            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => self
+                .apply_mgmt(Command::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members }),
             FsCommand::DestructionAck { epoch, node_id } => {
                 self.apply_mgmt(Command::DestructionAck { epoch, node_id })
             }
             FsCommand::AgreeQualifiedLogs { round, qualified } => {
                 self.apply_mgmt(Command::AgreeQualifiedLogs { round, qualified })
+            }
+            FsCommand::CertifyEpoch { epoch, signature } => {
+                self.apply_mgmt(Command::CertifyEpoch { epoch, signature })
             }
         }
     }
@@ -390,7 +400,9 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     /// 1. the cursor must be sealed, and the record must not already carry a certificate (both
     ///    owned by [`DedupState::apply_certify`]; a duplicate is an idempotent no-op);
     /// 2. `group_key` must be **the key replicated state knows for `fs_epoch`** — the finalized
-    ///    directory's `PK_e`, published by the `Finalize` every replica applied. This is the
+    ///    directory's attestation key `PK_att`, published by the `Finalize` every replica
+    ///    applied (never `PK_e`: the OPRF key evaluates caller-chosen points, so a signature
+    ///    under it proves nothing). This is the
     ///    check that makes the stored certificate a *committee* statement: a signature always
     ///    verifies under whatever key travels with it, so without this step any party could
     ///    mint a key pair, sign the handle, and have consensus record it as the committee's.
@@ -446,7 +458,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
         let known = self
             .mgmt
             .directory()
-            .pk_e(fs_epoch)
+            .pk_att(fs_epoch)
             .ok_or_else(|| reject(DedupError::CertifyKeyMismatch { ctx, fs_epoch }))?;
         if S::compress_key(&known) != group_key {
             return Err(reject(DedupError::CertifyKeyMismatch { ctx, fs_epoch }));
@@ -471,7 +483,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     }
 
     /// The management half's transition, recording whether it actually MOVED so the next
-    /// [`Self::sync`] knows whether a snapshot is owed. The three commands share this so a new
+    /// [`Self::sync`] knows whether a snapshot is owed. The management commands share this so a new
     /// management command cannot be added that mutates the half without marking it dirty.
     fn apply_mgmt(&mut self, cmd: Command<S>) -> Result<FsOutcome, FsApplyError> {
         match self.mgmt.apply(cmd) {
@@ -656,7 +668,7 @@ mod tests {
             generation: 0,
             opens_day: 0,
             expires_day: 27,
-            sharing: d.sharing.clone(),
+            sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
             members: members_of(d),
         }
     }
@@ -681,12 +693,12 @@ mod tests {
             fs_epoch,
             record.worldwide_day,
         );
-        let need = d.sharing.required::<commonware_utils::N3f1>() as usize;
+        let need = d.att_sharing.required::<commonware_utils::N3f1>() as usize;
         let parts: Vec<_> =
-            d.shares[..need].iter().map(|sh| PsoFpV1::sign_handle_partial(sh, &message)).collect();
-        let sig = PsoFpV1::combine_handle(&d.sharing, &parts).expect("combine");
+            d.att_shares[..need].iter().map(|sh| PsoFpV1::sign_handle_partial(sh, &message)).collect();
+        let sig = PsoFpV1::combine_handle(&d.att_sharing, &parts).expect("combine");
         (
-            PsoFpV1::compress_key(d.sharing.public()).try_into().expect("96-byte G2"),
+            PsoFpV1::compress_key(d.att_sharing.public()).try_into().expect("96-byte G2"),
             PsoFpV1::compress(&sig).try_into().expect("48-byte G1"),
         )
     }
@@ -824,7 +836,7 @@ mod tests {
                 generation: 0,
                 opens_day: 0,
                 expires_day: 27,
-                sharing: live_committee.sharing.clone(),
+                sharing: live_committee.sharing.clone(), att_sharing: live_committee.att_sharing.clone(),
                 members: members_of(&live_committee),
             };
             s.apply(rollover, 3, day_at(3)).await.unwrap();
@@ -939,7 +951,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let d = dealt(0xA1);
             // N = 2: keep exactly the last 2 reshare generations of epoch 0.
-            let mut s = St::open_with_keep_generations(context.child("k2"), cfg("k2"), 2)
+            let mut s = St::open_with_keep_generations(context.child("k2"), cfg("k2"), 2, Calendar::production(0))
                 .await
                 .unwrap()
                 .recover(0)
@@ -952,7 +964,7 @@ mod tests {
                         generation: g,
                         opens_day: 0,
                         expires_day: 27,
-                        sharing: d.sharing.clone(), // same PK_e each generation → no split-brain
+                        sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(), // same PK_e each generation → no split-brain
                         members: members_of(&d),
                     },
                     1, day_at(1))
@@ -1139,7 +1151,7 @@ mod tests {
                 generation: g,
                 opens_day: 0,
                 expires_day: 27,
-                sharing: d.sharing.clone(), // same PK_e ⇒ a legitimate new generation
+                sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(), // same PK_e ⇒ a legitimate new generation
                 members: members_of(&d),
             };
 
@@ -1212,8 +1224,8 @@ mod tests {
                 panic!("an unreadable snapshot format must be a local storage fault (halt)")
             };
             assert!(msg.contains("255"), "the message must name the version found: {msg}");
-            assert!(msg.contains("version 1"), "…and the version supported: {msg}");
-            assert!(msg.contains("Do not downgrade"), "…and what to do: {msg}");
+            assert!(msg.contains(&format!("version {SNAPSHOT_FORMAT}")), "…and the version supported: {msg}");
+            assert!(msg.contains("Restart the matching binary"), "…and what to do: {msg}");
         });
     }
 

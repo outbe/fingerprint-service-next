@@ -22,7 +22,10 @@ sha2.workspace = true
 # The attester identity (`attester`): secp256k1 signer recovery + Keccak-256.
 k256.workspace = true
 sha3.workspace = true
+# EIP-2537 coordinates for the epoch entry (`epoch_entry`): decompress through blst directly.
+blst.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 fp-canonical = { path = "../fp-canonical" }
+serde_json.workspace = true # the vendored epoch-entry parity fixture (tests/epoch_entry_parity.rs)

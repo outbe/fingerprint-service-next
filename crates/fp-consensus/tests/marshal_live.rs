@@ -286,7 +286,7 @@ fn live_marshal_fs_converges() {
             generation: 0,
             opens_day: 0,
             expires_day: 27,
-            sharing: dk.sharing.clone(),
+            sharing: dk.sharing.clone(), att_sharing: dk.att_sharing.clone(),
             members: dk
                 .shares
                 .iter()
@@ -458,7 +458,7 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
             generation: 0,
             opens_day: 0,
             expires_day: 27,
-            sharing: dk.sharing.clone(),
+            sharing: dk.sharing.clone(), att_sharing: dk.att_sharing.clone(),
             members: members.clone(),
         });
         fs_handles[0].submit(FsCommand::AgreeQualifiedLogs {

@@ -1,9 +1,11 @@
 //! FS data-plane node — the `Evaluate` surface (spec-0004 §6, `FingerprintData`).
 //!
-//! A committee node holds its per-epoch share `s_{e,i}` and, given blinded
+//! A committee node holds its per-epoch OPRF share of `k_e` and, given blinded
 //! points for a **LIVE** epoch, returns the shards `σ_{i,j} = [s_{e,i}]B_j`
 //! (via the suite's [`node_eval`](fp_core::FpSuite::node_eval)). It only ever
-//! sees **blinded** points (S2) and never reconstructs `k_e`.
+//! sees **blinded** points (S2) and never reconstructs `k_e`. Beside it, for the
+//! same `(epoch, generation)`, it holds its share of the attestation key `s_e` —
+//! the one seal handles and epoch entries are signed with, never evaluated.
 //!
 //! **Validation (S2).** Each wire point is decoded through commonware's `G1`
 //! reader, which rejects non-canonical encodings, off-curve points, small-
@@ -44,7 +46,11 @@ fn shard_pool() -> &'static Rayon {
 /// (each `s_{e,g,i}` is a fresh polynomial for the same `k_e`), plus the epoch-level status
 /// (`PK_e`/window/liveness are generation-invariant).
 struct EpochKey {
+    /// The OPRF shares (`k_e`), by generation.
     shares: BTreeMap<u32, Share>,
+    /// The attestation shares (`s_e`), by generation — installed beside the OPRF share of
+    /// the same generation and pruned with it.
+    att_shares: BTreeMap<u32, Share>,
     status: EpochStatus,
 }
 
@@ -107,13 +113,31 @@ impl<S: FpSuite> FpNode<S> {
         // passes `Pending` here, so a reshare generation landing in a Live epoch would
         // otherwise silently stop it serving until the next verdict tick). Pinned by
         // `install_into_live_never_regresses_to_pending` in `tests/node.rs`.
-        let key = self.keys.entry(epoch).or_insert(EpochKey { shares: BTreeMap::new(), status });
+        let key = self
+            .keys
+            .entry(epoch)
+            .or_insert(EpochKey { shares: BTreeMap::new(), att_shares: BTreeMap::new(), status });
         key.shares.insert(generation, share);
         // Keep only the last N generations — a superseded share's secret scalar zeroizes on
         // drop (intra-epoch forward secrecy, the point of proactive resharing).
         while key.shares.len() > self.generations_retained {
             let oldest = *key.shares.keys().next().expect("non-empty after insert");
             key.shares.remove(&oldest);
+            key.att_shares.remove(&oldest);
+        }
+    }
+
+    /// Install this node's **attestation** share for `(epoch, generation)` beside the OPRF
+    /// share installed by [`install_epoch`](Self::install_epoch) — which must come first: the
+    /// epoch's status and retention are the OPRF ring's, and an attestation share for a
+    /// generation the ring does not hold is dropped. A node without one for a generation
+    /// answers no handle or epoch-entry request for it, exactly as a node without the OPRF
+    /// share answers no `Evaluate`.
+    pub fn install_att_share(&mut self, epoch: u32, generation: u32, att_share: Share) {
+        if let Some(key) = self.keys.get_mut(&epoch) {
+            if key.shares.contains_key(&generation) {
+                key.att_shares.insert(generation, att_share);
+            }
         }
     }
 
@@ -204,6 +228,17 @@ impl<S: FpSuite> FpNode<S> {
     /// eviction, and the clone lives only for the one batch it evaluates.
     pub fn live_share_cloned(&self, epoch: u32, generation: u32) -> Result<Share, NodeError> {
         self.live_share(epoch, generation).cloned()
+    }
+
+    /// An **owned** clone of the attestation share for `(epoch, generation)`, under the same
+    /// liveness/generation checks as [`live_share_cloned`](FpNode::live_share_cloned) — what
+    /// a node signs a seal handle or an epoch entry with.
+    pub fn live_att_share_cloned(&self, epoch: u32, generation: u32) -> Result<Share, NodeError> {
+        let key = self.epoch_key(epoch)?;
+        if key.status != EpochStatus::Live {
+            return Err(NodeError::EpochNotLive(epoch));
+        }
+        key.att_shares.get(&generation).cloned().ok_or(NodeError::UnknownGeneration(epoch, generation))
     }
 
     /// Evaluate already-decoded blinded points for a `Live` epoch → shards.

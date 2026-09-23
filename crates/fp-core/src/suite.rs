@@ -62,14 +62,17 @@ pub trait FpSuite: 'static {
     const DST_H2C: &'static [u8];
     /// Preimage of the finalization domain tag: `DOMAIN_F = Field(SHA-256(DST_F)[0:31])`.
     const DST_F: &'static [u8];
-    /// RFC 9380 hash-to-curve DST for the **seal handle** (`H2C(handle_message, DST_SEAL)`).
+    /// RFC 9380 hash-to-curve DST for the **seal handle** (`H2C(handle_message, DST_SEAL)`)
+    /// and for the epoch directory entry the previous committee signs.
     ///
-    /// This is what separates a seal-handle signature from an OPRF evaluation even though
-    /// both are made with the SAME epoch key `k_e`: the OPRF multiplies a share into a
-    /// client-supplied blinded point, while a handle is hashed to the group here, under a
-    /// tag that is used for nothing else. A signature made under one tag is not a signature
-    /// under the other (`verify_handle` / `verify_combined` do not cross-accept), so no
-    /// separate signing key and no `PK_att` ceremony is needed.
+    /// The tag names the statement; it is NOT what separates a signature from an OPRF
+    /// evaluation. Each epoch holds two independent secrets from the same DKG ceremony:
+    /// `k_e` (the OPRF key, `PK_e = k_e·g2`) and `s_e` (the attestation key,
+    /// `PK_att = s_e·g2`). A handle signature is `[s_e]·H2C(m, DST_SEAL)` and verifies under
+    /// `PK_att` only; the OPRF multiplies `k_e` into a point the CLIENT supplies, so a client
+    /// that submits `B = H2C(m, DST_SEAL)` receives `k_e·B`, which is a valid signature over
+    /// `m` under `PK_e`. No tag can prevent that, which is why `k_e` signs nothing and `s_e`
+    /// evaluates nothing.
     ///
     /// It is **delivered on the wire** with every seal (`SealBatchResponse.dst`) because the
     /// BDP configures no committee and must hardcode nothing; see [`crate::seal`].
@@ -197,8 +200,8 @@ pub trait FpSuite: 'static {
     }
 
     /// Compressed encoding of a key-group point (`GroupKey::SIZE` bytes, big-endian — 96
-    /// for MinSig's G2). The wire form of `PK_e` and of each `Y_{e,i}`; the seal certificate
-    /// delivers `PK_e` in exactly these bytes, which is what the BDP's
+    /// for MinSig's G2). The wire form of `PK_e`, `PK_att` and of each `Y_{e,i}`; the seal
+    /// certificate delivers `PK_att` in exactly these bytes, which is what the BDP's
     /// `deserialize_compressed` reads.
     fn compress_key(pk: &GroupKey<Self>) -> Vec<u8> {
         pk.encode().to_vec()
@@ -221,66 +224,72 @@ pub trait FpSuite: 'static {
         Self::Hash::hash(&[Self::domain_f(), hi, lo])
     }
 
-    // ---- Seal-handle formulas (the same epoch key `k_e`, a different hash domain) ----
+    // ---- Attestation formulas (the epoch's SECOND key `s_e`, never the OPRF key) ----
     //
-    // The committee signs a sealed batch's handle with the key it already holds as shares.
-    // The math IS the OPRF's — a shard is `[s_i]·P` either way — so every method below is
-    // its OPRF sibling applied to a point the SERVER hashes rather than one the client
-    // supplies. That difference is the whole security argument: an OPRF caller chooses the
-    // point, so if the two used one domain a caller could have the committee evaluate
-    // `H2C(handle_message, DST_H2C)` and mint its own certificate; under [`Self::DST_SEAL`]
-    // the point it would need is unreachable through the OPRF path.
+    // The committee signs a sealed batch's handle, and the next epoch's directory entry,
+    // with the attestation shares `s_{e,i}` of `s_e` (`PK_att = s_e·g2`) — a second
+    // polynomial dealt in the same DKG ceremony as `k_e`, resharded alongside it, and
+    // installed beside it in every share ring. The math IS the OPRF's — a shard is `[s_i]·P`
+    // either way — so every method below is its OPRF sibling applied to a point the SERVER
+    // hashes under [`Self::DST_SEAL`] and to the attestation share. Two keys are required,
+    // not a convenience: the OPRF server multiplies `k_e` into a caller-chosen point, so
+    // anyone may obtain `k_e·H2C(m, DST_SEAL)` for any `m` through the OPRF path. That value
+    // verifies under `PK_e` and does NOT verify under `PK_att`, which is the whole reason
+    // handles are checked against `PK_att` and `PK_e` signs nothing.
 
-    /// `H_seal(m)` — hash the seal-handle message to the shard group under
-    /// [`DST_SEAL`](FpSuite::DST_SEAL). The point a handle signature is made over, computed
-    /// identically by every signer and by every verifier (never transmitted).
+    /// `H_seal(m)` — hash the seal-handle message (or an epoch entry digest) to the shard
+    /// group under [`DST_SEAL`](FpSuite::DST_SEAL). The point a signature is made over,
+    /// computed identically by every signer and by every verifier (never transmitted).
     fn handle_point(message: &[u8]) -> Point<Self> {
         <Point<Self> as HashToGroup>::hash_to_group(Self::DST_SEAL, message)
     }
 
-    /// Node `i`'s handle shard: `sigma_i = [s_i]·H_seal(m)`. Literally
-    /// [`node_eval`](FpSuite::node_eval) over the hashed message, so the shard verifies
-    /// against `Y_{e,i}` with the ordinary [`verify_shard`](FpSuite::verify_shard) — the
-    /// gather path needs no seal-specific verification rule.
-    fn sign_handle_partial(share: &Share, message: &[u8]) -> PartialSignature<Self::Variant> {
-        Self::node_eval(share, &Self::handle_point(message))
+    /// Node `i`'s handle shard: `sigma_i = [s_{e,i}]·H_seal(m)` over its ATTESTATION share.
+    /// Literally [`node_eval`](FpSuite::node_eval) over the hashed message, so the shard
+    /// verifies against the attestation sharing's `Y_att_{e,i}` with the ordinary
+    /// [`verify_shard`](FpSuite::verify_shard) — the gather path needs no seal-specific
+    /// verification rule, only the attestation keys.
+    fn sign_handle_partial(att_share: &Share, message: &[u8]) -> PartialSignature<Self::Variant> {
+        Self::node_eval(att_share, &Self::handle_point(message))
     }
 
-    /// Lagrange-combine `t` handle shards into the threshold signature `[k_e]·H_seal(m)`.
-    /// The same message-agnostic recovery as [`combine`](FpSuite::combine); named separately
-    /// so a seal call site reads as signing rather than as an OPRF round.
+    /// Lagrange-combine `t` handle shards into the threshold signature `[s_e]·H_seal(m)`
+    /// against the ATTESTATION sharing. The same message-agnostic recovery as
+    /// [`combine`](FpSuite::combine); named separately so a seal call site reads as signing
+    /// rather than as an OPRF round.
     ///
     /// The result is **deterministic**: threshold BLS has no nonce, so re-signing the same
     /// message under the same epoch key reproduces the same 48 bytes regardless of which
     /// `t`-subset answered.
     fn combine_handle(
-        sharing: &Sharing<Self::Variant>,
+        att_sharing: &Sharing<Self::Variant>,
         partials: &[PartialSignature<Self::Variant>],
     ) -> Result<Point<Self>, Error> {
-        Self::combine(sharing, partials)
+        Self::combine(att_sharing, partials)
     }
 
-    /// Verify a combined handle signature under the epoch key: `e(sig, g2) ==
-    /// e(H_seal(m), PK_e)` — byte-for-byte the check the BDP enclave runs on the certificate
-    /// it is handed (`bdp-sync-prover`'s `seal::verify_handle`). The serving node runs it
-    /// before answering, so a certificate that could not verify is never sent.
-    fn verify_handle(pk_e: &GroupKey<Self>, message: &[u8], sig: &Point<Self>) -> bool {
-        Self::verify_combined(pk_e, &Self::handle_point(message), sig)
+    /// Verify a combined handle signature under the attestation key: `e(sig, g2) ==
+    /// e(H_seal(m), PK_att)` — byte-for-byte the check the BDP enclave runs on the
+    /// certificate it is handed (`bdp-sync-prover`'s `seal::verify_handle`, under the key the
+    /// response carries). The serving node runs it before answering, so a certificate that
+    /// could not verify is never sent.
+    fn verify_handle(pk_att: &GroupKey<Self>, message: &[u8], sig: &Point<Self>) -> bool {
+        Self::verify_combined(pk_att, &Self::handle_point(message), sig)
     }
 
-    /// Verify a handle certificate **in its wire form**: the compressed `PK_e` and signature
-    /// bytes against `message`. Decoding IS the validation — commonware's `Variant` codec
-    /// rejects non-canonical, off-curve, small-subgroup and infinity encodings (S2) — so this
-    /// is byte-for-byte the check the BDP enclave runs on what it receives
+    /// Verify a handle certificate **in its wire form**: the compressed `PK_att` and
+    /// signature bytes against `message`. Decoding IS the validation — commonware's `Variant`
+    /// codec rejects non-canonical, off-curve, small-subgroup and infinity encodings (S2) —
+    /// so this is byte-for-byte the check the BDP enclave runs on what it receives
     /// (`deserialize_compressed` + the pairing). Running it on the serving node, over exactly
     /// the bytes about to be put on the wire, is what guarantees an unverifiable certificate
     /// is never emitted.
     fn verify_handle_bytes(group_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-        let (Ok(pk_e), Ok(sig)) =
+        let (Ok(pk_att), Ok(sig)) =
             (<GroupKey<Self>>::decode(group_key), <Point<Self>>::decode(signature))
         else {
             return false;
         };
-        Self::verify_handle(&pk_e, message, &sig)
+        Self::verify_handle(&pk_att, message, &sig)
     }
 }

@@ -235,9 +235,10 @@ pub struct SealCertificate {
     /// `fs_epoch` (the epoch the batch's claims were pooled under) — the two differ when a
     /// batch is sealed after a rollover — and it is the epoch bound into the signed message.
     pub fs_epoch: u32,
-    /// The committee's threshold public key for [`Self::fs_epoch`]: BLS12-381 G2, compressed,
-    /// 96 bytes. Stored so a reader is not forced to consult the epoch directory (and so a
-    /// certificate stays verifiable after that epoch is retired).
+    /// The committee's **attestation** public key `PK_att` for [`Self::fs_epoch`] (never the
+    /// OPRF key `PK_e`): BLS12-381 G2, compressed, 96 bytes. Stored so a reader is not forced
+    /// to consult the epoch directory (and so a certificate stays verifiable after that epoch
+    /// is retired).
     pub group_key: [u8; 96],
     /// The threshold BLS signature over the handle message: BLS12-381 G1, compressed, 48
     /// bytes.

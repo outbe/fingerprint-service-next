@@ -20,7 +20,7 @@ use volo_grpc::{Code, Request};
 
 use fp_core::attester::{attester_address, sign_as_attester};
 use fp_core::seal_request_message;
-use fp_grpc::dedup::{DedupBackend, DedupBackendError};
+use fp_grpc::dedup::{DedupBackend, DedupBackendError, SignedEpochEntry};
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pb;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintService as _;
 use fp_grpc::oprf_backend::{HandleCertificate, OprfBackend, OprfBackendError};
@@ -119,6 +119,9 @@ impl DedupBackend for RecordingDedup {
         _ctx: LoaderContext,
         _fs_epoch: u32,
     ) -> Result<Option<SealRecord>, DedupBackendError> {
+        Ok(None)
+    }
+    async fn get_epoch(&self, _epoch: u32) -> Result<Option<SignedEpochEntry>, DedupBackendError> {
         Ok(None)
     }
 }

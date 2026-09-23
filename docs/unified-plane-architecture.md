@@ -84,11 +84,14 @@ enum FsCommand<S: FpSuite> {
     /// This is exactly what the Ceremony's DkgAgreement seam submits (initial DKG AND reshare).
     AgreeQualifiedLogs { round: u64, qualified: QualifiedLogs<S> },
     /// Publish an epoch/generation's PUBLIC key material once its round is agreed:
-    /// PK_e + each Y_e,i + members + window. A reshare Finalize carries the SAME PK_e
-    /// with the NEW generation's Y_i (idempotent PK_e — no split-brain); a *different*
-    /// PK_e for an existing epoch → SplitBrain. Never a secret share.
+    /// PK_e + each Y_e,i (the OPRF lane) AND PK_att + each Y_att_e,i (the attestation
+    /// lane, dealt as a second polynomial in the same ceremony) + members + window. A
+    /// reshare Finalize carries the SAME PK_e and PK_att with the NEW generation's Y_i /
+    /// Y_att_i (idempotent keys — no split-brain); a *different* PK_e or PK_att for an
+    /// existing epoch → SplitBrain. Never a secret share.
     Finalize { epoch: u32, generation: u32, opens_day: u64, expires_day: u64,
-               sharing: Sharing<S::Variant>,
+               sharing: Sharing<S::Variant>,       // PK_e, Y_i
+               att_sharing: Sharing<S::Variant>,   // PK_att, Y_att_i
                members: Vec<(u32, String, IdentityPublic<S>)> }, // (node_id, endpoint, p2p key)
     /// S4 key-erasure quorum: node_id confirms it destroyed s_e,i.
     DestructionAck { epoch: u32, node_id: u32 },
@@ -118,7 +121,7 @@ binds the full inline payload, so no digest/relay change.
 // crates/fp-state/src/fs/state.rs:46 — the two halves stay whole, composed as PRIVATE fields
 // ("lenses"; readers go through the facade accessors, mutation through apply/apply_block):
 struct FsState<S: FpSuite, E: StoreContext> {
-    mgmt: ManagementState<S>,   // directory (epoch,gen → PK_e, Y_i, members, window) · acks · destroyed · dkg_agreements
+    mgmt: ManagementState<S>,   // directory (epoch,gen → PK_e, Y_i, PK_att, Y_att_i, members, window) · acks · destroyed · dkg_agreements
     dedup: DedupState<S, E>,    // freezer claim/seal buckets (each with its SumAccumulator) · checkpoint metadata · applied_height
     mgmt_dirty: bool,           // mgmt half mutated since last commit → snapshot it (sidecar id 0)
     mgmt_written: bool,         // first sync always writes one, so a missing snapshot = lost partition
@@ -126,7 +129,15 @@ struct FsState<S: FpSuite, E: StoreContext> {
 ```
 
 The `directory` has a generation axis: for a given `epoch`, `PK_e` is stable but each reshare
-generation has its own `Y_i` set — it keeps the last **N** generations (§3.7). `apply(&mut self,
+generation has its own `Y_i` set — it keeps the last **N** generations (§3.7). Beside the generations
+it holds **one `EpochEntryRecord` per epoch**: the canonical entry (`version ‖ epoch ‖ PK_att ‖ dst ‖
+start_wwd ‖ members_hash ‖ prev_hash`, `fp_core::epoch_entry`) built once from the epoch's first
+finalized generation, and `sig_prev` — the epoch `e−1` committee's threshold signature over
+`digest(entry(e))` with its attestation shares, stored once a `CertifyEpoch { epoch, signature }`
+command applies and every replica has verified it under its own `PK_att(e−1)`. Entries and
+signatures ride the management snapshot verbatim (format 3), so a restore never rebuilds a signed
+entry from a pruned generation. The record is what `GetEpoch` and the seal responses serve; a
+verifier walks the chain from epoch 0's `PK_att`. `apply(&mut self,
 FsCommand, height)` is one match dispatching each tag to its half's reducer — both deterministic,
 `BTreeMap`-based, and driven by `(height, day)` — the day derived once per block from its
 consensus timestamp (`docs/consensus-time.md`):
@@ -135,12 +146,13 @@ consensus timestamp (`docs/consensus-time.md`):
 flowchart LR
   cmd["FsCommand"] --> sw{tag}
   sw -->|AgreeQualifiedLogs| A["dkg_agreements[round] first-wins<br/>else DkgAgreementConflict"]
-  sw -->|Finalize| F["directory.finalize_epoch epoch,gen<br/>SplitBrain on differing PK_e"]
+  sw -->|Finalize| F["directory.finalize_epoch epoch,gen<br/>SplitBrain on differing PK_e / PK_att<br/>gen 0 also builds the epoch's entry"]
+  sw -->|CertifyEpoch| CE["verify sig under PK_att e-1 over digest entry e<br/>→ entries[e].sig_prev, first wins"]
   sw -->|DestructionAck| D["acks[epoch]+=id<br/>≥quorum → destroyed"]
   sw -->|ClaimBatch| C["per f: freezer.get →<br/>Claimed / Idempotent / Duplicate"]
   sw -->|Seal| S["seal_lookup → Sealed / SealConflict"]
   sw -->|Evict| E["is_expired? → freezer.destroy"]
-  A & F & D & C & S & E --> root["committed_root = Poseidon2 fold over live<br/>buckets, sorted by epoch (indep. of arrival order)"]
+  A & F & CE & D & C & S & E --> root["committed_root = Poseidon2 fold over live<br/>buckets, sorted by epoch (indep. of arrival order)"]
 ```
 
 `ApplyError` keeps the two-tier discipline that already exists: `Rejected(DedupError | CommitteeError)`
@@ -183,9 +195,9 @@ sequenceDiagram
   N->>L: P4.5 agree() → submit AgreeQualifiedLogs{round, mine}
   L->>St: finalize + apply → dkg_agreements[round] = canonical (first wins)
   St-->>N: canonical set (inspect dkg_qualified(round))
-  N->>N: P5 finalize over EXACTLY canonical → PK_e (stable), Y_i (this gen), secret s_e,i,gen
-  N->>L: Finalize{epoch, generation, sharing = PK_e + Y_i, members}
-  N->>N: install_epoch(epoch, gen, s_e,i,gen, Live)   [secret, OFF-log]
+  N->>N: P5 finalize over EXACTLY canonical → PK_e + PK_att (stable), Y_i + Y_att_i (this gen), secret OPRF and attestation shares
+  N->>L: Finalize{epoch, generation, sharing = PK_e + Y_i, att_sharing = PK_att + Y_att_i, members}
+  N->>N: install_epoch(epoch, gen, both shares, Live)   [secret, OFF-log]
 ```
 
 **Recovery edge (call it out, don't paper over):** a node that missed the *dealing* can read `PK_e`/`Y_i`
@@ -216,17 +228,18 @@ Three **decoupled** cadences, only one of which is new state:
 | tier | cadence | mechanism | effect |
 |---|---|---|---|
 | leader rotation | per **view** (secs) | Simplex `RoundRobin` elector | BFT liveness — automatic, key-independent |
-| **proactive reshare** | every **`R` blocks** | DKG round, `previous = Some(prior)`, `gen+1` | fresh shares, **same `k_e`/`PK_e`/`F`** → mobile-adversary resistance |
+| **proactive reshare** | every **`R` blocks** | DKG round, `previous = Some(prior)`, `gen+1` | fresh shares on both lanes, **same `k_e`/`PK_e`/`F` and `s_e`/`PK_att`** → mobile-adversary resistance |
 | key epoch | per **7 d** | fresh DKG, `gen = 0` | new `k_e` → new `F` (forward secrecy + settlement structure) |
 
-A proactive reshare keeps `k_e` (so `PK_e` and every `F` are stable — dedup unaffected) but puts each
-node on a **new sharing polynomial**, so the per-node publics `Y_i = [s_i]·g₂` change. This makes three
-things per-`(epoch, generation)`:
+A proactive reshare keeps `k_e` (so `PK_e` and every `F` are stable — dedup unaffected) and `s_e`
+(so `PK_att` and every certificate are stable) but puts each node on a **new sharing polynomial** per
+lane, so the per-node publics `Y_i = [s_i]·g₂` and `Y_att_i` change. This makes three things
+per-`(epoch, generation)`:
 
 | thing | scope | keep |
 |---|---|---|
-| node keyring (`FpNode.keys`, off-log) | share per `(epoch, gen)` | last **N** generations |
-| directory `Y_i` (`FsState`) | `Y_i` set per `gen` (same `PK_e`) | last **N** generations |
+| node keyring (`FpNode.keys`, off-log) | OPRF and attestation share per `(epoch, gen)` | last **N** generations |
+| directory `Y_i`, `Y_att_i` (`FsState`) | both sets per `gen` (same `PK_e`, `PK_att`) | last **N** generations |
 | shards on the wire | tagged with `gen` | gateway gathers `t` **of one `gen`** |
 
 **Why the version-match is mandatory:** gen-`g` shares lie on polynomial `P_g`, gen-`g+1` on `P_{g+1}`;

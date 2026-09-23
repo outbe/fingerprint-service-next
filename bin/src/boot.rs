@@ -210,26 +210,46 @@ impl BootPlan {
                 shares = artifacts.share_glob(epoch),
             ));
         }
-        // 2. This secret belongs to that published sharing.
-        let index = record.index();
-        let expected = ours.partial_public(Participant::new(index)).map_err(|_| {
-            format!(
-                "the persisted DKG share {} claims participant index {index}, which is not a \
-                 member of the sharing finalized for (epoch {epoch}, generation {generation}).",
-                path.display()
-            )
-        })?;
-        if expected.encode() != record.share.public::<Var>().encode() {
+        // …and the attestation sharing, the same way: the certificate key every replica checks
+        // a seal against is `PK_att`, so a divergent attestation lane would sign handles the
+        // network refuses.
+        if info.att_sharing.encode() != record.att_sharing().encode() {
             return Err(format!(
-                "the persisted DKG share {} does not match Y_{index} of the sharing finalized \
-                 for (epoch {epoch}, generation {generation}): the secret in this file was not \
-                 dealt by that DKG. OPERATOR: this file is not this host's share for this \
-                 network — delete every {shares} and the whole {store} so the committee re-runs \
-                 the DKG.",
+                "the persisted DKG share {} carries a DIFFERENT attestation sharing (PK_att) than \
+                 the one this network finalized for (epoch {epoch}, generation {generation}) in \
+                 {store}, so every seal certificate this host signs would be refused. OPERATOR: \
+                 restore BOTH artifacts from the same backup, or delete BOTH (every {shares} and \
+                 the whole {store}).",
                 path.display(),
                 store = artifacts.store_glob(),
                 shares = artifacts.share_glob(epoch),
             ));
+        }
+        // 2. This secret belongs to that published sharing — on both lanes.
+        let index = record.index();
+        for (lane, sharing, share) in [
+            ("OPRF", ours, &record.share),
+            ("attestation", record.att_sharing(), &record.att_share),
+        ] {
+            let expected = sharing.partial_public(Participant::new(index)).map_err(|_| {
+                format!(
+                    "the persisted DKG share {} claims participant index {index}, which is not a \
+                     member of the {lane} sharing finalized for (epoch {epoch}, generation {generation}).",
+                    path.display()
+                )
+            })?;
+            if expected.encode() != share.public::<Var>().encode() {
+                return Err(format!(
+                    "the persisted DKG share {} does not match Y_{index} of the {lane} sharing \
+                     finalized for (epoch {epoch}, generation {generation}): the secret in this \
+                     file was not dealt by that DKG. OPERATOR: this file is not this host's share \
+                     for this network — delete every {shares} and the whole {store} so the \
+                     committee re-runs the DKG.",
+                    path.display(),
+                    store = artifacts.store_glob(),
+                    shares = artifacts.share_glob(epoch),
+                ));
+            }
         }
         // 3. …and it is OUR share, not a sibling host's.
         let Some(member) = info.members.iter().find(|m| m.node_id == index) else {
@@ -477,6 +497,9 @@ impl BootDecision {
                         sharing: rec.sharing().clone(),
                         share: rec.share.clone(),
                         output: rec.output.clone(),
+                        att_sharing: rec.att_sharing().clone(),
+                        att_share: rec.att_share.clone(),
+                        att_output: rec.att_output.clone(),
                     },
                 )
             })
@@ -490,10 +513,11 @@ impl BootDecision {
 /// in the ordering test.
 pub trait ShareDisk {
     /// Delete every persisted generation of `epoch`, durably — and with them the epoch's
-    /// dealer-log transcripts (every round `key_round(epoch, g)` packs the epoch into its
-    /// high 32 bits, so `crate::sharefile::delete_epoch` parses it back out of each
-    /// transcript name and sweeps both artifacts in this one call). Returns the generations
-    /// deleted.
+    /// dealer-log transcripts on both lanes (every round `key_round(epoch, g)` packs the epoch
+    /// into its high 32 bits and the attestation lane adds `ATT_LANE_BIT`, so
+    /// `crate::sharefile::delete_epoch` recovers it from each transcript name with
+    /// `fp_types::round_epoch` and sweeps both artifacts in this one call). Returns the
+    /// generations deleted.
     fn delete_epoch(&self, epoch: u32) -> anyhow::Result<Vec<u32>>;
 }
 
@@ -772,6 +796,7 @@ mod tests {
         records: Vec<PersistedShare>,
         members: Members,
         sharing: fp_core::Sharing<Var>,
+        att_sharing: fp_core::Sharing<Var>,
     }
 
     fn committee(seed: u64, n: usize, epoch: u32, generation: u32) -> Committee {
@@ -781,6 +806,9 @@ mod tests {
         let players: Set<ed25519::PublicKey> =
             Set::try_from(keys.iter().map(|k| k.public_key()).collect::<Vec<_>>()).expect("set");
         let (output, shares) =
+            deal::<Var, ed25519::PublicKey, N3f1>(&mut rng, Mode::default(), players.clone())
+                .expect("deal");
+        let (att_output, att_shares) =
             deal::<Var, ed25519::PublicKey, N3f1>(&mut rng, Mode::default(), players.clone())
                 .expect("deal");
         // `deal` indexes players by their SORTED position, exactly as `node_set` does, so member
@@ -797,20 +825,23 @@ mod tests {
                 generation,
                 share: shares.values()[i].clone(),
                 output: output.clone(),
+                att_share: att_shares.values()[i].clone(),
+                att_output: att_output.clone(),
             })
             .collect();
         let sharing = output.public().clone();
+        let att_sharing = att_output.public().clone();
         // Keys sorted the same way as the members, so `keys_sorted[i]` owns share index `i`.
         let mut by_pk: Vec<ed25519::PrivateKey> = keys;
         by_pk.sort_by_key(|k| k.public_key());
-        Committee { keys: by_pk, records, members, sharing }
+        Committee { keys: by_pk, records, members, sharing, att_sharing }
     }
 
     fn a_directory(c: &Committee, epoch: u32, generations: &[u32]) -> EpochDirectory<Suite> {
         let (opens, expires) = canonical_window(epoch);
         let mut dir = EpochDirectory::<Suite>::new();
         for g in generations {
-            dir.finalize_epoch(epoch, *g, &c.sharing, &c.members, opens, expires)
+            dir.finalize_epoch(epoch, *g, &c.sharing, &c.att_sharing, &c.members, opens, expires)
                 .expect("finalize")
                 .is_yes()
                 .then_some(())
@@ -920,6 +951,8 @@ mod tests {
             generation: 1,
             share: c.records[3].share.clone(),
             output: c.records[3].output.clone(),
+            att_share: c.records[3].att_share.clone(),
+            att_output: c.records[3].att_output.clone(),
         };
         let persisted = vec![
             PersistedShare {
@@ -927,6 +960,8 @@ mod tests {
                 generation: 0,
                 share: c.records[3].share.clone(),
                 output: c.records[3].output.clone(),
+                att_share: c.records[3].att_share.clone(),
+                att_output: c.records[3].att_output.clone(),
             },
             ahead,
         ];
@@ -968,6 +1003,8 @@ mod tests {
                 c.records[2].share.private.clone(),
             ),
             output: c.records[1].output.clone(),
+            att_share: c.records[1].att_share.clone(),
+            att_output: c.records[1].att_output.clone(),
         };
         let me = c.keys[1].public_key();
         let BootPlan::Halt(msg) = BootPlan::decide(&[mixed], &dir, EPOCH, &me, day(), &artifacts())
@@ -1011,6 +1048,8 @@ mod tests {
             generation: 0,
             share: c.records[2].share.clone(),
             output: c.records[2].output.clone(),
+            att_share: c.records[2].att_share.clone(),
+            att_output: c.records[2].att_output.clone(),
         };
         let persisted = BTreeMap::from([(EPOCH, vec![mine])]);
         let boot_epochs = [EPOCH - 1, EPOCH];
@@ -1083,6 +1122,8 @@ mod tests {
             generation: 0,
             share: c.records[1].share.clone(),
             output: c.records[1].output.clone(),
+            att_share: c.records[1].att_share.clone(),
+            att_output: c.records[1].att_output.clone(),
         };
         let persisted = BTreeMap::from([(EPOCH, vec![mine()])]);
         let decision =
@@ -1182,11 +1223,14 @@ mod tests {
         let store = ShareFileStore::new(dir.clone());
         let t4a = sharefile::transcript_path(&dir, fp_types::key_round(4, 0), &[0xAA; 32]);
         let t4b = sharefile::transcript_path(&dir, fp_types::key_round(4, 1), &[0xBB; 32]);
+        let att4 = fp_types::att_round(fp_types::key_round(4, 0));
+        let t4att = sharefile::transcript_path(&dir, att4, &[0xAD; 32]);
         let t8 = sharefile::transcript_path(&dir, fp_types::key_round(8, 0), &[0xCC; 32]);
         store.persist_log(fp_types::key_round(4, 0), &[0xAA; 32], b"pinned log").expect("fixture");
         store.persist_log(fp_types::key_round(4, 1), &[0xBB; 32], b"pinned log").expect("fixture");
+        store.persist_log(att4, &[0xAD; 32], b"pinned attestation log").expect("fixture");
         store.persist_log(fp_types::key_round(8, 0), &[0xCC; 32], b"pinned log").expect("fixture");
-        assert!(t4a.exists() && t4b.exists() && t8.exists(), "transcript fixtures on disk");
+        assert!(t4a.exists() && t4b.exists() && t4att.exists() && t8.exists(), "transcript fixtures on disk");
         let rec = Recorder { calls: Rc::default(), dir: dir.clone(), fail: false };
         let calls = rec.calls.clone();
         let mut expiry = Expiry::new();
@@ -1195,7 +1239,7 @@ mod tests {
         assert!(held.is_empty(), "Live is forwarded");
         assert_eq!(&*calls.borrow(), &["mailbox:4:Live"], "no disk touch while Live");
         assert_eq!(on_disk(&dir, 4).len(), 2, "a Live epoch must not erase anything");
-        assert!(t4a.exists() && t4b.exists(), "a Live epoch's transcripts stay");
+        assert!(t4a.exists() && t4b.exists() && t4att.exists(), "a Live epoch's transcripts stay");
 
         let held = expiry.expiry_action(BTreeMap::from([(4, EpochStatus::Expired)]), &rec, &rec);
         assert!(held.is_empty());
@@ -1209,8 +1253,8 @@ mod tests {
             "no persisted share of an expired epoch may remain ON DISK"
         );
         assert!(
-            !t4a.exists() && !t4b.exists(),
-            "no transcript of an expired epoch's rounds may remain ON DISK"
+            !t4a.exists() && !t4b.exists() && !t4att.exists(),
+            "no transcript of an expired epoch's rounds, on either lane, may remain ON DISK"
         );
         assert!(t8.exists(), "another epoch's transcripts are untouched by the erase");
 

@@ -8,6 +8,8 @@
 //!
 //! - [`attester`] — the attester identity: the organisation's secp256k1 wallet key,
 //!   named by its Ethereum address, recovered from a seal request's signature.
+//! - [`epoch_entry`] — the canonical epoch directory entry (its bytes, its keccak digest, the
+//!   EIP-2537 point layouts) that the previous epoch's committee signs.
 //! - [`primitive`] — the swappable field-hash trait + instance (the BLS variant
 //!   is commonware's own `Variant`).
 //! - [`suite`] — the [`FpSuite`] trait + default formulas. The production
@@ -22,9 +24,15 @@
 //!   client:      verify  e(sigma,g2) == e(B,PK_e)
 //!   client:      [k_e]P  = unblind(sigma, rho);  F = finalize([k_e]P)
 //! ```
+//!
+//! Every epoch carries a second, independent threshold key beside `k_e`: the attestation key
+//! `s_e` (`PK_att = s_e·g2`), dealt as a second polynomial of the same DKG ceremony. `k_e`
+//! only ever evaluates caller-supplied points; `s_e` only ever signs server-hashed
+//! statements — seal handles and epoch directory entries, under [`FpSuite::DST_SEAL`].
 
 pub mod attester;
 pub mod epoch;
+pub mod epoch_entry;
 pub mod error;
 pub mod field;
 pub mod primitive;
@@ -34,6 +42,7 @@ pub mod suite;
 
 pub use attester::{recover_attester, AttesterSigError, ATTESTER_ADDRESS_LEN, ATTESTER_SIG_LEN};
 pub use epoch::EpochStatus;
+pub use epoch_entry::EpochEntry;
 pub use error::Error;
 pub use field::{fr_from_be32, fr_to_be32};
 pub use rng::{csprng, try_csprng, ChaCha20Rng, CryptoRng};
@@ -91,8 +100,8 @@ impl FpSuite for PsoFpV1 {
 
     const DST_H2C: &'static [u8] = b"PSO-FP-v1-H2C_BLS12381G1_XMD:SHA-256_SSWU_RO_";
     const DST_F: &'static [u8] = b"PSO-FP-v1-F";
-    // The seal-handle tag: the same RFC 9380 suite string as `DST_H2C`, with `SEAL` in place
-    // of `H2C`. Delivered to the BDP with every seal (it hardcodes no committee constant),
-    // and the ONLY thing separating a handle signature from an OPRF evaluation under `k_e`.
+    // The attestation tag: the same RFC 9380 suite string as `DST_H2C`, with `SEAL` in place
+    // of `H2C`. Delivered to the BDP with every seal (it hardcodes no committee constant).
+    // Signatures under it are made with the epoch's attestation key `s_e`, never with `k_e`.
     const DST_SEAL: &'static [u8] = b"PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_";
 }

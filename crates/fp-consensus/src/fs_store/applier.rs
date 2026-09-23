@@ -19,7 +19,7 @@ use fp_core::{EpochStatus, FpSuite};
 use fp_state::dedup::{DedupValue, LoaderContext, PoolSum, SealRecord, StoreContext};
 use fp_state::fs::BlockClock;
 use fp_state::fs::{FsApplyError, FsOutcome, FsRejection, FsState};
-use fp_state::management::{EpochDirectory, QualifiedLogs};
+use fp_state::management::{EpochDirectory, EpochEntryRecord, QualifiedLogs};
 
 use super::command_id;
 use crate::engine::FsBlk;
@@ -38,6 +38,7 @@ pub(crate) enum ApplierMessage<S: FpSuite> {
     EpochStatuses { day: u64, response: oneshot::Sender<BTreeMap<u32, EpochStatus>> },
     IsDestroyed { epoch: u32, response: oneshot::Sender<bool> },
     Directory { response: oneshot::Sender<EpochDirectory<S>> },
+    EpochEntry { epoch: u32, response: oneshot::Sender<Option<EpochEntryRecord<S>>> },
     CommittedRoot { response: oneshot::Sender<[u8; 32]> },
     /// The `(ctx, fs_epoch)` pool-sum read (Phase 7's per-pool read model, beside
     /// `CommittedRoot`) — served from `FsState::pool_sum`. See
@@ -120,6 +121,10 @@ impl<S: FpSuite> ApplierMailbox<S> {
     /// Route the epoch-directory snapshot query.
     pub(crate) fn directory(&self, response: oneshot::Sender<EpochDirectory<S>>) {
         self.sender.send_lossy(ApplierMessage::Directory { response });
+    }
+    /// Route the keyed epoch-entry query.
+    pub(crate) fn epoch_entry(&self, epoch: u32, response: oneshot::Sender<Option<EpochEntryRecord<S>>>) {
+        self.sender.send_lossy(ApplierMessage::EpochEntry { epoch, response });
     }
 }
 
@@ -204,6 +209,9 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
                     }
                     ApplierMessage::Directory { response } => {
                         response.send_lossy(self.state.directory().clone());
+                    }
+                    ApplierMessage::EpochEntry { epoch, response } => {
+                        response.send_lossy(self.state.directory().entry(epoch).cloned());
                     }
                     ApplierMessage::CommittedRoot { response } => {
                         response.send_lossy(self.state.committed_root());

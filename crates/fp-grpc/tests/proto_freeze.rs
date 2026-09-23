@@ -119,9 +119,25 @@ const FROZEN: &[(&str, &str)] = &[
     //     attester and attempt id, so the read returns the same five fields `SealBatch` did.
     //     The "the read path carries no signature" text is gone. (How it gets them changed with
     //     (5): the certificate is stored, and the read serves it rather than re-signing.)
+    //
+    // Re-pinned (6), 2026-09-22: the self-certifying epoch directory and the two-key seal
+    // certificate.
+    //   * `SealBatchResponse.group_key` / `GetSealedBatchResponse.group_key` now carry the
+    //     epoch's ATTESTATION key `PK_att` — a second polynomial dealt in the same DKG
+    //     ceremony as the OPRF key — never `PK_e`. Same field, same encoding (compressed G2);
+    //     the BDP verifies `handle_sig` under whatever key the field carries, so its check
+    //     is unchanged. No message delivers `PK_e` to a client.
+    //   * NEW `message EpochEntry` (the canonical entry bytes, their keccak digest, the
+    //     previous committee's `sig_prev` in the EIP-2537 G1 layout, and the decoded fields:
+    //     `pk_att` in the EIP-2537 G2 layout, `dst`, `start_wwd`, `members_hash`, `prev_hash`),
+    //     NEW `rpc GetEpoch(GetEpochRequest) returns (GetEpochResponse)` (`NOT_FOUND` for an
+    //     epoch this node's directory holds no entry for), and NEW `epoch_entry` fields —
+    //     `SealBatchResponse` (8) and `GetSealedBatchResponse` (14) — carrying the signing
+    //     epoch's entry with every certified seal. Additive: no existing field, number,
+    //     name or type moved.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "9bdc38228947deddcad8cfa10343d139c42e3adad7c665942b2d411c630ffa39",
+        "1751136b3d9f081d3117ae4aadc4ad52810ed4e48fb45214ca5f456834b41482",
     ),
 ];
 

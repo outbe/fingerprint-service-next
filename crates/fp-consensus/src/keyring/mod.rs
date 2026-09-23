@@ -24,6 +24,12 @@
 //!   from that epoch's own chain origin, reshare to generation `g+1` (same `k_e`/`PK_e`/`F`,
 //!   refreshed shares) — the old driver's behavior, now origin-relative so concurrently
 //!   served epochs each keep their own cadence.
+//! - **Successor certification**: once epoch `e+1`'s `Finalize` has applied and this host
+//!   still holds an epoch-`e` share, the driver gathers the epoch-`e` committee's threshold
+//!   signature over epoch `e+1`'s canonical directory entry (the [`EpochSigner`] seam —
+//!   production: fp-p2p's `DirectGateway::sign_epoch_entry`) and submits it as
+//!   `FsCommand::CertifyEpoch`, which every replica verifies under `PK_att(e)` and stores beside
+//!   the entry. Retried on a height grid until the directory shows the signature.
 //! - **Pruning**: a chain past its `expires_day` is dropped from the driver (the share
 //!   erasure itself is the lifecycle bridge's job — verdicts drive S4; the driver merely
 //!   stops driving rounds for a dead epoch).
@@ -88,6 +94,6 @@ pub mod seam;
 pub use channel::{ChannelClosed, KeyringDkgChannel, RoundReceiver, TaggedSender, ROUND_TAG_LEN};
 pub use driver::{BootParams, KeyringDriver, KeyringParams};
 pub use seam::{
-    DkgRound, GenerationSink, RoundDkgOutput, RoundError, RoundOutput, RoundParams, SinkClosed,
-    StrayFetchResponder,
+    DkgRound, EpochSigner, GenerationSink, RoundDkgOutput, RoundError, RoundOutput, RoundParams,
+    SinkClosed, StrayFetchResponder,
 };

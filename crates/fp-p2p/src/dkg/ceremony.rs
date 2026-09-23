@@ -48,38 +48,46 @@ use thiserror::Error;
 use fp_state::management::DkgAgreement;
 use fp_core::Sharing;
 
-use super::frame::DkgFrame;
+use super::frame::{DkgFrame, KeyLane};
 use super::phases::{
     guard_pinned_consistency, guard_pinned_finalizable, phase_ack, phase_agree, phase_deal,
-    phase_fetch_missing, phase_finalize, phase_gather_logs, phase_log, phase_serve_grace,
-    settle_pinned_transcripts, RoundCtx,
+    phase_fetch_missing, phase_finalize, phase_gather_logs, phase_log, phase_propose,
+    phase_serve_grace, settle_pinned_transcripts, DealtRound, RoundCtx, Variants,
 };
 use super::Faults;
 use crate::Var;
 
-/// The Feldman–Desmedt output for our suite (carries `PK_e` + the players).
+/// The Feldman–Desmedt output for our suite (carries the lane's public key + the players).
 pub type DkgOutput = Output<Var, PublicKey>;
 
-/// The result of a node's DKG / reshare round: the public `sharing` (`PK_e` +
-/// each `Y_{e,i}`, identical across honest nodes), this node's own secret
-/// `share`, and the full `output`. To **reshare** later (same `k_e`, new
-/// committee), pass this round's `output` as `previous` and `share` as
-/// `prior_share` to the next [`Ceremony`].
+/// The result of a node's DKG / reshare round — BOTH lanes of the one ceremony: the OPRF
+/// polynomial (`sharing` = `PK_e` + each `Y_{e,i}`, identical across honest nodes, this
+/// node's secret `share`, the full `output`) and the independent attestation polynomial
+/// (`att_sharing` = `PK_att` + each `Y_att_{e,i}`, `att_share`, `att_output`). To
+/// **reshare** (same `k_e` and `s_e`, new committee), pass this round's outputs as
+/// `previous` / `previous_att` and its shares as `prior_share` / `prior_att_share` to the
+/// next [`Ceremony`].
 pub struct DkgShare {
     /// `PK_e` + each `Y_{e,i}`.
     pub sharing: Sharing<Var>,
-    /// This node's secret share `s_{e,i}`.
+    /// This node's secret OPRF share of `k_e`.
     pub share: Share,
-    /// The full round output — feed as `previous` to a reshare.
+    /// The full OPRF-lane output — feed as `previous` to a reshare.
     pub output: DkgOutput,
+    /// `PK_att` + each `Y_att_{e,i}`.
+    pub att_sharing: Sharing<Var>,
+    /// This node's secret attestation share of `s_e`.
+    pub att_share: Share,
+    /// The full attestation-lane output — feed as `previous_att` to a reshare.
+    pub att_output: DkgOutput,
 }
 
 /// Where a round's durable state is kept — the seam between a [`Ceremony`] and whatever
 /// medium survives a crash. It carries TWO kinds of record with different sensitivities:
 ///
-/// 1. **Key material** ([`persist`](Self::persist)) — a completed round's secret `share` +
-///    `output`, what lets this host rejoin its committee after a restart without dragging
-///    every peer through a fresh DKG. Secret; full sharefile security discipline.
+/// 1. **Key material** ([`persist`](Self::persist)) — a completed round's secret shares +
+///    outputs of both lanes, what lets this host rejoin its committee after a restart without
+///    dragging every peer through a fresh DKG. Secret; full sharefile security discipline.
 /// 2. **Round transcripts** ([`persist_log`](Self::persist_log) /
 ///    [`load_logs`](Self::load_logs) / [`prune_round`](Self::prune_round)) — the raw
 ///    `SignedDealerLog` BYTES of an in-flight round, keyed by their SHA-256 digest (the
@@ -121,16 +129,23 @@ pub struct DkgShare {
 ///   record's contents in an error: the `Err(String)` names wording and a location, never
 ///   data.
 pub trait ShareStore: Send + Sync {
-    /// Persist this node's completed round for `(epoch, generation)` — the secret `share`
-    /// plus the full `output` (the public sharing is `output.public()`; storing it
-    /// separately would create a second, divergeable copy of `PK_e`) — then prune
-    /// generations of `epoch` outside the newest `keep` (best-effort, see the trait doc).
+    /// Persist this node's completed round for `(epoch, generation)` — the secret OPRF
+    /// `share` plus the full `output`, and the attestation lane's `att_share` + `att_output`
+    /// (each lane's public sharing is its `output.public()`; storing it separately would
+    /// create a second, divergeable copy of the key) — then prune generations of `epoch`
+    /// outside the newest `keep` (best-effort, see the trait doc). One record, both lanes:
+    /// a host never holds one key of a generation without the other.
+    // KEPT at 8 parameters: the record's own fields, two lanes of `(share, output)`, and the
+    // retention window — a struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
     fn persist(
         &self,
         epoch: u32,
         generation: u32,
         share: &Share,
         output: &DkgOutput,
+        att_share: &Share,
+        att_output: &DkgOutput,
         keep: usize,
     ) -> Result<(), String>;
 
@@ -164,6 +179,35 @@ pub trait ShareStore: Send + Sync {
     /// in the high 32 bits), so the S4 epoch-erase path can enumerate an epoch's rounds and
     /// drive this against the backing medium, exactly like whole-epoch share erasure.
     fn prune_round(&self, round: u64);
+}
+
+/// A shared reference to a store is a store: the two lanes of one ceremony persist through
+/// the same one.
+impl<T: ShareStore> ShareStore for &T {
+    fn persist(
+        &self,
+        epoch: u32,
+        generation: u32,
+        share: &Share,
+        output: &DkgOutput,
+        att_share: &Share,
+        att_output: &DkgOutput,
+        keep: usize,
+    ) -> Result<(), String> {
+        (**self).persist(epoch, generation, share, output, att_share, att_output, keep)
+    }
+
+    fn persist_log(&self, round: u64, digest: &[u8; 32], raw: &[u8]) -> Result<(), String> {
+        (**self).persist_log(round, digest, raw)
+    }
+
+    fn load_logs(&self, round: u64) -> Vec<([u8; 32], Vec<u8>)> {
+        (**self).load_logs(round)
+    }
+
+    fn prune_round(&self, round: u64) {
+        (**self).prune_round(round)
+    }
 }
 
 /// Why a distributed DKG round failed for this node.
@@ -243,7 +287,7 @@ pub(super) struct DkgChannels {
     pub(super) resp_rx: mpsc::UnboundedReceiver<(PublicKey, SignedDealerLog<Var, PrivateKey>)>,
 }
 
-/// Create the six demux channels: the sender half for [`dkg_reader`], the
+/// Create one lane's six demux channels: the sender half for [`dkg_reader`], the
 /// receiver half for the [`Ceremony`]'s phases. All six are unbounded
 /// (buffered-not-dropped is the point); [`DkgChannels`] documents the effective cap.
 fn dkg_channels() -> (DkgDemux, DkgChannels) {
@@ -259,17 +303,23 @@ fn dkg_channels() -> (DkgDemux, DkgChannels) {
     )
 }
 
-/// The demux reader: owns the p2p receiver, decodes each [`DkgFrame`] (a frame that
-/// fails to decode — unknown tag, malformed payload — is dropped, as before), and
-/// routes the typed message (tagged with its authenticated p2p sender) to the
-/// matching phase channel. Runs until the receiver closes.
-async fn dkg_reader<R>(mut receiver: R, n_players: NonZeroU32, demux: DkgDemux)
+/// The demux reader: owns the p2p receiver, splits each frame into its [`KeyLane`] (the
+/// case of the tag byte), decodes it as a [`DkgFrame`] (a frame that fails to decode —
+/// unknown tag, malformed payload — is dropped, as before), and routes the typed message
+/// (tagged with its authenticated p2p sender) to that lane's matching phase channel. Runs
+/// until the receiver closes.
+async fn dkg_reader<R>(mut receiver: R, n_players: NonZeroU32, demux: [DkgDemux; 2])
 where
     R: Receiver<PublicKey = PublicKey>,
 {
-    let DkgDemux { pub_tx, priv_tx, ack_tx, log_tx, req_tx, resp_tx } = demux;
+    let [oprf, att] = demux;
     while let Ok((from, buf)) = receiver.recv().await {
-        let Ok(frame) = DkgFrame::decode_cfg(buf, &n_players) else { continue };
+        let Some((lane, bytes)) = KeyLane::split(buf.as_ref()) else { continue };
+        let Ok(frame) = DkgFrame::decode_cfg(bytes, &n_players) else { continue };
+        let DkgDemux { pub_tx, priv_tx, ack_tx, log_tx, req_tx, resp_tx } = match lane {
+            KeyLane::Oprf => &oprf,
+            KeyLane::Attestation => &att,
+        };
         match frame {
             DkgFrame::DealerPub(m) => {
                 let _ = pub_tx.unbounded_send((from, m));
@@ -297,15 +347,25 @@ where
 
 /// One distributed DKG / reshare round for **this** node, packed: the fields are the former
 /// `dkg_run` free fn's parameters, verbatim and in declaration order — construct with the
-/// round's inputs, then [`run`](Self::run). Returns the public `sharing` (`PK_e` + each
-/// `Y_{e,i}`, identical across all honest nodes) and **this node's own secret share**.
-/// `k_e` is never reconstructed.
+/// round's inputs, then [`run`](Self::run). Returns the public sharings of both lanes
+/// (`PK_e` + each `Y_{e,i}`, `PK_att` + each `Y_att_{e,i}` — identical across all honest
+/// nodes) and **this node's own secret shares**. Neither `k_e` nor `s_e` is ever
+/// reconstructed.
+///
+/// **Two lanes, one ceremony.** The OPRF polynomial and the attestation polynomial are
+/// dealt, acked, logged, agreed, fetched and finalized as two independent Feldman–Desmedt
+/// instances (their own [`Info`] — the attestation lane's namespace carries a suffix —
+/// their own agreement round, [`KeyLane::round`], and their own transcripts) run phase by
+/// phase in lockstep over the one channel, the lane riding in each frame's tag byte. A
+/// lane that fails fails the ceremony: a generation is never installed with one key and not
+/// the other.
 ///
 /// `my_key` is the node's ed25519 identity (p2p + DKG). `dealer_set`/`player_set`
 /// are the agreed committees (public, identical across nodes). `prior_share` +
-/// `previous` are `Some` only for a reshare (carry the same `k_e` forward).
-/// `phase_timeout` bounds each of the four phases. `agreement` settles the
-/// canonical qualified-dealer-log set (pass [`LocalAgreement`](fp_state::management::LocalAgreement) for the legacy
+/// `previous` (and `prior_att_share` + `previous_att`) are `Some` only for a reshare (carry
+/// the same `k_e` / `s_e` forward). `phase_timeout` bounds each of the four phases.
+/// `agreement` settles each lane's canonical qualified-dealer-log set (pass
+/// [`LocalAgreement`](fp_state::management::LocalAgreement) for the legacy
 /// trust-your-own-set behavior, or a consensus-backed impl to prevent forks).
 ///
 /// **Precondition — the mesh must already be connected.** Real p2p DROPS a send to a
@@ -322,9 +382,13 @@ pub struct Ceremony<S, R, E, A, St> {
     pub dealer_set: Set<PublicKey>,
     pub player_set: Set<PublicKey>,
     pub prior_share: Option<Share>,
+    /// `Some` only for a reshare: this node's attestation share of the prior generation.
+    pub prior_att_share: Option<Share>,
     pub round: u64,
     pub namespace: Vec<u8>,
     pub previous: Option<DkgOutput>,
+    /// `Some` only for a reshare: the prior generation's attestation-lane output.
+    pub previous_att: Option<DkgOutput>,
     pub phase_timeout: Duration,
     pub agreement: A,
     /// The REQUIRED durability seam (see the [`ShareStore`] and module docs). The ceremony
@@ -369,7 +433,8 @@ where
     St: ShareStore,
 {
     /// Run the round (the four deadline-bounded phases + agreement + fetch/serve — see the
-    /// module doc on [`crate::dkg`]) and return this node's [`DkgShare`].
+    /// module doc on [`crate::dkg`]), both lanes in lockstep, and return this node's
+    /// [`DkgShare`].
     #[tracing::instrument(skip_all, fields(round = self.round, n = self.player_set.len()))]
     pub async fn run(self) -> Result<DkgShare, DkgError> {
         let Self {
@@ -380,9 +445,11 @@ where
             dealer_set,
             player_set,
             prior_share,
+            prior_att_share,
             round,
             namespace,
             previous,
+            previous_att,
             phase_timeout,
             agreement,
             store,
@@ -391,161 +458,165 @@ where
         } = self;
         let n_players = NonZeroU32::new(player_set.len() as u32).ok_or(DkgError::Config("empty player set"))?;
         let my_pk = my_key.public_key();
-
-        // The round's finalize floor — how many valid dealer logs `Logs::select` demands
-        // before anyone can finalize: a dealer quorum, raised to the PREVIOUS sharing's
-        // quorum on a reshare (the interpolation threshold). This mirrors commonware's
-        // `Info::required_commitments` (private there), computed from the same public
-        // inputs, and gates both the propose choke point and the pinned-set guard below.
-        let required_commitments = {
-            let dealer_quorum = dealer_set.quorum::<Faults>();
-            let prev_quorum = previous.as_ref().map(DkgOutput::quorum::<Faults>).unwrap_or(0);
-            dealer_quorum.max(prev_quorum) as usize
-        };
-
-        // Info is deterministic from the public inputs → identical across nodes.
-        let info = Info::<Var, PublicKey>::new::<Faults>(
-            &namespace,
-            round,
-            previous,
-            Mode::default(),
-            dealer_set.clone(),
-            player_set.clone(),
-        )
-        .map_err(|e| DkgError::Protocol(format!("info: {e:?}")))?;
-
-        // Spawn the demux reader.
-        let (demux, mut chans) = dkg_channels();
-        context.child("dkg_reader").spawn(move |_| dkg_reader(receiver, n_players, demux));
-
-        // Every committee member is a player.
-        let mut player = Player::<Var, PrivateKey>::new(info.clone(), my_key.clone())
-            .map_err(|e| DkgError::Protocol(format!("player new: {e:?}")))?;
         let am_dealer = dealer_set.position(&my_pk).is_some();
 
-        // The round-wide resources the phases share (see [`RoundCtx`]).
-        let mut ctx =
-            RoundCtx { sender, context, my_pk, dealer_set, player_set, info, phase_timeout, round, store };
+        // Spawn the ONE demux reader, routing each lane's frames to that lane's channels.
+        let (oprf_demux, oprf_chans) = dkg_channels();
+        let (att_demux, att_chans) = dkg_channels();
+        context.child("dkg_reader").spawn(move |_| dkg_reader(receiver, n_players, [oprf_demux, att_demux]));
 
-        // The dealing this node acked per dealer THIS attempt, as the encoded `DealerPubMsg`
-        // bytes — the consistency witness `guard_pinned_consistency` checks each pinned log
-        // against before finalize (a pinned log from an EARLIER attempt commits to a
-        // different dealing than the one this attempt's player holds; finalizing over it
-        // would silently emit a share that does not match the pinned commitments).
-        let mut acked_pubs: BTreeMap<PublicKey, Vec<u8>> = BTreeMap::new();
-
-        // Per-phase boot timing: this runs once per node at boot, so these one-shot `info` lines are
-        // the DKG portion of the boot trace — they localize whether the DKG cost is ack/log/gather
-        // (message round-trips, bounded by `phase_timeout` + arrivals), the consensus `agree` step,
-        // or `finalize` (the Feldman–Desmedt share recovery CPU). `mark` is reset after each phase.
         let dkg_start = Instant::now();
-        let mut mark = dkg_start;
+        // The two lanes' state. Every phase below runs the two lanes CONCURRENTLY (`join!`):
+        // each lane has its own deadline-bounded phases, and a lane degraded by a missing
+        // dealer must not push the other lane's — or a peer's serve window — out by a whole
+        // phase. The OPRF lane's log lines carry the same shape as before.
+        let mut oprf = LaneState::new(
+            KeyLane::Oprf, sender.clone(), context.child("oprf_lane"), &my_key, &dealer_set, &player_set,
+            &namespace, round, previous, prior_share, phase_timeout, &store, oprf_chans,
+        )?;
+        let mut att = LaneState::new(
+            KeyLane::Attestation, sender, context.child("att_lane"), &my_key, &dealer_set, &player_set,
+            &namespace, round, previous_att, prior_att_share, phase_timeout, &store, att_chans,
+        )?;
 
         // ----- Phase 1 (deal): only if I'm a dealer -----
-        let mut my_dealer = None;
+        let mut mark = Instant::now();
         if am_dealer {
-            my_dealer = Some(phase_deal(&mut ctx, &my_key, prior_share, &mut player, &mut acked_pubs)?);
+            for lane in [&mut oprf, &mut att] {
+                lane.dealt =
+                    Some(phase_deal(&mut lane.ctx, &my_key, lane.prior_share.take(), &mut lane.player, &mut lane.acked_pubs)?);
+            }
         }
         tracing::info!(round, am_dealer, phase_ms = mark.elapsed().as_millis() as u64, "dkg phase 1 (deal) done");
         mark = Instant::now();
 
         // ----- Phase 2 (ack): as a player, process each dealer's (pub, priv) -----
-        let dealers_processed =
-            phase_ack(&mut ctx, &mut player, &mut chans.pub_rx, &mut chans.priv_rx, am_dealer, &mut acked_pubs)
-                .await;
-        tracing::info!(round, dealers_processed, of = ctx.dealer_set.len(), phase_ms = mark.elapsed().as_millis() as u64, "dkg phase 2 (ack) done");
+        let (dealers_processed, att_dealers_processed) = futures::join!(
+            phase_ack(&mut oprf.ctx, &mut oprf.player, &mut oprf.chans.pub_rx, &mut oprf.chans.priv_rx, am_dealer, &mut oprf.acked_pubs),
+            phase_ack(&mut att.ctx, &mut att.player, &mut att.chans.pub_rx, &mut att.chans.priv_rx, am_dealer, &mut att.acked_pubs),
+        );
+        tracing::info!(round, dealers_processed, att_dealers_processed, of = dealer_set.len(), phase_ms = mark.elapsed().as_millis() as u64, "dkg phase 2 (ack) done");
         mark = Instant::now();
 
         // ----- Phase 3 (log): as a dealer, collect acks → finalize → broadcast -----
-        let mut my_log: Option<SignedDealerLog<Var, PrivateKey>> = None;
-        if let Some(dealt) = my_dealer.take() {
-            my_log = Some(phase_log(&mut ctx, dealt, &mut chans.ack_rx).await);
+        if let (Some(d_oprf), Some(d_att)) = (oprf.dealt.take(), att.dealt.take()) {
+            let (l_oprf, l_att) = futures::join!(
+                phase_log(&mut oprf.ctx, d_oprf, &mut oprf.chans.ack_rx),
+                phase_log(&mut att.ctx, d_att, &mut att.chans.ack_rx),
+            );
+            oprf.my_log = Some(l_oprf);
+            att.my_log = Some(l_att);
         }
-        tracing::info!(round, produced_log = my_log.is_some(), phase_ms = mark.elapsed().as_millis() as u64, "dkg phase 3 (log) done");
+        tracing::info!(round, produced_log = am_dealer, phase_ms = mark.elapsed().as_millis() as u64, "dkg phase 3 (log) done");
         mark = Instant::now();
 
         // ----- Phase 4 (gather): collect each dealer's verified log VARIANTS -----
-        let mut have = phase_gather_logs(&ctx, my_log.take(), &mut chans.log_rx).await;
-        tracing::info!(round, dealers_gathered = have.len(), of = ctx.dealer_set.len(), phase_ms = mark.elapsed().as_millis() as u64, "dkg phase 4 (gather) done");
+        let (have_oprf, have_att) = futures::join!(
+            phase_gather_logs(&oprf.ctx, oprf.my_log.take(), &mut oprf.chans.log_rx),
+            phase_gather_logs(&att.ctx, att.my_log.take(), &mut att.chans.log_rx),
+        );
+        oprf.have = have_oprf;
+        att.have = have_att;
+        for lane in [&mut oprf, &mut att] {
+            // Ack-coverage gate (see [`Ceremony::min_acks`]): an under-acked variant is
+            // dropped before it can be indexed, proposed, or served; a dealer with no
+            // variants drops out of `have`, and the agreement's `min_dealers` gate then
+            // refuses the proposal — retryable, with nothing pinned.
+            if min_acks > 0 {
+                let before = lane.have.len();
+                for variants in lane.have.values_mut() {
+                    variants.retain(|_, (log, _)| match log.summary() {
+                        DealerLogSummary::Ok { acks, .. } => acks.len() >= min_acks,
+                        DealerLogSummary::TooManyReveals => false,
+                    });
+                }
+                lane.have.retain(|_, variants| !variants.is_empty());
+                if lane.have.len() < before {
+                    tracing::warn!(
+                        round,
+                        lane = ?lane.ctx.lane,
+                        dropped = before - lane.have.len(),
+                        min_acks,
+                        "dkg ack gate: dropped dealer log(s) lacking full ack coverage — a player \
+                         is missing its deals (mesh still connecting?); the round will refuse to \
+                         propose and retry"
+                    );
+                }
+            }
+            // Index our gathered logs by digest so we can SERVE them (by digest) to any peer
+            // whose agreed set names a log it never received. We serve INLINE — from phase
+            // 5a's select and a post-finalize grace loop — because anything spawned as a child
+            // of this round is aborted the instant `run` returns (the runtime aborts a
+            // finished parent's whole subtree), which would strand a late fetcher.
+            lane.signed_by_digest = lane
+                .have
+                .values()
+                .flat_map(|variants| variants.iter().map(|(d, (_, bytes))| (*d, bytes.clone())))
+                .collect();
+        }
+        tracing::info!(round, dealers_gathered = oprf.have.len(), att_dealers_gathered = att.have.len(), of = dealer_set.len(), phase_ms = mark.elapsed().as_millis() as u64, "dkg phase 4 (gather) done");
         mark = Instant::now();
 
-        // Ack-coverage gate (see [`Ceremony::min_acks`]): an under-acked variant is dropped
-        // before it can be indexed, proposed, or served; a dealer left without variants
-        // drops out of `have`, and the agreement's `min_dealers` gate then refuses the
-        // proposal — retryable, with nothing pinned.
-        if min_acks > 0 {
-            let before = have.len();
-            for variants in have.values_mut() {
-                variants.retain(|_, (log, _)| match log.summary() {
-                    DealerLogSummary::Ok { acks, .. } => acks.len() >= min_acks,
-                    DealerLogSummary::TooManyReveals => false,
-                });
-            }
-            have.retain(|_, variants| !variants.is_empty());
-            if have.len() < before {
-                tracing::warn!(
-                    round,
-                    dropped = before - have.len(),
-                    min_acks,
-                    "dkg ack gate: dropped dealer log(s) lacking full ack coverage — a player \
-                     is missing its deals (mesh still connecting?); the round will refuse to \
-                     propose and retry"
-                );
-            }
-        }
-
-        // Index our gathered logs by digest so we can SERVE them (by digest) to any
-        // peer whose agreed set names a log it never received. We serve INLINE — from
-        // phase 5a's select and a post-finalize grace loop — because a task spawned as
-        // a child of this round is aborted the instant `run` returns (the runtime
-        // aborts a completed task's whole subtree), which would strand a late fetcher.
-        let signed_by_digest: HashMap<[u8; 32], Bytes> = have
-            .values()
-            .flat_map(|variants| variants.iter().map(|(d, (_, bytes))| (*d, bytes.clone())))
-            .collect();
-
-        // ----- Phase 4.5 (agree): settle the canonical qualified set -----
-        // The propose choke point (invariant (1)): `phase_agree` drops any
+        // ----- Phase 4.5 (agree): settle each lane's canonical qualified set -----
+        // The propose choke point (invariant (1)): `phase_propose` drops any
         // statically-unfinalizable log — refusing to propose at all if that sinks the set
-        // below `required_commitments` — and persists every surviving log BEFORE invoking
-        // the agreement, so a pinned set is always reconstructible AND finalizable.
-        let canonical =
-            phase_agree(agreement, round, &have, &ctx.store, &ctx.player_set, required_commitments)
-                .await?;
-        tracing::info!(round, agreed = canonical.len(), phase_ms = mark.elapsed().as_millis() as u64, "dkg phase 4.5 (agree via FS consensus) done");
+        // below `required_commitments` — and persists every surviving log, on BOTH lanes,
+        // BEFORE either agreement is invoked, so a pinned set is always reconstructible AND
+        // finalizable even when the other lane's agreement fails.
+        let mine_oprf = phase_propose(oprf.ctx.round, &oprf.have, &oprf.ctx.store, &oprf.ctx.player_set, oprf.required_commitments)?;
+        let mine_att = phase_propose(att.ctx.round, &att.have, &att.ctx.store, &att.ctx.player_set, att.required_commitments)?;
+        let (canonical_oprf, canonical_att) = futures::join!(
+            phase_agree(&agreement, oprf.ctx.round, mine_oprf),
+            phase_agree(&agreement, att.ctx.round, mine_att),
+        );
+        oprf.canonical = canonical_oprf?;
+        att.canonical = canonical_att?;
+        tracing::info!(round, agreed = oprf.canonical.len(), att_agreed = att.canonical.len(), phase_ms = mark.elapsed().as_millis() as u64, "dkg phase 4.5 (agree via FS consensus) done");
         mark = Instant::now();
 
-        // Settle the pinned transcripts against the store (the resume path): every pinned
-        // log we already hold becomes durable (idempotent — covers a pinned variant we held
-        // but did not propose), and every pinned log we lack is reloaded from the store —
-        // a retry of an already-pinned round starts from disk, and only what is on neither
-        // side is left for the peer fetch below.
-        let seeded = settle_pinned_transcripts(&ctx, &canonical, &mut have)?;
-        if seeded > 0 {
-            tracing::info!(round, seeded, "dkg resume: seeded pinned dealer log(s) from the durable store");
+        for lane in [&mut oprf, &mut att] {
+            // Settle the pinned transcripts against the store (the resume path): every pinned
+            // log we already hold becomes durable (idempotent — covers a pinned variant we held
+            // but did not propose), and every pinned log we lack is reloaded from the store —
+            // a retry of an already-pinned round starts from disk, and only what is on neither
+            // side goes to the peer fetch below.
+            let seeded = settle_pinned_transcripts(&lane.ctx, &lane.canonical, &mut lane.have)?;
+            if seeded > 0 {
+                tracing::info!(round, lane = ?lane.ctx.lane, seeded, "dkg resume: seeded pinned dealer log(s) from the durable store");
+            }
+            // The pinned-set guard, first pass (resume path): if the logs already on hand —
+            // gathered or seeded from the store — prove the PINNED set can never reach the
+            // finalize floor (a pre-gate or Byzantine pin), fail with the diagnosable
+            // `PinnedUnfinalizable` NOW, without burning a fetch deadline that cannot help.
+            guard_pinned_finalizable(&lane.canonical, &lane.have, &lane.ctx.player_set, lane.required_commitments)?;
         }
-
-        // The pinned-set guard, first pass (resume path): if the logs already on hand —
-        // gathered or seeded from the store — prove the PINNED set can never reach the
-        // finalize floor (a pre-gate or Byzantine pin), fail with the diagnosable
-        // `PinnedUnfinalizable` NOW, without burning a fetch deadline that cannot help.
-        guard_pinned_finalizable(&canonical, &have, &ctx.player_set, required_commitments)?;
 
         // ----- Phase 5a (fetch): retrieve any agreed log we don't already hold -----
-        phase_fetch_missing(&mut ctx, &canonical, &mut have, &signed_by_digest, &mut chans.req_rx, &mut chans.resp_rx)
-            .await?;
-
-        // Second pass, now exact: every pinned log is held, so a poisoned log that arrived
-        // only via the fetch is diagnosed here rather than as finalize's opaque `DkgFailed`.
-        guard_pinned_finalizable(&canonical, &have, &ctx.player_set, required_commitments)?;
-
-        // Refuse to finalize a pinned log that commits to a DIFFERENT dealing than the one
-        // this attempt's player acked (see `acked_pubs` above) — loud and retryable, never
-        // a silently-divergent share.
-        guard_pinned_consistency(&canonical, &have, &acked_pubs)?;
+        let (fetched_oprf, fetched_att) = futures::join!(
+            phase_fetch_missing(
+                &mut oprf.ctx, &oprf.canonical, &mut oprf.have, &oprf.signed_by_digest, &mut oprf.chans.req_rx,
+                &mut oprf.chans.resp_rx,
+            ),
+            phase_fetch_missing(
+                &mut att.ctx, &att.canonical, &mut att.have, &att.signed_by_digest, &mut att.chans.req_rx,
+                &mut att.chans.resp_rx,
+            ),
+        );
+        fetched_oprf?;
+        fetched_att?;
+        for lane in [&oprf, &att] {
+            // Second pass, now exact: every pinned log is held, so a poisoned log that arrived
+            // only via the fetch is diagnosed here rather than as finalize's opaque `DkgFailed`.
+            guard_pinned_finalizable(&lane.canonical, &lane.have, &lane.ctx.player_set, lane.required_commitments)?;
+            // Refuse to finalize a pinned log that commits to a DIFFERENT dealing than the one
+            // this attempt's player acked (see `acked_pubs`) — loud and retryable, never a
+            // silently-divergent share.
+            guard_pinned_consistency(&lane.canonical, &lane.have, &lane.acked_pubs)?;
+        }
 
         // ----- Phase 5b (finalize): record exactly the agreed variant per dealer -----
-        let (output, share) = phase_finalize(&ctx.info, player, &canonical, &have)?;
+        let (output, share) = phase_finalize(&oprf.ctx.info, oprf.player, &oprf.canonical, &oprf.have)?;
+        let (att_output, att_share) = phase_finalize(&att.ctx.info, att.player, &att.canonical, &att.have)?;
         tracing::info!(
             round,
             phase_ms = mark.elapsed().as_millis() as u64,
@@ -553,17 +624,119 @@ where
             "dkg phase 5 (fetch+finalize) done — round complete"
         );
 
-        // The structural durability guarantee: the completed round's key material is on
-        // disk BEFORE `run` returns it, so no caller can install, serve, or Finalize a
-        // share a restart would lose. `(epoch, generation)` is the unpacked round id (the
-        // inverse of `fp_types::key_round`, pinned collision-free by fp-types' own test).
-        let (epoch, generation) = ((round >> 32) as u32, round as u32);
-        ctx.store.persist(epoch, generation, &share, &output, keep).map_err(DkgError::Persistence)?;
-        tracing::info!(epoch, generation, "dkg share persisted (durable BEFORE the round returns)");
+        // The structural durability guarantee: the completed round's key material — both
+        // lanes, one record — is on disk BEFORE `run` returns it, so no caller can install,
+        // serve, or Finalize a share a restart would lose. `(epoch, generation)` is the
+        // unpacked round id (the inverse of `fp_types::key_round`, pinned collision-free by
+        // fp-types' own test).
+        let (epoch, generation) = (fp_types::round_epoch(round), round as u32);
+        store
+            .persist(epoch, generation, &share, &output, &att_share, &att_output, keep)
+            .map_err(DkgError::Persistence)?;
+        tracing::info!(epoch, generation, "dkg shares persisted (durable BEFORE the round returns)");
 
         // ----- Phase 5c (serve): keep answering peers' fetches before returning -----
-        phase_serve_grace(&mut ctx, &signed_by_digest, &mut chans.req_rx).await;
+        let (mut oprf_ctx, oprf_logs, mut oprf_req) = (oprf.ctx, oprf.signed_by_digest, oprf.chans.req_rx);
+        let (mut att_ctx, att_logs, mut att_req) = (att.ctx, att.signed_by_digest, att.chans.req_rx);
+        phase_serve_grace(&mut [(&mut oprf_ctx, &oprf_logs, &mut oprf_req), (&mut att_ctx, &att_logs, &mut att_req)]).await;
 
-        Ok(DkgShare { sharing: output.public().clone(), share, output })
+        Ok(DkgShare {
+            sharing: output.public().clone(),
+            share,
+            output,
+            att_sharing: att_output.public().clone(),
+            att_share,
+            att_output,
+        })
+    }
+}
+
+/// One lane's state through the ceremony: its [`RoundCtx`] (own [`Info`], own agreement /
+/// transcript round), player, demux receivers, and the per-phase products the next phase
+/// consumes.
+struct LaneState<S, E, St> {
+    ctx: RoundCtx<S, E, St>,
+    player: Player<Var, PrivateKey>,
+    chans: DkgChannels,
+    /// `Some` only for a reshare: this node's prior share on this lane, consumed by phase 1.
+    prior_share: Option<Share>,
+    /// The lane's finalize floor — how many valid dealer logs `Logs::select` demands: a
+    /// dealer quorum, raised to the PREVIOUS sharing's quorum on a reshare (the
+    /// interpolation threshold). Mirrors commonware's `Info::required_commitments` (private
+    /// there), computed from the same public inputs; gates the propose choke point and the
+    /// pinned-set guard.
+    required_commitments: usize,
+    /// The dealing this node acked per dealer THIS attempt, as the encoded `DealerPubMsg`
+    /// bytes — the consistency witness `guard_pinned_consistency` checks each pinned log
+    /// against before finalize (a pinned log from an EARLIER attempt commits to a different
+    /// dealing than the one this attempt's player holds; finalizing over it would silently
+    /// emit a share that does not match the pinned commitments).
+    acked_pubs: BTreeMap<PublicKey, Vec<u8>>,
+    dealt: Option<DealtRound>,
+    my_log: Option<SignedDealerLog<Var, PrivateKey>>,
+    have: BTreeMap<PublicKey, Variants>,
+    signed_by_digest: HashMap<[u8; 32], Bytes>,
+    canonical: fp_state::management::QualifiedLogs<crate::Suite>,
+}
+
+impl<S, E, St> LaneState<S, E, St> {
+    /// The lane's deterministic [`Info`] (identical across nodes) and its fresh player.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        lane: KeyLane,
+        sender: S,
+        context: E,
+        my_key: &PrivateKey,
+        dealer_set: &Set<PublicKey>,
+        player_set: &Set<PublicKey>,
+        namespace: &[u8],
+        round: u64,
+        previous: Option<DkgOutput>,
+        prior_share: Option<Share>,
+        phase_timeout: Duration,
+        store: St,
+        chans: DkgChannels,
+    ) -> Result<Self, DkgError> {
+        let required_commitments = {
+            let dealer_quorum = dealer_set.quorum::<Faults>();
+            let prev_quorum = previous.as_ref().map(DkgOutput::quorum::<Faults>).unwrap_or(0);
+            dealer_quorum.max(prev_quorum) as usize
+        };
+        let info = Info::<Var, PublicKey>::new::<Faults>(
+            &lane.namespace(namespace),
+            round,
+            previous,
+            Mode::default(),
+            dealer_set.clone(),
+            player_set.clone(),
+        )
+        .map_err(|e| DkgError::Protocol(format!("info ({lane:?}): {e:?}")))?;
+        // Every committee member is a player.
+        let player = Player::<Var, PrivateKey>::new(info.clone(), my_key.clone())
+            .map_err(|e| DkgError::Protocol(format!("player new ({lane:?}): {e:?}")))?;
+        Ok(Self {
+            ctx: RoundCtx {
+                sender,
+                context,
+                my_pk: my_key.public_key(),
+                dealer_set: dealer_set.clone(),
+                player_set: player_set.clone(),
+                info,
+                phase_timeout,
+                round: lane.round(round),
+                lane,
+                store,
+            },
+            player,
+            chans,
+            prior_share,
+            required_commitments,
+            acked_pubs: BTreeMap::new(),
+            dealt: None,
+            my_log: None,
+            have: BTreeMap::new(),
+            signed_by_digest: HashMap::new(),
+            canonical: Vec::new(),
+        })
     }
 }

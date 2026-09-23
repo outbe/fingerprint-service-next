@@ -27,7 +27,7 @@ use fp_state::management::{DkgAgreement, QualifiedLogs};
 use fp_core::csprng;
 
 use super::ceremony::{DkgError, DkgOutput, ShareStore};
-use super::frame::{digest32, DkgFrame};
+use super::frame::{digest32, DkgFrame, KeyLane};
 use super::{Faults, IdBatch};
 use crate::{Suite, Var};
 
@@ -48,11 +48,11 @@ const DEAL_RESENDS_PER_PHASE: u32 = 4;
 
 // ----- shared per-round state + loop/serve helpers for the phases -----
 
-/// The round-wide resources every phase shares — the p2p sender, the runtime
+/// The lane-wide resources every phase shares — the p2p sender, the runtime
 /// clock (phase deadlines), this node's identity, the agreed committees, the
-/// deterministic round [`Info`], the per-phase deadline, and the round's durable
-/// [`ShareStore`] (keyed by `round`) — grouped so each phase's signature carries
-/// only the state that phase actually transforms.
+/// deterministic lane [`Info`], the per-phase deadline, and the round's durable
+/// [`ShareStore`] (keyed by this lane's `round`) — grouped so each phase's signature
+/// carries only the state that phase actually transforms. One per [`KeyLane`].
 pub(super) struct RoundCtx<S, E, St> {
     pub(super) sender: S,
     pub(super) context: E,
@@ -61,8 +61,17 @@ pub(super) struct RoundCtx<S, E, St> {
     pub(super) player_set: Set<PublicKey>,
     pub(super) info: Info<Var, PublicKey>,
     pub(super) phase_timeout: Duration,
+    /// This lane's agreement / transcript round ([`KeyLane::round`] of the ceremony's).
     pub(super) round: u64,
+    pub(super) lane: KeyLane,
     pub(super) store: St,
+}
+
+impl<S, E, St> RoundCtx<S, E, St> {
+    /// Encode `frame` on this lane's wire (the lane rides in the tag byte).
+    pub(super) fn frame(&self, frame: DkgFrame) -> Bytes {
+        self.lane.frame(&frame)
+    }
 }
 
 /// All distinct verified log variants gathered for one dealer (phase 4), keyed
@@ -209,6 +218,7 @@ async fn gather_until<E, T, St>(
 fn serve_fetch<S, St>(
     sender: &mut S,
     store: &St,
+    lane: KeyLane,
     round: u64,
     signed_by_digest: &HashMap<[u8; 32], Bytes>,
     from: PublicKey,
@@ -218,11 +228,11 @@ fn serve_fetch<S, St>(
     St: ShareStore,
 {
     if let Some(bytes) = signed_by_digest.get(&digest) {
-        sender.send(Recipients::One(from), DkgFrame::fetch_resp_raw(bytes.as_ref()), false);
+        sender.send(Recipients::One(from), lane.fetch_resp_raw(bytes.as_ref()), false);
         return;
     }
     if let Some((_, raw)) = store.load_logs(round).into_iter().find(|(d, _)| *d == digest) {
-        sender.send(Recipients::One(from), DkgFrame::fetch_resp_raw(&raw), false);
+        sender.send(Recipients::One(from), lane.fetch_resp_raw(&raw), false);
     }
 }
 
@@ -280,13 +290,13 @@ where
                 acked_pubs.insert(ctx.my_pk.clone(), pub_msg.encode().to_vec());
             }
         } else {
-            let frame = DkgFrame::DealerPriv(priv_msg).encode();
+            let frame = ctx.frame(DkgFrame::DealerPriv(priv_msg));
             ctx.sender.send(Recipients::One(player_pk.clone()), frame.clone(), false);
             priv_frames.push((player_pk.clone(), frame));
             others.push(player_pk);
         }
     }
-    let pub_frame = DkgFrame::DealerPub(pub_msg).encode();
+    let pub_frame = ctx.frame(DkgFrame::DealerPub(pub_msg));
     ctx.sender.send(Recipients::Some(others), pub_frame.clone(), false);
     Ok(DealtRound { dealer, pub_frame, priv_frames })
 }
@@ -349,7 +359,8 @@ where
             // retires it either way, and with no ack from us its log cannot reach the
             // ack threshold needed to enter the qualified set.
             if let Verdict::Valid(ack) = player.dealer_message::<Faults>(dpk.clone(), p, v) {
-                ctx.sender.send(Recipients::One(dpk.clone()), DkgFrame::PlayerAck(ack).encode(), false);
+                let frame = ctx.frame(DkgFrame::PlayerAck(ack));
+                ctx.sender.send(Recipients::One(dpk.clone()), frame, false);
                 acked_pubs.insert(dpk.clone(), pub_bytes.to_vec());
             }
             done.insert(dpk);
@@ -422,7 +433,8 @@ where
     }
     let signed = dealer.finalize::<Faults>();
     let others: Vec<PublicKey> = ctx.player_set.iter().filter(|p| **p != ctx.my_pk).cloned().collect();
-    ctx.sender.send(Recipients::Some(others), DkgFrame::DealerLog(signed.clone()).encode(), false);
+    let frame = ctx.frame(DkgFrame::DealerLog(signed.clone()));
+    ctx.sender.send(Recipients::Some(others), frame, false);
     signed
 }
 
@@ -518,8 +530,12 @@ where
 /// Bounded by construction: at most one single-variant log per committee dealer is ever
 /// persisted here (an equivocator's variants are excluded above, so a Byzantine dealer
 /// cannot grow the store).
-pub(super) async fn phase_agree<A, St>(
-    agreement: A,
+///
+/// Split in two so BOTH lanes pass the choke point before EITHER agreement is invoked:
+/// [`phase_propose`] gates and persists one lane's proposal; [`phase_agree`] then settles it.
+/// A lane whose agreement fails must never leave the other lane's proposable logs
+/// unpersisted — a retry of a round the other lane pinned would then starve.
+pub(super) fn phase_propose<St>(
     round: u64,
     have: &BTreeMap<PublicKey, Variants>,
     store: &St,
@@ -527,7 +543,6 @@ pub(super) async fn phase_agree<A, St>(
     required_commitments: usize,
 ) -> Result<QualifiedLogs<Suite>, DkgError>
 where
-    A: DkgAgreement,
     St: ShareStore,
 {
     let mut mine: QualifiedLogs<Suite> = have
@@ -576,6 +591,19 @@ where
             .persist_log(round, digest, bytes.as_ref())
             .map_err(|e| DkgError::Persistence(format!("persisting a proposable dealer log: {e}")))?;
     }
+    Ok(mine)
+}
+
+/// The agreement half of phase 4.5: settle one lane's canonical set from its (already
+/// durable, [`phase_propose`]) proposal.
+pub(super) async fn phase_agree<A>(
+    agreement: &A,
+    round: u64,
+    mine: QualifiedLogs<Suite>,
+) -> Result<QualifiedLogs<Suite>, DkgError>
+where
+    A: DkgAgreement,
+{
     agreement.agree(round, mine).await.map_err(|e| DkgError::Agreement(e.to_string()))
 }
 
@@ -760,7 +788,8 @@ where
     futures::pin_mut!(deadline);
     'fetch: loop {
         for d in &pending {
-            ctx.sender.send(Recipients::Some(peers.clone()), DkgFrame::FetchReq(*d).encode(), false);
+            let frame = ctx.frame(DkgFrame::FetchReq(*d));
+            ctx.sender.send(Recipients::Some(peers.clone()), frame, false);
         }
         let retry = ctx.context.sleep(FETCH_RETRY_INTERVAL).fuse();
         futures::pin_mut!(retry);
@@ -770,7 +799,7 @@ where
                 _ = retry => break, // re-broadcast the still-pending requests
                 // Serve peers concurrently while we fetch (a peer may be fetching from us).
                 m = req_rx.next() => if let Some((from, digest)) = m {
-                    serve_fetch(&mut ctx.sender, &ctx.store, ctx.round, signed_by_digest, from, digest);
+                    serve_fetch(&mut ctx.sender, &ctx.store, ctx.lane, ctx.round, signed_by_digest, from, digest);
                 },
                 m = resp_rx.next() => match m {
                     Some((_from, signed)) => {
@@ -839,32 +868,45 @@ pub(super) fn phase_finalize(
         .map_err(|e| DkgError::Protocol(format!("player finalize: {e:?}")))
 }
 
-/// Phase 5c (serve): keep answering peers' fetches before returning.
+/// One lane's serve-grace inputs: its context, this attempt's gathered logs by digest, and
+/// its fetch-request inbox.
+pub(super) type ServeLane<'a, S, E, St> = (
+    &'a mut RoundCtx<S, E, St>,
+    &'a HashMap<[u8; 32], Bytes>,
+    &'a mut mpsc::UnboundedReceiver<(PublicKey, [u8; 32])>,
+);
+
+/// Phase 5c (serve): keep answering peers' fetches on BOTH lanes before returning.
 ///
 /// We finalized, but a slower peer may still need a log we hold — in this attempt's
 /// memory or in the round's durable store (a retrying peer fetches pinned transcripts,
 /// which this attempt may hold only on disk). Returning now would tear down our reader
 /// (the runtime aborts a completed task's subtree), so we linger, serving fetch requests,
-/// until one full `phase_timeout` passes with no request. The initial idle window bridges
-/// the gather-deadline gap between an early finisher and a straggler's first request; each
-/// request resets it, so we serve exactly as long as peers keep fetching.
-pub(super) async fn phase_serve_grace<S, E, St>(
-    ctx: &mut RoundCtx<S, E, St>,
-    signed_by_digest: &HashMap<[u8; 32], Bytes>,
-    req_rx: &mut mpsc::UnboundedReceiver<(PublicKey, [u8; 32])>,
-) where
+/// until one full `phase_timeout` passes with no request on either lane. The initial idle
+/// window bridges the gather-deadline gap between an early finisher and a straggler's
+/// first request; each request resets it, so we serve exactly as long as peers keep
+/// fetching.
+pub(super) async fn phase_serve_grace<S, E, St>(lanes: &mut [ServeLane<'_, S, E, St>; 2])
+where
     S: Sender<PublicKey = PublicKey>,
     E: Clock,
     St: ShareStore,
 {
+    let [(a, a_logs, a_rx), (b, b_logs, b_rx)] = lanes;
     loop {
-        let idle = ctx.context.sleep(ctx.phase_timeout).fuse();
+        let idle = a.context.sleep(a.phase_timeout).fuse();
         futures::pin_mut!(idle);
         futures::select! {
             _ = idle => break,
-            m = req_rx.next() => match m {
+            m = a_rx.next() => match m {
                 Some((from, digest)) => {
-                    serve_fetch(&mut ctx.sender, &ctx.store, ctx.round, signed_by_digest, from, digest);
+                    serve_fetch(&mut a.sender, &a.store, a.lane, a.round, a_logs, from, digest);
+                }
+                None => break,
+            },
+            m = b_rx.next() => match m {
+                Some((from, digest)) => {
+                    serve_fetch(&mut b.sender, &b.store, b.lane, b.round, b_logs, from, digest);
                 }
                 None => break,
             },

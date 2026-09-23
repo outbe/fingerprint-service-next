@@ -12,8 +12,9 @@
 //!   with an in-context dedup `loader_context`, and `SealBatch`. A seal is
 //!   **authenticated**: its attester signature is verified against this deployment's
 //!   [`AttesterRegistry`] before anything is submitted, and the sealed batch comes back
-//!   with the committee's certificate (as does `GetSealedBatch`). The claim path's
-//!   TEE/attester fields are still carried and unverified.
+//!   with the committee's certificate (as does `GetSealedBatch`) plus the signing epoch's
+//!   self-certifying directory entry, which `GetEpoch` serves for any epoch. The claim
+//!   path's TEE/attester fields are still carried and unverified.
 //!
 //! Beside them, the same socket serves the gRPC-standard **`grpc.health.v1.Health`**
 //! (Check + Watch) fed by the engine lifecycle through a [`HealthReporter`] — see
@@ -52,7 +53,7 @@ mod service;
 
 pub use attester::{AttesterRegistry, ConfigAttesterRegistry, NoAttesters};
 pub use compute::ComputeService;
-pub use dedup::{DedupBackend, DedupBackendError, NoDedup};
+pub use dedup::{DedupBackend, DedupBackendError, NoDedup, SignedEpochEntry};
 pub use error::{fp_error_to_status, FpError};
 pub use health::HealthReporter;
 pub use oprf_backend::{HandleCertificate, OprfBackend, OprfBackendError};

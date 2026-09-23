@@ -190,9 +190,11 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
                 dealer_set: dset,
                 player_set: pset,
                 prior_share: None,
+                prior_att_share: None,
                 round: 0,
                 namespace: nsc,
                 previous: None,
+                previous_att: None,
                 phase_timeout: PHASE_TIMEOUT,
                 agreement: LocalAgreement,
                 store: common::MemShareStore::default(),
@@ -216,6 +218,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
             context.child("state").with_attribute("node", idx),
             DedupConfig::new(format!("rs{idx}")),
             keep as usize,
+            Calendar::production(0),
         )
         .await
         .unwrap();
@@ -255,6 +258,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         assert_eq!(*s.sharing.public(), pk_e, "gen-0 nodes disagree on PK_e");
     }
     let gen0_sharing = shares[0].sharing.clone();
+    let gen0_att_sharing = shares[0].att_sharing.clone();
 
     // Deterministic membership (share index = sorted position in node_set — mirrors node-full).
     let (opens_day, expires_day) = canonical_window(EPOCH);
@@ -277,6 +281,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         // Node share-ring retention window = `keep` (the node-ring third of the aligned windows).
         let mut node = FpNode::<Suite>::with_generations_retained(keep as usize);
         node.install_epoch(EPOCH, 0, share.share.clone(), EpochStatus::Live);
+        node.install_att_share(EPOCH, 0, share.att_share.clone());
         // Actor pinned-generation window = `keep` (the third of the aligned windows). The
         // erased-share feed is unused here (no expiry) — its receiver is dropped, sends ignored.
         let (mailbox, combine, _erased_rx) = EvalActor::start(
@@ -288,6 +293,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
                 node,
                 epoch: EPOCH,
                 sharing: gen0_sharing.clone(),
+                att_sharing: gen0_att_sharing.clone(),
                 members: members.clone(),
                 need: N,
                 timeout: COMBINE_TIMEOUT,
@@ -310,6 +316,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         opens_day,
         expires_day,
         sharing: gen0_sharing.clone(),
+        att_sharing: gen0_att_sharing.clone(),
         members: finalize_members.clone(),
     });
 
@@ -359,6 +366,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
                 // engines) — this scenario exercises exactly the reshare path.
                 boot: None,
                 stray: (), // no durable transcripts to serve in this harness
+                signer: (), // successor certification is exercised by the rollover gate
             }
             .run()
             .await

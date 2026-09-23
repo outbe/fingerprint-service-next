@@ -1,9 +1,14 @@
-//! The DKG wire codec: [`DkgFrame`] — **UNCHANGED BYTES**: the layout is the original
-//! one-prefix-byte envelope, `tag(u8) ‖ payload`, where the payload is the commonware codec
-//! encoding of the phase message itself (see the code-smell ledger's settled-decisions
-//! list). The enum replaces the retired hand-rolled `frame(tag, payload)` helper + inline
+//! The DKG wire codec: [`DkgFrame`] — the one-prefix-byte envelope, `tag(u8) ‖ payload`,
+//! where the payload is the commonware codec encoding of the phase message itself. The
+//! enum replaces the retired hand-rolled `frame(tag, payload)` helper + inline
 //! `b'P'/b'V'/b'A'/b'L'/b'Q'/b'R'` literals at the phase use sites; byte-identity with that
 //! framing is pinned by this module's golden-vector tests.
+//!
+//! One ceremony carries **two lanes** — the OPRF polynomial (`k_e`) and the attestation
+//! polynomial (`s_e`) — on the one channel. A lane is the case of the tag byte
+//! ([`KeyLane`]): the OPRF lane's frames are the uppercase tags above, the attestation
+//! lane's are the same frames with the tag lowercased (`b'p'/b'v'/b'a'/b'l'/b'q'/b'r'`), so
+//! the payload codec is shared byte-for-byte and the demux reader routes on one byte.
 //!
 //! Decode bounds (the house discipline of `fp-state`'s `wire.rs` / the OPRF [`Frame`]):
 //! [`DkgFrame`]'s `Read::Cfg` is the round's committee size `n_players`, which the
@@ -16,7 +21,7 @@
 //! [`Frame`]: crate::frame::Frame
 
 use bytes::{Buf, BufMut, Bytes};
-use commonware_codec::{EncodeSize, Error as CodecError, Read, ReadExt, Write};
+use commonware_codec::{Encode, EncodeSize, Error as CodecError, Read, ReadExt, Write};
 use commonware_cryptography::bls12381::dkg::feldman_desmedt::{
     DealerPrivMsg, DealerPubMsg, PlayerAck, SignedDealerLog,
 };
@@ -25,6 +30,71 @@ use commonware_cryptography::{Hasher, Sha256};
 use std::num::NonZeroU32;
 
 use crate::Var;
+
+/// Which of the ceremony's two polynomials a frame, a transcript or an agreement belongs to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyLane {
+    /// The OPRF key `k_e` (`PK_e`): evaluates caller-supplied blinded points.
+    Oprf,
+    /// The attestation key `s_e` (`PK_att`): signs seal handles and epoch entries.
+    Attestation,
+}
+
+impl KeyLane {
+    /// Both lanes, in the order the ceremony runs them.
+    pub const ALL: [KeyLane; 2] = [KeyLane::Oprf, KeyLane::Attestation];
+
+    /// The agreement / transcript round of this lane for the base [`fp_types::key_round`]:
+    /// the base round itself for the OPRF lane, [`fp_types::att_round`] for the attestation
+    /// lane, so each lane pins its own qualified-log set and keeps its own transcripts.
+    pub const fn round(self, round: u64) -> u64 {
+        match self {
+            KeyLane::Oprf => round,
+            KeyLane::Attestation => fp_types::att_round(round),
+        }
+    }
+
+    /// The Feldman–Desmedt namespace of this lane (the attestation lane appends
+    /// [`fp_state::management::dkg::ATT_NAMESPACE_SUFFIX`]), so the two lanes' transcripts,
+    /// acks and logs can never be mistaken for one another.
+    pub fn namespace(self, namespace: &[u8]) -> Vec<u8> {
+        match self {
+            KeyLane::Oprf => namespace.to_vec(),
+            KeyLane::Attestation => fp_state::management::dkg::att_namespace(namespace),
+        }
+    }
+
+    /// Encode `frame` for this lane: the shared codec's bytes, with the tag byte lowercased
+    /// on the attestation lane.
+    pub(super) fn frame(self, frame: &DkgFrame) -> Bytes {
+        let mut bytes = frame.encode().to_vec();
+        if self == KeyLane::Attestation {
+            bytes[0] |= LANE_BIT;
+        }
+        Bytes::from(bytes)
+    }
+
+    /// A stored raw `SignedDealerLog` framed as this lane's fetch reply (see
+    /// [`DkgFrame::fetch_resp_raw`]).
+    pub(super) fn fetch_resp_raw(self, signed_log_bytes: &[u8]) -> Bytes {
+        Bytes::from(encode_fetch_response(self, signed_log_bytes))
+    }
+
+    /// Split a received frame into its lane and its lane-neutral bytes (the tag uppercased),
+    /// ready for the shared codec. `None` on an empty frame.
+    pub(super) fn split(raw: &[u8]) -> Option<(KeyLane, Bytes)> {
+        let first = *raw.first()?;
+        if first & LANE_BIT == 0 {
+            return Some((KeyLane::Oprf, Bytes::copy_from_slice(raw)));
+        }
+        let mut bytes = raw.to_vec();
+        bytes[0] &= !LANE_BIT;
+        Some((KeyLane::Attestation, Bytes::from(bytes)))
+    }
+}
+
+/// The tag-byte bit that marks the attestation lane (ASCII lowercase of the OPRF lane's tag).
+const LANE_BIT: u8 = 0x20;
 
 /// SHA-256 of `bytes` as a fixed 32-byte array — the stable identity of a
 /// `SignedDealerLog` that the agreement compares across nodes.
@@ -75,35 +145,41 @@ impl DkgFrame {
     /// bytes its digest identity was computed over), so re-framing them raw is both cheaper
     /// and trivially digest-faithful. Byte-equal to `DkgFrame::FetchResp(log).encode()` for
     /// the same log — asserted by the golden-vector tests.
+    #[cfg(test)]
     pub(super) fn fetch_resp_raw(signed_log_bytes: &[u8]) -> Bytes {
-        Bytes::from(encode_fetch_response(signed_log_bytes))
+        KeyLane::Oprf.fetch_resp_raw(signed_log_bytes)
     }
 }
 
-/// Decode a fetch-by-digest request: `Some(digest)` iff `frame` is EXACTLY a `FetchReq`
-/// (`"Q"` tag + 32-byte digest, nothing else — the same exact-consumption contract as
-/// [`DkgFrame`]'s codec, over the same frozen bytes; no new wire shape).
+/// Decode a fetch-by-digest request: `Some((lane, digest))` iff `frame` is EXACTLY a
+/// `FetchReq` of either lane (`"Q"` / `"q"` tag + 32-byte digest, nothing else — the same
+/// exact-consumption contract as [`DkgFrame`]'s codec, over the same bytes).
 ///
 /// Public for the standing stray-round transcript server (`fp-consensus`'s
 /// `StrayFetchResponder` seam, implemented bin-side): a reader that holds a round's durable
 /// transcripts but runs no ceremony for it must recognize a peer's fetch — and ONLY a fetch,
 /// cheaply, before any storage read — without pulling in the full committee-bounded codec
 /// (every other frame kind is dropped exactly as before).
-pub fn decode_fetch_request(frame: &[u8]) -> Option<[u8; 32]> {
-    match frame {
-        [TAG_FETCH_REQ, digest @ ..] => digest.try_into().ok(),
+pub fn decode_fetch_request(frame: &[u8]) -> Option<(KeyLane, [u8; 32])> {
+    let (lane, bytes) = KeyLane::split(frame)?;
+    match bytes.as_ref() {
+        [TAG_FETCH_REQ, digest @ ..] => Some((lane, digest.try_into().ok()?)),
         _ => None,
     }
 }
 
-/// Frame stored raw `SignedDealerLog` bytes as a fetch reply (`"R"` tag ‖ bytes) — the
-/// public face of [`DkgFrame::fetch_resp_raw`], byte-identical to
-/// `DkgFrame::FetchResp(log).encode()` for the same log (golden-vector pinned). Pairs with
-/// [`decode_fetch_request`] on the stray-round serve path; the fetching ceremony verifies
-/// the reply end-to-end (decode + signature + digest + membership) regardless of who served.
-pub fn encode_fetch_response(signed_log_bytes: &[u8]) -> Vec<u8> {
+/// Frame stored raw `SignedDealerLog` bytes as a fetch reply of `lane` (`"R"` / `"r"` tag ‖
+/// bytes) — the public face of [`DkgFrame::fetch_resp_raw`], byte-identical to
+/// `DkgFrame::FetchResp(log).encode()` for the same log on the OPRF lane (golden-vector
+/// pinned). Pairs with [`decode_fetch_request`] on the stray-round serve path; the fetching
+/// ceremony verifies the reply end-to-end (decode + signature + digest + membership)
+/// regardless of who served.
+pub fn encode_fetch_response(lane: KeyLane, signed_log_bytes: &[u8]) -> Vec<u8> {
     let mut b = Vec::with_capacity(1 + signed_log_bytes.len());
-    b.push(TAG_FETCH_RESP);
+    b.push(match lane {
+        KeyLane::Oprf => TAG_FETCH_RESP,
+        KeyLane::Attestation => TAG_FETCH_RESP | LANE_BIT,
+    });
     b.extend_from_slice(signed_log_bytes);
     b
 }
@@ -331,7 +407,14 @@ mod tests {
 
         // Request side: typed encode → helper decode round-trips…
         let req = DkgFrame::FetchReq(digest).encode();
-        assert_eq!(decode_fetch_request(req.as_ref()), Some(digest), "a real FetchReq must decode");
+        assert_eq!(decode_fetch_request(req.as_ref()), Some((KeyLane::Oprf, digest)), "a real FetchReq must decode");
+        let att_req = KeyLane::Attestation.frame(&DkgFrame::FetchReq(digest));
+        assert_eq!(att_req[0], b'q', "the attestation lane lowercases the tag");
+        assert_eq!(
+            decode_fetch_request(att_req.as_ref()),
+            Some((KeyLane::Attestation, digest)),
+            "the attestation lane's FetchReq decodes with its lane"
+        );
         // …and NOTHING else decodes: wrong tag (even with a 32-byte payload), every other
         // frame kind, short/long digests, empty.
         assert_eq!(decode_fetch_request(frame(b'R', &digest).as_ref()), None, "wrong tag");
@@ -353,10 +436,46 @@ mod tests {
         // Response side: byte-equal to the typed FetchResp encoding of the same log.
         let enc = p.log.encode();
         assert_eq!(
-            encode_fetch_response(enc.as_ref()),
+            encode_fetch_response(KeyLane::Oprf, enc.as_ref()),
             DkgFrame::FetchResp(p.log.clone()).encode().to_vec(),
             "raw fetch-resp helper diverged from the typed codec"
         );
+        assert_eq!(
+            encode_fetch_response(KeyLane::Attestation, enc.as_ref()),
+            KeyLane::Attestation.frame(&DkgFrame::FetchResp(p.log.clone())).to_vec(),
+            "the attestation lane's raw fetch-resp helper diverged from its typed framing"
+        );
+    }
+
+    /// The lane is one bit of the tag byte: every frame kind lowercases on the attestation
+    /// lane and splits back to the shared codec's bytes, and a frame's lane is never
+    /// confused with the other's.
+    #[test]
+    fn lanes_round_trip_through_the_tag_byte() {
+        let p = payloads();
+        let digest = digest32(p.log.encode().as_ref());
+        let frames = [
+            DkgFrame::DealerPub(p.pub_msg.clone()),
+            DkgFrame::DealerPriv(p.priv_msg.clone()),
+            DkgFrame::PlayerAck(p.ack.clone()),
+            DkgFrame::DealerLog(p.log.clone()),
+            DkgFrame::FetchReq(digest),
+            DkgFrame::FetchResp(p.log.clone()),
+        ];
+        for f in &frames {
+            let plain = f.encode();
+            assert_eq!(KeyLane::Oprf.frame(f).as_ref(), plain.as_ref(), "the OPRF lane is the plain codec");
+            let att = KeyLane::Attestation.frame(f);
+            assert_eq!(att[0], plain[0] | 0x20, "attestation = lowercase tag");
+            assert_eq!(&att[1..], &plain[1..], "the payload is shared");
+            assert_eq!(KeyLane::split(att.as_ref()), Some((KeyLane::Attestation, plain.clone())));
+            assert_eq!(KeyLane::split(plain.as_ref()), Some((KeyLane::Oprf, plain.clone())));
+            assert!(DkgFrame::decode_cfg(KeyLane::split(att.as_ref()).unwrap().1, &p.n_players).is_ok());
+        }
+        assert_eq!(KeyLane::split(&[]), None);
+        assert_eq!(KeyLane::Attestation.round(7), fp_types::att_round(7));
+        assert_eq!(KeyLane::Oprf.round(7), 7);
+        assert_ne!(KeyLane::Attestation.namespace(b"ns"), KeyLane::Oprf.namespace(b"ns"));
     }
 
     /// Rejection behavior the old per-tag demux enforced: unknown tag, an empty buffer, a

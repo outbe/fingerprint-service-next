@@ -67,6 +67,10 @@ sha2 = "0.11"
 # SHA3-256 — a different padding byte, a different digest).
 k256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 sha3 = { version = "0.12", default-features = false }
+# The EIP-2537 point layout the epoch directory entry carries (`fp-core::epoch_entry`) needs
+# the affine coordinates of BLS12-381 points, which commonware's group types do not expose;
+# `blst` is what commonware wraps, so this names the crate already in the graph.
+blst = "0.3.17"
 thiserror = "2.0"
 # The L2 attester-registry read (`fp-l2`): a JSON-RPC 2.0 POST at the co-located PSO L2
 # node's attester port. `reqwest` is NOT a new HTTP stack here — it is already compiled

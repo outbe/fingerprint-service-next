@@ -17,7 +17,7 @@ use fp_state::management::{canonical_window, AgreementError, DkgAgreement, Quali
 
 use super::channel::KeyringDkgChannel;
 use super::schedule;
-use super::seam::{DkgRound, GenerationSink, RoundOutput, RoundParams, StrayFetchResponder};
+use super::seam::{DkgRound, EpochSigner, GenerationSink, RoundOutput, RoundParams, StrayFetchResponder};
 use crate::agreement::FsConsensusAgreement;
 use crate::fs_store::FsMailbox;
 
@@ -124,6 +124,12 @@ struct BootRounds {
 /// blocks than one failed round is (so every member is idle again at the wave), short
 /// enough that a cold-mesh boot converges within a couple of waves.
 const BOOT_RETRY_GRID: u64 = 64;
+
+/// The retry grid for a failed successor-certification round (see
+/// [`KeyringDriver::certify_successors`]): a gather round is bounded by the combine timeout,
+/// so a short grid keeps a transient failure (peers still installing the new view) from
+/// delaying the chain's certification by more than a few blocks.
+const ENTRY_RETRY_GRID: u64 = 16;
 
 /// Whose turn the next live-edge ping is while boot rounds are still owed — the
 /// boot-vs-recurring interleave. Handed to [`Recurring`](Turn::Recurring) after every boot
@@ -246,7 +252,7 @@ struct EpochChain {
 /// [`GenerationSink`] (production: the host's ONE Evaluate actor), `D` the [`DkgRound`]
 /// executor (production: fp-p2p's `Ceremony` behind bin's adapter) — fp-consensus itself
 /// carries no fp-p2p dependency.
-pub struct KeyringDriver<S, R, E, G, D, F = ()> {
+pub struct KeyringDriver<S, R, E, G, D, F = (), C = ()> {
     /// The driver's long-lived spawn/clock context.
     pub ctx: E,
     /// The FS plane: applied-height ping subscription + `Finalize` submission + agreement.
@@ -285,9 +291,13 @@ pub struct KeyringDriver<S, R, E, G, D, F = ()> {
     /// `ShareFileStore` the ceremonies persist through; `()` — the default — drops every
     /// stray frame, the pre-seam behavior).
     pub stray: F,
+    /// The successor-certification seam ([`EpochSigner`]): gathers the epoch-`e` committee's
+    /// signature over epoch `e+1`'s directory entry (production: bin's adapter over fp-p2p's
+    /// `DirectGateway`; `()` — the default — certifies nothing).
+    pub signer: C,
 }
 
-impl<S, R, E, G, D, F> KeyringDriver<S, R, E, G, D, F>
+impl<S, R, E, G, D, F, C> KeyringDriver<S, R, E, G, D, F, C>
 where
     S: Sender<PublicKey = PublicKey>,
     R: Receiver<PublicKey = PublicKey>,
@@ -295,6 +305,7 @@ where
     G: GenerationSink,
     D: DkgRound,
     F: StrayFetchResponder,
+    C: EpochSigner,
 {
     /// Run the keyring driver forever (until the FS plane closes): one boot pass on start,
     /// then, on each applied-height ping, prune expired chains and run at most **one**
@@ -327,6 +338,7 @@ where
             initial,
             boot,
             stray,
+            signer,
         } = self;
         let r = params.reshare_interval_blocks;
         let lead = params.rollover_lead_days;
@@ -413,6 +425,9 @@ where
         // once and held across retry attempts, so the new chain's reshare-cadence origin is
         // the window-opening block, not this node's local completion time.
         let mut rollover_origin: Option<u64> = None;
+        // Retry floor for a failed successor-certification round (grid-aligned like the boot
+        // retries, so the committee re-attempts at the same height).
+        let mut entry_floor: u64 = 0;
         while let Some((mut height, mut now_secs)) = pings.recv().await {
             // Boot live-edge anchor: while boot rounds are still owed, act only on a ping
             // received at the live edge (an empty queue) — a pass that drained a backlog is
@@ -464,7 +479,15 @@ where
                 alive
             });
 
-            // 2. Boot (on its interleave turn — every pass from here is a fresh live-edge
+            // 2. Certify successors: every held epoch `e` whose successor `e+1` is finalized
+            //    but unsigned gets one gather round for the epoch-`e` committee's signature
+            //    over entry(e+1). A gather is bounded by the combine timeout (not a DKG round),
+            //    so it does not count as this ping's round.
+            if height >= entry_floor && !Self::certify_successors(&fs_handle, &chains, &signer).await {
+                entry_floor = (height / ENTRY_RETRY_GRID + 1) * ENTRY_RETRY_GRID;
+            }
+
+            // 3. Boot (on its interleave turn — every pass from here is a fresh live-edge
             //    ping, per the anchor above): at most ONE gen-0 attempt per ping, so a
             //    still-failing boot round can never starve the recurring half below.
             let step = if let DriverPhase::Booting { rounds, turn: Turn::Boot } = &mut phase {
@@ -486,7 +509,7 @@ where
                 Some(BootStep::Idle) | None => {}
             }
 
-            // 3. Rollover: the next week's fresh-key DKG, `lead` days before it opens. Height-
+            // 4. Rollover: the next week's fresh-key DKG, `lead` days before it opens. Height-
             //    pure trigger, one epoch per ping (a long stall catches up ping by ping).
             if schedule::rollover_due(day, next_epoch, lead) {
                 let epoch = next_epoch;
@@ -522,7 +545,7 @@ where
                 continue; // strictly one round per ping
             }
 
-            // 4. Proactive reshare: the first chain whose origin-relative boundary has passed.
+            // 5. Proactive reshare: the first chain whose origin-relative boundary has passed.
             //    `(height - origin) / R` is the due generation — advanced one at a time, so a
             //    missed/lossy ping never skips a generation.
             let due = if r == 0 {
@@ -568,7 +591,7 @@ where
                 continue; // strictly one round per ping
             }
 
-            // 5. The recurring half had nothing to do: a due boot round may take an
+            // 6. The recurring half had nothing to do: a due boot round may take an
             //    off-turn attempt (no starvation possible when there is nothing to starve).
             let step = if let DriverPhase::Booting { rounds, .. } = &mut phase {
                 Some(
@@ -589,6 +612,54 @@ where
             }
         }
         tracing::warn!("keyring driver: applied-height ping stream ended");
+    }
+
+    /// One successor-certification pass: for every held chain `e` whose successor `e+1` has
+    /// a canonical entry in the consensus directory but no predecessor signature yet, gather
+    /// the epoch-`e` committee's signature over that entry's digest through the
+    /// [`EpochSigner`] seam, re-verify it under the directory's own `PK_att`, and submit
+    /// `FsCommand::CertifyEpoch` (byte-identical on every node → command-id-deduped; a second
+    /// valid signature is an idempotent no-op in the apply). Returns `false` if any round
+    /// failed, so the caller arms the retry grid.
+    ///
+    /// The digest is THIS host's reading of the entry and is what the gathered shards are
+    /// verified against; every signer hashes the entry its own directory holds. A host
+    /// without an epoch-`e` share simply has no chain for it and gathers nothing — its peers
+    /// do.
+    async fn certify_successors(
+        fs_handle: &FsMailbox<Suite>,
+        chains: &BTreeMap<u32, EpochChain>,
+        signer: &C,
+    ) -> bool {
+        let Some(dir) = fs_handle.directory().await else { return true };
+        let due: Vec<(u32, [u8; 32])> = chains
+            .keys()
+            .filter_map(|&e| {
+                let rec = dir.entry(e + 1)?;
+                rec.sig_prev.is_none().then(|| (e, rec.entry.digest()))
+            })
+            .collect();
+        let mut all_ok = true;
+        for (epoch, digest) in due {
+            let target = epoch + 1;
+            let signature = match signer.sign_epoch_entry(epoch, target, digest).await {
+                Ok(sig) => sig,
+                Err(err) => {
+                    tracing::warn!(epoch, target, %err, "epoch entry certification round failed; retrying at the next grid height");
+                    all_ok = false;
+                    continue;
+                }
+            };
+            if !dir.pk_att(epoch).is_some_and(|pk| Suite::verify_handle(&pk, &digest, &signature)) {
+                tracing::warn!(epoch, target, "epoch entry signature did not verify under the directory's PK_att; withholding it");
+                all_ok = false;
+                continue;
+            }
+            let signature: [u8; 48] = Suite::compress(&signature).try_into().expect("a compressed G1 is 48 bytes");
+            fs_handle.submit(FsCommand::CertifyEpoch { epoch: target, signature });
+            tracing::info!(epoch, target, "epoch entry certified by the outgoing committee — CertifyEpoch submitted");
+        }
+        all_ok
     }
 
     /// One boot pass (§6.1): recompute the due gen-0 set — in-window epochs minus those
@@ -775,9 +846,11 @@ where
                 dealer_set: params.node_set.clone(),
                 player_set: params.node_set.clone(),
                 prior_share: prior.map(|p| p.share.clone()),
+                prior_att_share: prior.map(|p| p.att_share.clone()),
                 round,
                 namespace: params.namespace.clone(),
                 previous: prior.map(|p| p.output.clone()),
+                previous_att: prior.map(|p| p.att_output.clone()),
                 phase_timeout: params.phase_timeout,
                 agreement,
                 // The same full-committee knob as the agreement gate: a boot round must
@@ -795,15 +868,18 @@ where
             }
         };
         let sharing: Sharing<Var> = new.sharing.clone();
+        let att_sharing: Sharing<Var> = new.att_sharing.clone();
 
         // 3. Record the epoch/generation directory THROUGH consensus. Byte-identical across nodes
-        //    (canonical PK_e + Y_i, fixed members + window, same generation) → command-id-deduped.
+        //    (canonical PK_e + Y_i, PK_att + Y_att_i, fixed members + window, same generation)
+        //    → command-id-deduped.
         fs_handle.submit(FsCommand::Finalize {
             epoch,
             generation,
             opens_day,
             expires_day,
             sharing: sharing.clone(),
+            att_sharing: att_sharing.clone(),
             members: params.finalize_members.clone(),
         });
 
@@ -814,7 +890,7 @@ where
         //    whatever status `apply_statuses` next reports (Pending until `opens_day`); a
         //    reshare's epoch keeps its already-Live status (`or_insert` semantics inside the
         //    sink's install).
-        if sink.install_generation(epoch, generation, new.share.clone()).await.is_err() {
+        if sink.install_generation(epoch, generation, new.share.clone(), new.att_share.clone()).await.is_err() {
             tracing::warn!(epoch, generation, "generation sink gone — cannot install new share");
             return None;
         }
@@ -826,7 +902,7 @@ where
         //    mid-crossover never sees an OPRF outage; a rollover's epoch isn't Live before
         //    `opens_day` anyway.
         ctx.sleep(params.crossover_grace).await;
-        sink.install_view(epoch, generation, sharing);
+        sink.install_view(epoch, generation, sharing, att_sharing);
 
         Some(new)
     }

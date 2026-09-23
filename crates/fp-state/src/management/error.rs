@@ -38,4 +38,14 @@ pub enum CommitteeError {
     /// round, so all honest nodes finalize the **same** `PK_e`.
     #[error("dkg round {0}: conflicting qualified-log set (agreement split-brain rejected)")]
     DkgAgreementConflict(u64),
+
+    /// A `CertifyEpoch` named an epoch with no canonical entry to sign — not finalized, epoch
+    /// 0 (which has no predecessor), or an epoch whose chain back to 0 has a gap.
+    #[error("epoch {0}: no canonical entry to certify")]
+    EntryMissing(u32),
+
+    /// A `CertifyEpoch` signature did not decode, or did not verify under the previous
+    /// epoch's attestation key `PK_att` over the entry digest.
+    #[error("epoch {0}: entry signature does not verify under the previous epoch's key")]
+    EntryInvalidSignature(u32),
 }

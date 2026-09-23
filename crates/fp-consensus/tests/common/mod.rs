@@ -12,11 +12,14 @@ use commonware_p2p::Sender;
 use commonware_runtime::{Clock, Spawner};
 
 use fp_consensus::keyring::{
-    DkgRound, GenerationSink, RoundError, RoundOutput, RoundParams, SinkClosed,
+    DkgRound, EpochSigner, GenerationSink, RoundError, RoundOutput, RoundParams, SinkClosed,
 };
-use fp_core::{FpSuite, PsoFpV1, Share, Sharing};
-use fp_p2p::{Ceremony, DkgOutput, DkgShare, EvalMailbox, ShareStore};
+use fp_consensus::FsMailbox;
+use fp_core::{FpSuite, Point, PsoFpV1, Share, Sharing};
+use fp_p2p::{Ceremony, DirectGateway, DkgOutput, DkgShare, EvalMailbox, SealLookup, ShareStore};
+use fp_state::dedup::{LoaderContext, SealRecord};
 use fp_state::management::DkgAgreement;
+use futures::future::BoxFuture;
 
 type Var = <PsoFpV1 as FpSuite>::Variant;
 
@@ -39,6 +42,8 @@ impl ShareStore for MemShareStore {
         _generation: u32,
         _share: &Share,
         _output: &DkgOutput,
+        _att_share: &Share,
+        _att_output: &DkgOutput,
         _keep: usize,
     ) -> Result<(), String> {
         Ok(())
@@ -63,6 +68,35 @@ impl ShareStore for MemShareStore {
     }
 }
 
+/// [`EpochSigner`] over the host's real [`DirectGateway`] — the production adapter shape:
+/// one `"N"` round under the epoch-`e` attestation share, verified against `PK_att` inside the gateway.
+pub struct EntrySigner<S, E>(pub DirectGateway<S, E>);
+
+impl<S, E> EpochSigner for EntrySigner<S, E>
+where
+    S: Sender<PublicKey = PublicKey>,
+    E: Spawner + Clock + Send + Sync + 'static,
+{
+    async fn sign_epoch_entry(&self, epoch: u32, target: u32, digest: [u8; 32]) -> Result<Point<PsoFpV1>, String> {
+        self.0.sign_epoch_entry(epoch, target, &digest).await.map(|(sig, _)| sig).map_err(|e| e.to_string())
+    }
+}
+
+/// [`SealLookup`] over a host's FS mailbox for the directory half only: a `"N"` frame is
+/// answered from the entry this host's consensus directory holds (no seal state in these
+/// gates, so no `"H"` is answered).
+pub struct DirEntries(pub FsMailbox<PsoFpV1>);
+
+impl SealLookup for DirEntries {
+    fn seal_of(&self, _ctx: LoaderContext, _pool_epoch: u32) -> BoxFuture<'_, Option<SealRecord>> {
+        Box::pin(async { None })
+    }
+
+    fn entry_digest(&self, epoch: u32) -> BoxFuture<'_, Option<[u8; 32]>> {
+        Box::pin(async move { self.0.epoch_entry(epoch).await?.map(|r| r.entry.digest()) })
+    }
+}
+
 /// [`GenerationSink`] over the host's real Evaluate actor mailbox.
 pub struct EvalSink(pub EvalMailbox);
 
@@ -72,12 +106,13 @@ impl GenerationSink for EvalSink {
         epoch: u32,
         generation: u32,
         share: Share,
+        att_share: Share,
     ) -> Result<(), SinkClosed> {
-        self.0.install_generation(epoch, generation, share).await.map_err(|_| SinkClosed)
+        self.0.install_generation(epoch, generation, share, att_share).await.map_err(|_| SinkClosed)
     }
 
-    fn install_view(&mut self, epoch: u32, generation: u32, sharing: Sharing<Var>) {
-        self.0.install_view(epoch, generation, sharing);
+    fn install_view(&mut self, epoch: u32, generation: u32, sharing: Sharing<Var>, att_sharing: Sharing<Var>) {
+        self.0.install_view(epoch, generation, sharing, att_sharing);
     }
 }
 
@@ -107,9 +142,11 @@ where
             dealer_set,
             player_set,
             prior_share,
+            prior_att_share,
             round,
             namespace,
             previous,
+            previous_att,
             phase_timeout,
             agreement,
             min_acks,
@@ -125,9 +162,11 @@ where
                 dealer_set,
                 player_set,
                 prior_share,
+                prior_att_share,
                 round,
                 namespace,
                 previous,
+                previous_att,
                 phase_timeout,
                 agreement,
                 store,
@@ -147,5 +186,12 @@ where
 /// Convert an externally-run ceremony's [`DkgShare`] into the seam's [`RoundOutput`]
 /// (field-identical mirror) — for seeding [`KeyringDriver::initial`].
 pub fn to_round_output(s: DkgShare) -> RoundOutput {
-    RoundOutput { sharing: s.sharing, share: s.share, output: s.output }
+    RoundOutput {
+        sharing: s.sharing,
+        share: s.share,
+        output: s.output,
+        att_sharing: s.att_sharing,
+        att_share: s.att_share,
+        att_output: s.att_output,
+    }
 }

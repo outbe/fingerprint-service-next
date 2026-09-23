@@ -58,8 +58,8 @@ where
     }
 
     /// The seal certificate: one committee round over the batch's handle, already verified
-    /// against `PK_e` inside [`DirectGateway::sign_seal_handle`] (the seam's contract). Only
-    /// the compression to wire bytes happens here — `PK_e` as compressed G2, the signature as
+    /// against `PK_att` inside [`DirectGateway::sign_seal_handle`] (the seam's contract). Only
+    /// the compression to wire bytes happens here — `PK_att` as compressed G2, the signature as
     /// compressed G1, and the service's own `DST_SEAL`, delivered so the BDP hardcodes no
     /// committee constant.
     ///
@@ -74,10 +74,10 @@ where
         pool_epoch: u32,
         message: Vec<u8>,
     ) -> Result<HandleCertificate, OprfBackendError> {
-        let (signature, pk_e) =
+        let (signature, pk_att) =
             self.0.sign_seal_handle(fs_epoch, &ctx, pool_epoch, &message).await.map_err(to_backend_error)?;
         Ok(HandleCertificate {
-            group_key: PsoFpV1::compress_key(&pk_e),
+            group_key: PsoFpV1::compress_key(&pk_att),
             dst: String::from_utf8(PsoFpV1::DST_SEAL.to_vec()).expect("DST_SEAL is ASCII"),
             signature: PsoFpV1::compress(&signature),
         })

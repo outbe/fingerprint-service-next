@@ -36,6 +36,13 @@ impl<S, E> DirectGateway<S, E> {
     }
 }
 
+impl<S: Clone, E: Spawner> DirectGateway<S, E> {
+    /// A second backend over the same actor (see [`CombineHandle::fork`]).
+    pub fn fork(&self, label: &'static str) -> Self {
+        Self { gateway: self.gateway.fork(label) }
+    }
+}
+
 impl<S, E> DirectGateway<S, E>
 where
     // `S: Sender` already implies `Clone + Send + Sync + 'static` (LimitedSender), so many
@@ -99,8 +106,8 @@ where
     }
 
     /// Threshold-sign the **seal handle** of the cursor `ctx` for `epoch` over this host's own
-    /// committee: gather the shards, combine, and **verify the result against `PK_e`** before
-    /// returning it.
+    /// committee: gather the attestation shards, combine, and **verify the result against
+    /// `PK_att`** before returning it.
     ///
     /// Only `ctx` and `pool_epoch` (which of the cursor's seals) travel; `message` is this
     /// host's own rendering of the handle, rebuilt from
@@ -114,7 +121,7 @@ where
     /// unverifiable certificate must never leave this process, because downstream it is the
     /// BDP enclave that would refuse it, one network hop and one settlement attempt later.
     ///
-    /// Returns the signature (`[k_e]·H_seal(message)`, a G1 point) and the `PK_e` it
+    /// Returns the signature (`[s_e]·H_seal(message)`, a G1 point) and the `PK_att` it
     /// verifies under — the two values the seal response carries, compressed by the caller.
     pub async fn sign_seal_handle(
         &self,
@@ -124,14 +131,33 @@ where
         message: &[u8],
     ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
         let started = Instant::now();
-        let (signature, pk_e) = self.gateway.sign_handle(epoch, ctx, pool_epoch, message).await?;
-        if !Suite::verify_handle(&pk_e, message, &signature) {
+        let (signature, pk_att) = self.gateway.sign_handle(epoch, ctx, pool_epoch, message).await?;
+        if !Suite::verify_handle(&pk_att, message, &signature) {
             return Err(OprfError::VerificationFailed);
         }
         tracing::debug!(
             epoch, msg_len = message.len(), total_ms = started.elapsed().as_millis() as u64,
             "DirectGateway sign_seal_handle complete"
         );
-        Ok((signature, pk_e))
+        Ok((signature, pk_att))
+    }
+
+    /// Threshold-sign the canonical directory entry of epoch `target` under this host's
+    /// `epoch` share (the outgoing committee certifying its successor), and **verify the
+    /// result against `PK_att`** before returning it — the same trust anchor as
+    /// [`sign_seal_handle`](Self::sign_seal_handle), for the same reason. Only `target`
+    /// travels; `digest` is this host's reading of the entry and is what the shards are
+    /// verified against.
+    pub async fn sign_epoch_entry(
+        &self,
+        epoch: u32,
+        target: u32,
+        digest: &[u8; 32],
+    ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
+        let (signature, pk_att) = self.gateway.sign_epoch_entry(epoch, target, digest).await?;
+        if !Suite::verify_handle(&pk_att, digest, &signature) {
+            return Err(OprfError::VerificationFailed);
+        }
+        Ok((signature, pk_att))
     }
 }

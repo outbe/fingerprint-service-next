@@ -12,6 +12,8 @@
 //! `Finalize` gains a `generation` field for the proactive-reshare model (same `PK_e`,
 //! refreshed shares → new per-node `Y_i`). `Certify` (tag `6`) is appended after them — a new
 //! tag rather than a change to `Seal`, since the certificate is agreed after the seal applies.
+//! `CertifyEpoch` (tag `7`) is the same move for the epoch directory: the previous committee's
+//! signature over an epoch's canonical entry, agreed after that epoch's `Finalize` applies.
 
 use std::num::NonZeroU32;
 
@@ -33,6 +35,7 @@ const TAG_FINALIZE: u8 = 3;
 const TAG_DESTRUCTION_ACK: u8 = 4;
 const TAG_AGREE_QUALIFIED: u8 = 5;
 const TAG_CERTIFY: u8 = 6;
+const TAG_CERTIFY_EPOCH: u8 = 7;
 
 /// A single mutation the FS Simplex totally-orders — the union of the committee/key
 /// lifecycle (from the mgmt `Command`) and the dedup mutations (Claim/Seal/Evict, applied
@@ -120,8 +123,10 @@ pub enum FsCommand<S: FpSuite> {
         opens_day: u64,
         /// Last valid day (`e_end + W`).
         expires_day: u64,
-        /// The finalized public sharing (`PK_e` + each `Y_{e,i}`).
+        /// The finalized public OPRF sharing (`PK_e` + each `Y_{e,i}`).
         sharing: Sharing<S::Variant>,
+        /// The finalized public attestation sharing (`PK_att` + each `Y_att_{e,i}`).
+        att_sharing: Sharing<S::Variant>,
         /// Committee members `(node_id, endpoint, ed25519 p2p public key)`. The p2p key is
         /// published so a storage-less light node can gateway to the committee.
         members: Vec<(u32, String, IdentityPublic<S>)>,
@@ -139,6 +144,15 @@ pub enum FsCommand<S: FpSuite> {
         round: u64,
         /// `(dealer identity, log digest)`, sorted by dealer key.
         qualified: QualifiedLogs<S>,
+    },
+    /// Attach the epoch `e−1` committee's threshold signature over epoch `e`'s canonical
+    /// directory entry (the mgmt `Command::CertifyEpoch`): verified on every replica under the
+    /// directory's own `PK_att` of epoch `e−1`, first write wins.
+    CertifyEpoch {
+        /// The epoch whose entry is certified (`≥ 1`).
+        epoch: u32,
+        /// The signature over the entry digest: BLS12-381 G1, compressed.
+        signature: [u8; 48],
     },
 }
 
@@ -165,13 +179,14 @@ impl<S: FpSuite> Clone for FsCommand<S> {
                 signature: *signature,
             },
             FsCommand::Evict { fs_epoch } => FsCommand::Evict { fs_epoch: *fs_epoch },
-            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
+            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
                 FsCommand::Finalize {
                     epoch: *epoch,
                     generation: *generation,
                     opens_day: *opens_day,
                     expires_day: *expires_day,
                     sharing: sharing.clone(),
+                    att_sharing: att_sharing.clone(),
                     members: members.clone(),
                 }
             }
@@ -180,6 +195,9 @@ impl<S: FpSuite> Clone for FsCommand<S> {
             }
             FsCommand::AgreeQualifiedLogs { round, qualified } => {
                 FsCommand::AgreeQualifiedLogs { round: *round, qualified: qualified.clone() }
+            }
+            FsCommand::CertifyEpoch { epoch, signature } => {
+                FsCommand::CertifyEpoch { epoch: *epoch, signature: *signature }
             }
         }
     }
@@ -214,13 +232,14 @@ impl<S: FpSuite> Write for FsCommand<S> {
                 TAG_EVICT.write(buf);
                 fs_epoch.write(buf);
             }
-            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
+            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
                 TAG_FINALIZE.write(buf);
                 epoch.write(buf);
                 generation.write(buf);
                 opens_day.write(buf);
                 expires_day.write(buf);
                 sharing.write(buf);
+                att_sharing.write(buf);
                 write_members::<S>(members, buf);
             }
             FsCommand::DestructionAck { epoch, node_id } => {
@@ -233,6 +252,11 @@ impl<S: FpSuite> Write for FsCommand<S> {
                 round.write(buf);
                 qualified.write(buf);
             }
+            FsCommand::CertifyEpoch { epoch, signature } => {
+                TAG_CERTIFY_EPOCH.write(buf);
+                epoch.write(buf);
+                signature.write(buf);
+            }
         }
     }
 }
@@ -244,16 +268,18 @@ impl<S: FpSuite> EncodeSize for FsCommand<S> {
             FsCommand::Seal { .. } => LoaderContext::SIZE + 4 + 8 + 32 + 20 + 32,
             FsCommand::Certify { .. } => LoaderContext::SIZE + 4 + 4 + 96 + 48,
             FsCommand::Evict { .. } => 4,
-            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members } => {
+            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
                 epoch.encode_size()
                     + generation.encode_size()
                     + opens_day.encode_size()
                     + expires_day.encode_size()
                     + sharing.encode_size()
+                    + att_sharing.encode_size()
                     + members_size::<S>(members)
             }
             FsCommand::DestructionAck { epoch, node_id } => epoch.encode_size() + node_id.encode_size(),
             FsCommand::AgreeQualifiedLogs { round, qualified } => round.encode_size() + qualified.encode_size(),
+            FsCommand::CertifyEpoch { .. } => 4 + 48,
         }
     }
 }
@@ -294,12 +320,11 @@ impl<S: FpSuite> Read for FsCommand<S> {
                 let generation = u32::read(buf)?;
                 let opens_day = u64::read(buf)?;
                 let expires_day = u64::read(buf)?;
-                let sharing = Sharing::<S::Variant>::read_cfg(
-                    buf,
-                    &(NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"), ModeVersion::v0()),
-                )?;
+                let cfg = (NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"), ModeVersion::v0());
+                let sharing = Sharing::<S::Variant>::read_cfg(buf, &cfg)?;
+                let att_sharing = Sharing::<S::Variant>::read_cfg(buf, &cfg)?;
                 let members = read_members::<S>(buf, "FsCommand")?;
-                Ok(FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, members })
+                Ok(FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members })
             }
             TAG_DESTRUCTION_ACK => {
                 let epoch = u32::read(buf)?;
@@ -311,6 +336,11 @@ impl<S: FpSuite> Read for FsCommand<S> {
                 let qual_cfg = (RangeCfg::from(0..=MAX_QUALIFIED), ((), ()));
                 let qualified = Vec::<(IdentityPublic<S>, [u8; 32])>::read_cfg(buf, &qual_cfg)?;
                 Ok(FsCommand::AgreeQualifiedLogs { round, qualified })
+            }
+            TAG_CERTIFY_EPOCH => {
+                let epoch = u32::read(buf)?;
+                let signature = <[u8; 48]>::read(buf)?;
+                Ok(FsCommand::CertifyEpoch { epoch, signature })
             }
             _ => Err(CodecError::Invalid("FsCommand", "unknown variant tag")),
         }
@@ -384,6 +414,7 @@ mod tests {
             group_key: [0x6B; 96],
             signature: [0x51; 48],
         });
+        assert_roundtrip(&Cmd::CertifyEpoch { epoch: 9, signature: [0x51; 48] });
     }
 
     #[test]
@@ -399,7 +430,7 @@ mod tests {
             generation: 2,
             opens_day: 10,
             expires_day: 40,
-            sharing: d.sharing.clone(),
+            sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
             members: members_of(&d),
         });
     }
@@ -411,9 +442,9 @@ mod tests {
     }
 
     #[test]
-    fn tags_are_zero_through_six() {
+    fn tags_are_zero_through_seven() {
         let d = dealt();
-        let cases: [(Cmd, u8); 7] = [
+        let cases: [(Cmd, u8); 8] = [
             (Cmd::ClaimBatch { fs_epoch: 1, claims: vec![] }, 0),
             (
                 Cmd::Seal {
@@ -433,7 +464,7 @@ mod tests {
                     generation: 0,
                     opens_day: 0,
                     expires_day: 1,
-                    sharing: d.sharing.clone(),
+                    sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
                     members: members_of(&d),
                 },
                 3,
@@ -441,6 +472,7 @@ mod tests {
             (Cmd::DestructionAck { epoch: 1, node_id: 1 }, 4),
             (Cmd::AgreeQualifiedLogs { round: 1, qualified: qualified_of(&d) }, 5),
             (Cmd::Certify { ctx: ctx(1), pool_epoch: 1, fs_epoch: 1, group_key: [0; 96], signature: [0; 48] }, 6),
+            (Cmd::CertifyEpoch { epoch: 1, signature: [0; 48] }, 7),
         ];
         for (cmd, tag) in &cases {
             assert_eq!(cmd.encode()[0], *tag, "wrong wire tag");
@@ -449,8 +481,8 @@ mod tests {
 
     #[test]
     fn unknown_tag_is_rejected() {
-        // Tag 7 is past the last (Certify = 6).
-        assert!(Cmd::decode(bytes::Bytes::from_static(&[0x07, 0x00])).is_err());
+        // Tag 8 is past the last (CertifyEpoch = 7).
+        assert!(Cmd::decode(bytes::Bytes::from_static(&[0x08, 0x00])).is_err());
     }
 
     /// **Golden vectors — the sole byte anchor of the ordered-log codec.** Captured from the
@@ -475,7 +507,8 @@ mod tests {
             "6b".repeat(96),
             "51".repeat(48)
         );
-        let cases: [(Cmd, &str, &str); 6] = [
+        let certify_epoch_vector = format!("0700000009{}", "51".repeat(48));
+        let cases: [(Cmd, &str, &str); 7] = [
             (
                 Cmd::ClaimBatch {
                     fs_epoch: 42,
@@ -526,6 +559,11 @@ mod tests {
                 "040000000700000003",
                 "DestructionAck: tag 04, epoch 7, node_id 3 (both BE u32)",
             ),
+            (
+                Cmd::CertifyEpoch { epoch: 9, signature: [0x51; 48] },
+                &certify_epoch_vector,
+                "CertifyEpoch: tag 07, epoch 9 BE u32, signature (48B G1)",
+            ),
         ];
         for (cmd, want, what) in &cases {
             let want: String = want.split_whitespace().collect();
@@ -533,7 +571,7 @@ mod tests {
         }
         // `Finalize`/`AgreeQualifiedLogs` carry crypto payloads whose bytes come from the
         // committee fixture, not from this codec — their tag bytes are pinned by
-        // `tags_are_zero_through_six` and their layout by the byte-stable round-trips above;
+        // `tags_are_zero_through_seven` and their layout by the byte-stable round-trips above;
         // pin the fixed-width `Finalize` header here so a field reorder/width change is
         // caught without tying the vector to the crypto fixture.
         let d = dealt();
@@ -542,7 +580,7 @@ mod tests {
             generation: 2,
             opens_day: 10,
             expires_day: 40,
-            sharing: d.sharing.clone(),
+            sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
             members: members_of(&d),
         };
         assert_eq!(

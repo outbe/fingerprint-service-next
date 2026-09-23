@@ -25,22 +25,37 @@ use crate::{OprfError, Suite, Var};
 
 /// The aggregator's authenticated view of the committee for an epoch: each node's
 /// share index (keyed by its p2p PK, so a node can't claim another's) and its
-/// per-shard verification key `Y_{e,i}`, derived from the public `sharing`.
+/// per-shard verification keys — `Y_{e,i}` from the OPRF `sharing`, `Y_att_{e,i}` from the
+/// attestation sharing — so a shard of either kind is checked against the key of its kind.
 pub(crate) struct Membership {
     endpoints: Vec<PublicKey>,
     index_of: HashMap<PublicKey, u32>,
     y: HashMap<u32, GroupKey<Suite>>,
+    y_att: HashMap<u32, GroupKey<Suite>>,
 }
 
 impl Membership {
-    pub(crate) fn new(sharing: &Sharing<Var>, members: &[(PublicKey, u32)]) -> Self {
+    pub(crate) fn new(sharing: &Sharing<Var>, att_sharing: &Sharing<Var>, members: &[(PublicKey, u32)]) -> Self {
+        let keys_of = |sharing: &Sharing<Var>| {
+            members
+                .iter()
+                .filter_map(|(_, i)| sharing.partial_public(Participant::new(*i)).ok().map(|y| (*i, y)))
+                .collect()
+        };
         Self {
             endpoints: members.iter().map(|(pk, _)| pk.clone()).collect(),
             index_of: members.iter().map(|(pk, i)| (pk.clone(), *i)).collect(),
-            y: members
-                .iter()
-                .filter_map(|(_, i)| sharing.partial_public(Participant::new(*i)).ok().map(|y| (*i, y)))
-                .collect(),
+            y: keys_of(sharing),
+            y_att: keys_of(att_sharing),
+        }
+    }
+
+    /// The verification keys a request of `kind` gathers against: the OPRF keys for an OPRF
+    /// round, the attestation keys for every signing round.
+    fn keys_for(&self, kind: &RequestKind<'_>) -> &HashMap<u32, GroupKey<Suite>> {
+        match kind {
+            RequestKind::Oprf => &self.y,
+            _ => &self.y_att,
         }
     }
 
@@ -52,25 +67,32 @@ impl Membership {
     }
 }
 
-/// What a gather round asks the committee for. Both kinds gather the SAME object — `t`
-/// verified shards `[s_i]·P` on the pinned polynomial — and differ only in what travels on
-/// the wire and therefore in who chooses `P`.
+/// What a gather round asks the committee for. Both kinds gather the SAME shape — `t`
+/// verified shards `[s_i]·P` on the pinned generation's polynomial — and differ in which
+/// polynomial (the OPRF key for [`Oprf`](Self::Oprf), the attestation key for every signing
+/// kind), in what travels on the wire and therefore in who chooses `P`.
 pub(crate) enum RequestKind<'a> {
     /// The OPRF (`"Q"`): the caller's blinded points travel, and each node multiplies its
-    /// share into a point the CALLER chose. That is what an oblivious PRF is.
+    /// OPRF share into a point the CALLER chose. That is what an oblivious PRF is.
     Oprf,
     /// The seal handle (`"H"`): the batch CURSOR travels, and each node rebuilds the handle
-    /// message from its own seal record before hashing it under `DST_SEAL`. The caller
-    /// chooses neither the point nor the message, which is what keeps the seal path from
-    /// being an oracle for committee signatures over bytes no one's state establishes.
+    /// message from its own seal record before hashing it under `DST_SEAL` and signing with
+    /// its ATTESTATION share. The caller chooses neither the point nor the message, and the
+    /// OPRF key — which does evaluate caller-chosen points — never signs.
     Handle(&'a [u8; 32], u32),
+    /// The epoch directory entry (`"N"`): the target epoch NUMBER travels, and each node
+    /// hashes the digest of the entry ITS OWN directory holds for it — the same no-oracle
+    /// shape as [`Handle`](Self::Handle), for the chain's certification.
+    Entry(u32),
 }
 
 /// One gather round, packed: fan `blinded` out to the committee nodes and gather `need`
 /// **verified** shards per point from this round's `inbox` (one round, bounded by
-/// `timeout`), then Lagrange-combine to `[k_e]B_j`. Each shard is authenticated by its p2p
-/// sender (not the self-reported id) and per-shard verified against `Y_{e,i}`, so one
-/// Byzantine node can neither impersonate another index nor poison the round (O3).
+/// `timeout`), then Lagrange-combine against `sharing` — the OPRF sharing for an OPRF
+/// round, the attestation sharing for a signing round. Each shard is authenticated by its
+/// p2p sender (not the self-reported id) and per-shard verified against that sharing's
+/// `Y_{e,i}`, so one Byzantine node can neither impersonate another index nor poison the
+/// round (O3).
 /// The deadline stops a silent sub-quorum from wedging the handler.
 ///
 /// The fields are the former `gather` free fn's parameters, verbatim; [`Self::run`] is the
@@ -90,9 +112,9 @@ pub(crate) struct GatherRound<'a, S, E> {
     pub(crate) epoch: u32,
     pub(crate) generation: u32,
     /// The points every gathered shard is verified against — the caller's blinded batch for
-    /// [`RequestKind::Oprf`], or the single `H_seal(message)` for [`RequestKind::Handle`],
-    /// which the gatherer derives from ITS OWN seal record exactly as each node derives it
-    /// from theirs (the message itself never travels).
+    /// [`RequestKind::Oprf`], or the single `H_seal(message)` for [`RequestKind::Handle`] /
+    /// [`RequestKind::Entry`], which the gatherer derives from ITS OWN state exactly as each
+    /// node derives it from theirs (the message itself never travels).
     pub(crate) blinded: &'a [Point<Suite>],
     /// What to fan out. The verification, collection and combine are identical either way.
     pub(crate) kind: RequestKind<'a>,
@@ -186,6 +208,7 @@ where
             RequestKind::Handle(ctx, pool_epoch) => {
                 Frame::SignHandle { rid, epoch, generation, ctx: *ctx, pool_epoch }
             }
+            RequestKind::Entry(target) => Frame::SignEntry { rid, epoch, generation, target },
         };
         let send_t0 = Instant::now();
         let sent = sender.send(Recipients::Some(remote.clone()), request.encode(), false);
@@ -288,7 +311,7 @@ where
             // Record this node's shard-arrival latency (post fan-out) BEFORE the CPU-bound verify,
             // so `arrivals` measures response-arrival, not verify time.
             arrivals.push((idx, fanout_at.elapsed().as_millis() as u64));
-            let Some(y) = m.y.get(&idx) else { continue };
+            let Some(y) = m.keys_for(&kind).get(&idx) else { continue };
             // Decode + S2-subgroup-check the raw shard bytes in parallel across cores (deferred
             // out of the codec). A malformed point drops the whole frame — the rejection the
             // codec used to do inline. Order-preserving, so shards[j] stays aligned to blinded[j].

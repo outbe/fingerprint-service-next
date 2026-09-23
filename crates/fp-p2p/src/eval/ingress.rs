@@ -21,13 +21,14 @@ use futures::future::BoxFuture;
 use crate::gather::{GatherRound, Membership, RequestKind};
 use crate::{OprfError, Suite, Var};
 
-/// This host's read side of finalized seal state — the ONLY thing a `"H"` frame may be
+/// This host's read side of finalized state — the ONLY thing a `"H"` or `"N"` frame may be
 /// answered from.
 ///
 /// A node asked to sign a seal handle does not receive the bytes to sign; it receives a
-/// cursor, looks the cursor up here, and rebuilds the message from the record it finds. So
-/// this trait is the boundary that makes "a signer signs only what its own state establishes"
-/// enforceable: no record, no signature.
+/// cursor, looks the cursor up here, and rebuilds the message from the record it finds. A
+/// node asked to sign an epoch directory entry receives the epoch number and hashes the entry
+/// its own directory holds. So this trait is the boundary that makes "a signer signs only
+/// what its own state establishes" enforceable: no record, no signature.
 ///
 /// It is a trait (and not, say, an `FsMailbox`) because fp-p2p must not depend on the
 /// consensus engine — the same seam shape `fp-grpc`'s `DedupBackend` uses, adapted by the
@@ -37,6 +38,15 @@ pub trait SealLookup: Send + Sync + 'static {
     /// state does not establish one (unsealed, or not yet applied here). Boxed rather than an `async fn` so the actor
     /// can hold this behind `dyn`.
     fn seal_of(&self, ctx: LoaderContext, pool_epoch: u32) -> BoxFuture<'_, Option<SealRecord>>;
+
+    /// The digest of the canonical directory entry this node's finalized directory holds for
+    /// `epoch`, or `None` if it holds none — the message a `"N"` frame is answered over. A
+    /// host without a directory (the default) signs no entry, exactly as a host without seal
+    /// state signs no handle.
+    fn entry_digest(&self, epoch: u32) -> BoxFuture<'_, Option<[u8; 32]>> {
+        let _ = epoch;
+        Box::pin(async { None })
+    }
 }
 
 /// Everything [`EvalActor::start`](crate::EvalActor::start) needs besides the runtime
@@ -57,8 +67,11 @@ pub struct EvalConfig<S, R> {
     pub node: FpNode<Suite>,
     /// The SEED epoch — further epochs arrive via [`EvalMailbox::install_view`].
     pub epoch: u32,
-    /// The seed epoch's generation-0 public view (`PK_e` + each `Y_{e,i}`).
+    /// The seed epoch's generation-0 public OPRF view (`PK_e` + each `Y_{e,i}`).
     pub sharing: Sharing<Var>,
+    /// The seed epoch's generation-0 attestation view (`PK_att` + each `Y_att_{e,i}`) —
+    /// what handle partials are verified against and combined under.
+    pub att_sharing: Sharing<Var>,
     /// The committee (`node PK`, share index), stable across generations AND epochs — the
     /// same committee reshares its key weekly, it does not change membership — so it is
     /// retained once and reused for every later [`EvalMailbox::install_view`], which need
@@ -98,13 +111,14 @@ pub enum EvalMessage {
     /// `Finalize` hasn't applied yet must not be erased. Idempotent and re-sent per height
     /// ping.
     ApplyStatuses { verdicts: BTreeMap<u32, EpochStatus> },
-    /// Install a freshly-resharded share for `(epoch, generation)` into the ring. One-shot:
-    /// unlike a status verdict it is never re-sent, so it must be delivered reliably.
-    InstallGeneration { epoch: u32, generation: u32, share: Share },
+    /// Install a freshly-dealt OPRF share and attestation share for `(epoch, generation)`
+    /// into the ring. One-shot: unlike a status verdict it is never re-sent, so it must be
+    /// delivered reliably.
+    InstallGeneration { epoch: u32, generation: u32, share: Share, att_share: Share },
     /// Roll `epoch`'s PINNED gather generation to `generation` (the reshare crossover, or a
     /// rollover's first install). The actor rebuilds `Membership` from its own stored
-    /// committee list, so this carries only the new public `sharing`.
-    InstallView { epoch: u32, generation: u32, sharing: Sharing<Var> },
+    /// committee list, so this carries only the new public sharings.
+    InstallView { epoch: u32, generation: u32, sharing: Sharing<Var>, att_sharing: Sharing<Var> },
     /// Drop every view of `epoch` (post-expiry) — subsequent rounds for it fail
     /// [`OprfError::UnknownEpoch`]. The gather half of S4: the node ring erases the share
     /// (via `ApplyStatuses`), this stops the serving.
@@ -122,7 +136,10 @@ pub struct RoundStart {
     pub(crate) rid: u64,
     /// The pinned reshare generation — every `"Q"` asks for it and every `"S"` must echo it.
     pub(crate) generation: u32,
+    /// The OPRF sharing (`PK_e`) — what an OPRF round combines against.
     pub(crate) sharing: Arc<Sharing<Var>>,
+    /// The attestation sharing (`PK_att`) — what a signing round combines against.
+    pub(crate) att_sharing: Arc<Sharing<Var>>,
     pub(crate) membership: Arc<Membership>,
     /// `Some` iff this host is itself a member of the pinned view AND holds the live share
     /// for it — the in-process replacement for the loopback self-dial. `None` on a share-less
@@ -134,6 +151,9 @@ pub struct RoundStart {
     /// based on [`Self::me`] and the pinned membership, independently of whether a share
     /// exists — a self-addressed frame is silently discarded either way.
     pub(crate) local: Option<Share>,
+    /// This host's own attestation share for the pinned generation, under the same rule as
+    /// [`Self::local`] — the in-process partial of a signing round.
+    pub(crate) local_att: Option<Share>,
     /// This host's p2p identity, carried so the gather round can exclude it from the fan-out
     /// and attribute the in-process shard. Owned by the actor; the front door never needs it.
     pub(crate) me: PublicKey,
@@ -164,8 +184,16 @@ impl EvalMailbox {
     /// [`EvalActor::start`](crate::EvalActor::start)) — `Err` means only that the actor is
     /// gone (the reshare round must then fail loudly).
     /// `async` is kept so the caller's await point is preserved if the mailbox is ever bounded.
-    pub async fn install_generation(&self, epoch: u32, generation: u32, share: Share) -> Result<(), ()> {
-        self.tx.unbounded_send(EvalMessage::InstallGeneration { epoch, generation, share }).map_err(|_| ())
+    pub async fn install_generation(
+        &self,
+        epoch: u32,
+        generation: u32,
+        share: Share,
+        att_share: Share,
+    ) -> Result<(), ()> {
+        self.tx
+            .unbounded_send(EvalMessage::InstallGeneration { epoch, generation, share, att_share })
+            .map_err(|_| ())
     }
 
     /// Roll `epoch`'s pinned gather generation to `generation` (the reshare crossover, once
@@ -173,8 +201,8 @@ impl EvalMailbox {
     /// The actor keeps the last `active_generations` views per epoch, so a round already
     /// pinned to a prior generation still resolves. Fire-and-forget: if the actor is gone the
     /// host is dead anyway and every round fails loudly.
-    pub fn install_view(&self, epoch: u32, generation: u32, sharing: Sharing<Var>) {
-        let _ = self.tx.unbounded_send(EvalMessage::InstallView { epoch, generation, sharing });
+    pub fn install_view(&self, epoch: u32, generation: u32, sharing: Sharing<Var>, att_sharing: Sharing<Var>) {
+        let _ = self.tx.unbounded_send(EvalMessage::InstallView { epoch, generation, sharing, att_sharing });
     }
 
     /// Drop every view of `epoch` (the lifecycle bridge, once the directory reports it
@@ -196,6 +224,21 @@ pub struct CombineHandle<S, E> {
     pub(crate) need: usize,
     pub(crate) timeout: Duration,
     pub(crate) to_actor: mpsc::UnboundedSender<EvalMessage>,
+}
+
+impl<S: Clone, E: Spawner> CombineHandle<S, E> {
+    /// A second front onto the SAME actor (the keyring driver's epoch-entry signer beside the
+    /// gRPC front door's gateway): the sender and mailbox are cloned, the context is a child
+    /// labeled `label` (runtime contexts derive, they do not clone).
+    pub fn fork(&self, label: &'static str) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            clock: self.clock.child(label),
+            need: self.need,
+            timeout: self.timeout,
+            to_actor: self.to_actor.clone(),
+        }
+    }
 }
 
 impl<S, E> CombineHandle<S, E>
@@ -226,7 +269,7 @@ where
         self.to_actor
             .unbounded_send(EvalMessage::BeginRound { epoch, inbox: tx.clone(), reply: reply_tx })
             .map_err(|_| OprfError::Transport("eval actor closed".into()))?;
-        let RoundStart { rid, generation, sharing, membership, local, me } = reply_rx
+        let RoundStart { rid, generation, sharing, membership, local, me, .. } = reply_rx
             .await
             .map_err(|_| OprfError::Transport("eval actor closed".into()))?
             .ok_or(OprfError::UnknownEpoch(epoch))?;
@@ -267,10 +310,10 @@ where
     }
 
     /// Threshold-sign the **seal handle** of the cursor `ctx` for `epoch`: fan the CURSOR out
-    /// to the committee, gather `need` verified shards of the pinned generation — including
-    /// this host's own, computed in-process — and combine to `[k_e]·H_seal(message)`; returns
-    /// the signature **plus the pinned view's `PK_e`**, the key the caller must publish it
-    /// under.
+    /// to the committee, gather `need` verified attestation shards of the pinned generation —
+    /// including this host's own, computed in-process — and combine to
+    /// `[s_e]·H_seal(message)`; returns the signature **plus the pinned view's `PK_att`**,
+    /// the key the caller must publish it under. The OPRF key never signs.
     ///
     /// `message` is this host's own rendering of the handle — rebuilt from the seal record it
     /// holds — and is used **locally only**: it is the point every gathered shard is verified
@@ -280,14 +323,14 @@ where
     /// is the intended outcome, not an error to handle.
     ///
     /// The same round as [`combine`](Self::combine) in every respect that matters (one
-    /// `BeginRound` hop, the same fan-out, the same per-shard verify against `Y_{e,i}`, the
-    /// same Lagrange recovery) with the one deliberate difference described on
-    /// [`RequestKind`]: the point being signed is derived by each signer from state, not
-    /// supplied by the caller.
+    /// `BeginRound` hop, the same fan-out, the same per-shard verify — against the
+    /// attestation keys `Y_att_{e,i}` — the same Lagrange recovery, against the attestation
+    /// sharing) with the one deliberate difference described on [`RequestKind`]: the point
+    /// being signed is derived by each signer from state, not supplied by the caller.
     ///
     /// One frame per seal, so this rides the EVAL channel and its existing quota.
     /// An unknown/retired epoch fails [`OprfError::UnknownEpoch`]; the signature is
-    /// returned unverified against `PK_e`, exactly as `combine` returns σ unverified — the
+    /// returned unverified against `PK_att`, exactly as `combine` returns σ unverified — the
     /// caller (the front door) is the trust anchor and re-checks it.
     pub async fn sign_handle(
         &self,
@@ -296,28 +339,56 @@ where
         pool_epoch: u32,
         message: &[u8],
     ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
+        self.sign_point(epoch, Suite::handle_point(message), RequestKind::Handle(ctx, pool_epoch)).await
+    }
+
+    /// Threshold-sign the canonical directory entry of epoch `target` under this host's
+    /// `epoch` attestation share (`epoch = target − 1`: the outgoing committee certifies its
+    /// successor). Only `target` travels; `digest` is this host's own reading of the entry,
+    /// used locally to derive the point the gathered shards are verified against. Same round,
+    /// same rule, same return as [`sign_handle`](Self::sign_handle) — the signature is
+    /// returned unverified against `PK_att`; the caller re-checks it.
+    pub async fn sign_epoch_entry(
+        &self,
+        epoch: u32,
+        target: u32,
+        digest: &[u8; 32],
+    ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
+        self.sign_point(epoch, Suite::handle_point(digest), RequestKind::Entry(target)).await
+    }
+
+    /// One signing round over `point` under `epoch`'s pinned ATTESTATION view: a
+    /// `BeginRound` hop, the `kind` fan-out, the per-shard verify against `Y_att_{e,i}` on
+    /// `point`, and the Lagrange recovery of the single signature against the attestation
+    /// sharing. Returns the signature and `PK_att`.
+    async fn sign_point(
+        &self,
+        epoch: u32,
+        point: Point<Suite>,
+        kind: RequestKind<'_>,
+    ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
         // Same unbounded round inbox, same rationale as `combine`.
         let (tx, mut inbox) = mpsc::unbounded();
         let (reply_tx, reply_rx) = oneshot::channel();
         self.to_actor
             .unbounded_send(EvalMessage::BeginRound { epoch, inbox: tx.clone(), reply: reply_tx })
             .map_err(|_| OprfError::Transport("eval actor closed".into()))?;
-        let RoundStart { rid, generation, sharing, membership, local, me } = reply_rx
+        let RoundStart { rid, generation, att_sharing, membership, local_att, me, .. } = reply_rx
             .await
             .map_err(|_| OprfError::Transport("eval actor closed".into()))?
             .ok_or(OprfError::UnknownEpoch(epoch))?;
-        let pk_e = *sharing.public();
+        let pk_att = *att_sharing.public();
         // The verification point, computed HERE the same way every node computes it.
-        let point = [Suite::handle_point(message)];
+        let point = [point];
         let mut sender = self.sender.clone();
         let combined = GatherRound {
             sender: &mut sender,
             inbox: &mut inbox,
             inbox_tx: &tx,
             me: &me,
-            local,
+            local: local_att,
             m: &membership,
-            sharing: &sharing,
+            sharing: &att_sharing,
             need: self.need,
             clock: &self.clock,
             timeout: self.timeout,
@@ -325,14 +396,14 @@ where
             epoch,
             generation,
             blinded: &point,
-            kind: RequestKind::Handle(ctx, pool_epoch),
+            kind,
         }
         .run()
         .await?;
         let signature = combined
             .into_iter()
             .next()
-            .ok_or_else(|| OprfError::Combine("handle round combined no signature".into()))?;
-        Ok((signature, pk_e))
+            .ok_or_else(|| OprfError::Combine("signing round combined no signature".into()))?;
+        Ok((signature, pk_att))
     }
 }
