@@ -209,6 +209,10 @@ impl LifecycleBridge {
         // a boot-time RelayOnly set is visible in the log before the first verdict lands.
         let mut serving = BTreeMap::new();
         advance_serving(&mut serving, &BTreeMap::new(), &[], &BTreeSet::new());
+        // Last finalized block this bridge saw applied. Only read by the backstop arm, which
+        // fires exactly when no ping has arrived for `S4_BACKSTOP_POLL` — so the heartbeat it
+        // prints is, by construction, only printed while the FS plane is quiet.
+        let mut last_ping: Option<(u64, Instant)> = None;
         loop {
             commonware_macros::select! {
                 ping = pings.recv() => {
@@ -216,6 +220,7 @@ impl LifecycleBridge {
                         tracing::warn!("lifecycle bridge: applied-height ping stream ended");
                         return;
                     };
+                    last_ping = Some((h, Instant::now()));
                     let day = calendar.day_of(now_secs);
                     let Some(verdicts) = fs_handle.epoch_statuses(day).await else {
                         tracing::warn!(height = h, "lifecycle bridge: FS actor closed mid-ping — no more verdicts");
@@ -237,6 +242,25 @@ impl LifecycleBridge {
                     advance_serving(&mut serving, &verdicts, &held, &relay_only);
                 },
                 _ = ctx.sleep(S4_BACKSTOP_POLL) => {
+                    // Reaching this arm at all means no finalized block was applied for a whole
+                    // poll interval: either the deployment is genuinely idle or consensus is
+                    // stuck, and the two look identical from outside. Say so, with what the node
+                    // believes it is serving — silence is the one symptom no event-driven log can
+                    // report, and this arm is already the periodic tick, so it costs nothing while
+                    // blocks are flowing (the sleep is re-armed after every ping).
+                    match last_ping {
+                        Some((h, at)) => tracing::info!(
+                            last_applied_height = h,
+                            quiet_for_secs = at.elapsed().as_secs(),
+                            serving = ?serving,
+                            "no finalized block applied for a poll interval — consensus idle or stalled"
+                        ),
+                        None => tracing::info!(
+                            quiet_for_secs = boot_start.elapsed().as_secs(),
+                            serving = ?serving,
+                            "no finalized block applied since boot — consensus has not started producing"
+                        ),
+                    }
                     // The S4 wall-clock backstop: consensus time freezes when the chain
                     // halts, so an epoch whose calendar window has genuinely closed could
                     // otherwise keep its share on disk indefinitely. Disk deletion is not a
@@ -334,8 +358,45 @@ fn advance_serving(
 ) {
     let next = serving_transition(serving, verdicts, held, relay_only);
     if next != *serving {
+        // Per-epoch first — the snapshot alone makes an operator diff two lines by eye to
+        // find which epoch moved, and never says why. Keys are only ever added by
+        // `serving_transition` (it unions prev with this tick's inputs), so there is no
+        // removal case to report.
+        for (epoch, to) in &next {
+            let from = serving.get(epoch);
+            if from != Some(to) {
+                tracing::info!(
+                    epoch,
+                    from = ?from,
+                    to = ?to,
+                    reason = serving_reason(*to, verdicts.contains_key(epoch)),
+                    "epoch serving state changed"
+                );
+            }
+        }
         tracing::info!(serving = ?next, "lifecycle_snapshot: per-epoch serving state changed");
         *serving = next;
+    }
+}
+
+/// Why an epoch landed in `state`, for the transition log.
+///
+/// Keyed on the OUTCOME rather than re-testing `serving_transition`'s precedence, so the two
+/// cannot drift: each state is reachable through exactly one arm there. `Pending` is the only
+/// one with two sources — this tick's verdict said so, or no verdict has ever mentioned the
+/// epoch and the D4 default carried it — which `has_verdict` separates.
+fn serving_reason(state: EpochServing, has_verdict: bool) -> &'static str {
+    match state {
+        EpochServing::EraseWithheld => {
+            "disk erase failed — share still on disk, retrying next tick"
+        }
+        EpochServing::Expired => "window closed — share erased, view retired (S4)",
+        EpochServing::RelayOnly => {
+            "no local share for a finalized record — relays and gathers, cannot answer Q"
+        }
+        EpochServing::Live => "in-window and keyed — answering Q",
+        EpochServing::Pending if has_verdict => "window has not opened yet",
+        EpochServing::Pending => "no verdict finalized for the epoch yet",
     }
 }
 
