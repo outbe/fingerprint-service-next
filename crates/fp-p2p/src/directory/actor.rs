@@ -5,9 +5,9 @@ use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::Spawner;
+use fp_state::management::EpochDirectory;
 use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt};
-use fp_state::management::EpochDirectory;
 
 use super::ingress::{directory_refresh_channel, DirFrame, FetchedEpoch};
 use crate::Suite;
@@ -49,11 +49,15 @@ where
     ) where
         E: Spawner,
     {
-        drop(
-            context
-                .child("directory_server")
-                .spawn(move |_| Self { sender, receiver, directory, refresh }.run()),
-        );
+        drop(context.child("directory_server").spawn(move |_| {
+            Self {
+                sender,
+                receiver,
+                directory,
+                refresh,
+            }
+            .run()
+        }));
     }
 
     /// Serve `GetEpoch` for a (read-only) [`EpochDirectory`]: receive `(epoch, day)`
@@ -70,14 +74,26 @@ where
         // initial snapshot is served for the server's lifetime (unchanged behavior).
         let (tx, refresh) = directory_refresh_channel();
         drop(tx);
-        Self { sender, receiver, directory, refresh }.run().await;
+        Self {
+            sender,
+            receiver,
+            directory,
+            refresh,
+        }
+        .run()
+        .await;
     }
 
     /// The serve loop. The refresh branch is biased first, so a just-finalized generation is
     /// installed before the next query is answered. When `refresh` closes, the last snapshot
     /// keeps serving (the fused stream is then skipped, no busy-loop).
     async fn run(self) {
-        let Self { mut sender, mut receiver, mut directory, refresh } = self;
+        let Self {
+            mut sender,
+            mut receiver,
+            mut directory,
+            refresh,
+        } = self;
         let mut refresh = refresh.fuse();
         loop {
             futures::select_biased! {

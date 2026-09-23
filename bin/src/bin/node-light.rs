@@ -41,7 +41,9 @@ use fp_bin::engine::Engine;
 use fp_bin::init_tracing;
 
 fn main() -> anyhow::Result<()> {
-    let path = std::env::args().nth(1).context("usage: node-light <config.toml>")?;
+    let path = std::env::args()
+        .nth(1)
+        .context("usage: node-light <config.toml>")?;
     if path == "--print-default-config" {
         print!("{}", fp_bin::config::DEFAULT_CONFIG);
         return Ok(());
@@ -80,5 +82,8 @@ fn main() -> anyhow::Result<()> {
         commonware_runtime::tokio::Config::default()
             .with_worker_threads(fp_types::RUNTIME_WORKER_THREADS),
     );
-    commonware_runtime::Runner::start(runner, |ctx| async move { Engine::run_light(ctx, cfg).await })
+    commonware_runtime::Runner::start(
+        runner,
+        |ctx| async move { Engine::run_light(ctx, cfg).await },
+    )
 }

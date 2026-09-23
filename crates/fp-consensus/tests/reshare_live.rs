@@ -46,16 +46,16 @@ use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
 use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Supervisor};
 use commonware_utils::ordered::Set;
 
+use fp_canonical::Calendar;
 use fp_consensus::keyring::{KeyringDriver, KeyringParams};
 use fp_consensus::{FsEngine, FsEngineConfig};
 use fp_core::{EpochStatus, PsoFpV1};
+use fp_node::FpNode;
 use fp_p2p::{Ceremony, DirectGateway, DkgShare, EvalActor, EvalConfig};
-use fp_state::management::LocalAgreement;
-use fp_canonical::Calendar;
 use fp_state::dedup::DedupConfig;
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
 use fp_state::management::canonical_window;
-use fp_node::FpNode;
+use fp_state::management::LocalAgreement;
 
 type Suite = PsoFpV1;
 
@@ -110,8 +110,9 @@ fn run_reshare_scenario(namespace: Vec<u8>, keep: u32) {
 async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8>, keep: u32) {
     // ---- identities: N peers, ONE per host (no separate gateway identity: node 0's own
     // Evaluate actor is the front door, exactly as in `node-full`) ----
-    let node_keys: Vec<ed25519::PrivateKey> =
-        (0..N).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+    let node_keys: Vec<ed25519::PrivateKey> = (0..N)
+        .map(|_| ed25519::PrivateKey::random(&mut context))
+        .collect();
     let node_pks: Vec<ed25519::PublicKey> = node_keys.iter().map(|k| k.public_key()).collect();
     let node_set: Set<ed25519::PublicKey> = Set::from_iter_dedup(node_pks.iter().cloned());
 
@@ -123,6 +124,7 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
             max_size: 1 << 20,
             disconnect_on_block: true,
             tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+            max_peers_per_set: commonware_utils::NZUsize!(64),
         },
         all_peers.clone(),
     )
@@ -135,7 +137,9 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
     // the node set (as node-full does), NOT from a fresh fixture (whose keys wouldn't match
     // the network peers, silently stalling consensus).
     let schemes: Vec<_> = (0..N)
-        .map(|i| ed_scheme::Scheme::signer(&namespace, node_set.clone(), node_keys[i].clone()).unwrap())
+        .map(|i| {
+            ed_scheme::Scheme::signer(&namespace, node_set.clone(), node_keys[i].clone()).unwrap()
+        })
         .collect();
 
     // ---- per node: register ALL channels up front (receivers are single-use, not `Clone`,
@@ -163,11 +167,18 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
     }
 
     // ---- links: all-to-all, reliable ----
-    let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+    let link = Link {
+        latency: Duration::from_millis(10),
+        jitter: Duration::from_millis(1),
+        success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+    };
     for a in &all_peers {
         for b in &all_peers {
             if a != b {
-                oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                oracle
+                    .add_link(a.clone(), b.clone(), link.clone())
+                    .await
+                    .unwrap();
             }
         }
     }
@@ -180,33 +191,47 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
     let mut dkg_handles = Vec::with_capacity(N);
     for (idx, key) in node_keys.iter().enumerate() {
         let (dtx, drx) = dkgs[idx].take().unwrap();
-        let (k, dset, pset, nsc) = (key.clone(), node_set.clone(), node_set.clone(), dkg_ns.clone());
-        dkg_handles.push(context.child("dkg").with_attribute("node", idx).spawn(move |c| {
-            Ceremony {
-                sender: dtx,
-                receiver: drx,
-                context: c,
-                my_key: k,
-                dealer_set: dset,
-                player_set: pset,
-                prior_share: None,
-                prior_att_share: None,
-                round: 0,
-                namespace: nsc,
-                previous: None,
-                previous_att: None,
-                phase_timeout: PHASE_TIMEOUT,
-                agreement: LocalAgreement,
-                store: common::MemShareStore::default(),
-                keep: 2,
-                min_acks: 0,
-            }
-            .run()
-        }));
+        let (k, dset, pset, nsc) = (
+            key.clone(),
+            node_set.clone(),
+            node_set.clone(),
+            dkg_ns.clone(),
+        );
+        dkg_handles.push(
+            context
+                .child("dkg")
+                .with_attribute("node", idx)
+                .spawn(move |c| {
+                    Ceremony {
+                        sender: dtx,
+                        receiver: drx,
+                        context: c,
+                        my_key: k,
+                        dealer_set: dset,
+                        player_set: pset,
+                        prior_share: None,
+                        prior_att_share: None,
+                        round: 0,
+                        namespace: nsc,
+                        previous: None,
+                        previous_att: None,
+                        phase_timeout: PHASE_TIMEOUT,
+                        agreement: LocalAgreement,
+                        store: common::MemShareStore::default(),
+                        keep: 2,
+                        min_acks: 0,
+                    }
+                    .run()
+                }),
+        );
     }
     let mut shares: Vec<DkgShare> = Vec::with_capacity(N);
     for h in dkg_handles {
-        shares.push(h.await.expect("gen-0 DKG task joined").expect("gen-0 DKG ok"));
+        shares.push(
+            h.await
+                .expect("gen-0 DKG task joined")
+                .expect("gen-0 DKG ok"),
+        );
     }
 
     // ---- now start the always-on unified FS engines (one per node) ----
@@ -268,8 +293,12 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         .enumerate()
         .map(|(i, pk)| (i as u32, format!("node-{i}"), pk))
         .collect();
-    let members: Vec<(ed25519::PublicKey, u32)> =
-        node_set.iter().cloned().enumerate().map(|(i, pk)| (pk, i as u32)).collect();
+    let members: Vec<(ed25519::PublicKey, u32)> = node_set
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, pk)| (pk, i as u32))
+        .collect();
 
     // ---- per node: the ONE merged Evaluate actor (share installed Live) + its mailbox.
     // Node 0's `CombineHandle` is kept: it is the front door that computes every `F` below,
@@ -351,26 +380,33 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
             next_epoch_floor: 0, // nothing recovered — a fresh scenario
         };
         let initial = std::collections::BTreeMap::from([(EPOCH, common::to_round_output(share))]);
-        context.child("keyring").with_attribute("node", idx).spawn(move |c| async move {
-            let dkg = common::CeremonyRound { ctx: c.child("dkg_round"), store: common::MemShareStore::default(), keep: 2 };
-            KeyringDriver {
-                ctx: c,
-                fs_handle: handle,
-                keyring_sender: rtx,
-                keyring_receiver: rrx,
-                sink: common::EvalSink(mailbox),
-                dkg,
-                params,
-                initial,
-                // The gen-0 ceremonies above ran externally (LocalAgreement, before the
-                // engines) — this scenario exercises exactly the reshare path.
-                boot: None,
-                stray: (), // no durable transcripts to serve in this harness
-                signer: (), // successor certification is exercised by the rollover gate
-            }
-            .run()
-            .await
-        });
+        context
+            .child("keyring")
+            .with_attribute("node", idx)
+            .spawn(move |c| async move {
+                let dkg = common::CeremonyRound {
+                    ctx: c.child("dkg_round"),
+                    store: common::MemShareStore::default(),
+                    keep: 2,
+                };
+                KeyringDriver {
+                    ctx: c,
+                    fs_handle: handle,
+                    keyring_sender: rtx,
+                    keyring_receiver: rrx,
+                    sink: common::EvalSink(mailbox),
+                    dkg,
+                    params,
+                    initial,
+                    // The gen-0 ceremonies above ran externally (LocalAgreement, before the
+                    // engines) — this scenario exercises exactly the reshare path.
+                    boot: None,
+                    stray: (),  // no durable transcripts to serve in this harness
+                    signer: (), // successor certification is exercised by the rollover gate
+                }
+                .run()
+                .await
+            });
     }
 
     // ---- generation 1: the directory advances to gen-1 with the SAME PK_e ----
@@ -379,8 +415,13 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
         "directory never advanced to generation 1"
     );
     let dir = fs_handles[0].directory().await.expect("directory");
-    let g1 = dir.get_generation(EPOCH, 1, opens_day).expect("gen-1 record present");
-    assert_eq!(g1.pk_e, pk_e, "reshare CHANGED PK_e — k_e was not preserved across the bump");
+    let g1 = dir
+        .get_generation(EPOCH, 1, opens_day)
+        .expect("gen-1 record present");
+    assert_eq!(
+        g1.pk_e, pk_e,
+        "reshare CHANGED PK_e — k_e was not preserved across the bump"
+    );
 
     // ---- F1 == F0: F is generation-invariant. The need=N gather (pinned to the latest
     // generation) takes a shard from EVERY node, so a successful compute also proves every
@@ -390,7 +431,10 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
     let f1 = compute_fingerprint(&context, &backend)
         .await
         .expect("F1 must compute after the reshare (all N nodes serve the new generation)");
-    assert_eq!(f1, f0, "fingerprint changed across a reshare — F is not generation-invariant");
+    assert_eq!(
+        f1, f0,
+        "fingerprint changed across a reshare — F is not generation-invariant"
+    );
 
     // ---- retention: after > keep generations, only the last keep are retained ----
     assert!(
@@ -400,12 +444,22 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
     let dir = fs_handles[0].directory().await.expect("directory"); // one consistent snapshot
     let latest = dir.latest_generation(EPOCH).expect("a latest generation");
     let gens = dir.list_generations(EPOCH);
-    assert_eq!(gens.len() as u32, keep, "retained {} generations, expected exactly N = {keep}", gens.len());
+    assert_eq!(
+        gens.len() as u32,
+        keep,
+        "retained {} generations, expected exactly N = {keep}",
+        gens.len()
+    );
     let expected: Vec<u32> = ((latest + 1 - keep)..=latest).collect();
-    assert_eq!(gens, expected, "retention window is not the last N generations (latest = {latest})");
+    assert_eq!(
+        gens, expected,
+        "retention window is not the last N generations (latest = {latest})"
+    );
     // Every retained generation carries the SAME PK_e (all are shares of the one k_e).
     for g in &gens {
-        let rec = dir.get_generation(EPOCH, *g, opens_day).expect("retained gen record");
+        let rec = dir
+            .get_generation(EPOCH, *g, opens_day)
+            .expect("retained gen record");
         assert_eq!(rec.pk_e, pk_e, "generation {g} has a different PK_e");
     }
     // Still the same fingerprint after many share refreshes — the need=N gather across the
@@ -419,7 +473,10 @@ async fn reshare_scenario(mut context: deterministic::Context, namespace: Vec<u8
 /// Compute the fingerprint for [`PROBE`] via node 0's front door, retrying across the reshare
 /// crossover (a host may briefly pin a generation not yet held by all N nodes → gather times
 /// out; a client retries). `None` if it never succeeds within the budget.
-async fn compute_fingerprint<S, E>(ctx: &E, backend: &DirectGateway<S, E>) -> Option<Vec<ark_bn254::Fr>>
+async fn compute_fingerprint<S, E>(
+    ctx: &E,
+    backend: &DirectGateway<S, E>,
+) -> Option<Vec<ark_bn254::Fr>>
 where
     S: commonware_p2p::Sender<PublicKey = ed25519::PublicKey>,
     E: Spawner + Clock + Send + Sync + 'static,
@@ -436,7 +493,11 @@ where
 /// Poll the directory until its latest finalized generation reaches `target` (or the budget runs
 /// out). Sleeps between polls so the deterministic runtime advances virtual time (letting the
 /// engines produce blocks and the drivers run their reshare rounds).
-async fn wait_for_generation<E>(ctx: &E, handle: &fp_consensus::FsMailbox<Suite>, target: u32) -> bool
+async fn wait_for_generation<E>(
+    ctx: &E,
+    handle: &fp_consensus::FsMailbox<Suite>,
+    target: u32,
+) -> bool
 where
     E: Clock,
 {

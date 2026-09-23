@@ -12,34 +12,32 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use commonware_cryptography::bls12381::dkg::feldman_desmedt::{
-    Dealer, DealerPrivMsg, DealerPubMsg, Info, Player, SignedDealerLog, Verdict,
+    Dealer, DealerPrivMsg, DealerPubMsg, Info, Player, Reveal, SignedDealerLog,
 };
-use num_traits::ToPrimitive;
 use commonware_cryptography::bls12381::primitives::sharing::Mode;
 use commonware_cryptography::ed25519;
 use commonware_cryptography::Signer;
 use commonware_math::algebra::Random as _;
-use commonware_p2p::simulated::{
-    Config as NetConfig, Link, Network,
-};
+use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Supervisor};
+use num_traits::ToPrimitive;
 
+use bytes::Bytes;
 use commonware_codec::{DecodeExt, Encode};
 use commonware_utils::ordered::Set;
-use bytes::Bytes;
+use commonware_utils::{N3f1, Participant};
 use futures::FutureExt as _;
-use commonware_utils::{Participant, N3f1};
 
-use fp_state::management::{canonical_window, EpochDirectory};
-use fp_state::management::dkg::{DealtKey, LocalCommittee};
 use fp_core::{csprng, EpochStatus, FpSuite, Point, PsoFpV1, Scalar, Share};
+use fp_state::management::dkg::{DealtKey, LocalCommittee};
+use fp_state::management::{canonical_window, EpochDirectory};
 
 use crate::dkg::{digest32, log_unfinalizable, Unfinalizable};
 use crate::frame::Frame;
 use crate::{
-    directory_refresh_channel, Ceremony, DirectGateway, DirectoryClient, DirectoryServer,
-    DkgError, DkgOutput, DkgShare, GatewayClient, ShareStore,
+    directory_refresh_channel, Ceremony, DirectGateway, DirectoryClient, DirectoryServer, DkgError,
+    DkgOutput, DkgShare, GatewayClient, ShareStore,
 };
 use fp_state::management::{DkgAgreement, LocalAgreement, QualifiedLogs};
 
@@ -48,8 +46,15 @@ type Var = <Suite as FpSuite>::Variant;
 type Client = GatewayClient;
 
 /// `(endpoint PK, share index)` membership built from the dealt key.
-fn members(node_pks: &[ed25519::PublicKey], dealt: &DealtKey<Suite>) -> Vec<(ed25519::PublicKey, u32)> {
-    node_pks.iter().cloned().zip(dealt.shares.iter().map(|s| s.index.get())).collect()
+fn members(
+    node_pks: &[ed25519::PublicKey],
+    dealt: &DealtKey<Suite>,
+) -> Vec<(ed25519::PublicKey, u32)> {
+    node_pks
+        .iter()
+        .cloned()
+        .zip(dealt.shares.iter().map(|s| s.index.get()))
+        .collect()
 }
 
 /// A Byzantine node: echoes the blinded points back as "shards" — structurally
@@ -60,10 +65,22 @@ where
     R: Receiver<PublicKey = ed25519::PublicKey>,
 {
     while let Ok((from, buf)) = receiver.recv().await {
-        let Ok(Frame::Evaluate { rid, points, .. }) = Frame::decode(buf.as_ref()) else { continue };
+        let Ok(Frame::Evaluate { rid, points, .. }) = Frame::decode(buf.as_ref()) else {
+            continue;
+        };
         // Echo the blinded points back as "shards": valid G1 points (they decode fine on the
         // gateway) that fail the per-shard verify. Shards are raw bytes now, so echo directly.
-        sender.send(Recipients::One(from), Frame::Shards { rid, node_id: 999, generation: 0, shards: points }.encode(), false);
+        sender.send(
+            Recipients::One(from),
+            Frame::Shards {
+                rid,
+                node_id: 999,
+                generation: 0,
+                shards: points,
+            }
+            .encode(),
+            false,
+        );
     }
 }
 
@@ -74,10 +91,18 @@ type Handle = crate::CombineHandle<SimSender, deterministic::Context>;
 
 /// Start the simulated network over `peers` (links are added separately, after every peer
 /// has registered its channel).
-async fn sim_network(context: &mut deterministic::Context, peers: &[ed25519::PublicKey]) -> SimOracle {
+async fn sim_network(
+    context: &mut deterministic::Context,
+    peers: &[ed25519::PublicKey],
+) -> SimOracle {
     let (network, oracle) = Network::new_with_peers(
         context.child("net"),
-        NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+        NetConfig {
+            max_size: 1 << 20,
+            disconnect_on_block: true,
+            tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+            max_peers_per_set: commonware_utils::NZUsize!(64),
+        },
         peers.to_vec(),
     )
     .await;
@@ -87,11 +112,18 @@ async fn sim_network(context: &mut deterministic::Context, peers: &[ed25519::Pub
 
 /// Fully connect every pair of `peers`.
 async fn link_all(oracle: &SimOracle, peers: &[ed25519::PublicKey]) {
-    let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+    let link = Link {
+        latency: Duration::from_millis(10),
+        jitter: Duration::from_millis(1),
+        success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+    };
     for a in peers {
         for b in peers {
             if a != b {
-                oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                oracle
+                    .add_link(a.clone(), b.clone(), link.clone())
+                    .await
+                    .unwrap();
             }
         }
     }
@@ -110,13 +142,22 @@ struct MemSeals {
 
 impl MemSeals {
     /// A host holding one sealed record for `ctx`, with the pinned attester/attempt pair.
-    fn one(ctx: [u8; 32], record: fp_state::dedup::SealRecord) -> std::sync::Arc<dyn crate::SealLookup> {
-        std::sync::Arc::new(Self { seals: std::collections::BTreeMap::from([(ctx, record)]), ..Default::default() })
+    fn one(
+        ctx: [u8; 32],
+        record: fp_state::dedup::SealRecord,
+    ) -> std::sync::Arc<dyn crate::SealLookup> {
+        std::sync::Arc::new(Self {
+            seals: std::collections::BTreeMap::from([(ctx, record)]),
+            ..Default::default()
+        })
     }
 
     /// A host whose directory holds these `(epoch, digest)` entries.
     fn entries(entries: &[(u32, [u8; 32])]) -> std::sync::Arc<dyn crate::SealLookup> {
-        std::sync::Arc::new(Self { entries: entries.iter().copied().collect(), ..Default::default() })
+        std::sync::Arc::new(Self {
+            entries: entries.iter().copied().collect(),
+            ..Default::default()
+        })
     }
 }
 
@@ -126,7 +167,11 @@ impl crate::SealLookup for MemSeals {
         ctx: fp_state::dedup::LoaderContext,
         pool_epoch: u32,
     ) -> futures::future::BoxFuture<'_, Option<fp_state::dedup::SealRecord>> {
-        let found = self.seals.get(ctx.as_bytes()).copied().filter(|r| r.fs_epoch == pool_epoch);
+        let found = self
+            .seals
+            .get(ctx.as_bytes())
+            .copied()
+            .filter(|r| r.fs_epoch == pool_epoch);
         Box::pin(async move { found })
     }
 
@@ -168,7 +213,10 @@ async fn start_merged(
 ) -> (crate::EvalMailbox, Handle) {
     // No seal state: the host answers `"Q"` normally and no `"H"` at all, which is what
     // every test but the seal-handle ones is about.
-    start_merged_with_seals(context, oracle, me, node, epoch, dealt, members, need, timeout, None).await
+    start_merged_with_seals(
+        context, oracle, me, node, epoch, dealt, members, need, timeout, None,
+    )
+    .await
 }
 
 /// [`start_merged`] for a host that also holds finalized seal state — the source its `"H"`
@@ -210,9 +258,19 @@ async fn start_merged_with_seals(
 
 /// A share ring holding exactly one `(epoch, generation)` pair of shares — member `i`'s
 /// OPRF and attestation shares of `dealt` — installed `Live`.
-fn share_ring(epoch: u32, generation: u32, dealt: &DealtKey<Suite>, i: usize) -> fp_node::FpNode<Suite> {
+fn share_ring(
+    epoch: u32,
+    generation: u32,
+    dealt: &DealtKey<Suite>,
+    i: usize,
+) -> fp_node::FpNode<Suite> {
     let mut node = fp_node::FpNode::<Suite>::new();
-    node.install_epoch(epoch, generation, dealt.shares[i].clone(), EpochStatus::Live);
+    node.install_epoch(
+        epoch,
+        generation,
+        dealt.shares[i].clone(),
+        EpochStatus::Live,
+    );
     node.install_att_share(epoch, generation, dealt.att_shares[i].clone());
     node
 }
@@ -233,24 +291,35 @@ where
     Fut: std::future::Future<Output = ()> + Send,
 {
     assert!(live >= 1, "host 0 serves the client's \"C\" round");
-    assert_ne!(byzantine, Some(0), "host 0 is the aggregator, not a committee liar");
+    assert_ne!(
+        byzantine,
+        Some(0),
+        "host 0 is the aggregator, not a committee liar"
+    );
     let executor = deterministic::Runner::timed(Duration::from_secs(300));
     executor.start(move |mut context| async move {
         let epoch = 1u32;
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
-        let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n)
+            .unwrap()
+            .dealt_key();
+        let need = dealt.sharing.required() as usize;
         let pk_e = *dealt.sharing.public();
 
         // No gateway identity: the aggregator IS host 0. One key, one address per host.
-        let node_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let node_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let client_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let mut peers = node_pks.clone();
         peers.push(client_pk.clone());
 
         let oracle = sim_network(&mut context, &peers).await;
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let (client_tx, client_rx) = oracle.control(client_pk.clone()).register(0, quota).await.unwrap();
+        let (client_tx, client_rx) = oracle
+            .control(client_pk.clone())
+            .register(0, quota)
+            .await
+            .unwrap();
 
         // The committee: one merged Evaluate actor per host.
         let mem = members(&node_pks, &dealt);
@@ -406,18 +475,28 @@ fn parallel_evaluate_matches_serial() {
     let executor = deterministic::Runner::timed(Duration::from_secs(30));
     executor.start(|mut context| async move {
         let epoch = 1u32;
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", 4).unwrap().dealt_key();
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", 4)
+            .unwrap()
+            .dealt_key();
         let mut node = fp_node::FpNode::<Suite>::new();
         node.install_epoch(epoch, 0, dealt.shares[0].clone(), EpochStatus::Live);
 
         // 200 points is well above the parallel threshold (64), so this exercises the
         // rayon path (and would catch any order scramble or cross-thread corruption).
-        let batch: Vec<_> = (0..200usize).map(|k| Suite::h1(format!("parallel-correctness {k}").as_bytes())).collect();
+        let batch: Vec<_> = (0..200usize)
+            .map(|k| Suite::h1(format!("parallel-correctness {k}").as_bytes()))
+            .collect();
         let parallel = node.evaluate(epoch, 0, &batch).unwrap();
-        let serial: Vec<_> = batch.iter().map(|b| Suite::node_eval(&dealt.shares[0], b).value).collect();
+        let serial: Vec<_> = batch
+            .iter()
+            .map(|b| Suite::node_eval(&dealt.shares[0], b).value)
+            .collect();
 
         assert_eq!(parallel.shards.len(), batch.len());
-        assert_eq!(parallel.shards, serial, "parallel evaluate must equal serial, in request order");
+        assert_eq!(
+            parallel.shards, serial,
+            "parallel evaluate must equal serial, in request order"
+        );
     });
 }
 
@@ -460,11 +539,19 @@ fn bench_compressed_vs_uncompressed_decode() {
     run("subgroup check only (validate)", &|| {
         std::hint::black_box(sig.validate(true).is_ok());
     });
-    run("FULL compressed decode (sqrt + subgroup)  [current]", &|| {
-        std::hint::black_box(Signature::uncompress(&comp).unwrap().validate(true).is_ok());
-    });
+    run(
+        "FULL compressed decode (sqrt + subgroup)  [current]",
+        &|| {
+            std::hint::black_box(Signature::uncompress(&comp).unwrap().validate(true).is_ok());
+        },
+    );
     run("FULL uncompressed decode (subgroup, no sqrt)", &|| {
-        std::hint::black_box(Signature::deserialize(&uncomp).unwrap().validate(true).is_ok());
+        std::hint::black_box(
+            Signature::deserialize(&uncomp)
+                .unwrap()
+                .validate(true)
+                .is_ok(),
+        );
     });
 }
 
@@ -481,8 +568,10 @@ fn bench_oprf_pipeline_stages() {
     let executor = deterministic::Runner::timed(Duration::from_secs(300));
     executor.start(|mut context| async move {
         let n = 4usize;
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
-        let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize; // t
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n)
+            .unwrap()
+            .dealt_key();
+        let need = dealt.sharing.required() as usize; // t
         let pk_e = *dealt.sharing.public();
 
         // One representative point through the whole pipeline (op cost is input-independent).
@@ -490,7 +579,12 @@ fn bench_oprf_pipeline_stages() {
         let p = Suite::h1(&preimage);
         let rho = Scalar::random(&mut context);
         let b = Suite::blind(&p, &rho);
-        let partials: Vec<_> = dealt.shares.iter().take(need).map(|s| Suite::node_eval(s, &b)).collect();
+        let partials: Vec<_> = dealt
+            .shares
+            .iter()
+            .take(need)
+            .map(|s| Suite::node_eval(s, &b))
+            .collect();
         let sigma = Suite::combine(&dealt.sharing, &partials).unwrap();
         let unblinded = Suite::unblind(&sigma, &rho);
         let comp = Suite::compress(&sigma); // a shard's wire bytes (for the decode stage)
@@ -530,7 +624,11 @@ fn bench_oprf_pipeline_stages() {
                 std::hint::black_box(Suite::verify_combined_batch(&pk_e, &bb, &ss, &mut rng));
             }
             let per_pt = t.elapsed().as_secs_f64() * 1e6 / (biters * m as u64) as f64;
-            eprintln!("  {:<40} {per_pt:>8.2} µs/pt  ({:>10.0}/s)  [batched, {m} pts]", "verify BATCHED (amortized/pt)", 1e6 / per_pt);
+            eprintln!(
+                "  {:<40} {per_pt:>8.2} µs/pt  ({:>10.0}/s)  [batched, {m} pts]",
+                "verify BATCHED (amortized/pt)",
+                1e6 / per_pt
+            );
         }
         run("unblind ([rho^-1]sigma)", &|| {
             std::hint::black_box(Suite::unblind(&sigma, &rho));
@@ -552,7 +650,9 @@ fn bench_oprf_pipeline_stages() {
         eprintln!("  -- front-door PARALLELIZED (amortized/pt across cores) --");
         {
             let m = 1000usize;
-            let pres: Vec<Vec<u8>> = (0..m).map(|k| format!("bench parallel {k}").into_bytes()).collect();
+            let pres: Vec<Vec<u8>> = (0..m)
+                .map(|k| format!("bench parallel {k}").into_bytes())
+                .collect();
             let combined = vec![sigma; m];
             let rhos = vec![rho; m];
             let biters = 20u64;
@@ -561,20 +661,34 @@ fn bench_oprf_pipeline_stages() {
                 std::hint::black_box(crate::oprf::blind_batch(&pres));
             }
             let per = t.elapsed().as_secs_f64() * 1e6 / (biters * m as u64) as f64;
-            eprintln!("  {:<40} {per:>8.2} µs/pt  ({:>10.0}/s)  [PAR, {m} pts]", "blind_batch (h1+blind)", 1e6 / per);
+            eprintln!(
+                "  {:<40} {per:>8.2} µs/pt  ({:>10.0}/s)  [PAR, {m} pts]",
+                "blind_batch (h1+blind)",
+                1e6 / per
+            );
             let t = Instant::now();
             for _ in 0..biters {
                 std::hint::black_box(crate::oprf::unblind_finalize(&combined, &rhos).unwrap());
             }
             let per = t.elapsed().as_secs_f64() * 1e6 / (biters * m as u64) as f64;
-            eprintln!("  {:<40} {per:>8.2} µs/pt  ({:>10.0}/s)  [PAR, {m} pts]", "unblind_finalize", 1e6 / per);
-            let raw: Vec<_> = (0..m).map(|_| crate::frame::compress_point(&sigma)).collect();
+            eprintln!(
+                "  {:<40} {per:>8.2} µs/pt  ({:>10.0}/s)  [PAR, {m} pts]",
+                "unblind_finalize",
+                1e6 / per
+            );
+            let raw: Vec<_> = (0..m)
+                .map(|_| crate::frame::compress_point(&sigma))
+                .collect();
             let t = Instant::now();
             for _ in 0..biters {
                 std::hint::black_box(crate::frame::decode_points(&raw));
             }
             let per = t.elapsed().as_secs_f64() * 1e6 / (biters * m as u64) as f64;
-            eprintln!("  {:<40} {per:>8.2} µs/pt  ({:>10.0}/s)  [PAR, {m} pts]", "shard-decode (subgroup)", 1e6 / per);
+            eprintln!(
+                "  {:<40} {per:>8.2} µs/pt  ({:>10.0}/s)  [PAR, {m} pts]",
+                "shard-decode (subgroup)",
+                1e6 / per
+            );
         }
     });
 }
@@ -587,8 +701,10 @@ fn batched_verify_accepts_valid_rejects_tampered() {
     let executor = deterministic::Runner::timed(Duration::from_secs(30));
     executor.start(|mut context| async move {
         let n = 4usize;
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
-        let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n)
+            .unwrap()
+            .dealt_key();
+        let need = dealt.sharing.required() as usize;
         let pk_e = *dealt.sharing.public();
         let mut rng = csprng();
 
@@ -599,47 +715,90 @@ fn batched_verify_accepts_valid_rejects_tampered() {
             let p = Suite::h1(format!("batch-verify tx {k}").as_bytes());
             let rho = Scalar::random(&mut context);
             let b = Suite::blind(&p, &rho);
-            let partials: Vec<_> = dealt.shares.iter().take(need).map(|s| Suite::node_eval(s, &b)).collect();
+            let partials: Vec<_> = dealt
+                .shares
+                .iter()
+                .take(need)
+                .map(|s| Suite::node_eval(s, &b))
+                .collect();
             sigmas.push(Suite::combine(&dealt.sharing, &partials).unwrap());
             blinded.push(b);
         }
 
         // Valid batch → accepted, and consistent with the per-point check.
-        assert!(Suite::verify_combined_batch(&pk_e, &blinded, &sigmas, &mut rng), "valid batch must verify");
-        assert!((0..m).all(|j| Suite::verify_combined(&pk_e, &blinded[j], &sigmas[j])), "per-point sanity");
+        assert!(
+            Suite::verify_combined_batch(&pk_e, &blinded, &sigmas, &mut rng),
+            "valid batch must verify"
+        );
+        assert!(
+            (0..m).all(|j| Suite::verify_combined(&pk_e, &blinded[j], &sigmas[j])),
+            "per-point sanity"
+        );
 
         // Tamper ONE σ (wrong point) → the batch MUST reject. Repeat a few times so a
         // fluke random-coefficient pass would be caught.
         let mut bad = sigmas.clone();
         bad[17] = sigmas[3];
-        assert!(!Suite::verify_combined(&pk_e, &blinded[17], &bad[17]), "tampered σ fails per-point");
+        assert!(
+            !Suite::verify_combined(&pk_e, &blinded[17], &bad[17]),
+            "tampered σ fails per-point"
+        );
         for _ in 0..8 {
-            assert!(!Suite::verify_combined_batch(&pk_e, &blinded, &bad, &mut rng), "tampered σ must be caught");
+            assert!(
+                !Suite::verify_combined_batch(&pk_e, &blinded, &bad, &mut rng),
+                "tampered σ must be caught"
+            );
         }
 
         // Length mismatch → reject; empty → vacuously ok.
-        assert!(!Suite::verify_combined_batch(&pk_e, &blinded, &sigmas[..m - 1], &mut rng), "length mismatch");
-        assert!(Suite::verify_combined_batch(&pk_e, &[], &[], &mut rng), "empty batch is ok");
+        assert!(
+            !Suite::verify_combined_batch(&pk_e, &blinded, &sigmas[..m - 1], &mut rng),
+            "length mismatch"
+        );
+        assert!(
+            Suite::verify_combined_batch(&pk_e, &[], &[], &mut rng),
+            "empty batch is ok"
+        );
     });
 }
 
 fn reference_f(dealt: &DealtKey<Suite>, need: usize, bytes: &[u8]) -> ark_bn254::Fr {
     let p = Suite::h1(bytes);
-    let parts: Vec<_> = dealt.shares.iter().take(need).map(|s| Suite::node_eval(s, &p)).collect();
+    let parts: Vec<_> = dealt
+        .shares
+        .iter()
+        .take(need)
+        .map(|s| Suite::node_eval(s, &p))
+        .collect();
     Suite::finalize(&Suite::combine(&dealt.sharing, &parts).unwrap()).unwrap()
 }
 
 #[test]
 fn fingerprint_batch_matches_reference() {
-    harness(4, None, 4, Duration::from_secs(5), |client, dealt, need| async move {
-        let pre = vec![b"PSO-FP-v1 sample A".to_vec(), b"PSO-FP-v1 sample B".to_vec()];
-        let got = client.fingerprint_batch(1, pre.clone()).await.expect("p2p OPRF via gateway");
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0], reference_f(&dealt, need, &pre[0]), "F mismatch (A)");
-        assert_eq!(got[1], reference_f(&dealt, need, &pre[1]), "F mismatch (B)");
-        assert_ne!(got[0], got[1]);
-        assert!(client.fingerprint_batch(2, pre).await.is_err(), "wrong epoch rejected");
-    });
+    harness(
+        4,
+        None,
+        4,
+        Duration::from_secs(5),
+        |client, dealt, need| async move {
+            let pre = vec![
+                b"PSO-FP-v1 sample A".to_vec(),
+                b"PSO-FP-v1 sample B".to_vec(),
+            ];
+            let got = client
+                .fingerprint_batch(1, pre.clone())
+                .await
+                .expect("p2p OPRF via gateway");
+            assert_eq!(got.len(), 2);
+            assert_eq!(got[0], reference_f(&dealt, need, &pre[0]), "F mismatch (A)");
+            assert_eq!(got[1], reference_f(&dealt, need, &pre[1]), "F mismatch (B)");
+            assert_ne!(got[0], got[1]);
+            assert!(
+                client.fingerprint_batch(2, pre).await.is_err(),
+                "wrong epoch rejected"
+            );
+        },
+    );
 }
 
 /// Exercises the PARALLEL front-door + gateway path (blind, gather-combine, unblind+
@@ -650,17 +809,31 @@ fn fingerprint_batch_matches_reference() {
 /// must be identical to the reference.
 #[test]
 fn parallel_frontdoor_gateway_matches_reference() {
-    harness(4, None, 4, Duration::from_secs(60), |client, dealt, need| async move {
-        for m in [63usize, 64, 200] {
-            let pre: Vec<Vec<u8>> =
-                (0..m).map(|k| format!("PSO-FP parallel-path tx #{k}").into_bytes()).collect();
-            let got = client.fingerprint_batch(1, pre.clone()).await.expect("parallel-path OPRF via gateway");
-            assert_eq!(got.len(), m, "len at m={m}");
-            for (j, p) in pre.iter().enumerate() {
-                assert_eq!(got[j], reference_f(&dealt, need, p), "F[{j}] misaligned/incorrect at m={m}");
+    harness(
+        4,
+        None,
+        4,
+        Duration::from_secs(60),
+        |client, dealt, need| async move {
+            for m in [63usize, 64, 200] {
+                let pre: Vec<Vec<u8>> = (0..m)
+                    .map(|k| format!("PSO-FP parallel-path tx #{k}").into_bytes())
+                    .collect();
+                let got = client
+                    .fingerprint_batch(1, pre.clone())
+                    .await
+                    .expect("parallel-path OPRF via gateway");
+                assert_eq!(got.len(), m, "len at m={m}");
+                for (j, p) in pre.iter().enumerate() {
+                    assert_eq!(
+                        got[j],
+                        reference_f(&dealt, need, p),
+                        "F[{j}] misaligned/incorrect at m={m}"
+                    );
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 /// A fast Byzantine host returning bad shards is dropped by the gathering host
@@ -668,16 +841,30 @@ fn parallel_frontdoor_gateway_matches_reference() {
 /// host 0's own in-process shard plus hosts 2 and 3.
 #[test]
 fn byzantine_node_is_dropped() {
-    harness(4, Some(1), 4, Duration::from_secs(5), |client, dealt, need| async move {
-        // A multi-point batch: the liar's whole shard vector must fail the BATCHED
-        // per-node verify (one pairing over all points) so the node is dropped.
-        let pre: Vec<Vec<u8>> =
-            (0..5).map(|k| format!("PSO-FP-v1 with one liar #{k}").into_bytes()).collect();
-        let got = client.fingerprint_batch(1, pre.clone()).await.expect("survives one Byzantine node");
-        for (j, p) in pre.iter().enumerate() {
-            assert_eq!(got[j], reference_f(&dealt, need, p), "Byzantine node must not change F[{j}]");
-        }
-    });
+    harness(
+        4,
+        Some(1),
+        4,
+        Duration::from_secs(5),
+        |client, dealt, need| async move {
+            // A multi-point batch: the liar's whole shard vector must fail the BATCHED
+            // per-node verify (one pairing over all points) so the node is dropped.
+            let pre: Vec<Vec<u8>> = (0..5)
+                .map(|k| format!("PSO-FP-v1 with one liar #{k}").into_bytes())
+                .collect();
+            let got = client
+                .fingerprint_batch(1, pre.clone())
+                .await
+                .expect("survives one Byzantine node");
+            for (j, p) in pre.iter().enumerate() {
+                assert_eq!(
+                    got[j],
+                    reference_f(&dealt, need, p),
+                    "Byzantine node must not change F[{j}]"
+                );
+            }
+        },
+    );
 }
 
 /// The **seal-handle round** over the real committee (N=4 on the deterministic runtime,
@@ -700,10 +887,13 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_att() {
         let epoch = 1u32;
         let ctx = [0xC7u8; 32];
         let record = test_seal_record(20_331);
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"seal-handle", n).unwrap().dealt_key();
-        let need = dealt.sharing.required::<N3f1>() as usize;
-        let node_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"seal-handle", n)
+            .unwrap()
+            .dealt_key();
+        let need = dealt.sharing.required() as usize;
+        let node_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let oracle = sim_network(&mut context, &node_pks).await;
         let mem = members(&node_pks, &dealt);
 
@@ -744,19 +934,41 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_att() {
             epoch,
             record.worldwide_day,
         );
-        let (sig, pk_att) = gateway.sign_seal_handle(epoch, &ctx, record.fs_epoch, &msg).await.expect("seal-handle round");
+        let (sig, pk_att) = gateway
+            .sign_seal_handle(epoch, &ctx, record.fs_epoch, &msg)
+            .await
+            .expect("seal-handle round");
 
-        assert_eq!(pk_att, *dealt.att_sharing.public(), "the round returns the epoch's own PK_att");
+        assert_eq!(
+            pk_att,
+            *dealt.att_sharing.public(),
+            "the round returns the epoch's own PK_att"
+        );
         assert_ne!(pk_att, *dealt.sharing.public(), "never the OPRF key");
-        assert!(Suite::verify_handle(&pk_att, &msg, &sig), "the BDP's pairing check must pass");
-        assert!(!Suite::verify_handle(dealt.sharing.public(), &msg, &sig), "a handle is not a statement under PK_e");
+        assert!(
+            Suite::verify_handle(&pk_att, &msg, &sig),
+            "the BDP's pairing check must pass"
+        );
+        assert!(
+            !Suite::verify_handle(dealt.sharing.public(), &msg, &sig),
+            "a handle is not a statement under PK_e"
+        );
         assert_eq!(Suite::compress(&sig).len(), 48, "compressed G1");
 
         // The distributed round reproduces the direct threshold signature exactly.
-        let parts: Vec<_> =
-            dealt.att_shares.iter().take(need).map(|s| Suite::sign_handle_partial(s, &msg)).collect();
-        let reference = Suite::combine_handle(&dealt.att_sharing, &parts).expect("reference combine");
-        assert_eq!(Suite::compress(&sig), Suite::compress(&reference), "signature != reference");
+        let parts: Vec<_> = dealt
+            .att_shares
+            .iter()
+            .take(need)
+            .map(|s| Suite::sign_handle_partial(s, &msg))
+            .collect();
+        let reference =
+            Suite::combine_handle(&dealt.att_sharing, &parts).expect("reference combine");
+        assert_eq!(
+            Suite::compress(&sig),
+            Suite::compress(&reference),
+            "signature != reference"
+        );
 
         // The signature is over THIS statement only, and no other epoch can be signed for.
         let other = fp_core::handle_message(
@@ -768,8 +980,17 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_att() {
             epoch,
             record.worldwide_day + 1,
         );
-        assert!(!Suite::verify_handle(&pk_att, &other, &sig), "another day must not verify");
-        assert!(gateway.sign_seal_handle(2, &ctx, record.fs_epoch, &msg).await.is_err(), "an unheld epoch cannot be signed");
+        assert!(
+            !Suite::verify_handle(&pk_att, &other, &sig),
+            "another day must not verify"
+        );
+        assert!(
+            gateway
+                .sign_seal_handle(2, &ctx, record.fs_epoch, &msg)
+                .await
+                .is_err(),
+            "an unheld epoch cannot be signed"
+        );
 
         // An UNSEALED cursor: every host looks it up, finds nothing, and stays silent, so the
         // round cannot reach `t` and times out. This is the no-oracle property — a caller
@@ -786,7 +1007,10 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_att() {
             record.worldwide_day,
         );
         assert!(
-            gateway.sign_seal_handle(epoch, &unsealed, record.fs_epoch, &unsealed_msg).await.is_err(),
+            gateway
+                .sign_seal_handle(epoch, &unsealed, record.fs_epoch, &unsealed_msg)
+                .await
+                .is_err(),
             "an unsealed cursor must gather no shards at all"
         );
     });
@@ -803,10 +1027,13 @@ fn sign_entry_round_yields_a_signature_verifiable_under_pk_att() {
         let n = 4usize;
         let epoch = 1u32;
         let digest = [0xD1u8; 32];
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"epoch-entry", n).unwrap().dealt_key();
-        let need = dealt.sharing.required::<N3f1>() as usize;
-        let node_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"epoch-entry", n)
+            .unwrap()
+            .dealt_key();
+        let need = dealt.sharing.required() as usize;
+        let node_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let oracle = sim_network(&mut context, &node_pks).await;
         let mem = members(&node_pks, &dealt);
 
@@ -822,7 +1049,10 @@ fn sign_entry_round_yields_a_signature_verifiable_under_pk_att() {
                 mem.clone(),
                 need,
                 Duration::from_secs(10),
-                Some(MemSeals::entries(&[(epoch + 1, digest), (epoch + 5, digest)])),
+                Some(MemSeals::entries(&[
+                    (epoch + 1, digest),
+                    (epoch + 5, digest),
+                ])),
             )
             .await;
             drop(mailbox);
@@ -833,23 +1063,50 @@ fn sign_entry_round_yields_a_signature_verifiable_under_pk_att() {
         link_all(&oracle, &node_pks).await;
 
         let gateway = DirectGateway::new(host0.expect("host 0 keeps its gather seam"));
-        let (sig, pk_att) = gateway.sign_epoch_entry(epoch, epoch + 1, &digest).await.expect("entry round");
+        let (sig, pk_att) = gateway
+            .sign_epoch_entry(epoch, epoch + 1, &digest)
+            .await
+            .expect("entry round");
         assert_eq!(pk_att, *dealt.att_sharing.public());
-        assert!(Suite::verify_handle(&pk_att, &digest, &sig), "verifies under PK_att(1) over the digest");
-        assert!(!Suite::verify_handle(dealt.sharing.public(), &digest, &sig), "never under the OPRF key");
-        let parts: Vec<_> =
-            dealt.att_shares.iter().take(need).map(|s| Suite::sign_handle_partial(s, &digest)).collect();
-        let reference = Suite::combine_handle(&dealt.att_sharing, &parts).expect("reference combine");
-        assert_eq!(Suite::compress(&sig), Suite::compress(&reference), "signature != reference");
+        assert!(
+            Suite::verify_handle(&pk_att, &digest, &sig),
+            "verifies under PK_att(1) over the digest"
+        );
+        assert!(
+            !Suite::verify_handle(dealt.sharing.public(), &digest, &sig),
+            "never under the OPRF key"
+        );
+        let parts: Vec<_> = dealt
+            .att_shares
+            .iter()
+            .take(need)
+            .map(|s| Suite::sign_handle_partial(s, &digest))
+            .collect();
+        let reference =
+            Suite::combine_handle(&dealt.att_sharing, &parts).expect("reference combine");
+        assert_eq!(
+            Suite::compress(&sig),
+            Suite::compress(&reference),
+            "signature != reference"
+        );
 
         // A caller with a DIFFERENT reading of the entry gathers shards that do not verify
         // against its point, so it gets nothing — never a signature over its own bytes.
-        assert!(gateway.sign_epoch_entry(epoch, epoch + 1, &[0xD2; 32]).await.is_err());
+        assert!(gateway
+            .sign_epoch_entry(epoch, epoch + 1, &[0xD2; 32])
+            .await
+            .is_err());
         // An entry every directory holds but that is NOT epoch e's successor: every host stays
         // silent — the epoch-e share signs entry(e+1) and nothing else.
-        assert!(gateway.sign_epoch_entry(epoch, epoch + 5, &digest).await.is_err());
+        assert!(gateway
+            .sign_epoch_entry(epoch, epoch + 5, &digest)
+            .await
+            .is_err());
         // An epoch no directory establishes: every host stays silent.
-        assert!(gateway.sign_epoch_entry(epoch, epoch + 2, &digest).await.is_err());
+        assert!(gateway
+            .sign_epoch_entry(epoch, epoch + 2, &digest)
+            .await
+            .is_err());
     });
 }
 
@@ -875,10 +1132,13 @@ fn a_record_certified_under_another_epoch_is_not_signed_again() {
             }),
             ..test_seal_record(20_331)
         };
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"seal-handle-2", n).unwrap().dealt_key();
-        let need = dealt.sharing.required::<N3f1>() as usize;
-        let node_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"seal-handle-2", n)
+            .unwrap()
+            .dealt_key();
+        let need = dealt.sharing.required() as usize;
+        let node_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let oracle = sim_network(&mut context, &node_pks).await;
         let mem = members(&node_pks, &dealt);
 
@@ -915,7 +1175,10 @@ fn a_record_certified_under_another_epoch_is_not_signed_again() {
             record.worldwide_day,
         );
         assert!(
-            gateway.sign_seal_handle(epoch, &ctx, record.fs_epoch, &msg).await.is_err(),
+            gateway
+                .sign_seal_handle(epoch, &ctx, record.fs_epoch, &msg)
+                .await
+                .is_err(),
             "a batch already certified under another epoch must not be re-certified under this one"
         );
     });
@@ -931,20 +1194,40 @@ fn directory_get_epoch_over_p2p() {
     executor.start(|mut context| async move {
         let n = 4usize;
         let epoch = 2u32;
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n)
+            .unwrap()
+            .dealt_key();
 
         // Finalize the directory for `epoch` with (node_id, endpoint, ed25519 p2p key) members.
         let mut dir = EpochDirectory::<Suite>::new();
-        let member_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let member_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let dir_members: Vec<(u32, String, ed25519::PublicKey)> = dealt
             .shares
             .iter()
             .enumerate()
-            .map(|(i, s)| (s.index.get(), format!("node-{i}.fp.internal:9000"), member_pks[i].clone()))
+            .map(|(i, s)| {
+                (
+                    s.index.get(),
+                    format!("node-{i}.fp.internal:9000"),
+                    member_pks[i].clone(),
+                )
+            })
             .collect();
         let (opens, expires) = canonical_window(epoch);
-        assert!(dir.finalize_epoch(epoch, 0, &dealt.sharing, &dealt.att_sharing, &dir_members, opens, expires).unwrap().is_yes());
+        assert!(dir
+            .finalize_epoch(
+                epoch,
+                0,
+                &dealt.sharing,
+                &dealt.att_sharing,
+                &dir_members,
+                opens,
+                expires
+            )
+            .unwrap()
+            .is_yes());
 
         // Two peers: the directory server and a querying client.
         let dir_pk = ed25519::PrivateKey::random(&mut context).public_key();
@@ -953,45 +1236,98 @@ fn directory_get_epoch_over_p2p() {
 
         let (network, oracle) = Network::new_with_peers(
             context.child("net"),
-            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            NetConfig {
+                max_size: 1 << 20,
+                disconnect_on_block: true,
+                tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
+            },
             peers.clone(),
         )
         .await;
         network.start();
 
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let (dir_tx, dir_rx) = oracle.control(dir_pk.clone()).register(0, quota).await.unwrap();
-        let (cli_tx, cli_rx) = oracle.control(client_pk.clone()).register(0, quota).await.unwrap();
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
-        oracle.add_link(dir_pk.clone(), client_pk.clone(), link.clone()).await.unwrap();
-        oracle.add_link(client_pk.clone(), dir_pk.clone(), link).await.unwrap();
+        let (dir_tx, dir_rx) = oracle
+            .control(dir_pk.clone())
+            .register(0, quota)
+            .await
+            .unwrap();
+        let (cli_tx, cli_rx) = oracle
+            .control(client_pk.clone())
+            .register(0, quota)
+            .await
+            .unwrap();
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
+        oracle
+            .add_link(dir_pk.clone(), client_pk.clone(), link.clone())
+            .await
+            .unwrap();
+        oracle
+            .add_link(client_pk.clone(), dir_pk.clone(), link)
+            .await
+            .unwrap();
 
-        context.child("dir").spawn(move |_| DirectoryServer::serve_static(dir_tx, dir_rx, dir));
-        let client = DirectoryClient::start(context.child("cli"), dir_pk, Duration::from_secs(5), cli_tx, cli_rx);
+        context
+            .child("dir")
+            .spawn(move |_| DirectoryServer::serve_static(dir_tx, dir_rx, dir));
+        let client = DirectoryClient::start(
+            context.child("cli"),
+            dir_pk,
+            Duration::from_secs(5),
+            cli_tx,
+            cli_rx,
+        );
 
         // A day inside the window → Live, with the full committee published.
         let day = opens + 1;
-        let info = client.fetch(epoch, day).await.expect("directory reachable").expect("epoch finalized");
+        let info = client
+            .fetch(epoch, day)
+            .await
+            .expect("directory reachable")
+            .expect("epoch finalized");
         assert_eq!(info.epoch, epoch);
         assert_eq!(info.status, EpochStatus::Live);
         assert_eq!((info.opens_day, info.expires_day), (opens, expires));
-        assert_eq!(info.pk_e.encode().to_vec(), dealt.sharing.public().encode().to_vec(), "PK_e must round-trip");
+        assert_eq!(
+            info.pk_e.encode().to_vec(),
+            dealt.sharing.public().encode().to_vec(),
+            "PK_e must round-trip"
+        );
         assert_eq!(info.members.len(), n);
         for (m, want_pk) in info.members.iter().zip(member_pks.iter()) {
-            let y = dealt.sharing.partial_public(Participant::new(m.node_id)).unwrap();
-            assert_eq!(m.verification_key.encode().to_vec(), y.encode().to_vec(), "Y_i must round-trip");
+            let y = dealt
+                .sharing
+                .partial_public(Participant::new(m.node_id))
+                .unwrap();
+            assert_eq!(
+                m.verification_key.encode().to_vec(),
+                y.encode().to_vec(),
+                "Y_i must round-trip"
+            );
             assert!(m.endpoint.starts_with("node-") && m.endpoint.ends_with(":9000"));
             assert_eq!(&m.p2p_key, want_pk, "the ed25519 p2p key must round-trip");
         }
         // The served sharing reconstructs PK_e (a light node combines against it).
-        assert_eq!(info.sharing.public().encode().to_vec(), dealt.sharing.public().encode().to_vec());
+        assert_eq!(
+            info.sharing.public().encode().to_vec(),
+            dealt.sharing.public().encode().to_vec()
+        );
 
         // A day past the window → the same record, but Expired.
         let later = client.fetch(epoch, expires + 1).await.unwrap().unwrap();
         assert_eq!(later.status, EpochStatus::Expired);
 
         // An unfinalized epoch → None (not an error).
-        assert!(client.fetch(999, day).await.expect("directory reachable").is_none());
+        assert!(client
+            .fetch(999, day)
+            .await
+            .expect("directory reachable")
+            .is_none());
     });
 }
 
@@ -1009,28 +1345,66 @@ fn directory_serve_refresh_advances_generation() {
         // Committee gen-0, then a reshare to gen-1 (all Continuing ⇒ same PK_e, fresh Y_i).
         let comm = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap();
         let gen0 = comm.dealt_key();
-        let spec: Vec<_> = (0..n).map(fp_state::management::dkg::MemberSpec::Continuing).collect();
-        let gen1 = comm.reshare(&mut context, b"dkg", 1, &spec).unwrap().dealt_key();
-        assert_eq!(gen1.sharing.public(), gen0.sharing.public(), "PK_e stable across reshare");
+        let spec: Vec<_> = (0..n)
+            .map(fp_state::management::dkg::MemberSpec::Continuing)
+            .collect();
+        let gen1 = comm
+            .reshare(&mut context, b"dkg", 1, &spec)
+            .unwrap()
+            .dealt_key();
+        assert_eq!(
+            gen1.sharing.public(),
+            gen0.sharing.public(),
+            "PK_e stable across reshare"
+        );
 
         // The published members (node_id, endpoint, p2p key) are identical across generations —
         // only each member's Y_i (derived internally from the sharing) changes on the reshare.
-        let member_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let member_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let dir_members: Vec<(u32, String, ed25519::PublicKey)> = gen0
             .shares
             .iter()
             .enumerate()
-            .map(|(i, s)| (s.index.get(), format!("node-{i}.fp.internal:9000"), member_pks[i].clone()))
+            .map(|(i, s)| {
+                (
+                    s.index.get(),
+                    format!("node-{i}.fp.internal:9000"),
+                    member_pks[i].clone(),
+                )
+            })
             .collect();
         let (opens, expires) = canonical_window(epoch);
 
         // Initial served directory: gen-0 only.
         let mut dir0 = EpochDirectory::<Suite>::new();
-        assert!(dir0.finalize_epoch(epoch, 0, &gen0.sharing, &gen0.att_sharing, &dir_members, opens, expires).unwrap().is_yes());
+        assert!(dir0
+            .finalize_epoch(
+                epoch,
+                0,
+                &gen0.sharing,
+                &gen0.att_sharing,
+                &dir_members,
+                opens,
+                expires
+            )
+            .unwrap()
+            .is_yes());
         // Refreshed directory: gen-0 + gen-1 (so `get` returns the latest — gen-1).
         let mut dir1 = dir0.clone();
-        assert!(dir1.finalize_epoch(epoch, 1, &gen1.sharing, &gen1.att_sharing, &dir_members, opens, expires).unwrap().is_yes());
+        assert!(dir1
+            .finalize_epoch(
+                epoch,
+                1,
+                &gen1.sharing,
+                &gen1.att_sharing,
+                &dir_members,
+                opens,
+                expires
+            )
+            .unwrap()
+            .is_yes());
 
         // Two peers: the directory server and a querying client.
         let dir_pk = ed25519::PrivateKey::random(&mut context).public_key();
@@ -1038,40 +1412,92 @@ fn directory_serve_refresh_advances_generation() {
         let peers = vec![dir_pk.clone(), client_pk.clone()];
         let (network, oracle) = Network::new_with_peers(
             context.child("net"),
-            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            NetConfig {
+                max_size: 1 << 20,
+                disconnect_on_block: true,
+                tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
+            },
             peers.clone(),
         )
         .await;
         network.start();
 
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let (dir_tx, dir_rx) = oracle.control(dir_pk.clone()).register(0, quota).await.unwrap();
-        let (cli_tx, cli_rx) = oracle.control(client_pk.clone()).register(0, quota).await.unwrap();
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
-        oracle.add_link(dir_pk.clone(), client_pk.clone(), link.clone()).await.unwrap();
-        oracle.add_link(client_pk.clone(), dir_pk.clone(), link).await.unwrap();
+        let (dir_tx, dir_rx) = oracle
+            .control(dir_pk.clone())
+            .register(0, quota)
+            .await
+            .unwrap();
+        let (cli_tx, cli_rx) = oracle
+            .control(client_pk.clone())
+            .register(0, quota)
+            .await
+            .unwrap();
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
+        oracle
+            .add_link(dir_pk.clone(), client_pk.clone(), link.clone())
+            .await
+            .unwrap();
+        oracle
+            .add_link(client_pk.clone(), dir_pk.clone(), link)
+            .await
+            .unwrap();
 
         // Serve the REFRESHING directory, starting from the gen-0 snapshot.
         let (mut refresh_tx, refresh_rx) = directory_refresh_channel();
         DirectoryServer::start(context.child("dir"), dir_tx, dir_rx, dir0, refresh_rx);
-        let client = DirectoryClient::start(context.child("cli"), dir_pk, Duration::from_secs(5), cli_tx, cli_rx);
+        let client = DirectoryClient::start(
+            context.child("cli"),
+            dir_pk,
+            Duration::from_secs(5),
+            cli_tx,
+            cli_rx,
+        );
 
         let day = opens + 1;
         // Fetch #1: the gen-0 committee.
-        let f0 = client.fetch(epoch, day).await.expect("reachable").expect("finalized");
+        let f0 = client
+            .fetch(epoch, day)
+            .await
+            .expect("reachable")
+            .expect("finalized");
         let pk_e = f0.pk_e.encode().to_vec();
         assert_eq!(pk_e, gen0.sharing.public().encode().to_vec());
-        let y0: Vec<Vec<u8>> = f0.members.iter().map(|m| m.verification_key.encode().to_vec()).collect();
+        let y0: Vec<Vec<u8>> = f0
+            .members
+            .iter()
+            .map(|m| m.verification_key.encode().to_vec())
+            .collect();
 
         // Push the reshared directory through the refresh feed, then let the actor install it.
         assert!(refresh_tx.refresh(dir1), "refresh feed has capacity");
         context.sleep(Duration::from_millis(50)).await;
 
         // Fetch #2: the served record advanced to gen-1 — PK_e unchanged, Y_i refreshed.
-        let f1 = client.fetch(epoch, day).await.expect("reachable").expect("finalized");
-        assert_eq!(f1.pk_e.encode().to_vec(), pk_e, "PK_e must NOT change across the reshare refresh");
-        let y1: Vec<Vec<u8>> = f1.members.iter().map(|m| m.verification_key.encode().to_vec()).collect();
-        assert_ne!(y1, y0, "served Y_i did not refresh — the directory feed is still on gen-0");
+        let f1 = client
+            .fetch(epoch, day)
+            .await
+            .expect("reachable")
+            .expect("finalized");
+        assert_eq!(
+            f1.pk_e.encode().to_vec(),
+            pk_e,
+            "PK_e must NOT change across the reshare refresh"
+        );
+        let y1: Vec<Vec<u8>> = f1
+            .members
+            .iter()
+            .map(|m| m.verification_key.encode().to_vec())
+            .collect();
+        assert_ne!(
+            y1, y0,
+            "served Y_i did not refresh — the directory feed is still on gen-0"
+        );
         // Every member's Y_i changed (a full reshare refreshes the whole committee).
         for (a, b) in y0.iter().zip(y1.iter()) {
             assert_ne!(a, b, "a member's Y_i was not refreshed by the reshare");
@@ -1101,11 +1527,19 @@ struct MemStoreInner {
 
 impl MemShareStore {
     fn failing() -> Self {
-        Self { inner: Arc::default(), fail_persist_log: true }
+        Self {
+            inner: Arc::default(),
+            fail_persist_log: true,
+        }
     }
 
     fn log_count(&self, round: u64) -> usize {
-        self.inner.lock().unwrap().logs.get(&round).map_or(0, |m| m.len())
+        self.inner
+            .lock()
+            .unwrap()
+            .logs
+            .get(&round)
+            .map_or(0, |m| m.len())
     }
 
     fn persisted_shares(&self) -> Vec<(u32, u32)> {
@@ -1132,7 +1566,13 @@ impl ShareStore for MemShareStore {
         if self.fail_persist_log {
             return Err("simulated: the transcript medium is broken".into());
         }
-        self.inner.lock().unwrap().logs.entry(round).or_default().insert(*digest, raw.to_vec());
+        self.inner
+            .lock()
+            .unwrap()
+            .logs
+            .entry(round)
+            .or_default()
+            .insert(*digest, raw.to_vec());
         Ok(())
     }
 
@@ -1191,18 +1631,23 @@ fn craft_log<M: commonware_utils::Faults>(
     )
     .expect("craft dealer");
     for (ppk, priv_msg) in &priv_msgs {
-        let pi = keys.iter().position(|k| k.public_key() == *ppk).expect("player key");
+        let pi = keys
+            .iter()
+            .position(|k| k.public_key() == *ppk)
+            .expect("player key");
         if !ack_from.contains(&pi) {
             continue;
         }
         let mut player = Player::<Var, ed25519::PrivateKey>::new(info.clone(), keys[pi].clone())
             .expect("player new");
-        if let Verdict::Valid(ack) = player.dealer_message::<N3f1>(
+        if let Ok(Some(ack)) = player.dealer_message::<N3f1>(
             keys[dealer_idx].public_key(),
             pub_msg.clone(),
             priv_msg.clone(),
         ) {
-            dealer.receive_player_ack(ppk.clone(), ack).expect("crafted ack accepted");
+            dealer
+                .receive_player_ack(ppk.clone(), ack)
+                .expect("crafted ack accepted");
         }
     }
     (dealer.finalize::<M>(), pub_msg, priv_msgs)
@@ -1227,24 +1672,37 @@ fn distributed_dkg_converges_and_key_is_usable() {
     let executor = deterministic::Runner::timed(Duration::from_secs(120));
     executor.start(|mut context| async move {
         let n = 4usize;
-        let keys: Vec<ed25519::PrivateKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let keys: Vec<ed25519::PrivateKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context))
+            .collect();
         let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
 
         let (network, oracle) = Network::new_with_peers(
             context.child("net"),
-            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            NetConfig {
+                max_size: 1 << 20,
+                disconnect_on_block: true,
+                tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
+            },
             pks.clone(),
         )
         .await;
         network.start();
 
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
         for a in &pks {
             for b in &pks {
                 if a != b {
-                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                    oracle
+                        .add_link(a.clone(), b.clone(), link.clone())
+                        .await
+                        .unwrap();
                 }
             }
         }
@@ -1255,7 +1713,11 @@ fn distributed_dkg_converges_and_key_is_usable() {
         // Spawn one Ceremony per node; collect their (sharing, share) results.
         let mut handles = Vec::with_capacity(n);
         for key in &keys {
-            let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
+            let (tx, rx) = oracle
+                .control(key.public_key())
+                .register(0, quota)
+                .await
+                .unwrap();
             let (k, dset, pset) = (key.clone(), set.clone(), set.clone());
             let h = context.child("dkg").spawn(move |ctx| {
                 Ceremony {
@@ -1291,7 +1753,11 @@ fn distributed_dkg_converges_and_key_is_usable() {
         // (1) Every node agreed on the same PK_e.
         let pk_e = *results[0].sharing.public();
         for r in &results {
-            assert_eq!(*r.sharing.public(), pk_e, "nodes disagree on PK_e (DKG forked)");
+            assert_eq!(
+                *r.sharing.public(),
+                pk_e,
+                "nodes disagree on PK_e (DKG forked)"
+            );
         }
 
         // (2) Distinct shares (one per participant index).
@@ -1302,36 +1768,74 @@ fn distributed_dkg_converges_and_key_is_usable() {
 
         // (3) Usable threshold key: t shards combine to σ that verifies vs PK_e —
         //     k_e is never assembled (we combine node_evals [s_i]B, not the shares).
-        let t = results[0].sharing.required::<N3f1>() as usize;
+        let t = results[0].sharing.required() as usize;
         let p = Suite::h1(b"PSO-FP-v1 dkg usability probe");
-        let parts: Vec<_> = results.iter().take(t).map(|r| Suite::node_eval(&r.share, &p)).collect();
+        let parts: Vec<_> = results
+            .iter()
+            .take(t)
+            .map(|r| Suite::node_eval(&r.share, &p))
+            .collect();
         let sigma = Suite::combine(&results[0].sharing, &parts).expect("combine t shards");
-        assert!(Suite::verify_combined(&pk_e, &p, &sigma), "distributed-DKG key fails PK_e verification");
+        assert!(
+            Suite::verify_combined(&pk_e, &p, &sigma),
+            "distributed-DKG key fails PK_e verification"
+        );
 
         // (4) The SECOND key of the same ceremony: every node agreed on one PK_att, it is
         //     independent of PK_e, and the attestation shares sign a handle that verifies under
         //     PK_att alone.
         let pk_att = *results[0].att_sharing.public();
         for r in &results {
-            assert_eq!(*r.att_sharing.public(), pk_att, "nodes disagree on PK_att (attestation lane forked)");
-            assert_eq!(r.att_share.index, r.share.index, "one participant index across both lanes");
+            assert_eq!(
+                *r.att_sharing.public(),
+                pk_att,
+                "nodes disagree on PK_att (attestation lane forked)"
+            );
+            assert_eq!(
+                r.att_share.index, r.share.index,
+                "one participant index across both lanes"
+            );
         }
-        assert_ne!(pk_att.encode(), pk_e.encode(), "PK_att must be an independent key, not PK_e");
+        assert_ne!(
+            pk_att.encode(),
+            pk_e.encode(),
+            "PK_att must be an independent key, not PK_e"
+        );
         let msg = b"PSO-FP-v1 dkg attestation probe";
-        let handle_parts: Vec<_> =
-            results.iter().take(t).map(|r| Suite::sign_handle_partial(&r.att_share, msg)).collect();
-        let handle = Suite::combine_handle(&results[0].att_sharing, &handle_parts).expect("combine handle");
-        assert!(Suite::verify_handle(&pk_att, msg, &handle), "the handle verifies under PK_att");
-        assert!(!Suite::verify_handle(&pk_e, msg, &handle), "…and not under PK_e");
+        let handle_parts: Vec<_> = results
+            .iter()
+            .take(t)
+            .map(|r| Suite::sign_handle_partial(&r.att_share, msg))
+            .collect();
+        let handle =
+            Suite::combine_handle(&results[0].att_sharing, &handle_parts).expect("combine handle");
+        assert!(
+            Suite::verify_handle(&pk_att, msg, &handle),
+            "the handle verifies under PK_att"
+        );
+        assert!(
+            !Suite::verify_handle(&pk_e, msg, &handle),
+            "…and not under PK_e"
+        );
 
         // (5) The reason there are two keys: an OPRF evaluation of the seal point under k_e is a
         //     valid signature under PK_e — obtainable by any OPRF caller — and is NOT a handle
         //     under PK_att.
         let h_seal = Suite::handle_point(msg);
-        let oprf_parts: Vec<_> = results.iter().take(t).map(|r| Suite::node_eval(&r.share, &h_seal)).collect();
+        let oprf_parts: Vec<_> = results
+            .iter()
+            .take(t)
+            .map(|r| Suite::node_eval(&r.share, &h_seal))
+            .collect();
         let forged = Suite::combine(&results[0].sharing, &oprf_parts).expect("combine oprf shards");
-        assert!(Suite::verify_handle(&pk_e, msg, &forged), "k_e·H_seal(m) verifies under PK_e");
-        assert!(!Suite::verify_handle(&pk_att, msg, &forged), "the OPRF path yields no handle under PK_att");
+        assert!(
+            Suite::verify_handle(&pk_e, msg, &forged),
+            "k_e·H_seal(m) verifies under PK_e"
+        );
+        assert!(
+            !Suite::verify_handle(&pk_att, msg, &forged),
+            "the OPRF path yields no handle under PK_att"
+        );
     });
 }
 
@@ -1346,23 +1850,36 @@ fn distributed_dkg_reshare_preserves_key() {
     executor.start(|mut context| async move {
         // 5 identities: A = {0,1,2,3}, B = {1,2,3,4} (node 0 leaves, node 4 joins;
         // continuing dealers {1,2,3} = a quorum of A carry k_e forward).
-        let keys: Vec<ed25519::PrivateKey> =
-            (0..5).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let keys: Vec<ed25519::PrivateKey> = (0..5)
+            .map(|_| ed25519::PrivateKey::random(&mut context))
+            .collect();
         let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
 
         let (network, oracle) = Network::new_with_peers(
             context.child("net"),
-            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            NetConfig {
+                max_size: 1 << 20,
+                disconnect_on_block: true,
+                tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
+            },
             pks.clone(),
         )
         .await;
         network.start();
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
         for a in &pks {
             for b in &pks {
                 if a != b {
-                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                    oracle
+                        .add_link(a.clone(), b.clone(), link.clone())
+                        .await
+                        .unwrap();
                 }
             }
         }
@@ -1376,7 +1893,11 @@ fn distributed_dkg_reshare_preserves_key() {
         // ----- Round 0: initial DKG for committee A, on channel 0. -----
         let mut a_handles = Vec::with_capacity(4);
         for i in 0..4 {
-            let (tx, rx) = oracle.control(pks[i].clone()).register(0, quota).await.unwrap();
+            let (tx, rx) = oracle
+                .control(pks[i].clone())
+                .register(0, quota)
+                .await
+                .unwrap();
             let (k, ds, ps, nsc) = (keys[i].clone(), a_set.clone(), a_set.clone(), ns.clone());
             a_handles.push(context.child("a").spawn(move |c| {
                 Ceremony {
@@ -1414,11 +1935,29 @@ fn distributed_dkg_reshare_preserves_key() {
         // Continuing nodes 1,2,3 deal from their A shares; node 4 joins (player only).
         let mut b_handles = Vec::with_capacity(4);
         for i in 1..5 {
-            let (tx, rx) = oracle.control(pks[i].clone()).register(1, quota).await.unwrap();
-            let prior = if i < 4 { Some(a[i].share.clone()) } else { None };
-            let prior_att = if i < 4 { Some(a[i].att_share.clone()) } else { None };
-            let (k, ds, ps, nsc, prev, prev_att) =
-                (keys[i].clone(), cont_set.clone(), b_set.clone(), ns.clone(), output_a.clone(), att_output_a.clone());
+            let (tx, rx) = oracle
+                .control(pks[i].clone())
+                .register(1, quota)
+                .await
+                .unwrap();
+            let prior = if i < 4 {
+                Some(a[i].share.clone())
+            } else {
+                None
+            };
+            let prior_att = if i < 4 {
+                Some(a[i].att_share.clone())
+            } else {
+                None
+            };
+            let (k, ds, ps, nsc, prev, prev_att) = (
+                keys[i].clone(),
+                cont_set.clone(),
+                b_set.clone(),
+                ns.clone(),
+                output_a.clone(),
+                att_output_a.clone(),
+            );
             b_handles.push(context.child("b").spawn(move |c| {
                 Ceremony {
                     sender: tx,
@@ -1454,15 +1993,26 @@ fn distributed_dkg_reshare_preserves_key() {
         }
         assert_eq!(pk_b, pk_a, "reshare CHANGED PK_e — k_e was not preserved");
         for r in &b {
-            assert_eq!(*r.att_sharing.public(), pk_att_a, "reshare CHANGED PK_att — s_e was not preserved");
+            assert_eq!(
+                *r.att_sharing.public(),
+                pk_att_a,
+                "reshare CHANGED PK_att — s_e was not preserved"
+            );
         }
 
         // B's fresh shares are a usable threshold sharing of the SAME k_e.
-        let t = b[0].sharing.required::<N3f1>() as usize;
+        let t = b[0].sharing.required() as usize;
         let p = Suite::h1(b"PSO-FP-v1 reshare usability probe");
-        let parts: Vec<_> = b.iter().take(t).map(|r| Suite::node_eval(&r.share, &p)).collect();
+        let parts: Vec<_> = b
+            .iter()
+            .take(t)
+            .map(|r| Suite::node_eval(&r.share, &p))
+            .collect();
         let sigma = Suite::combine(&b[0].sharing, &parts).expect("combine B shards");
-        assert!(Suite::verify_combined(&pk_a, &p, &sigma), "resharing produced an unusable key");
+        assert!(
+            Suite::verify_combined(&pk_a, &p, &sigma),
+            "resharing produced an unusable key"
+        );
     });
 }
 
@@ -1476,24 +2026,37 @@ fn distributed_dkg_tolerates_absent_node() {
     executor.start(|mut context| async move {
         let n = 4usize;
         let present = 3usize; // node 3 never starts
-        let keys: Vec<ed25519::PrivateKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let keys: Vec<ed25519::PrivateKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context))
+            .collect();
         let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
 
         let (network, oracle) = Network::new_with_peers(
             context.child("net"),
-            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            NetConfig {
+                max_size: 1 << 20,
+                disconnect_on_block: true,
+                tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
+            },
             pks.clone(),
         )
         .await;
         network.start();
 
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
         for a in &pks {
             for b in &pks {
                 if a != b {
-                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                    oracle
+                        .add_link(a.clone(), b.clone(), link.clone())
+                        .await
+                        .unwrap();
                 }
             }
         }
@@ -1502,7 +2065,11 @@ fn distributed_dkg_tolerates_absent_node() {
         let set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
         let mut handles = Vec::with_capacity(present);
         for key in keys.iter().take(present) {
-            let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
+            let (tx, rx) = oracle
+                .control(key.public_key())
+                .register(0, quota)
+                .await
+                .unwrap();
             let (k, dset, pset) = (key.clone(), set.clone(), set.clone());
             // Shorter phase timeout: the missing member's slots time out each phase.
             let h = context.child("dkg").spawn(move |ctx| {
@@ -1532,7 +2099,11 @@ fn distributed_dkg_tolerates_absent_node() {
 
         let mut results = Vec::with_capacity(present);
         for h in handles {
-            results.push(h.await.expect("dkg task joined").expect("dkg finalized despite absent node"));
+            results.push(
+                h.await
+                    .expect("dkg task joined")
+                    .expect("dkg finalized despite absent node"),
+            );
         }
 
         let pk_e = *results[0].sharing.public();
@@ -1540,12 +2111,18 @@ fn distributed_dkg_tolerates_absent_node() {
             assert_eq!(*r.sharing.public(), pk_e, "present nodes disagree on PK_e");
         }
         // The t=3 present shares must combine to a usable key.
-        let t = results[0].sharing.required::<N3f1>() as usize;
+        let t = results[0].sharing.required() as usize;
         assert_eq!(t, present, "expected t == present for n=4");
         let p = Suite::h1(b"PSO-FP-v1 dkg fault probe");
-        let parts: Vec<_> = results.iter().map(|r| Suite::node_eval(&r.share, &p)).collect();
+        let parts: Vec<_> = results
+            .iter()
+            .map(|r| Suite::node_eval(&r.share, &p))
+            .collect();
         let sigma = Suite::combine(&results[0].sharing, &parts).expect("combine t shards");
-        assert!(Suite::verify_combined(&pk_e, &p, &sigma), "key from quorum fails PK_e verification");
+        assert!(
+            Suite::verify_combined(&pk_e, &p, &sigma),
+            "key from quorum fails PK_e verification"
+        );
     });
 }
 
@@ -1589,7 +2166,11 @@ impl DkgAgreement for SharedAgreement {
         round: u64,
         mine: QualifiedLogs<PsoFpV1>,
     ) -> Result<QualifiedLogs<PsoFpV1>, fp_state::management::AgreementError> {
-        let lane = if round & fp_types::ATT_LANE_BIT == 0 { &self.inner } else { &self.att };
+        let lane = if round & fp_types::ATT_LANE_BIT == 0 {
+            &self.inner
+        } else {
+            &self.att
+        };
         let mut g = lane.lock().unwrap();
         g.submissions.push(mine.clone());
         Ok(g.canonical.get_or_insert(mine).clone())
@@ -1609,24 +2190,37 @@ fn distributed_dkg_finalizes_over_agreed_qualified_set() {
     let executor = deterministic::Runner::timed(Duration::from_secs(120));
     executor.start(|mut context| async move {
         let n = 4usize;
-        let keys: Vec<ed25519::PrivateKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let keys: Vec<ed25519::PrivateKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context))
+            .collect();
         let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
 
         let (network, oracle) = Network::new_with_peers(
             context.child("net"),
-            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            NetConfig {
+                max_size: 1 << 20,
+                disconnect_on_block: true,
+                tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
+            },
             pks.clone(),
         )
         .await;
         network.start();
 
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
         for a in &pks {
             for b in &pks {
                 if a != b {
-                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                    oracle
+                        .add_link(a.clone(), b.clone(), link.clone())
+                        .await
+                        .unwrap();
                 }
             }
         }
@@ -1635,7 +2229,11 @@ fn distributed_dkg_finalizes_over_agreed_qualified_set() {
         let agreement = SharedAgreement::default();
         let mut handles = Vec::with_capacity(n);
         for key in &keys {
-            let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
+            let (tx, rx) = oracle
+                .control(key.public_key())
+                .register(0, quota)
+                .await
+                .unwrap();
             let (k, dset, pset, ag) = (key.clone(), set.clone(), set.clone(), agreement.clone());
             let h = context.child("dkg").spawn(move |ctx| {
                 Ceremony {
@@ -1664,37 +2262,63 @@ fn distributed_dkg_finalizes_over_agreed_qualified_set() {
 
         let mut results = Vec::with_capacity(n);
         for h in handles {
-            results.push(h.await.expect("dkg task joined").expect("dkg finalized over agreed set"));
+            results.push(
+                h.await
+                    .expect("dkg task joined")
+                    .expect("dkg finalized over agreed set"),
+            );
         }
 
         // (1) Every honest node proposed the *identical* qualified set — the digest
         //     is content-addressed, so cross-node agreement is well-defined.
         let inner = agreement.inner.lock().unwrap();
-        assert_eq!(inner.submissions.len(), n, "every node should submit its set once");
+        assert_eq!(
+            inner.submissions.len(),
+            n,
+            "every node should submit its set once"
+        );
         let first = &inner.submissions[0];
         assert_eq!(first.len(), n, "happy path: all n dealers qualify");
         for s in &inner.submissions {
-            assert_eq!(s, first, "honest nodes disagree on the (dealer, digest) set");
+            assert_eq!(
+                s, first,
+                "honest nodes disagree on the (dealer, digest) set"
+            );
         }
         // Sorted by dealer key (order-independent agreement).
         let mut sorted = first.clone();
         sorted.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(first, &sorted, "submitted set must be sorted by dealer key");
         // The canonical set consensus returned is that agreed set.
-        assert_eq!(inner.canonical.as_ref(), Some(first), "canonical set must match the agreed submission");
+        assert_eq!(
+            inner.canonical.as_ref(),
+            Some(first),
+            "canonical set must match the agreed submission"
+        );
         drop(inner);
 
         // (2) All nodes finalized the same PK_e over the agreed set …
         let pk_e = *results[0].sharing.public();
         for r in &results {
-            assert_eq!(*r.sharing.public(), pk_e, "nodes disagree on PK_e despite an agreed set");
+            assert_eq!(
+                *r.sharing.public(),
+                pk_e,
+                "nodes disagree on PK_e despite an agreed set"
+            );
         }
         // (3) … and it is a usable threshold key (t shards combine, k_e never assembled).
-        let t = results[0].sharing.required::<N3f1>() as usize;
+        let t = results[0].sharing.required() as usize;
         let p = Suite::h1(b"PSO-FP-v1 dkg agreement probe");
-        let parts: Vec<_> = results.iter().take(t).map(|r| Suite::node_eval(&r.share, &p)).collect();
+        let parts: Vec<_> = results
+            .iter()
+            .take(t)
+            .map(|r| Suite::node_eval(&r.share, &p))
+            .collect();
         let sigma = Suite::combine(&results[0].sharing, &parts).expect("combine t shards");
-        assert!(Suite::verify_combined(&pk_e, &p, &sigma), "agreed-set DKG key fails PK_e verification");
+        assert!(
+            Suite::verify_combined(&pk_e, &p, &sigma),
+            "agreed-set DKG key fails PK_e verification"
+        );
     });
 }
 
@@ -1715,24 +2339,42 @@ async fn run_injection_case(
     label: &'static str,
     decoys: usize,
     victim_count: usize,
-) -> (ed25519::PublicKey, QualifiedLogs<Suite>, Vec<QualifiedLogs<Suite>>, Vec<DkgShare>) {
-    let keys: Vec<ed25519::PrivateKey> =
-        (0..4).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+) -> (
+    ed25519::PublicKey,
+    QualifiedLogs<Suite>,
+    Vec<QualifiedLogs<Suite>>,
+    Vec<DkgShare>,
+) {
+    let keys: Vec<ed25519::PrivateKey> = (0..4)
+        .map(|_| ed25519::PrivateKey::random(&mut context))
+        .collect();
     let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
 
     let (network, oracle) = Network::new_with_peers(
         context.child("net"),
-        NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+        NetConfig {
+            max_size: 1 << 20,
+            disconnect_on_block: true,
+            tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+            max_peers_per_set: commonware_utils::NZUsize!(64),
+        },
         pks.clone(),
     )
     .await;
     network.start();
     let quota = Quota::per_second(NonZeroU32::MAX);
-    let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+    let link = Link {
+        latency: Duration::from_millis(10),
+        jitter: Duration::from_millis(1),
+        success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+    };
     for a in &pks {
         for b in &pks {
             if a != b {
-                oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                oracle
+                    .add_link(a.clone(), b.clone(), link.clone())
+                    .await
+                    .unwrap();
             }
         }
     }
@@ -1745,8 +2387,16 @@ async fn run_injection_case(
     // `SignedDealerLog::check` accepts it, each statically finalizable (full acks, zero
     // reveals) so the propose gate keeps it. Variant 0's deal (`P` + per-player `V`) is
     // delivered too, so the honest players hold a view for node 0 if it qualifies.
-    let info: Info<Var, ed25519::PublicKey> =
-        Info::new::<N3f1>(&namespace, 0, None, Mode::default(), set.clone(), set.clone()).expect("info");
+    let info: Info<Var, ed25519::PublicKey> = Info::new::<N3f1>(
+        &namespace,
+        0,
+        None,
+        Mode::NonZeroCounter,
+        Reveal::V1,
+        set.clone(),
+        set.clone(),
+    )
+    .expect("info");
     let mut frames: Vec<Bytes> = Vec::with_capacity(decoys);
     let mut deal_frames: Vec<(ed25519::PublicKey, Bytes, Bytes)> = Vec::new();
     for v in 0..decoys {
@@ -1757,19 +2407,33 @@ async fn run_injection_case(
             deal_frames = priv_msgs
                 .iter()
                 .filter(|(ppk, _)| *ppk != pks[0])
-                .map(|(ppk, pv)| (ppk.clone(), p_frame.clone(), dkg_frame(b'V', pv.encode().as_ref())))
+                .map(|(ppk, pv)| {
+                    (
+                        ppk.clone(),
+                        p_frame.clone(),
+                        dkg_frame(b'V', pv.encode().as_ref()),
+                    )
+                })
                 .collect();
         }
     }
     if decoys == 2 {
-        assert_ne!(frames[0].as_ref(), frames[1].as_ref(), "the two equivocation variants must differ");
+        assert_ne!(
+            frames[0].as_ref(),
+            frames[1].as_ref(),
+            "the two equivocation variants must differ"
+        );
     }
     let victims: Vec<ed25519::PublicKey> = pks[1..1 + victim_count].to_vec();
 
     // Byzantine injector on node 0's channel: spam variant 0's deal to every honest player
     // and every log variant to the victims from t≈0, so their demux buffers every variant
     // before they finalize.
-    let (inj_tx, _inj_rx) = oracle.control(pks[0].clone()).register(0, quota).await.unwrap();
+    let (inj_tx, _inj_rx) = oracle
+        .control(pks[0].clone())
+        .register(0, quota)
+        .await
+        .unwrap();
     if !frames.is_empty() {
         context.child("byz").spawn(move |ctx| async move {
             let mut inj_tx = inj_tx;
@@ -1789,9 +2453,18 @@ async fn run_injection_case(
     let agreement = SharedAgreement::default();
     let mut handles = Vec::with_capacity(3);
     for key in &keys[1..] {
-        let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
-        let (k, dset, pset, ag, ns) =
-            (key.clone(), set.clone(), set.clone(), agreement.clone(), namespace.clone());
+        let (tx, rx) = oracle
+            .control(key.public_key())
+            .register(0, quota)
+            .await
+            .unwrap();
+        let (k, dset, pset, ag, ns) = (
+            key.clone(),
+            set.clone(),
+            set.clone(),
+            agreement.clone(),
+            namespace.clone(),
+        );
         let h = context.child("dkg").spawn(move |ctx| {
             Ceremony {
                 sender: tx,
@@ -1818,7 +2491,11 @@ async fn run_injection_case(
     }
     let mut results = Vec::with_capacity(3);
     for h in handles {
-        results.push(h.await.expect("dkg task joined").expect("honest node finalized"));
+        results.push(
+            h.await
+                .expect("dkg task joined")
+                .expect("honest node finalized"),
+        );
     }
     let inner = agreement.inner.lock().unwrap();
     let canonical = inner.canonical.clone().expect("canonical agreed");
@@ -1848,32 +2525,61 @@ fn distributed_dkg_excludes_equivocating_dealer() {
         // QUALIFIES. If the injector failed to deliver, node 0 would be absent and
         // this would be `3` — so the assertion positively proves delivery and that
         // a single variant is NOT excluded.
-        let (n0, canon1, _subs1, _res1) = run_injection_case(context.child("ctrl"), "ctrl", 1, 3).await;
-        assert_eq!(canon1.len(), 4, "a single injected log must qualify the dealer (delivery + single-variant path)");
-        assert!(canon1.iter().any(|(pk, _)| *pk == n0), "the single-variant dealer must appear in the qualified set");
+        let (n0, canon1, _subs1, _res1) =
+            run_injection_case(context.child("ctrl"), "ctrl", 1, 3).await;
+        assert_eq!(
+            canon1.len(),
+            4,
+            "a single injected log must qualify the dealer (delivery + single-variant path)"
+        );
+        assert!(
+            canon1.iter().any(|(pk, _)| *pk == n0),
+            "the single-variant dealer must appear in the qualified set"
+        );
 
         // EQUIVOCATION: TWO conflicting logs to ALL ⇒ node 0 is detected (≥2
         // variants) and EXCLUDED. Same topology/injector — only the second variant
         // differs — so the exclusion is attributable to equivocation, not absence.
-        let (e0, canon2, subs2, res2) = run_injection_case(context.child("equiv"), "equiv", 2, 3).await;
-        assert_eq!(canon2.len(), 3, "an equivocating dealer (≥2 variants) must be excluded");
-        assert!(canon2.iter().all(|(pk, _)| *pk != e0), "the equivocator must not appear in the qualified set");
+        let (e0, canon2, subs2, res2) =
+            run_injection_case(context.child("equiv"), "equiv", 2, 3).await;
+        assert_eq!(
+            canon2.len(),
+            3,
+            "an equivocating dealer (≥2 variants) must be excluded"
+        );
+        assert!(
+            canon2.iter().all(|(pk, _)| *pk != e0),
+            "the equivocator must not appear in the qualified set"
+        );
         for s in &subs2 {
-            assert_eq!(*s, canon2, "every honest node must exclude the equivocator identically");
+            assert_eq!(
+                *s, canon2,
+                "every honest node must exclude the equivocator identically"
+            );
         }
 
         // No fork: all honest nodes agree on PK_e …
         let pk_e = *res2[0].sharing.public();
         for r in &res2 {
-            assert_eq!(*r.sharing.public(), pk_e, "honest nodes forked under equivocation");
+            assert_eq!(
+                *r.sharing.public(),
+                pk_e,
+                "honest nodes forked under equivocation"
+            );
         }
         // … and the honest-only threshold key is still usable (t=3 shards combine).
-        let t = res2[0].sharing.required::<N3f1>() as usize;
+        let t = res2[0].sharing.required() as usize;
         assert_eq!(t, 3, "expected t=3 for n=4");
         let p = Suite::h1(b"PSO-FP-v1 dkg equivocation probe");
-        let parts: Vec<_> = res2.iter().map(|r| Suite::node_eval(&r.share, &p)).collect();
+        let parts: Vec<_> = res2
+            .iter()
+            .map(|r| Suite::node_eval(&r.share, &p))
+            .collect();
         let sigma = Suite::combine(&res2[0].sharing, &parts).expect("combine t shards");
-        assert!(Suite::verify_combined(&pk_e, &p, &sigma), "honest-only DKG key fails PK_e verification");
+        assert!(
+            Suite::verify_combined(&pk_e, &p, &sigma),
+            "honest-only DKG key fails PK_e verification"
+        );
     });
 }
 
@@ -1894,42 +2600,72 @@ fn distributed_dkg_excludes_equivocating_dealer() {
 fn distributed_dkg_fetches_missing_agreed_log() {
     let executor = deterministic::Runner::timed(Duration::from_secs(120));
     executor.start(|mut context| async move {
-        let keys: Vec<ed25519::PrivateKey> =
-            (0..4).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let keys: Vec<ed25519::PrivateKey> = (0..4)
+            .map(|_| ed25519::PrivateKey::random(&mut context))
+            .collect();
         let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
 
         let (network, oracle) = Network::new_with_peers(
             context.child("net"),
-            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            NetConfig {
+                max_size: 1 << 20,
+                disconnect_on_block: true,
+                tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
+            },
             pks.clone(),
         )
         .await;
         network.start();
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
         for a in &pks {
             for b in &pks {
                 if a != b {
-                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                    oracle
+                        .add_link(a.clone(), b.clone(), link.clone())
+                        .await
+                        .unwrap();
                 }
             }
         }
 
         let set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
         let namespace = b"pso-fp-dkg-fetch".to_vec();
-        let info: Info<Var, ed25519::PublicKey> =
-            Info::new::<N3f1>(&namespace, 0, None, Mode::default(), set.clone(), set.clone()).expect("info");
+        let info: Info<Var, ed25519::PublicKey> = Info::new::<N3f1>(
+            &namespace,
+            0,
+            None,
+            Mode::NonZeroCounter,
+            Reveal::V1,
+            set.clone(),
+            set.clone(),
+        )
+        .expect("info");
 
         // Build node 0's SELECTABLE log offline: deal, then have every player ack it
         // (0 reveals ⇒ passes `check_dealer_log`, so it enters the finalized key).
-        let (mut dealer0, pub0, privs0) =
-            Dealer::<Var, ed25519::PrivateKey>::start::<N3f1>(csprng(), info.clone(), keys[0].clone(), None)
-                .expect("node 0 deal");
+        let (mut dealer0, pub0, privs0) = Dealer::<Var, ed25519::PrivateKey>::start::<N3f1>(
+            csprng(),
+            info.clone(),
+            keys[0].clone(),
+            None,
+        )
+        .expect("node 0 deal");
         for (ppk, priv_p) in &privs0 {
-            let key_p = keys.iter().find(|k| k.public_key() == *ppk).expect("player key").clone();
+            let key_p = keys
+                .iter()
+                .find(|k| k.public_key() == *ppk)
+                .expect("player key")
+                .clone();
             let mut player_p =
                 Player::<Var, ed25519::PrivateKey>::new(info.clone(), key_p).expect("player new");
-            if let Verdict::Valid(ack) = player_p.dealer_message::<N3f1>(pks[0].clone(), pub0.clone(), priv_p.clone())
+            if let Ok(Some(ack)) =
+                player_p.dealer_message::<N3f1>(pks[0].clone(), pub0.clone(), priv_p.clone())
             {
                 let _ = dealer0.receive_player_ack(ppk.clone(), ack);
             }
@@ -1953,11 +2689,19 @@ fn distributed_dkg_fetches_missing_agreed_log() {
 
         // Node 0 injector: deal (P+V) to every player so they hold a view, but send
         // the LOG only to nodes 1,2 — node 3 must fetch it.
-        let (inj_tx, _inj_rx) = oracle.control(pks[0].clone()).register(0, quota).await.unwrap();
+        let (inj_tx, _inj_rx) = oracle
+            .control(pks[0].clone())
+            .register(0, quota)
+            .await
+            .unwrap();
         context.child("byz").spawn(move |ctx| async move {
             let mut inj_tx = inj_tx;
             for _ in 0..80 {
-                inj_tx.send(Recipients::Some(all_players.clone()), p_frame.clone(), false);
+                inj_tx.send(
+                    Recipients::Some(all_players.clone()),
+                    p_frame.clone(),
+                    false,
+                );
                 for (ppk, vf) in &v_frames {
                     inj_tx.send(Recipients::One(ppk.clone()), vf.clone(), false);
                 }
@@ -1969,9 +2713,18 @@ fn distributed_dkg_fetches_missing_agreed_log() {
         let agreement = SharedAgreement::default();
         let mut handles = Vec::with_capacity(3);
         for key in &keys[1..] {
-            let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
-            let (k, dset, pset, ag, ns) =
-                (key.clone(), set.clone(), set.clone(), agreement.clone(), namespace.clone());
+            let (tx, rx) = oracle
+                .control(key.public_key())
+                .register(0, quota)
+                .await
+                .unwrap();
+            let (k, dset, pset, ag, ns) = (
+                key.clone(),
+                set.clone(),
+                set.clone(),
+                agreement.clone(),
+                namespace.clone(),
+            );
             let h = context.child("dkg").spawn(move |ctx| {
                 Ceremony {
                     sender: tx,
@@ -1998,7 +2751,11 @@ fn distributed_dkg_fetches_missing_agreed_log() {
         }
         let mut results = Vec::with_capacity(3);
         for h in handles {
-            results.push(h.await.expect("dkg task joined").expect("honest node finalized (fetched node 0's log)"));
+            results.push(
+                h.await
+                    .expect("dkg task joined")
+                    .expect("honest node finalized (fetched node 0's log)"),
+            );
         }
 
         let inner = agreement.inner.lock().unwrap();
@@ -2007,11 +2764,20 @@ fn distributed_dkg_fetches_missing_agreed_log() {
         drop(inner);
 
         // Nodes 1,2 gathered node 0's selectable log early and pinned the full set …
-        assert_eq!(canonical.len(), 4, "nodes 1,2 pin the full 4-dealer set incl. node 0");
-        assert!(canonical.iter().any(|(pk, _)| *pk == pks[0]), "node 0 must be in the agreed set");
+        assert_eq!(
+            canonical.len(),
+            4,
+            "nodes 1,2 pin the full 4-dealer set incl. node 0"
+        );
+        assert!(
+            canonical.iter().any(|(pk, _)| *pk == pks[0]),
+            "node 0 must be in the agreed set"
+        );
         // … and the fetcher proposed WITHOUT node 0 (it never received the log).
         assert!(
-            submissions.iter().any(|s| s.len() == 3 && s.iter().all(|(pk, _)| *pk != pks[0])),
+            submissions
+                .iter()
+                .any(|s| s.len() == 3 && s.iter().all(|(pk, _)| *pk != pks[0])),
             "expected the fetcher to have proposed only {{1,2,3}}",
         );
 
@@ -2021,14 +2787,24 @@ fn distributed_dkg_fetches_missing_agreed_log() {
         // is only possible if the fetch delivered node 0's log.
         let pk_e = *results[0].sharing.public();
         for r in &results {
-            assert_eq!(*r.sharing.public(), pk_e, "the fetcher failed to fetch and forked");
+            assert_eq!(
+                *r.sharing.public(),
+                pk_e,
+                "the fetcher failed to fetch and forked"
+            );
         }
-        let t = results[0].sharing.required::<N3f1>() as usize;
+        let t = results[0].sharing.required() as usize;
         assert_eq!(t, 3, "expected t=3 for n=4");
         let p = Suite::h1(b"PSO-FP-v1 dkg fetch probe");
-        let parts: Vec<_> = results.iter().map(|r| Suite::node_eval(&r.share, &p)).collect();
+        let parts: Vec<_> = results
+            .iter()
+            .map(|r| Suite::node_eval(&r.share, &p))
+            .collect();
         let sigma = Suite::combine(&results[0].sharing, &parts).expect("combine t shards");
-        assert!(Suite::verify_combined(&pk_e, &p, &sigma), "fetched-set DKG key fails PK_e verification");
+        assert!(
+            Suite::verify_combined(&pk_e, &p, &sigma),
+            "fetched-set DKG key fails PK_e verification"
+        );
     });
 }
 
@@ -2088,13 +2864,13 @@ fn dkg_pinned_round_retry_completes_from_durable_transcripts() {
 
         let (network, oracle) = Network::new_with_peers(
             context.child("net"),
-            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap(), max_peers_per_set: commonware_utils::NZUsize!(64) },
             pks.clone(),
         )
         .await;
         network.start();
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: commonware_utils::Probability::new(1, 1).unwrap() };
         // Full mesh among 0..=4; nodes 5 and 6 get INCOMING links only (their sends vanish,
         // like a peer whose acks die on a saturated channel).
         for a in 0..n {
@@ -2281,7 +3057,7 @@ fn dkg_pinned_round_retry_completes_from_durable_transcripts() {
         // shards — three attempt-1 committee shares plus BOTH retried shares — combine to a
         // σ that verifies against the attempt-1 PK_e. A share recovered against anything
         // but the pinned commitments would fail here.
-        let t = committee[0].sharing.required::<N3f1>() as usize;
+        let t = committee[0].sharing.required() as usize;
         assert_eq!(t, 5, "expected quorum 5 for n=7");
         let p = Suite::h1(b"PSO-FP-v1 durable-retry probe");
         let mut parts: Vec<_> = committee.iter().take(3).map(|r| Suite::node_eval(&r.share, &p)).collect();
@@ -2304,23 +3080,36 @@ fn dkg_agreement_refuses_without_durable_logs() {
     let executor = deterministic::Runner::timed(Duration::from_secs(120));
     executor.start(|mut context| async move {
         let n = 3usize;
-        let keys: Vec<ed25519::PrivateKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let keys: Vec<ed25519::PrivateKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context))
+            .collect();
         let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
 
         let (network, oracle) = Network::new_with_peers(
             context.child("net"),
-            NetConfig { max_size: 1 << 20, disconnect_on_block: true, tracked_peer_sets: NonZeroUsize::new(1).unwrap() },
+            NetConfig {
+                max_size: 1 << 20,
+                disconnect_on_block: true,
+                tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                max_peers_per_set: commonware_utils::NZUsize!(64),
+            },
             pks.clone(),
         )
         .await;
         network.start();
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+        let link = Link {
+            latency: Duration::from_millis(10),
+            jitter: Duration::from_millis(1),
+            success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+        };
         for a in &pks {
             for b in &pks {
                 if a != b {
-                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                    oracle
+                        .add_link(a.clone(), b.clone(), link.clone())
+                        .await
+                        .unwrap();
                 }
             }
         }
@@ -2330,9 +3119,17 @@ fn dkg_agreement_refuses_without_durable_logs() {
         let agreement = SharedAgreement::default();
         let mut handles = Vec::with_capacity(n);
         for (i, key) in keys.iter().enumerate() {
-            let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
+            let (tx, rx) = oracle
+                .control(key.public_key())
+                .register(0, quota)
+                .await
+                .unwrap();
             // Node 0's transcript medium is broken; its round must die at the choke point.
-            let store = if i == 0 { MemShareStore::failing() } else { MemShareStore::default() };
+            let store = if i == 0 {
+                MemShareStore::failing()
+            } else {
+                MemShareStore::default()
+            };
             let (k, dset, pset, ag) = (key.clone(), set.clone(), set.clone(), agreement.clone());
             let h = context.child("dkg").spawn(move |ctx| {
                 Ceremony {
@@ -2367,18 +3164,36 @@ fn dkg_agreement_refuses_without_durable_logs() {
         match &results[0].1 {
             Ok(_) => panic!("node 0 must refuse to propose without durable logs"),
             Err(err) => {
-                assert!(matches!(err, DkgError::Persistence(_)), "expected a persistence failure, got: {err}")
+                assert!(
+                    matches!(err, DkgError::Persistence(_)),
+                    "expected a persistence failure, got: {err}"
+                )
             }
         }
         // … and NEVER submitted a proposal: the agreement saw only the two healthy nodes.
         let inner = agreement.inner.lock().unwrap();
-        assert_eq!(inner.submissions.len(), 2, "the broken-store node must not reach the agreement");
-        assert_eq!(inner.canonical.as_ref().map(|c| c.len()), Some(3), "the healthy nodes still pin all 3 dealers");
+        assert_eq!(
+            inner.submissions.len(),
+            2,
+            "the broken-store node must not reach the agreement"
+        );
+        assert_eq!(
+            inner.canonical.as_ref().map(|c| c.len()),
+            Some(3),
+            "the healthy nodes still pin all 3 dealers"
+        );
         drop(inner);
 
         // The healthy nodes converge without node 0's participation in the agreement.
-        let ok: Vec<&DkgShare> = results[1..].iter().map(|(_, r)| r.as_ref().expect("healthy node ok")).collect();
-        assert_eq!(ok[0].sharing.public(), ok[1].sharing.public(), "healthy nodes disagree on PK_e");
+        let ok: Vec<&DkgShare> = results[1..]
+            .iter()
+            .map(|(_, r)| r.as_ref().expect("healthy node ok"))
+            .collect();
+        assert_eq!(
+            ok[0].sharing.public(),
+            ok[1].sharing.public(),
+            "healthy nodes disagree on PK_e"
+        );
     });
 }
 
@@ -2405,7 +3220,11 @@ async fn run_committee_round(
     let quota = Quota::per_second(NonZeroU32::MAX);
     let mut handles = Vec::with_capacity(keys.len());
     for ((key, store), &timeout) in keys.iter().zip(stores).zip(timeouts) {
-        let (tx, rx) = oracle.control(key.public_key()).register(channel, quota).await.unwrap();
+        let (tx, rx) = oracle
+            .control(key.public_key())
+            .register(channel, quota)
+            .await
+            .unwrap();
         let (k, ds, ps, ns, ag, st) = (
             key.clone(),
             set.clone(),
@@ -2460,29 +3279,48 @@ async fn run_committee_round(
 fn dkg_propose_drops_byzantine_unfinalizable_log() {
     let executor = deterministic::Runner::timed(Duration::from_secs(120));
     executor.start(|mut context| async move {
-        let keys: Vec<ed25519::PrivateKey> =
-            (0..4).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let keys: Vec<ed25519::PrivateKey> = (0..4)
+            .map(|_| ed25519::PrivateKey::random(&mut context))
+            .collect();
         let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
         let oracle = sim_network(&mut context, &pks).await;
         link_all(&oracle, &pks).await;
         let set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
         let namespace = b"pso-fp-dkg-unfinalizable".to_vec();
-        let info: Info<Var, ed25519::PublicKey> =
-            Info::new::<N3f1>(&namespace, 0, None, Mode::default(), set.clone(), set.clone()).expect("info");
+        let info: Info<Var, ed25519::PublicKey> = Info::new::<N3f1>(
+            &namespace,
+            0,
+            None,
+            Mode::NonZeroCounter,
+            Reveal::V1,
+            set.clone(),
+            set.clone(),
+        )
+        .expect("info");
 
         // The Byzantine log: acks from {0,1}, REVEALS for {2,3} — 2 > f = 1, kept as `Ok`
         // results only because it was finalized under the lax crafting model.
         let (byz_log, _, _) = craft_log::<Lax>(&info, &keys, 0, &[0, 1]);
-        let (_, byz) = byz_log.clone().check(&info).expect("crafted log verifies for the round");
+        let (_, byz) = byz_log
+            .clone()
+            .check(&info)
+            .expect("crafted log verifies for the round");
         assert_eq!(
             log_unfinalizable(&byz, &set),
-            Some(Unfinalizable::TooManyReveals { reveals: 2, max_reveals: 1 }),
+            Some(Unfinalizable::TooManyReveals {
+                reveals: 2,
+                max_reveals: 1
+            }),
             "the classifier must reject a >f-reveal Ok-results log"
         );
         // The honest sibling shapes, for the classifier's other arms (offline only).
         let (ok_log, _, _) = craft_log::<N3f1>(&info, &keys, 1, &[0, 1, 2, 3]);
         let (_, ok) = ok_log.check(&info).expect("full-ack log verifies");
-        assert_eq!(log_unfinalizable(&ok, &set), None, "a full-ack log is finalizable");
+        assert_eq!(
+            log_unfinalizable(&ok, &set),
+            None,
+            "a full-ack log is finalizable"
+        );
         let (marker_log, _, _) = craft_log::<N3f1>(&info, &keys, 2, &[2]);
         let (_, marker) = marker_log.check(&info).expect("marker log verifies");
         assert_eq!(
@@ -2495,7 +3333,11 @@ fn dkg_propose_drops_byzantine_unfinalizable_log() {
         let quota = Quota::per_second(NonZeroU32::MAX);
         let l_frame = dkg_frame(b'L', byz_log.encode().as_ref());
         let honest: Vec<ed25519::PublicKey> = pks[1..].to_vec();
-        let (inj_tx, _inj_rx) = oracle.control(pks[0].clone()).register(0, quota).await.unwrap();
+        let (inj_tx, _inj_rx) = oracle
+            .control(pks[0].clone())
+            .register(0, quota)
+            .await
+            .unwrap();
         context.child("byz").spawn(move |ctx| async move {
             let mut inj_tx = inj_tx;
             for _ in 0..80 {
@@ -2507,9 +3349,18 @@ fn dkg_propose_drops_byzantine_unfinalizable_log() {
         let agreement = SharedAgreement::default();
         let mut handles = Vec::with_capacity(3);
         for key in &keys[1..] {
-            let (tx, rx) = oracle.control(key.public_key()).register(0, quota).await.unwrap();
-            let (k, dset, pset, ag, ns) =
-                (key.clone(), set.clone(), set.clone(), agreement.clone(), namespace.clone());
+            let (tx, rx) = oracle
+                .control(key.public_key())
+                .register(0, quota)
+                .await
+                .unwrap();
+            let (k, dset, pset, ag, ns) = (
+                key.clone(),
+                set.clone(),
+                set.clone(),
+                agreement.clone(),
+                namespace.clone(),
+            );
             handles.push(context.child("dkg").spawn(move |ctx| {
                 Ceremony {
                     sender: tx,
@@ -2535,7 +3386,11 @@ fn dkg_propose_drops_byzantine_unfinalizable_log() {
         }
         let mut results = Vec::with_capacity(3);
         for h in handles {
-            results.push(h.await.expect("dkg task joined").expect("honest node finalized"));
+            results.push(
+                h.await
+                    .expect("dkg task joined")
+                    .expect("honest node finalized"),
+            );
         }
 
         // Gathered but NOT proposed: every honest proposal — and the pinned set — is
@@ -2543,12 +3398,26 @@ fn dkg_propose_drops_byzantine_unfinalizable_log() {
         // an agreement.
         let inner = agreement.inner.lock().unwrap();
         let canonical = inner.canonical.clone().expect("canonical agreed");
-        assert_eq!(canonical.len(), 3, "the unfinalizable dealer must be dropped from the pin");
-        assert!(canonical.iter().all(|(pk, _)| *pk != pks[0]), "the Byzantine dealer must not be pinned");
+        assert_eq!(
+            canonical.len(),
+            3,
+            "the unfinalizable dealer must be dropped from the pin"
+        );
+        assert!(
+            canonical.iter().all(|(pk, _)| *pk != pks[0]),
+            "the Byzantine dealer must not be pinned"
+        );
         assert_eq!(inner.submissions.len(), 3, "every honest node proposed");
         for s in &inner.submissions {
-            assert_eq!(s.len(), 3, "an unfinalizable gathered log leaked into a proposal");
-            assert!(s.iter().all(|(pk, _)| *pk != pks[0]), "node 0's log leaked into a proposal");
+            assert_eq!(
+                s.len(),
+                3,
+                "an unfinalizable gathered log leaked into a proposal"
+            );
+            assert!(
+                s.iter().all(|(pk, _)| *pk != pks[0]),
+                "node 0's log leaked into a proposal"
+            );
         }
         drop(inner);
 
@@ -2557,12 +3426,18 @@ fn dkg_propose_drops_byzantine_unfinalizable_log() {
         for r in &results {
             assert_eq!(*r.sharing.public(), pk_e, "honest nodes forked");
         }
-        let t = results[0].sharing.required::<N3f1>() as usize;
+        let t = results[0].sharing.required() as usize;
         assert_eq!(t, 3, "expected t=3 for n=4");
         let p = Suite::h1(b"PSO-FP-v1 dkg unfinalizable probe");
-        let parts: Vec<_> = results.iter().map(|r| Suite::node_eval(&r.share, &p)).collect();
+        let parts: Vec<_> = results
+            .iter()
+            .map(|r| Suite::node_eval(&r.share, &p))
+            .collect();
         let sigma = Suite::combine(&results[0].sharing, &parts).expect("combine t shards");
-        assert!(Suite::verify_combined(&pk_e, &p, &sigma), "honest-only key fails PK_e verification");
+        assert!(
+            Suite::verify_combined(&pk_e, &p, &sigma),
+            "honest-only key fails PK_e verification"
+        );
     });
 }
 
@@ -2596,17 +3471,25 @@ fn dkg_degraded_round_refuses_to_propose_then_heals() {
             };
             let mut cctx = context.child(label);
             let n = 4usize;
-            let keys: Vec<ed25519::PrivateKey> =
-                (0..n).map(|_| ed25519::PrivateKey::random(&mut cctx)).collect();
+            let keys: Vec<ed25519::PrivateKey> = (0..n)
+                .map(|_| ed25519::PrivateKey::random(&mut cctx))
+                .collect();
             let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
             let oracle = sim_network(&mut cctx, &pks).await;
             // Outgoing links only for the CONNECTED nodes: the last `muted` nodes receive
             // everything but their sends vanish.
-            let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+            let link = Link {
+                latency: Duration::from_millis(10),
+                jitter: Duration::from_millis(1),
+                success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+            };
             for a in 0..n {
                 for b in 0..n {
                     if a != b && a < n - muted {
-                        oracle.add_link(pks[a].clone(), pks[b].clone(), link.clone()).await.unwrap();
+                        oracle
+                            .add_link(pks[a].clone(), pks[b].clone(), link.clone())
+                            .await
+                            .unwrap();
                     }
                 }
             }
@@ -2617,36 +3500,63 @@ fn dkg_degraded_round_refuses_to_propose_then_heals() {
             let timeout = Duration::from_secs(2);
             // Muted nodes run ahead of the connected dealers (see `run_committee_round`) —
             // give them the doubled budget so their gather window spans the slow logs.
-            let timeouts: Vec<Duration> =
-                (0..n).map(|i| if i >= n - muted { 2 * timeout } else { timeout }).collect();
+            let timeouts: Vec<Duration> = (0..n)
+                .map(|i| if i >= n - muted { 2 * timeout } else { timeout })
+                .collect();
             let results = run_committee_round(
-                &mut cctx, &oracle, &keys, &namespace, round, 0, agreement.clone(), &stores, &timeouts,
+                &mut cctx,
+                &oracle,
+                &keys,
+                &namespace,
+                round,
+                0,
+                agreement.clone(),
+                &stores,
+                &timeouts,
             )
             .await;
 
             match muted {
                 0 | 1 => {
                     for (i, r) in results.iter().enumerate() {
-                        assert!(r.is_ok(), "case muted={muted}: node {i} must complete: {:?}", r.as_ref().err());
+                        assert!(
+                            r.is_ok(),
+                            "case muted={muted}: node {i} must complete: {:?}",
+                            r.as_ref().err()
+                        );
                     }
                     let inner = agreement.inner.lock().unwrap();
                     let canonical = inner.canonical.clone().expect("a set must pin");
                     let expected = n - muted;
-                    assert_eq!(canonical.len(), expected, "case muted={muted}: wrong pinned set size");
+                    assert_eq!(
+                        canonical.len(),
+                        expected,
+                        "case muted={muted}: wrong pinned set size"
+                    );
                     if muted == 1 {
                         // The muted dealer's own >f-reveal log was gathered (it ingests its
                         // own log locally) but never proposed — by anyone, itself included.
                         assert_eq!(inner.submissions.len(), n, "all four nodes must propose");
                         for s in &inner.submissions {
                             assert_eq!(s.len(), 3, "a >f-reveal log leaked into a proposal");
-                            assert!(s.iter().all(|(pk, _)| *pk != pks[3]), "the muted dealer must not be proposed");
+                            assert!(
+                                s.iter().all(|(pk, _)| *pk != pks[3]),
+                                "the muted dealer must not be proposed"
+                            );
                         }
-                        assert!(canonical.iter().all(|(pk, _)| *pk != pks[3]), "the muted dealer must not be pinned");
+                        assert!(
+                            canonical.iter().all(|(pk, _)| *pk != pks[3]),
+                            "the muted dealer must not be pinned"
+                        );
                     }
                     drop(inner);
                     let pk_e = *results[0].as_ref().unwrap().sharing.public();
                     for r in &results {
-                        assert_eq!(*r.as_ref().unwrap().sharing.public(), pk_e, "case muted={muted}: fork");
+                        assert_eq!(
+                            *r.as_ref().unwrap().sharing.public(),
+                            pk_e,
+                            "case muted={muted}: fork"
+                        );
                     }
                 }
                 _ => {
@@ -2663,12 +3573,25 @@ fn dkg_degraded_round_refuses_to_propose_then_heals() {
                     }
                     {
                         let inner = agreement.inner.lock().unwrap();
-                        assert!(inner.submissions.is_empty(), "a refused round must not reach the agreement");
-                        assert!(inner.canonical.is_none(), "a refused round must pin nothing");
+                        assert!(
+                            inner.submissions.is_empty(),
+                            "a refused round must not reach the agreement"
+                        );
+                        assert!(
+                            inner.canonical.is_none(),
+                            "a refused round must pin nothing"
+                        );
                     }
                     for (i, store) in stores.iter().enumerate() {
-                        assert_eq!(store.log_count(round), 0, "node {i} persisted transcripts for a refused round");
-                        assert!(store.persisted_shares().is_empty(), "node {i} persisted a share for a refused round");
+                        assert_eq!(
+                            store.log_count(round),
+                            0,
+                            "node {i} persisted transcripts for a refused round"
+                        );
+                        assert!(
+                            store.persisted_shares().is_empty(),
+                            "node {i} persisted a share for a refused round"
+                        );
                     }
 
                     // The healing half of (ii): restore the muted nodes' outgoing links and
@@ -2677,7 +3600,10 @@ fn dkg_degraded_round_refuses_to_propose_then_heals() {
                     for a in (n - muted)..n {
                         for b in 0..n {
                             if a != b {
-                                oracle.add_link(pks[a].clone(), pks[b].clone(), link.clone()).await.unwrap();
+                                oracle
+                                    .add_link(pks[a].clone(), pks[b].clone(), link.clone())
+                                    .await
+                                    .unwrap();
                             }
                         }
                     }
@@ -2694,15 +3620,27 @@ fn dkg_degraded_round_refuses_to_propose_then_heals() {
                     )
                     .await;
                     for (i, r) in retried.iter().enumerate() {
-                        assert!(r.is_ok(), "healed retry: node {i} must complete: {:?}", r.as_ref().err());
+                        assert!(
+                            r.is_ok(),
+                            "healed retry: node {i} must complete: {:?}",
+                            r.as_ref().err()
+                        );
                     }
                     let inner = agreement.inner.lock().unwrap();
                     let canonical = inner.canonical.clone().expect("the healed retry must pin");
-                    assert_eq!(canonical.len(), n, "the healed retry must pin the full fresh set");
+                    assert_eq!(
+                        canonical.len(),
+                        n,
+                        "the healed retry must pin the full fresh set"
+                    );
                     drop(inner);
                     let pk_e = *retried[0].as_ref().unwrap().sharing.public();
                     for r in &retried {
-                        assert_eq!(*r.as_ref().unwrap().sharing.public(), pk_e, "healed retry forked");
+                        assert_eq!(
+                            *r.as_ref().unwrap().sharing.public(),
+                            pk_e,
+                            "healed retry forked"
+                        );
                     }
                 }
             }
@@ -2725,8 +3663,9 @@ fn dkg_degraded_round_refuses_to_propose_then_heals() {
 fn dkg_resume_onto_poisoned_pin_fails_diagnosably() {
     let executor = deterministic::Runner::timed(Duration::from_secs(60));
     executor.start(|mut context| async move {
-        let keys: Vec<ed25519::PrivateKey> =
-            (0..4).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+        let keys: Vec<ed25519::PrivateKey> = (0..4)
+            .map(|_| ed25519::PrivateKey::random(&mut context))
+            .collect();
         let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
         let dealer_set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks[0..3].iter().cloned());
         let player_set: Set<ed25519::PublicKey> = Set::from_iter_dedup(pks.iter().cloned());
@@ -2736,7 +3675,8 @@ fn dkg_resume_onto_poisoned_pin_fails_diagnosably() {
             &namespace,
             round,
             None,
-            Mode::default(),
+            Mode::NonZeroCounter,
+            Reveal::V1,
             dealer_set.clone(),
             player_set.clone(),
         )
@@ -2753,7 +3693,9 @@ fn dkg_resume_onto_poisoned_pin_fails_diagnosably() {
             let raw = log.encode();
             let digest = digest32(raw.as_ref());
             canonical.push((pks[i].clone(), digest));
-            store.persist_log(round, &digest, raw.as_ref()).expect("preseed transcript");
+            store
+                .persist_log(round, &digest, raw.as_ref())
+                .expect("preseed transcript");
         }
         canonical.sort_by(|a, b| a.0.cmp(&b.0));
         let agreement = SharedAgreement::pinned(canonical);
@@ -2761,7 +3703,11 @@ fn dkg_resume_onto_poisoned_pin_fails_diagnosably() {
         // Node 3 resumes alone (no links — no peer is live; everything comes from disk).
         let oracle = sim_network(&mut context, &pks).await;
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let (tx, rx) = oracle.control(pks[3].clone()).register(0, quota).await.unwrap();
+        let (tx, rx) = oracle
+            .control(pks[3].clone())
+            .register(0, quota)
+            .await
+            .unwrap();
         let err = match (Ceremony {
             sender: tx,
             receiver: rx,
@@ -2789,8 +3735,16 @@ fn dkg_resume_onto_poisoned_pin_fails_diagnosably() {
         };
 
         match &err {
-            DkgError::PinnedUnfinalizable { usable, required, offenders } => {
-                assert_eq!((*usable, *required), (2, 3), "2 valid pinned logs of 3 required");
+            DkgError::PinnedUnfinalizable {
+                usable,
+                required,
+                offenders,
+            } => {
+                assert_eq!(
+                    (*usable, *required),
+                    (2, 3),
+                    "2 valid pinned logs of 3 required"
+                );
                 assert!(
                     offenders.contains(&format!("{:?}", pks[0])),
                     "the offending dealer must be named: {offenders}"
@@ -2804,8 +3758,15 @@ fn dkg_resume_onto_poisoned_pin_fails_diagnosably() {
         }
         // Failed BEFORE any fetch spin or share: the straggler still submitted its empty
         // resume proposal (learning the pin), and no share was ever persisted.
-        assert_eq!(agreement.inner.lock().unwrap().submissions.len(), 1, "the resume submits once");
-        assert!(store.persisted_shares().is_empty(), "no share may exist for a poisoned round");
+        assert_eq!(
+            agreement.inner.lock().unwrap().submissions.len(),
+            1,
+            "the resume submits once"
+        );
+        assert!(
+            store.persisted_shares().is_empty(),
+            "no share may exist for a poisoned round"
+        );
     });
 }
 
@@ -2820,12 +3781,15 @@ fn direct_gateway_matches_reference() {
     executor.start(|mut context| async move {
         let n = 4usize;
         let epoch = 1u32;
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
-        let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n)
+            .unwrap()
+            .dealt_key();
+        let need = dealt.sharing.required() as usize;
 
         // No separate gateway identity — the gatherer IS host 0. One key, one address.
-        let node_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let node_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let oracle = sim_network(&mut context, &node_pks).await;
         let mem = members(&node_pks, &dealt);
 
@@ -2851,13 +3815,22 @@ fn direct_gateway_matches_reference() {
 
         let backend = DirectGateway::new(gatherer.expect("host 0 handle"));
 
-        let pre = vec![b"PSO-FP-v1 direct A".to_vec(), b"PSO-FP-v1 direct B".to_vec()];
-        let got = backend.fingerprint_batch(epoch, pre.clone()).await.expect("direct gateway OPRF");
+        let pre = vec![
+            b"PSO-FP-v1 direct A".to_vec(),
+            b"PSO-FP-v1 direct B".to_vec(),
+        ];
+        let got = backend
+            .fingerprint_batch(epoch, pre.clone())
+            .await
+            .expect("direct gateway OPRF");
         assert_eq!(got.len(), 2);
         assert_eq!(got[0], reference_f(&dealt, need, &pre[0]), "F mismatch (A)");
         assert_eq!(got[1], reference_f(&dealt, need, &pre[1]), "F mismatch (B)");
         assert_ne!(got[0], got[1]);
-        assert!(backend.fingerprint_batch(2, pre).await.is_err(), "wrong epoch rejected");
+        assert!(
+            backend.fingerprint_batch(2, pre).await.is_err(),
+            "wrong epoch rejected"
+        );
     });
 }
 
@@ -2873,9 +3846,13 @@ fn direct_gateway_serves_two_epochs_and_retires_one() {
         let n = 4usize;
         let (epoch_a, epoch_b) = (7u32, 8u32);
         // Two INDEPENDENT keys — a fresh DKG per epoch, exactly as a rollover produces.
-        let dealt_a = LocalCommittee::<Suite>::generate(&mut context, b"dkg-a", n).unwrap().dealt_key();
-        let dealt_b = LocalCommittee::<Suite>::generate(&mut context, b"dkg-b", n).unwrap().dealt_key();
-        let need = dealt_a.sharing.required::<commonware_utils::N3f1>() as usize;
+        let dealt_a = LocalCommittee::<Suite>::generate(&mut context, b"dkg-a", n)
+            .unwrap()
+            .dealt_key();
+        let dealt_b = LocalCommittee::<Suite>::generate(&mut context, b"dkg-b", n)
+            .unwrap()
+            .dealt_key();
+        let need = dealt_a.sharing.required() as usize;
         assert_ne!(
             dealt_a.sharing.public().encode(),
             dealt_b.sharing.public().encode(),
@@ -2883,8 +3860,9 @@ fn direct_gateway_serves_two_epochs_and_retires_one() {
         );
 
         // No separate gateway identity — the gatherer IS host 0. One key, one address.
-        let node_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let node_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let oracle = sim_network(&mut context, &node_pks).await;
         let mem_a = members(&node_pks, &dealt_a);
 
@@ -2895,7 +3873,14 @@ fn direct_gateway_serves_two_epochs_and_retires_one() {
             node.install_epoch(epoch_a, 0, dealt_a.shares[i].clone(), EpochStatus::Live);
             node.install_epoch(epoch_b, 0, dealt_b.shares[i].clone(), EpochStatus::Live);
             let (mailbox, handle) = start_merged(
-                &mut context, &oracle, pk.clone(), node, epoch_a, &dealt_a, mem_a.clone(), need,
+                &mut context,
+                &oracle,
+                pk.clone(),
+                node,
+                epoch_a,
+                &dealt_a,
+                mem_a.clone(),
+                need,
                 Duration::from_secs(5),
             )
             .await;
@@ -2903,7 +3888,12 @@ fn direct_gateway_serves_two_epochs_and_retires_one() {
                 // Host 0 also needs epoch B registered in its OWN views to gather it —
                 // exactly how the keyring driver feeds a rolled-over epoch into a running
                 // actor.
-                mailbox.install_view(epoch_b, 0, dealt_b.sharing.clone(), dealt_b.att_sharing.clone());
+                mailbox.install_view(
+                    epoch_b,
+                    0,
+                    dealt_b.sharing.clone(),
+                    dealt_b.att_sharing.clone(),
+                );
                 gatherer = Some((mailbox, handle));
             }
         }
@@ -2914,22 +3904,51 @@ fn direct_gateway_serves_two_epochs_and_retires_one() {
 
         // Both epochs serve concurrently, each verifying against its OWN PK_e.
         let pre = vec![b"PSO-FP-v1 two-epoch probe".to_vec()];
-        let fa = backend.fingerprint_batch(epoch_a, pre.clone()).await.expect("epoch A serves");
-        let fb = backend.fingerprint_batch(epoch_b, pre.clone()).await.expect("epoch B serves");
-        assert_eq!(fa[0], reference_f(&dealt_a, need, &pre[0]), "epoch A F wrong");
-        assert_eq!(fb[0], reference_f(&dealt_b, need, &pre[0]), "epoch B F wrong");
+        let fa = backend
+            .fingerprint_batch(epoch_a, pre.clone())
+            .await
+            .expect("epoch A serves");
+        let fb = backend
+            .fingerprint_batch(epoch_b, pre.clone())
+            .await
+            .expect("epoch B serves");
+        assert_eq!(
+            fa[0],
+            reference_f(&dealt_a, need, &pre[0]),
+            "epoch A F wrong"
+        );
+        assert_eq!(
+            fb[0],
+            reference_f(&dealt_b, need, &pre[0]),
+            "epoch B F wrong"
+        );
         assert_ne!(fa[0], fb[0], "distinct keys ⇒ distinct fingerprints");
 
         // Retire epoch A: it flips to UnknownEpoch; epoch B is untouched.
         mailbox.retire_epoch(epoch_a);
-        let err = backend.fingerprint_batch(epoch_a, pre.clone()).await.expect_err("A retired");
-        assert!(matches!(err, crate::OprfError::UnknownEpoch(e) if e == epoch_a), "got {err:?}");
-        let fb2 = backend.fingerprint_batch(epoch_b, pre.clone()).await.expect("B still serves");
+        let err = backend
+            .fingerprint_batch(epoch_a, pre.clone())
+            .await
+            .expect_err("A retired");
+        assert!(
+            matches!(err, crate::OprfError::UnknownEpoch(e) if e == epoch_a),
+            "got {err:?}"
+        );
+        let fb2 = backend
+            .fingerprint_batch(epoch_b, pre.clone())
+            .await
+            .expect("B still serves");
         assert_eq!(fb2[0], fb[0], "epoch B unaffected by A's retirement");
 
         // An epoch never installed is UnknownEpoch too (missing entry, not a panic).
-        let err = backend.fingerprint_batch(99, pre).await.expect_err("unknown epoch");
-        assert!(matches!(err, crate::OprfError::UnknownEpoch(99)), "got {err:?}");
+        let err = backend
+            .fingerprint_batch(99, pre)
+            .await
+            .expect_err("unknown epoch");
+        assert!(
+            matches!(err, crate::OprfError::UnknownEpoch(99)),
+            "got {err:?}"
+        );
     });
 }
 
@@ -2948,21 +3967,31 @@ fn gateway_pins_latest_generation_after_reshare() {
         let epoch = 1u32;
         let comm = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap();
         let gen0 = comm.dealt_key();
-        let need = gen0.sharing.required::<commonware_utils::N3f1>() as usize;
+        let need = gen0.sharing.required() as usize;
         let pk_e = *gen0.sharing.public();
         // Reshare the whole committee to generation 1 (same PK_e, refreshed Y_i).
-        let spec: Vec<_> = (0..n).map(fp_state::management::dkg::MemberSpec::Continuing).collect();
-        let gen1 = comm.reshare(&mut context, b"dkg", 1, &spec).unwrap().dealt_key();
+        let spec: Vec<_> = (0..n)
+            .map(fp_state::management::dkg::MemberSpec::Continuing)
+            .collect();
+        let gen1 = comm
+            .reshare(&mut context, b"dkg", 1, &spec)
+            .unwrap()
+            .dealt_key();
         assert_eq!(gen1.sharing.public(), &pk_e, "PK_e stable across reshare");
 
-        let node_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let node_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let oracle = sim_network(&mut context, &node_pks).await;
         let mem0 = members(&node_pks, &gen0);
         // A `Continuing` reshare keeps every member's share INDEX — which is exactly what lets
         // `install_view` rebuild the membership from the actor's own stored `members` list
         // while carrying only the new public `sharing`.
-        assert_eq!(mem0, members(&node_pks, &gen1), "reshare must preserve the share indices");
+        assert_eq!(
+            mem0,
+            members(&node_pks, &gen1),
+            "reshare must preserve the share indices"
+        );
 
         let mut gatherer = None;
         for (i, pk) in node_pks.iter().enumerate() {
@@ -2991,10 +4020,21 @@ fn gateway_pins_latest_generation_after_reshare() {
         let backend = DirectGateway::new(handle);
 
         let pre = vec![b"PSO-FP-v1 reshare probe".to_vec()];
-        let got = backend.fingerprint_batch(epoch, pre.clone()).await.expect("gen-1 gather + combine");
+        let got = backend
+            .fingerprint_batch(epoch, pre.clone())
+            .await
+            .expect("gen-1 gather + combine");
         // Same F as EITHER generation would compute — k_e is unchanged by the reshare.
-        assert_eq!(got[0], reference_f(&gen1, need, &pre[0]), "gen-1 combine wrong");
-        assert_eq!(got[0], reference_f(&gen0, need, &pre[0]), "F drifted across reshare");
+        assert_eq!(
+            got[0],
+            reference_f(&gen1, need, &pre[0]),
+            "gen-1 combine wrong"
+        );
+        assert_eq!(
+            got[0],
+            reference_f(&gen0, need, &pre[0]),
+            "F drifted across reshare"
+        );
     });
 }
 
@@ -3011,11 +4051,14 @@ fn concurrent_direct_gateway_rounds_dont_cross_talk() {
     executor.start(|mut context| async move {
         let n = 4usize;
         let epoch = 1u32;
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
-        let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n)
+            .unwrap()
+            .dealt_key();
+        let need = dealt.sharing.required() as usize;
 
-        let node_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let node_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let oracle = sim_network(&mut context, &node_pks).await;
         let mem = members(&node_pks, &dealt);
 
@@ -3043,16 +4086,22 @@ fn concurrent_direct_gateway_rounds_dont_cross_talk() {
 
         // Fire many rounds at once on the ONE shared gateway (all borrow `&backend`),
         // so their combine rounds overlap. Each must return exactly its own `F`.
-        let pres: Vec<Vec<u8>> =
-            (0..6).map(|k| format!("PSO-FP-v1 direct concurrent {k}").into_bytes()).collect();
+        let pres: Vec<Vec<u8>> = (0..6)
+            .map(|k| format!("PSO-FP-v1 direct concurrent {k}").into_bytes())
+            .collect();
         let results = futures::future::join_all(
-            pres.iter().map(|p| backend.fingerprint_batch(epoch, vec![p.clone()])),
+            pres.iter()
+                .map(|p| backend.fingerprint_batch(epoch, vec![p.clone()])),
         )
         .await;
         for (k, r) in results.into_iter().enumerate() {
             let f = r.unwrap_or_else(|e| panic!("concurrent round {k} failed: {e}"));
             assert_eq!(f.len(), 1);
-            assert_eq!(f[0], reference_f(&dealt, need, &pres[k]), "round {k} F wrong (concurrent cross-talk?)");
+            assert_eq!(
+                f[0],
+                reference_f(&dealt, need, &pres[k]),
+                "round {k} F wrong (concurrent cross-talk?)"
+            );
         }
     });
 }
@@ -3069,12 +4118,15 @@ fn concurrent_requests_do_not_cross_contaminate() {
     executor.start(|mut context| async move {
         let n = 4usize;
         let epoch = 1u32;
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
-        let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n)
+            .unwrap()
+            .dealt_key();
+        let need = dealt.sharing.required() as usize;
         let pk_e = *dealt.sharing.public();
 
-        let node_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let node_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let a_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let b_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let mut peers = node_pks.clone();
@@ -3082,8 +4134,16 @@ fn concurrent_requests_do_not_cross_contaminate() {
 
         let oracle = sim_network(&mut context, &peers).await;
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let (a_tx, a_rx) = oracle.control(a_pk.clone()).register(0, quota).await.unwrap();
-        let (b_tx, b_rx) = oracle.control(b_pk.clone()).register(0, quota).await.unwrap();
+        let (a_tx, a_rx) = oracle
+            .control(a_pk.clone())
+            .register(0, quota)
+            .await
+            .unwrap();
+        let (b_tx, b_rx) = oracle
+            .control(b_pk.clone())
+            .register(0, quota)
+            .await
+            .unwrap();
 
         let mem = members(&node_pks, &dealt);
         for (i, pk) in node_pks.iter().enumerate() {
@@ -3135,8 +4195,16 @@ fn concurrent_requests_do_not_cross_contaminate() {
         .await;
         let ra = ra.expect("client A round");
         let rb = rb.expect("client B round");
-        assert_eq!(ra[0], reference_f(&dealt, need, &pre_a[0]), "client A F wrong (cross-contamination?)");
-        assert_eq!(rb[0], reference_f(&dealt, need, &pre_b[0]), "client B F wrong (cross-contamination?)");
+        assert_eq!(
+            ra[0],
+            reference_f(&dealt, need, &pre_a[0]),
+            "client A F wrong (cross-contamination?)"
+        );
+        assert_eq!(
+            rb[0],
+            reference_f(&dealt, need, &pre_b[0]),
+            "client B F wrong (cross-contamination?)"
+        );
         assert_ne!(ra[0], rb[0]);
     });
 }
@@ -3145,13 +4213,22 @@ fn concurrent_requests_do_not_cross_contaminate() {
 /// failure (error frame) rather than wedging; the client surfaces a transport error.
 #[test]
 fn insufficient_responders_time_out() {
-    harness(4, None, 2, Duration::from_millis(500), |client, _dealt, _need| async move {
-        let err = client
-            .fingerprint_batch(1, vec![b"PSO-FP-v1 under quorum".to_vec()])
-            .await
-            .expect_err("must fail without quorum");
-        assert!(matches!(err, crate::OprfError::Transport(_)), "expected transport error, got: {err}");
-    });
+    harness(
+        4,
+        None,
+        2,
+        Duration::from_millis(500),
+        |client, _dealt, _need| async move {
+            let err = client
+                .fingerprint_batch(1, vec![b"PSO-FP-v1 under quorum".to_vec()])
+                .await
+                .expect_err("must fail without quorum");
+            assert!(
+                matches!(err, crate::OprfError::Transport(_)),
+                "expected transport error, got: {err}"
+            );
+        },
+    );
 }
 
 /// The `"Q"` header peek must agree with a full decode: the merged Evaluate actor routes on
@@ -3162,7 +4239,9 @@ fn insufficient_responders_time_out() {
 /// silently mis-routing every request.
 #[test]
 fn peek_eval_header_agrees_with_decode() {
-    let pts: Vec<_> = (0..3usize).map(|k| Suite::h1(format!("PSO-FP peek {k}").as_bytes())).collect();
+    let pts: Vec<_> = (0..3usize)
+        .map(|k| Suite::h1(format!("PSO-FP peek {k}").as_bytes()))
+        .collect();
     let frame = Frame::Evaluate {
         rid: 0x0102_0304_0506_0708,
         epoch: 0xDEAD_BEEF,
@@ -3170,16 +4249,40 @@ fn peek_eval_header_agrees_with_decode() {
         points: pts.iter().map(crate::frame::compress_point).collect(),
     };
     let bytes = frame.encode();
-    assert_eq!(crate::frame::peek_tag_rid(bytes.as_ref()), Some((b'Q', 0x0102_0304_0506_0708)));
-    assert_eq!(crate::frame::peek_eval_header(bytes.as_ref()), Some((0xDEAD_BEEF, 0x0000_002A)));
-    let Ok(Frame::Evaluate { rid, epoch, generation, points }) = Frame::decode(bytes.as_ref()) else {
+    assert_eq!(
+        crate::frame::peek_tag_rid(bytes.as_ref()),
+        Some((b'Q', 0x0102_0304_0506_0708))
+    );
+    assert_eq!(
+        crate::frame::peek_eval_header(bytes.as_ref()),
+        Some((0xDEAD_BEEF, 0x0000_002A))
+    );
+    let Ok(Frame::Evaluate {
+        rid,
+        epoch,
+        generation,
+        points,
+    }) = Frame::decode(bytes.as_ref())
+    else {
         panic!("Evaluate must round-trip");
     };
-    assert_eq!((b'Q', rid), crate::frame::peek_tag_rid(bytes.as_ref()).unwrap(), "peeked rid vs decoded");
-    assert_eq!((epoch, generation), crate::frame::peek_eval_header(bytes.as_ref()).unwrap(), "peeked header vs decoded");
+    assert_eq!(
+        (b'Q', rid),
+        crate::frame::peek_tag_rid(bytes.as_ref()).unwrap(),
+        "peeked rid vs decoded"
+    );
+    assert_eq!(
+        (epoch, generation),
+        crate::frame::peek_eval_header(bytes.as_ref()).unwrap(),
+        "peeked header vs decoded"
+    );
     assert_eq!(points.len(), 3);
     // Too-short buffers must be `None`, never a panic or garbage offsets.
-    assert_eq!(crate::frame::peek_eval_header(&bytes[..16]), None, "truncated header");
+    assert_eq!(
+        crate::frame::peek_eval_header(&bytes[..16]),
+        None,
+        "truncated header"
+    );
     assert_eq!(crate::frame::peek_eval_header(&[]), None, "empty buffer");
 }
 
@@ -3205,19 +4308,26 @@ fn gather_uses_in_process_self_shard() {
     executor.start(|mut context| async move {
         let n = 4usize;
         let epoch = 1u32;
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n)
+            .unwrap()
+            .dealt_key();
         let pk_e = *dealt.sharing.public();
         // need = n, NOT t: with one answerer missing the round cannot complete.
         let need = n;
 
-        let node_pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let node_pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         // No separate gateway identity — the gatherer IS node 0. One key, one address.
         let peers = node_pks.clone();
 
         let oracle = sim_network(&mut context, &peers).await;
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let (mut me_tx, mut me_rx) = oracle.control(node_pks[0].clone()).register(0, quota).await.unwrap();
+        let (mut me_tx, mut me_rx) = oracle
+            .control(node_pks[0].clone())
+            .register(0, quota)
+            .await
+            .unwrap();
         // Only the OTHER n-1 members answer `"Q"` over the wire. Node 0 runs no Evaluate actor
         // at all — this `gather` call IS its round, so its shard has exactly one possible source.
         let mem = members(&node_pks, &dealt);
@@ -3245,7 +4355,10 @@ fn gather_uses_in_process_self_shard() {
         let reader_tx = tx.clone();
         context.child("reader").spawn(move |_| async move {
             while let Ok((from, buf)) = me_rx.recv().await {
-                if reader_tx.unbounded_send((from, Bytes::copy_from_slice(buf.as_ref()))).is_err() {
+                if reader_tx
+                    .unbounded_send((from, Bytes::copy_from_slice(buf.as_ref())))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -3281,7 +4394,10 @@ fn gather_uses_in_process_self_shard() {
 
         assert_eq!(sigmas.len(), 1);
         // Untrusted-aggregator anchor: the combined σ still verifies against PK_e.
-        assert!(Suite::verify_combined(&pk_e, &blinded[0], &sigmas[0]), "combined σ fails PK_e");
+        assert!(
+            Suite::verify_combined(&pk_e, &blinded[0], &sigmas[0]),
+            "combined σ fails PK_e"
+        );
         assert_eq!(
             Suite::finalize(&sigmas[0]).unwrap(),
             reference_f(&dealt, need, probe),
@@ -3310,11 +4426,14 @@ fn merged_actor_self_shard_at_need_n() {
     executor.start(|mut context| async move {
         let n = 4usize;
         let epoch = 1u32;
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n)
+            .unwrap()
+            .dealt_key();
         let need = n; // NOT t — every member, including this host, must answer.
 
-        let pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let oracle = sim_network(&mut context, &pks).await;
         let mem = members(&pks, &dealt);
 
@@ -3322,7 +4441,14 @@ fn merged_actor_self_shard_at_need_n() {
         for (i, pk) in pks.iter().enumerate() {
             let node = share_ring(epoch, 0, &dealt, i);
             let started = start_merged(
-                &mut context, &oracle, pk.clone(), node, epoch, &dealt, mem.clone(), need,
+                &mut context,
+                &oracle,
+                pk.clone(),
+                node,
+                epoch,
+                &dealt,
+                mem.clone(),
+                need,
                 Duration::from_secs(5),
             )
             .await;
@@ -3338,13 +4464,22 @@ fn merged_actor_self_shard_at_need_n() {
         link_all(&oracle, &pks).await;
 
         let backend = crate::DirectGateway::new(gatherer.expect("host 0 handle"));
-        let pre = vec![b"PSO-FP-v1 merged A".to_vec(), b"PSO-FP-v1 merged B".to_vec()];
-        let got = backend.fingerprint_batch(epoch, pre.clone()).await.expect("need = n needs the self-shard");
+        let pre = vec![
+            b"PSO-FP-v1 merged A".to_vec(),
+            b"PSO-FP-v1 merged B".to_vec(),
+        ];
+        let got = backend
+            .fingerprint_batch(epoch, pre.clone())
+            .await
+            .expect("need = n needs the self-shard");
         assert_eq!(got.len(), 2);
         assert_eq!(got[0], reference_f(&dealt, need, &pre[0]), "F mismatch (A)");
         assert_eq!(got[1], reference_f(&dealt, need, &pre[1]), "F mismatch (B)");
         assert_ne!(got[0], got[1]);
-        assert!(backend.fingerprint_batch(2, pre).await.is_err(), "wrong epoch rejected");
+        assert!(
+            backend.fingerprint_batch(2, pre).await.is_err(),
+            "wrong epoch rejected"
+        );
     });
 }
 
@@ -3369,11 +4504,14 @@ fn merged_actors_serve_q_while_their_own_rounds_are_in_flight() {
     executor.start(|mut context| async move {
         let n = 4usize;
         let epoch = 1u32;
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n)
+            .unwrap()
+            .dealt_key();
         let need = n;
 
-        let pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let oracle = sim_network(&mut context, &pks).await;
         let mem = members(&pks, &dealt);
 
@@ -3382,7 +4520,14 @@ fn merged_actors_serve_q_while_their_own_rounds_are_in_flight() {
         for (i, pk) in pks.iter().enumerate() {
             let node = share_ring(epoch, 0, &dealt, i);
             let (mailbox, handle) = start_merged(
-                &mut context, &oracle, pk.clone(), node, epoch, &dealt, mem.clone(), need,
+                &mut context,
+                &oracle,
+                pk.clone(),
+                node,
+                epoch,
+                &dealt,
+                mem.clone(),
+                need,
                 Duration::from_millis(500),
             )
             .await;
@@ -3395,7 +4540,12 @@ fn merged_actors_serve_q_while_their_own_rounds_are_in_flight() {
 
         // Host 0 alone registers a view for epoch 7 (same committee/sharing, a different
         // epoch tag) — a KNOWN epoch with no answerers, distinct from an unknown one.
-        host0_mailbox.expect("host 0 mailbox").install_view(7, 0, dealt.sharing.clone(), dealt.att_sharing.clone());
+        host0_mailbox.expect("host 0 mailbox").install_view(
+            7,
+            0,
+            dealt.sharing.clone(),
+            dealt.att_sharing.clone(),
+        );
 
         let probe_a = Suite::h1(b"PSO-FP-v1 concurrent host 0");
         let probe_b = Suite::h1(b"PSO-FP-v1 concurrent host 1");
@@ -3409,14 +4559,30 @@ fn merged_actors_serve_q_while_their_own_rounds_are_in_flight() {
         .await;
         let (a, _) = a.expect("host 0's round");
         let (b, _) = b.expect("host 1's round (must survive host 0's stalled round)");
-        assert!(matches!(d, Err(crate::OprfError::Transport(_))), "doomed round must time out, got {d:?}");
+        assert!(
+            matches!(d, Err(crate::OprfError::Transport(_))),
+            "doomed round must time out, got {d:?}"
+        );
 
         let expect = |p: &Point<Suite>| {
-            let parts: Vec<_> = dealt.shares.iter().take(need).map(|s| Suite::node_eval(s, p)).collect();
+            let parts: Vec<_> = dealt
+                .shares
+                .iter()
+                .take(need)
+                .map(|s| Suite::node_eval(s, p))
+                .collect();
             Suite::combine(&dealt.sharing, &parts).unwrap()
         };
-        assert_eq!(a[0], expect(&probe_a), "host 0's σ wrong (cross-talk between overlapping rid 1s?)");
-        assert_eq!(b[0], expect(&probe_b), "host 1's σ wrong (cross-talk between overlapping rid 1s?)");
+        assert_eq!(
+            a[0],
+            expect(&probe_a),
+            "host 0's σ wrong (cross-talk between overlapping rid 1s?)"
+        );
+        assert_eq!(
+            b[0],
+            expect(&probe_b),
+            "host 1's σ wrong (cross-talk between overlapping rid 1s?)"
+        );
     });
 }
 
@@ -3431,11 +4597,14 @@ fn share_less_merged_actor_gathers_but_answers_no_evaluate() {
     executor.start(|mut context| async move {
         let n = 4usize;
         let epoch = 1u32;
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n)
+            .unwrap()
+            .dealt_key();
         let need = n; // all four share holders answer over the wire
 
-        let pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let light_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let probe_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let mut peers = pks.clone();
@@ -3447,43 +4616,83 @@ fn share_less_merged_actor_gathers_but_answers_no_evaluate() {
         for (i, pk) in pks.iter().enumerate() {
             let node = share_ring(epoch, 0, &dealt, i);
             start_merged(
-                &mut context, &oracle, pk.clone(), node, epoch, &dealt, mem.clone(), need,
+                &mut context,
+                &oracle,
+                pk.clone(),
+                node,
+                epoch,
+                &dealt,
+                mem.clone(),
+                need,
                 Duration::from_secs(5),
             )
             .await;
         }
         // The light host: no epoch installed at all, and not a committee member.
         let (_lm, light) = start_merged(
-            &mut context, &oracle, light_pk.clone(), fp_node::FpNode::<Suite>::new(), epoch, &dealt,
-            mem.clone(), need, Duration::from_secs(5),
+            &mut context,
+            &oracle,
+            light_pk.clone(),
+            fp_node::FpNode::<Suite>::new(),
+            epoch,
+            &dealt,
+            mem.clone(),
+            need,
+            Duration::from_secs(5),
         )
         .await;
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let (mut probe_tx, mut probe_rx) = oracle.control(probe_pk.clone()).register(0, quota).await.unwrap();
+        let (mut probe_tx, mut probe_rx) = oracle
+            .control(probe_pk.clone())
+            .register(0, quota)
+            .await
+            .unwrap();
         link_all(&oracle, &peers).await;
 
         // (a) it gathers.
         let backend = crate::DirectGateway::new(light);
         let pre = vec![b"PSO-FP-v1 light host".to_vec()];
-        let got = backend.fingerprint_batch(epoch, pre.clone()).await.expect("light host gathers");
-        assert_eq!(got[0], reference_f(&dealt, need, &pre[0]), "light-host F wrong");
+        let got = backend
+            .fingerprint_batch(epoch, pre.clone())
+            .await
+            .expect("light host gathers");
+        assert_eq!(
+            got[0],
+            reference_f(&dealt, need, &pre[0]),
+            "light-host F wrong"
+        );
 
         // (b) it answers no `"Q"`. Ask a share holder first, to prove the probe's own
         // send/receive path works, then ask the light host and assert silence.
         let point = crate::frame::compress_point(&Suite::h1(b"PSO-FP-v1 light probe"));
         let ask = |rid: u64| {
-            Frame::Evaluate { rid, epoch, generation: 0, points: vec![point] }.encode()
+            Frame::Evaluate {
+                rid,
+                epoch,
+                generation: 0,
+                points: vec![point],
+            }
+            .encode()
         };
         probe_tx.send(Recipients::One(pks[0].clone()), ask(1), false);
         let control = probe_rx.recv().await.expect("a share holder DOES answer");
-        assert!(matches!(Frame::decode(control.1.as_ref()), Ok(Frame::Shards { rid: 1, .. })), "expected shards");
+        assert!(
+            matches!(
+                Frame::decode(control.1.as_ref()),
+                Ok(Frame::Shards { rid: 1, .. })
+            ),
+            "expected shards"
+        );
 
         probe_tx.send(Recipients::One(light_pk.clone()), ask(2), false);
         let silence = futures::select_biased! {
             got = probe_rx.recv().fuse() => Some(got),
             _ = context.sleep(Duration::from_secs(2)).fuse() => None,
         };
-        assert!(silence.is_none(), "a share-less host must answer nothing, got a frame back");
+        assert!(
+            silence.is_none(),
+            "a share-less host must answer nothing, got a frame back"
+        );
     });
 }
 
@@ -3500,14 +4709,20 @@ fn merged_actor_remote_combine_pins_latest_generation() {
         let epoch = 1u32;
         let comm = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap();
         let gen0 = comm.dealt_key();
-        let need = gen0.sharing.required::<N3f1>() as usize;
+        let need = gen0.sharing.required() as usize;
         let pk_e = *gen0.sharing.public();
-        let spec: Vec<_> = (0..n).map(fp_state::management::dkg::MemberSpec::Continuing).collect();
-        let gen1 = comm.reshare(&mut context, b"dkg", 1, &spec).unwrap().dealt_key();
+        let spec: Vec<_> = (0..n)
+            .map(fp_state::management::dkg::MemberSpec::Continuing)
+            .collect();
+        let gen1 = comm
+            .reshare(&mut context, b"dkg", 1, &spec)
+            .unwrap()
+            .dealt_key();
         assert_eq!(gen1.sharing.public(), &pk_e, "PK_e stable across reshare");
 
-        let pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let client_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let mut peers = pks.clone();
         peers.push(client_pk.clone());
@@ -3515,14 +4730,25 @@ fn merged_actor_remote_combine_pins_latest_generation() {
         let mem0 = members(&pks, &gen0);
         // A `Continuing` reshare keeps every member's share INDEX, which is what lets
         // `install_view` rebuild the membership from the actor's own stored `members` list.
-        assert_eq!(mem0, members(&pks, &gen1), "reshare must preserve the share indices");
+        assert_eq!(
+            mem0,
+            members(&pks, &gen1),
+            "reshare must preserve the share indices"
+        );
 
         let mut serving = None;
         for (i, pk) in pks.iter().enumerate() {
             // Every host holds ONLY generation 1 — a generation-0 `"Q"` goes unanswered.
             let node = share_ring(epoch, 1, &gen1, i);
             let (mailbox, _handle) = start_merged(
-                &mut context, &oracle, pk.clone(), node, epoch, &gen0, mem0.clone(), need,
+                &mut context,
+                &oracle,
+                pk.clone(),
+                node,
+                epoch,
+                &gen0,
+                mem0.clone(),
+                need,
                 Duration::from_secs(5),
             )
             .await;
@@ -3534,7 +4760,11 @@ fn merged_actor_remote_combine_pins_latest_generation() {
         }
         let _serving = serving.expect("host 0 mailbox");
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let (client_tx, client_rx) = oracle.control(client_pk.clone()).register(0, quota).await.unwrap();
+        let (client_tx, client_rx) = oracle
+            .control(client_pk.clone())
+            .register(0, quota)
+            .await
+            .unwrap();
         link_all(&oracle, &peers).await;
 
         let client = GatewayClient::start(
@@ -3547,10 +4777,21 @@ fn merged_actor_remote_combine_pins_latest_generation() {
             client_rx,
         );
         let pre = vec![b"PSO-FP-v1 remote C after reshare".to_vec()];
-        let got = client.fingerprint_batch(epoch, pre.clone()).await.expect("remote C must pin generation 1");
+        let got = client
+            .fingerprint_batch(epoch, pre.clone())
+            .await
+            .expect("remote C must pin generation 1");
         // Same F as EITHER generation would compute — k_e is unchanged by the reshare.
-        assert_eq!(got[0], reference_f(&gen1, need, &pre[0]), "gen-1 combine wrong");
-        assert_eq!(got[0], reference_f(&gen0, need, &pre[0]), "F drifted across reshare");
+        assert_eq!(
+            got[0],
+            reference_f(&gen1, need, &pre[0]),
+            "gen-1 combine wrong"
+        );
+        assert_eq!(
+            got[0],
+            reference_f(&gen0, need, &pre[0]),
+            "F drifted across reshare"
+        );
     });
 }
 
@@ -3563,12 +4804,15 @@ fn merged_actor_remote_combine_reports_failure_promptly() {
     executor.start(|mut context| async move {
         let n = 4usize;
         let epoch = 1u32;
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n).unwrap().dealt_key();
-        let need = dealt.sharing.required::<N3f1>() as usize;
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"dkg", n)
+            .unwrap()
+            .dealt_key();
+        let need = dealt.sharing.required() as usize;
         let pk_e = *dealt.sharing.public();
 
-        let pks: Vec<ed25519::PublicKey> =
-            (0..n).map(|_| ed25519::PrivateKey::random(&mut context).public_key()).collect();
+        let pks: Vec<ed25519::PublicKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
+            .collect();
         let client_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let mut peers = pks.clone();
         peers.push(client_pk.clone());
@@ -3583,13 +4827,24 @@ fn merged_actor_remote_combine_reports_failure_promptly() {
                 fp_node::FpNode::<Suite>::new()
             };
             start_merged(
-                &mut context, &oracle, pk.clone(), node, epoch, &dealt, mem.clone(), need,
+                &mut context,
+                &oracle,
+                pk.clone(),
+                node,
+                epoch,
+                &dealt,
+                mem.clone(),
+                need,
                 Duration::from_millis(500), // the SERVER's round deadline
             )
             .await;
         }
         let quota = Quota::per_second(NonZeroU32::MAX);
-        let (client_tx, client_rx) = oracle.control(client_pk.clone()).register(0, quota).await.unwrap();
+        let (client_tx, client_rx) = oracle
+            .control(client_pk.clone())
+            .register(0, quota)
+            .await
+            .unwrap();
         link_all(&oracle, &peers).await;
 
         let client = GatewayClient::start(
@@ -3607,7 +4862,13 @@ fn merged_actor_remote_combine_reports_failure_promptly() {
             .await
             .expect_err("sub-quorum must fail");
         let elapsed = context.current().duration_since(t0).unwrap();
-        assert!(matches!(err, crate::OprfError::Transport(_)), "expected transport error, got: {err}");
-        assert!(elapsed < Duration::from_secs(5), "an \"E\" frame must come back promptly, took {elapsed:?}");
+        assert!(
+            matches!(err, crate::OprfError::Transport(_)),
+            "expected transport error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "an \"E\" frame must come back promptly, took {elapsed:?}"
+        );
     });
 }

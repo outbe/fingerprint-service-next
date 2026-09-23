@@ -14,7 +14,12 @@
 //!
 //! Heavy + long; `#[ignore]`. Run:
 //!   cargo test -p fp-bin --test throughput -- --ignored --nocapture
-//! Tunables (env): FP_TP_PHASE_SECS (default 15), FP_TP_CONCURRENCY (default 48).
+//! Tunables (env): FP_TP_PHASE_SECS (default 15), FP_TP_CONCURRENCY (default 16).
+//!
+//! The concurrency default sits on the measured-good side of the overload knee: past it
+//! phase 1 itself collapses (48 workers → 546 tx/s with failed batches vs 16 → ~920 with
+//! none), and phase 2's liveness assertion then reports client overload as a consensus
+//! stall. Raise it to drive the box into saturation on purpose.
 //!
 //! ## Resource requirement (important)
 //!
@@ -73,7 +78,10 @@ const OPTS: ClusterOpts = ClusterOpts {
 };
 
 fn env_u64(key: &str, default: u64) -> u64 {
-    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 /// tx per `ComputeBatchFingerprint` call — env-tunable via `FP_TP_BATCH` (default 1000). Each
@@ -162,10 +170,10 @@ fn batch_req_one(units: u64, settle: u64, ctx: [u8; 32]) -> pbv2::ComputeBatchFi
 struct Load {
     clients: Vec<FingerprintServiceClientV2>,
     dead: Vec<AtomicBool>,
-    settle: u64,       // the settlement every generated tx carries (the cluster's genesis → epoch 0)
-    units: AtomicU64,  // global unique-tx cursor (every tx is a fresh FIRST claim)
+    settle: u64, // the settlement every generated tx carries (the cluster's genesis → epoch 0)
+    units: AtomicU64, // global unique-tx cursor (every tx is a fresh FIRST claim)
     claimed: AtomicU64, // tx successfully claimed this phase
-    errors: AtomicU64,  // failed/timed-out batch calls this phase
+    errors: AtomicU64, // failed/timed-out batch calls this phase
 }
 
 /// Drive `concurrency` workers against the live nodes for `secs`, returning
@@ -239,7 +247,7 @@ fn report(phase: &str, tx: u64, errors: u64, elapsed: Duration) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "heavy 5-process load test; run with --ignored --nocapture"]
 async fn throughput_100_batches_1000_tx_kill_one_of_five() {
-    let concurrency = env_u64("FP_TP_CONCURRENCY", 48);
+    let concurrency = env_u64("FP_TP_CONCURRENCY", 16);
     let phase_secs = env_u64("FP_TP_PHASE_SECS", 15);
 
     let dir = std::env::temp_dir().join(format!("fp-tp-{}", std::process::id()));
@@ -247,7 +255,10 @@ async fn throughput_100_batches_1000_tx_kill_one_of_five() {
     // Consensus days are leader-stamped real-clock timestamps, so genesis is the spawn
     // instant — the cluster boots at day 0 and every generated tx settles at it (epoch 0).
     let genesis = common::now_secs();
-    let opts = ClusterOpts { genesis_secs: genesis, ..OPTS };
+    let opts = ClusterOpts {
+        genesis_secs: genesis,
+        ..OPTS
+    };
     let mut cluster = common::spawn_cluster(&dir, &opts);
 
     // Boot: probe ONE node until it computes (mirrors the proven multiprocess test).
@@ -266,12 +277,18 @@ async fn throughput_100_batches_1000_tx_kill_one_of_five() {
         match probe(&boot_client, genesis).await {
             Ok(_) => break,
             Err(e) => {
-                eprintln!("[boot] t={:.0}s · node0 not ready: {e}", boot.elapsed().as_secs_f64());
+                eprintln!(
+                    "[boot] t={:.0}s · node0 not ready: {e}",
+                    boot.elapsed().as_secs_f64()
+                );
                 tokio::time::sleep(Duration::from_millis(400)).await;
             }
         }
     }
-    eprintln!("[boot] cluster serving (node0 computed F) after {:.0}s", boot.elapsed().as_secs_f64());
+    eprintln!(
+        "[boot] cluster serving (node0 computed F) after {:.0}s",
+        boot.elapsed().as_secs_f64()
+    );
 
     // Canary: claim a known tx under ctx_a now, so we can prove dedup still holds across
     // the fault by re-claiming it under a different ctx (→ DUPLICATE) on a survivor later.
@@ -280,7 +297,12 @@ async fn throughput_100_batches_1000_tx_kill_one_of_five() {
     const CTX_B: [u8; 32] = [0xB2; 32];
     let canary = claim_one(&opts.client_v2(0), CANARY, genesis, CTX_A).await;
     assert!(
-        matches!(canary, Some(pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT)),
+        matches!(
+            canary,
+            Some(
+                pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT
+            )
+        ),
         "canary claim should hold F, got {canary:?}"
     );
 
@@ -300,17 +322,26 @@ async fn throughput_100_batches_1000_tx_kill_one_of_five() {
     assert!(tx1 > 0, "no claims finalized with all {N} nodes up");
 
     // Kill 1 node — the max a 5-node N3f1 committee tolerates (4 live = quorum = t).
-    eprintln!("[fault] killing node {KILL} (→ {} live, the f=1 fault limit)…", N - 1);
+    eprintln!(
+        "[fault] killing node {KILL} (→ {} live, the f=1 fault limit)…",
+        N - 1
+    );
     load.dead[KILL].store(true, Ordering::Relaxed);
     let _ = cluster.0[KILL].kill();
     let _ = cluster.0[KILL].wait();
     tokio::time::sleep(Duration::from_secs(3)).await; // let consensus notice + re-elect
 
     // Phase 2 — 4 nodes live: the service must keep serving (liveness under f=1).
-    eprintln!("[phase2] driving load on the surviving {} nodes, {phase_secs}s…", N - 1);
+    eprintln!(
+        "[phase2] driving load on the surviving {} nodes, {phase_secs}s…",
+        N - 1
+    );
     let (tx2, err2, el2) = run_phase(load.clone(), concurrency, phase_secs).await;
     let _rate2 = report("phase2 (4/5 live)", tx2, err2, el2);
-    assert!(tx2 > 0, "service did NOT survive killing 1 of {N} (no claims finalized with 4 live)");
+    assert!(
+        tx2 > 0,
+        "service did NOT survive killing 1 of {N} (no claims finalized with 4 live)"
+    );
 
     // Dedup correctness still holds under the reduced committee: re-claim the canary tx
     // (claimed under CTX_A before the fault) under CTX_B on a SURVIVING node → DUPLICATE,

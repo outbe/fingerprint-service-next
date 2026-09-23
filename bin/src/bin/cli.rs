@@ -76,7 +76,10 @@ async fn compute(addr: SocketAddr, units: u64) -> anyhow::Result<()> {
         .compute_single_fingerprint(req)
         .await
         .map_err(|e| anyhow::anyhow!("compute_single_fingerprint: {e:?}"))?;
-    let fp = resp.into_inner().fingerprint.context("response carried no fingerprint")?;
+    let fp = resp
+        .into_inner()
+        .fingerprint
+        .context("response carried no fingerprint")?;
     println!("{}", hex::encode(fp.fingerprint.as_ref()));
     Ok(())
 }
@@ -90,7 +93,10 @@ async fn batch(addr: SocketAddr, units: u64, ctx_hex: Option<&str>) -> anyhow::R
         Some(h) => {
             let bytes = hex::decode(h).context("ctx-hex is not valid hex")?;
             if bytes.len() != 32 {
-                bail!("ctx-hex must be exactly 32 bytes (64 hex chars), got {}", bytes.len());
+                bail!(
+                    "ctx-hex must be exactly 32 bytes (64 hex chars), got {}",
+                    bytes.len()
+                );
             }
             let client = fp_client::connect_v2("cli", addr);
             let req = v2::ComputeBatchFingerprintRequest {
@@ -114,11 +120,16 @@ async fn batch(addr: SocketAddr, units: u64, ctx_hex: Option<&str>) -> anyhow::R
                 .into_iter()
                 .next()
                 .context("batch response carried no results")?;
-            let fp = item.fingerprint.context("batch item carried no fingerprint")?;
+            let fp = item
+                .fingerprint
+                .context("batch item carried no fingerprint")?;
             println!("fingerprint: {}", hex::encode(fp.fingerprint.as_ref()));
             println!("dedup_status: {:?}", item.dedup_status);
             if !item.winning_context.is_empty() {
-                println!("winning_context: {}", hex::encode(item.winning_context.as_ref()));
+                println!(
+                    "winning_context: {}",
+                    hex::encode(item.winning_context.as_ref())
+                );
             }
         }
         // Compute-only path → v1.
@@ -141,7 +152,9 @@ async fn batch(addr: SocketAddr, units: u64, ctx_hex: Option<&str>) -> anyhow::R
                 .into_iter()
                 .next()
                 .context("batch response carried no results")?;
-            let fp = item.fingerprint.context("batch item carried no fingerprint")?;
+            let fp = item
+                .fingerprint
+                .context("batch item carried no fingerprint")?;
             println!("fingerprint: {}", hex::encode(fp.fingerprint.as_ref()));
         }
     }
@@ -209,15 +222,29 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("compute") => {
-            let addr: SocketAddr =
-                args.get(2).context("missing <grpc-addr>")?.parse().context("bad <grpc-addr>")?;
-            let units: u64 = args.get(3).context("missing <units>")?.parse().context("bad <units>")?;
+            let addr: SocketAddr = args
+                .get(2)
+                .context("missing <grpc-addr>")?
+                .parse()
+                .context("bad <grpc-addr>")?;
+            let units: u64 = args
+                .get(3)
+                .context("missing <units>")?
+                .parse()
+                .context("bad <units>")?;
             compute(addr, units).await
         }
         Some("batch") => {
-            let addr: SocketAddr =
-                args.get(2).context("missing <grpc-addr>")?.parse().context("bad <grpc-addr>")?;
-            let units: u64 = args.get(3).context("missing <units>")?.parse().context("bad <units>")?;
+            let addr: SocketAddr = args
+                .get(2)
+                .context("missing <grpc-addr>")?
+                .parse()
+                .context("bad <grpc-addr>")?;
+            let units: u64 = args
+                .get(3)
+                .context("missing <units>")?
+                .parse()
+                .context("bad <units>")?;
             batch(addr, units, args.get(4).map(String::as_str)).await
         }
         Some("keygen") => {
@@ -259,13 +286,15 @@ mod tests {
             line.contains(&format!("public_key = \"{expected}\"")),
             "printed line must carry the written key's public half, got: {line}"
         );
-        assert!(line.contains("address = \"fp0.example.net:18100\""), "got: {line}");
+        assert!(
+            line.contains("address = \"fp0.example.net:18100\""),
+            "got: {line}"
+        );
         assert!(line.contains("egress = \"203.0.113.10\""), "got: {line}");
         // And the line is exactly what the peer list parses.
-        let cfg: fp_bin::config::PeerConfig =
-            fp_config::load_str(&format!("peers = [{line}]"))
-                .map(|w: Wrapper| w.peers.into_iter().next().expect("one peer"))
-                .expect("the printed line parses as a peer entry");
+        let cfg: fp_bin::config::PeerConfig = fp_config::load_str(&format!("peers = [{line}]"))
+            .map(|w: Wrapper| w.peers.into_iter().next().expect("one peer"))
+            .expect("the printed line parses as a peer entry");
         assert_eq!(cfg.public_key, expected);
 
         // Re-running refuses rather than silently replacing this host's identity.
@@ -291,15 +320,29 @@ mod tests {
         let path = dir.join("node.key");
 
         // An underscore is not a legal hostname label character (a docker-compose service name).
-        let Err(e) = keygen(&path, "fp_node_0:18100", None) else { panic!("must be rejected") };
-        assert!(e.to_string().contains("--address"), "error should name the flag, got: {e}");
-        assert!(!path.exists(), "no key file may be left behind by a rejected keygen");
+        let Err(e) = keygen(&path, "fp_node_0:18100", None) else {
+            panic!("must be rejected")
+        };
+        assert!(
+            e.to_string().contains("--address"),
+            "error should name the flag, got: {e}"
+        );
+        assert!(
+            !path.exists(),
+            "no key file may be left behind by a rejected keygen"
+        );
 
         let Err(e) = keygen(&path, "203.0.113.10:18100", Some("203.0.113.10:18100")) else {
             panic!("an egress with a port must be rejected")
         };
-        assert!(e.to_string().contains("--egress"), "error should name the flag, got: {e}");
-        assert!(!path.exists(), "no key file may be left behind by a rejected keygen");
+        assert!(
+            e.to_string().contains("--egress"),
+            "error should name the flag, got: {e}"
+        );
+        assert!(
+            !path.exists(),
+            "no key file may be left behind by a rejected keygen"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -14,6 +14,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use pilota::FastStr;
 
@@ -62,8 +63,10 @@ impl StubL2Registry {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .unwrap_or_else(|e| panic!("stub L2 registry cannot bind 127.0.0.1:{port}: {e}"));
-        let stub =
-            Self { active: Arc::new(AtomicBool::new(true)), height: Arc::new(AtomicU64::new(1)) };
+        let stub = Self {
+            active: Arc::new(AtomicBool::new(true)),
+            height: Arc::new(AtomicU64::new(1)),
+        };
         let (active, height) = (stub.active.clone(), stub.height.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -192,6 +195,29 @@ impl KillAll {
     }
 }
 
+/// Block until every one of `count` nodes has written a log satisfying `ready`, or `timeout`
+/// elapses. Returns either way: the caller's assertions are what report the failure, this only
+/// removes the race between a fixed sleep and whenever the node under test gets around to
+/// logging. A negative assertion ("this line must never appear") stays sound — waiting longer
+/// can only give it more chances to fail.
+pub async fn wait_for_logs(
+    dir: &Path,
+    count: usize,
+    timeout: Duration,
+    ready: impl Fn(usize, &str) -> bool,
+) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if (0..count).all(|i| ready(i, &read_log(dir, &format!("node{i}")))) {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// A spawned node's log file with ANSI escapes stripped (`tracing` colourises when writing to a
 /// file too, and the codes sit between the fields an assertion wants to match).
 ///
@@ -284,20 +310,26 @@ impl ClusterOpts {
     /// v1 (compute-only) gRPC client for node `i`.
     pub fn client(&self, i: usize) -> FingerprintServiceClient {
         let addr: SocketAddr = ([127, 0, 0, 1], self.grpc_base + i as u16).into();
-        FingerprintServiceClientBuilder::new(self.client_name).address(addr).build()
+        FingerprintServiceClientBuilder::new(self.client_name)
+            .address(addr)
+            .build()
     }
 
     /// v2 (dedup + seal) gRPC client for node `i`.
     pub fn client_v2(&self, i: usize) -> FingerprintServiceClientV2 {
         let addr: SocketAddr = ([127, 0, 0, 1], self.grpc_base + i as u16).into();
-        FingerprintServiceClientBuilderV2::new(self.client_name).address(addr).build()
+        FingerprintServiceClientBuilderV2::new(self.client_name)
+            .address(addr)
+            .build()
     }
 
     /// v1 (compute-only — the only surface a light node serves) gRPC client for light slot `i`,
     /// which serves on `grpc_base + n + i` (the same `+n+i` re-basing the p2p ports use).
     pub fn light_client(&self, i: usize) -> FingerprintServiceClient {
         let addr: SocketAddr = ([127, 0, 0, 1], self.grpc_base + (self.n + i) as u16).into();
-        FingerprintServiceClientBuilder::new(self.client_name).address(addr).build()
+        FingerprintServiceClientBuilder::new(self.client_name)
+            .address(addr)
+            .build()
     }
 }
 
@@ -325,7 +357,11 @@ fn spawn_node(
     let (stdout, stderr) = if opts.log_to_files {
         let path = dir.join(format!("{name}.log"));
         let log = if append_log {
-            std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap()
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap()
         } else {
             std::fs::File::create(&path).unwrap()
         };
@@ -348,9 +384,17 @@ fn spawn_node(
 /// Re-spawn full node `i` against the config [`spawn_cluster_in`] already wrote — the
 /// restart tests' second boot. Same `storage` root as the first boot (that is the point);
 /// the log is APPENDED, never truncated. Hand the child to [`KillAll::replace`].
-pub fn respawn_full_node(dir: &Path, opts: &ClusterOpts, i: usize, storage: Option<&Path>) -> Child {
+pub fn respawn_full_node(
+    dir: &Path,
+    opts: &ClusterOpts,
+    i: usize,
+    storage: Option<&Path>,
+) -> Child {
     let cfg_path = dir.join(format!("node{i}.conf"));
-    assert!(cfg_path.exists(), "respawn_full_node: no config was ever written for node {i}");
+    assert!(
+        cfg_path.exists(),
+        "respawn_full_node: no config was ever written for node {i}"
+    );
     spawn_node(
         env!("CARGO_BIN_EXE_node-full"),
         dir,
@@ -514,20 +558,33 @@ pub fn keygen(key_path: &Path, address: &str) -> String {
 /// cluster is provisioned through.
 pub fn keygen_with_egress(key_path: &Path, address: &str, egress: Option<&str>) -> String {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cli"));
-    cmd.args(["keygen", "--out"]).arg(key_path).args(["--address", address]);
+    cmd.args(["keygen", "--out"])
+        .arg(key_path)
+        .args(["--address", address]);
     if let Some(ip) = egress {
         cmd.args(["--egress", ip]);
     }
-    let out = cmd.output().unwrap_or_else(|e| panic!("running cli keygen: {e}"));
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("running cli keygen: {e}"));
     assert!(
         out.status.success(),
         "cli keygen failed for {address}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let line = String::from_utf8(out.stdout).expect("keygen printed non-UTF8").trim().to_owned();
-    assert!(line.starts_with("{ public_key = \""), "unexpected keygen output: {line}");
+    let line = String::from_utf8(out.stdout)
+        .expect("keygen printed non-UTF8")
+        .trim()
+        .to_owned();
+    assert!(
+        line.starts_with("{ public_key = \""),
+        "unexpected keygen output: {line}"
+    );
     if egress.is_some() {
-        assert!(line.contains("egress = \""), "--egress must reach the peer line: {line}");
+        assert!(
+            line.contains("egress = \""),
+            "--egress must reach the peer line: {line}"
+        );
     }
     line
 }

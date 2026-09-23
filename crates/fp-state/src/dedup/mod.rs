@@ -63,7 +63,7 @@ pub use context::LoaderContext;
 pub use decision::{claim_decision, seal_count_binding, seal_sum_binding, BucketSums, PoolSum};
 pub use error::DedupError;
 pub use state::{
-    ApplyError, ApplyResult, ClaimOutcome, ClaimStatus, DedupConfig, DedupState, SealHandle,
-    SidecarRecord, StoreContext, MGMT_SNAPSHOT_SIDECAR,
+    ApplyError, ApplyFailure, ApplyResult, ClaimOutcome, ClaimStatus, DedupConfig, DedupState,
+    SealHandle, SidecarRecord, StorageFault, StoreContext, MGMT_SNAPSHOT_SIDECAR,
 };
 pub use value::{DedupValue, SealCertificate, SealRecord};

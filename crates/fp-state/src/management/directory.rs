@@ -198,7 +198,10 @@ pub struct EpochEntryRecord<S: FpSuite> {
 
 impl<S: FpSuite> Clone for EpochEntryRecord<S> {
     fn clone(&self) -> Self {
-        Self { entry: self.entry.clone(), sig_prev: self.sig_prev }
+        Self {
+            entry: self.entry.clone(),
+            sig_prev: self.sig_prev,
+        }
     }
 }
 
@@ -293,7 +296,11 @@ impl<S: FpSuite> EpochDirectory<S> {
 
         // Per-EPOCH split-brain: both keys are stable across generations, so compare against
         // any existing generation of this epoch — a legit reshare has the same PK_e / PK_att.
-        if let Some(existing) = self.epochs.get(&epoch).and_then(|gens| gens.values().next()) {
+        if let Some(existing) = self
+            .epochs
+            .get(&epoch)
+            .and_then(|gens| gens.values().next())
+        {
             if Self::pk_bytes(&existing.pk_e) != Self::pk_bytes(&pk_e)
                 || Self::pk_bytes(&existing.pk_att) != Self::pk_bytes(&pk_att)
             {
@@ -304,10 +311,16 @@ impl<S: FpSuite> EpochDirectory<S> {
         let members: Vec<Member<S>> = members
             .iter()
             .map(|(node_id, endpoint, p2p_key)| {
-                let unknown = || CommitteeError::UnknownMember { epoch, node_id: *node_id };
+                let unknown = || CommitteeError::UnknownMember {
+                    epoch,
+                    node_id: *node_id,
+                };
                 let participant = Participant::new(*node_id);
-                let verification_key = sharing.partial_public(participant).map_err(|_| unknown())?;
-                let att_verification_key = att_sharing.partial_public(participant).map_err(|_| unknown())?;
+                let verification_key =
+                    sharing.partial_public(participant).map_err(|_| unknown())?;
+                let att_verification_key = att_sharing
+                    .partial_public(participant)
+                    .map_err(|_| unknown())?;
                 Ok(Member {
                     node_id: *node_id,
                     endpoint: endpoint.clone(),
@@ -367,8 +380,12 @@ impl<S: FpSuite> EpochDirectory<S> {
                     None => return, // the chain has a gap here; nothing above it can be built
                 },
             };
-            let Some(rec) = gens.values().next_back() else { return };
-            let Some(pk_att) = <[u8; 96]>::try_from(S::compress_key(&rec.pk_att)).ok().and_then(|k| g2_to_eip2537(&k))
+            let Some(rec) = gens.values().next_back() else {
+                return;
+            };
+            let Some(pk_att) = <[u8; 96]>::try_from(S::compress_key(&rec.pk_att))
+                .ok()
+                .and_then(|k| g2_to_eip2537(&k))
             else {
                 return;
             };
@@ -376,7 +393,16 @@ impl<S: FpSuite> EpochDirectory<S> {
             let keys: Vec<(u32, Vec<u8>)> = rec
                 .members
                 .iter()
-                .map(|m| (m.node_id, [S::compress_key(&m.verification_key), S::compress_key(&m.att_verification_key)].concat()))
+                .map(|m| {
+                    (
+                        m.node_id,
+                        [
+                            S::compress_key(&m.verification_key),
+                            S::compress_key(&m.att_verification_key),
+                        ]
+                        .concat(),
+                    )
+                })
                 .collect();
             let opens_secs = self.calendar.genesis_secs + rec.opens_day * self.calendar.day_secs;
             let Ok(entry) = EpochEntry::new(
@@ -389,7 +415,13 @@ impl<S: FpSuite> EpochDirectory<S> {
             ) else {
                 return;
             };
-            self.entries.insert(epoch, EpochEntryRecord { entry, sig_prev: None });
+            self.entries.insert(
+                epoch,
+                EpochEntryRecord {
+                    entry,
+                    sig_prev: None,
+                },
+            );
         }
     }
 
@@ -399,16 +431,26 @@ impl<S: FpSuite> EpochDirectory<S> {
     /// entry's `dst` ([`FpSuite::verify_handle`]). Epoch 0 has no predecessor and is refused. An entry
     /// already signed stays as it is ([`Changed::No`]): threshold BLS is deterministic, so a
     /// second valid signature is the same bytes.
-    pub fn certify_epoch(&mut self, epoch: u32, signature: &[u8]) -> Result<Changed, CommitteeError> {
+    pub fn certify_epoch(
+        &mut self,
+        epoch: u32,
+        signature: &[u8],
+    ) -> Result<Changed, CommitteeError> {
         let Some(prev) = epoch.checked_sub(1) else {
             return Err(CommitteeError::EntryMissing(epoch));
         };
-        let pk_prev = self.pk_att(prev).ok_or(CommitteeError::EntryMissing(prev))?;
-        let record = self.entries.get_mut(&epoch).ok_or(CommitteeError::EntryMissing(epoch))?;
+        let pk_prev = self
+            .pk_att(prev)
+            .ok_or(CommitteeError::EntryMissing(prev))?;
+        let record = self
+            .entries
+            .get_mut(&epoch)
+            .ok_or(CommitteeError::EntryMissing(epoch))?;
         if record.sig_prev.is_some() {
             return Ok(Changed::No);
         }
-        let sig = <Point<S>>::decode(signature).map_err(|_| CommitteeError::EntryInvalidSignature(epoch))?;
+        let sig = <Point<S>>::decode(signature)
+            .map_err(|_| CommitteeError::EntryInvalidSignature(epoch))?;
         if !S::verify_handle(&pk_prev, &record.entry.digest(), &sig) {
             return Err(CommitteeError::EntryInvalidSignature(epoch));
         }
@@ -450,7 +492,12 @@ impl<S: FpSuite> EpochDirectory<S> {
 
     /// The record for a **specific** `(epoch, generation)` — the gateway's
     /// gather-of-one-generation entry point (one combine must use one polynomial's `Y_i`).
-    pub fn get_generation(&self, epoch: u32, generation: u32, current_day: u64) -> Option<EpochInfo<S>> {
+    pub fn get_generation(
+        &self,
+        epoch: u32,
+        generation: u32,
+        current_day: u64,
+    ) -> Option<EpochInfo<S>> {
         let rec = self.epochs.get(&epoch)?.get(&generation)?;
         Some(Self::info(epoch, generation, rec, current_day))
     }
@@ -464,7 +511,11 @@ impl<S: FpSuite> EpochDirectory<S> {
     /// apply is that caller — it must judge a certificate's declared key against the one
     /// consensus finalized, on every replica, with no clock in the decision.
     pub fn pk_e(&self, epoch: u32) -> Option<GroupKey<S>> {
-        self.epochs.get(&epoch)?.values().next_back().map(|rec| rec.pk_e)
+        self.epochs
+            .get(&epoch)?
+            .values()
+            .next_back()
+            .map(|rec| rec.pk_e)
     }
 
     /// The epoch's attestation public key `PK_att`, if the epoch has been finalized —
@@ -472,7 +523,11 @@ impl<S: FpSuite> EpochDirectory<S> {
     /// certificate's `group_key` must equal, and the key an epoch entry's predecessor
     /// signature verifies under.
     pub fn pk_att(&self, epoch: u32) -> Option<GroupKey<S>> {
-        self.epochs.get(&epoch)?.values().next_back().map(|rec| rec.pk_att)
+        self.epochs
+            .get(&epoch)?
+            .values()
+            .next_back()
+            .map(|rec| rec.pk_att)
     }
 
     /// The newest finalized generation of `epoch`, if any.
@@ -482,14 +537,21 @@ impl<S: FpSuite> EpochDirectory<S> {
 
     /// The retained generations of `epoch`, ascending.
     pub fn list_generations(&self, epoch: u32) -> Vec<u32> {
-        self.epochs.get(&epoch).map(|g| g.keys().copied().collect()).unwrap_or_default()
+        self.epochs
+            .get(&epoch)
+            .map(|g| g.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     /// The derived status of `epoch` on `current_day` (`None` if unknown). The window is
     /// generation-invariant, so the latest generation's window is authoritative.
     pub fn status(&self, epoch: u32, current_day: u64) -> Option<EpochStatus> {
         let rec = self.epochs.get(&epoch)?.values().next_back()?;
-        Some(Self::derive_status(rec.opens_day, rec.expires_day, current_day))
+        Some(Self::derive_status(
+            rec.opens_day,
+            rec.expires_day,
+            current_day,
+        ))
     }
 
     /// The derived status of **every** finalized epoch on `current_day` — the whole-map
@@ -502,7 +564,10 @@ impl<S: FpSuite> EpochDirectory<S> {
             .iter()
             .filter_map(|(&epoch, gens)| {
                 let rec = gens.values().next_back()?;
-                Some((epoch, Self::derive_status(rec.opens_day, rec.expires_day, current_day)))
+                Some((
+                    epoch,
+                    Self::derive_status(rec.opens_day, rec.expires_day, current_day),
+                ))
             })
             .collect()
     }
@@ -520,7 +585,11 @@ impl<S: FpSuite> EpochDirectory<S> {
     /// The number of committee members for `epoch`'s latest generation (`None` if
     /// unknown) — the `n` from which the threshold `t` is derived.
     pub fn committee_size(&self, epoch: u32) -> Option<usize> {
-        self.epochs.get(&epoch)?.values().next_back().map(|r| r.members.len())
+        self.epochs
+            .get(&epoch)?
+            .values()
+            .next_back()
+            .map(|r| r.members.len())
     }
 
     /// How many reshare generations per epoch this directory retains (`N`). Comes from live
@@ -612,7 +681,8 @@ mod tests {
             .shares
             .iter()
             .map(|s| {
-                let k = ed25519::PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                let k = ed25519::PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64))
+                    .public_key();
                 (s.index.get(), format!("n{}", s.index.get()), k)
             })
             .collect()
@@ -621,16 +691,22 @@ mod tests {
     /// The epoch `e−1` committee's signature over `entry(e)`: `t` attestation partials under
     /// `DST_SEAL` over the digest, combined — what the keyring driver gathers over the wire.
     fn sign_entry(dealt: &DealtKey<Suite>, digest: &[u8; 32]) -> Vec<u8> {
-        let need = dealt.att_sharing.required::<commonware_utils::N3f1>() as usize;
-        let parts: Vec<_> = dealt.att_shares[..need].iter().map(|s| Suite::sign_handle_partial(s, digest)).collect();
+        let need = dealt.att_sharing.required() as usize;
+        let parts: Vec<_> = dealt.att_shares[..need]
+            .iter()
+            .map(|s| Suite::sign_handle_partial(s, digest))
+            .collect();
         Suite::compress(&Suite::combine_handle(&dealt.att_sharing, &parts).expect("combine"))
     }
 
     /// The same digest signed with the OPRF shares — what the OPRF path could hand an
     /// attacker — which the directory must refuse.
     fn sign_entry_with_oprf_key(dealt: &DealtKey<Suite>, digest: &[u8; 32]) -> Vec<u8> {
-        let need = dealt.sharing.required::<commonware_utils::N3f1>() as usize;
-        let parts: Vec<_> = dealt.shares[..need].iter().map(|s| Suite::sign_handle_partial(s, digest)).collect();
+        let need = dealt.sharing.required() as usize;
+        let parts: Vec<_> = dealt.shares[..need]
+            .iter()
+            .map(|s| Suite::sign_handle_partial(s, digest))
+            .collect();
         Suite::compress(&Suite::combine_handle(&dealt.sharing, &parts).expect("combine"))
     }
 
@@ -643,15 +719,22 @@ mod tests {
     #[test]
     fn consecutive_epochs_chain_and_the_predecessor_signature_verifies() {
         let mut rng = StdRng::seed_from_u64(0xE1);
-        let k0 = LocalCommittee::<Suite>::generate(&mut rng, b"entry-0", 4).unwrap().dealt_key();
-        let k1 = LocalCommittee::<Suite>::generate(&mut rng, b"entry-1", 4).unwrap().dealt_key();
+        let k0 = LocalCommittee::<Suite>::generate(&mut rng, b"entry-0", 4)
+            .unwrap()
+            .dealt_key();
+        let k1 = LocalCommittee::<Suite>::generate(&mut rng, b"entry-1", 4)
+            .unwrap()
+            .dealt_key();
         // Genesis 2026-01-01T00:00Z: epoch 0 opens on worldwide day 20260101, epoch 1 seven
         // days after that.
         let calendar = Calendar::production(1_767_225_600);
         let mut dir = EpochDirectory::<Suite>::new().with_calendar(calendar);
         for (e, k) in [(0u32, &k0), (1u32, &k1)] {
             let (o, x) = canonical_window(e);
-            assert!(dir.finalize_epoch(e, 0, &k.sharing, &k.att_sharing, &members_of(k), o, x).unwrap().is_yes());
+            assert!(dir
+                .finalize_epoch(e, 0, &k.sharing, &k.att_sharing, &members_of(k), o, x)
+                .unwrap()
+                .is_yes());
         }
 
         let e0 = dir.entry(0).expect("entry 0").entry.clone();
@@ -661,22 +744,41 @@ mod tests {
         assert_eq!(e0.start_wwd, 20_260_101);
         assert_eq!(e1.start_wwd, 20_260_108);
         assert_eq!(e1.dst, <Suite as FpSuite>::DST_SEAL);
-        let pk1: [u8; 96] = Suite::compress_key(k1.att_sharing.public()).try_into().unwrap();
-        assert_eq!(e1.pk_att, g2_to_eip2537(&pk1).unwrap(), "pk_att is PK_att(1) in the EIP-2537 layout");
+        let pk1: [u8; 96] = Suite::compress_key(k1.att_sharing.public())
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            e1.pk_att,
+            g2_to_eip2537(&pk1).unwrap(),
+            "pk_att is PK_att(1) in the EIP-2537 layout"
+        );
         let pk1_oprf: [u8; 96] = Suite::compress_key(k1.sharing.public()).try_into().unwrap();
-        assert_ne!(e1.pk_att, g2_to_eip2537(&pk1_oprf).unwrap(), "the entry never names the OPRF key");
+        assert_ne!(
+            e1.pk_att,
+            g2_to_eip2537(&pk1_oprf).unwrap(),
+            "the entry never names the OPRF key"
+        );
         let keys: Vec<(u32, Vec<u8>)> = members_of(&k1)
             .iter()
             .map(|(id, _, _)| {
                 let p = Participant::new(*id);
-                (*id, [
-                    Suite::compress_key(&k1.sharing.partial_public(p).unwrap()),
-                    Suite::compress_key(&k1.att_sharing.partial_public(p).unwrap()),
-                ].concat())
+                (
+                    *id,
+                    [
+                        Suite::compress_key(&k1.sharing.partial_public(p).unwrap()),
+                        Suite::compress_key(&k1.att_sharing.partial_public(p).unwrap()),
+                    ]
+                    .concat(),
+                )
             })
             .collect();
-        assert_eq!(e1.members_hash, members_hash(keys.iter().map(|(id, k)| (*id, k.as_slice()))));
-        assert!(dir.entry(0).unwrap().sig_prev.is_none() && dir.entry(1).unwrap().sig_prev.is_none());
+        assert_eq!(
+            e1.members_hash,
+            members_hash(keys.iter().map(|(id, k)| (*id, k.as_slice())))
+        );
+        assert!(
+            dir.entry(0).unwrap().sig_prev.is_none() && dir.entry(1).unwrap().sig_prev.is_none()
+        );
 
         // A signature by the WRONG committee (epoch 1's own key) is refused; epoch 0 cannot be
         // certified at all; an unknown epoch neither.
@@ -686,33 +788,69 @@ mod tests {
             Err(CommitteeError::EntryInvalidSignature(1))
         ));
         assert!(
-            matches!(dir.certify_epoch(1, &sign_entry_with_oprf_key(&k0, &digest)), Err(CommitteeError::EntryInvalidSignature(1))),
+            matches!(
+                dir.certify_epoch(1, &sign_entry_with_oprf_key(&k0, &digest)),
+                Err(CommitteeError::EntryInvalidSignature(1))
+            ),
             "epoch 0's OPRF key signs nothing the directory accepts"
         );
-        assert!(matches!(dir.certify_epoch(0, &sign_entry(&k0, &digest)), Err(CommitteeError::EntryMissing(0))));
-        assert!(matches!(dir.certify_epoch(2, &sign_entry(&k0, &digest)), Err(CommitteeError::EntryMissing(2))));
-        assert!(matches!(dir.certify_epoch(1, &[0u8; 48]), Err(CommitteeError::EntryInvalidSignature(1))));
+        assert!(matches!(
+            dir.certify_epoch(0, &sign_entry(&k0, &digest)),
+            Err(CommitteeError::EntryMissing(0))
+        ));
+        assert!(matches!(
+            dir.certify_epoch(2, &sign_entry(&k0, &digest)),
+            Err(CommitteeError::EntryMissing(2))
+        ));
+        assert!(matches!(
+            dir.certify_epoch(1, &[0u8; 48]),
+            Err(CommitteeError::EntryInvalidSignature(1))
+        ));
 
         // Epoch 0's committee signs entry(1): stored, verifiable under PK_0, idempotent.
         let sig = sign_entry(&k0, &digest);
         assert!(dir.certify_epoch(1, &sig).unwrap().is_yes());
-        assert!(dir.certify_epoch(1, &sig).unwrap() == Changed::No, "a second identical signature changes nothing");
+        assert!(
+            dir.certify_epoch(1, &sig).unwrap() == Changed::No,
+            "a second identical signature changes nothing"
+        );
         let stored = dir.entry(1).unwrap().sig_prev.expect("signed");
-        assert!(Suite::verify_handle(k0.att_sharing.public(), &digest, &stored));
-        assert!(!Suite::verify_handle(k1.att_sharing.public(), &digest, &stored), "not under PK_att(1)");
-        assert!(!Suite::verify_handle(k0.sharing.public(), &digest, &stored), "not under PK_e(0)");
+        assert!(Suite::verify_handle(
+            k0.att_sharing.public(),
+            &digest,
+            &stored
+        ));
+        assert!(
+            !Suite::verify_handle(k1.att_sharing.public(), &digest, &stored),
+            "not under PK_att(1)"
+        );
+        assert!(
+            !Suite::verify_handle(k0.sharing.public(), &digest, &stored),
+            "not under PK_e(0)"
+        );
 
         // The verifier's view: the wire form (EIP-2537 G1), converted back and re-verified.
         let compressed: [u8; 48] = Suite::compress(&stored).try_into().unwrap();
         let wide = g1_to_eip2537(&compressed).expect("a valid signature converts");
         let back = g1_from_eip2537(&wide).expect("and converts back");
         assert_eq!(back, compressed);
-        assert!(Suite::verify_handle_bytes(&Suite::compress_key(k0.att_sharing.public()), &digest, &back));
+        assert!(Suite::verify_handle_bytes(
+            &Suite::compress_key(k0.att_sharing.public()),
+            &digest,
+            &back
+        ));
 
         // A reshare of epoch 1 (same PK_e, a new generation) leaves the signed entry untouched.
         let (o, x) = canonical_window(1);
-        assert!(dir.finalize_epoch(1, 1, &k1.sharing, &k1.att_sharing, &members_of(&k1), o, x).unwrap().is_yes());
-        assert_eq!(dir.entry(1).unwrap().entry, e1, "the entry is built once, at the epoch's first generation");
+        assert!(dir
+            .finalize_epoch(1, 1, &k1.sharing, &k1.att_sharing, &members_of(&k1), o, x)
+            .unwrap()
+            .is_yes());
+        assert_eq!(
+            dir.entry(1).unwrap().entry,
+            e1,
+            "the entry is built once, at the epoch's first generation"
+        );
         assert!(dir.entry(1).unwrap().sig_prev.is_some());
     }
 
@@ -721,19 +859,36 @@ mod tests {
     #[test]
     fn entries_fill_forward_once_the_chain_is_contiguous() {
         let mut rng = StdRng::seed_from_u64(0xE2);
-        let k = LocalCommittee::<Suite>::generate(&mut rng, b"entry-gap", 4).unwrap().dealt_key();
+        let k = LocalCommittee::<Suite>::generate(&mut rng, b"entry-gap", 4)
+            .unwrap()
+            .dealt_key();
         let m = members_of(&k);
         let mut dir = EpochDirectory::<Suite>::new();
         let (o2, x2) = canonical_window(2);
-        assert!(dir.finalize_epoch(2, 0, &k.sharing, &k.att_sharing, &m, o2, x2).unwrap().is_yes());
+        assert!(dir
+            .finalize_epoch(2, 0, &k.sharing, &k.att_sharing, &m, o2, x2)
+            .unwrap()
+            .is_yes());
         assert!(dir.entry(2).is_none(), "no entry without epoch 1's");
         let (o0, x0) = canonical_window(0);
-        assert!(dir.finalize_epoch(0, 0, &k.sharing, &k.att_sharing, &m, o0, x0).unwrap().is_yes());
+        assert!(dir
+            .finalize_epoch(0, 0, &k.sharing, &k.att_sharing, &m, o0, x0)
+            .unwrap()
+            .is_yes());
         assert!(dir.entry(0).is_some() && dir.entry(2).is_none());
         let (o1, x1) = canonical_window(1);
-        assert!(dir.finalize_epoch(1, 0, &k.sharing, &k.att_sharing, &m, o1, x1).unwrap().is_yes());
-        assert!(dir.entry(1).is_some() && dir.entry(2).is_some(), "the gap closed; 2 filled forward");
-        assert_eq!(dir.entry(2).unwrap().entry.prev_hash, dir.entry(1).unwrap().entry.digest());
+        assert!(dir
+            .finalize_epoch(1, 0, &k.sharing, &k.att_sharing, &m, o1, x1)
+            .unwrap()
+            .is_yes());
+        assert!(
+            dir.entry(1).is_some() && dir.entry(2).is_some(),
+            "the gap closed; 2 filled forward"
+        );
+        assert_eq!(
+            dir.entry(2).unwrap().entry.prev_hash,
+            dir.entry(1).unwrap().entry.digest()
+        );
     }
 
     /// The directory retains EXACTLY `keep_generations` reshare generations per epoch — the
@@ -742,12 +897,15 @@ mod tests {
     #[test]
     fn keep_generations_retains_exactly_n() {
         let mut rng = StdRng::seed_from_u64(0xD17);
-        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"dir-keep", 5).unwrap().dealt_key();
+        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"dir-keep", 5)
+            .unwrap()
+            .dealt_key();
         let members: Vec<(u32, String, IdentityPublic<Suite>)> = dealt
             .shares
             .iter()
             .map(|s| {
-                let k = ed25519::PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                let k = ed25519::PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64))
+                    .public_key();
                 (s.index.get(), format!("n{}", s.index.get()), k)
             })
             .collect();
@@ -756,17 +914,47 @@ mod tests {
         // keep = 2 → finalizing generations 0..4 (same PK_e each time) retains only the last 2.
         let mut dir = EpochDirectory::<Suite>::new().with_keep_generations(2);
         for g in 0..5 {
-            assert!(dir.finalize_epoch(0, g, &dealt.sharing, &dealt.att_sharing, &members, opens, expires).unwrap().is_yes());
+            assert!(dir
+                .finalize_epoch(
+                    0,
+                    g,
+                    &dealt.sharing,
+                    &dealt.att_sharing,
+                    &members,
+                    opens,
+                    expires
+                )
+                .unwrap()
+                .is_yes());
         }
-        assert_eq!(dir.list_generations(0), vec![3, 4], "keep=2 retains exactly the last 2");
+        assert_eq!(
+            dir.list_generations(0),
+            vec![3, 4],
+            "keep=2 retains exactly the last 2"
+        );
         assert_eq!(dir.latest_generation(0), Some(4));
 
         // The default keeps 3.
         let mut d3 = EpochDirectory::<Suite>::new();
         for g in 0..5 {
-            assert!(d3.finalize_epoch(0, g, &dealt.sharing, &dealt.att_sharing, &members, opens, expires).unwrap().is_yes());
+            assert!(d3
+                .finalize_epoch(
+                    0,
+                    g,
+                    &dealt.sharing,
+                    &dealt.att_sharing,
+                    &members,
+                    opens,
+                    expires
+                )
+                .unwrap()
+                .is_yes());
         }
-        assert_eq!(d3.list_generations(0), vec![2, 3, 4], "default keeps the last 3");
+        assert_eq!(
+            d3.list_generations(0),
+            vec![2, 3, 4],
+            "default keeps the last 3"
+        );
     }
 
     /// `statuses(day)` derives the whole-map verdict: one entry per finalized epoch, each
@@ -775,12 +963,15 @@ mod tests {
     #[test]
     fn statuses_covers_every_finalized_epoch() {
         let mut rng = StdRng::seed_from_u64(0xD18);
-        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"dir-statuses", 5).unwrap().dealt_key();
+        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"dir-statuses", 5)
+            .unwrap()
+            .dealt_key();
         let members: Vec<(u32, String, IdentityPublic<Suite>)> = dealt
             .shares
             .iter()
             .map(|s| {
-                let k = ed25519::PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                let k = ed25519::PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64))
+                    .public_key();
                 (s.index.get(), format!("n{}", s.index.get()), k)
             })
             .collect();
@@ -789,7 +980,18 @@ mod tests {
         let mut dir = EpochDirectory::<Suite>::new();
         for e in 0..5u32 {
             let (opens, expires) = canonical_window(e);
-            assert!(dir.finalize_epoch(e, 0, &dealt.sharing, &dealt.att_sharing, &members, opens, expires).unwrap().is_yes());
+            assert!(dir
+                .finalize_epoch(
+                    e,
+                    0,
+                    &dealt.sharing,
+                    &dealt.att_sharing,
+                    &members,
+                    opens,
+                    expires
+                )
+                .unwrap()
+                .is_yes());
         }
 
         // Day 27: epoch 0 on its LAST in-window day (expires_day 27 inclusive), 1..=3 live
@@ -809,7 +1011,10 @@ mod tests {
         assert_eq!(verdicts[&0], EpochStatus::Expired);
         assert_eq!(verdicts[&4], EpochStatus::Live);
         // An unfinalized epoch is ABSENT, not Expired.
-        assert!(!verdicts.contains_key(&9), "unfinalized epoch must be missing");
+        assert!(
+            !verdicts.contains_key(&9),
+            "unfinalized epoch must be missing"
+        );
     }
 
     /// `latest_generations` — the directory server's refresh-feed change-detection
@@ -819,31 +1024,54 @@ mod tests {
     #[test]
     fn latest_generations_tracks_reshare_bumps_and_new_epochs() {
         let mut rng = StdRng::seed_from_u64(0xD19);
-        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"dir-latest", 5).unwrap().dealt_key();
+        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"dir-latest", 5)
+            .unwrap()
+            .dealt_key();
         let members: Vec<(u32, String, IdentityPublic<Suite>)> = dealt
             .shares
             .iter()
             .map(|s| {
-                let k = ed25519::PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64)).public_key();
+                let k = ed25519::PrivateKey::random(StdRng::seed_from_u64(s.index.get() as u64))
+                    .public_key();
                 (s.index.get(), format!("n{}", s.index.get()), k)
             })
             .collect();
 
         let mut dir = EpochDirectory::<Suite>::new();
-        assert!(dir.latest_generations().is_empty(), "empty directory → empty snapshot");
+        assert!(
+            dir.latest_generations().is_empty(),
+            "empty directory → empty snapshot"
+        );
 
         // Gen-0 finalize of epoch 0.
         let (o0, x0) = canonical_window(0);
-        assert!(dir.finalize_epoch(0, 0, &dealt.sharing, &dealt.att_sharing, &members, o0, x0).unwrap().is_yes());
+        assert!(dir
+            .finalize_epoch(0, 0, &dealt.sharing, &dealt.att_sharing, &members, o0, x0)
+            .unwrap()
+            .is_yes());
         assert_eq!(dir.latest_generations(), BTreeMap::from([(0, 0)]));
 
         // A reshare bump (same PK_e, generation 1) CHANGES the snapshot for that epoch.
-        assert!(dir.finalize_epoch(0, 1, &dealt.sharing, &dealt.att_sharing, &members, o0, x0).unwrap().is_yes());
-        assert_eq!(dir.latest_generations(), BTreeMap::from([(0, 1)]), "reshare bump must be visible");
+        assert!(dir
+            .finalize_epoch(0, 1, &dealt.sharing, &dealt.att_sharing, &members, o0, x0)
+            .unwrap()
+            .is_yes());
+        assert_eq!(
+            dir.latest_generations(),
+            BTreeMap::from([(0, 1)]),
+            "reshare bump must be visible"
+        );
 
         // A rollover (brand-new epoch, gen 0) ADDS a key without touching the others.
         let (o1, x1) = canonical_window(1);
-        assert!(dir.finalize_epoch(1, 0, &dealt.sharing, &dealt.att_sharing, &members, o1, x1).unwrap().is_yes());
-        assert_eq!(dir.latest_generations(), BTreeMap::from([(0, 1), (1, 0)]), "new epoch must be visible");
+        assert!(dir
+            .finalize_epoch(1, 0, &dealt.sharing, &dealt.att_sharing, &members, o1, x1)
+            .unwrap()
+            .is_yes());
+        assert_eq!(
+            dir.latest_generations(),
+            BTreeMap::from([(0, 1), (1, 0)]),
+            "new epoch must be visible"
+        );
     }
 }

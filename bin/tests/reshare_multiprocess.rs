@@ -143,10 +143,13 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> O
         transaction_data: Some(fp_data(units, settle)),
         _unknown_fields: Default::default(),
     };
-    let resp = tokio::time::timeout(Duration::from_secs(15), client.compute_single_fingerprint(req))
-        .await
-        .ok()?
-        .ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.compute_single_fingerprint(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
     Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
 }
 
@@ -180,12 +183,19 @@ async fn try_claim(
         attester: Bytes::new(),
         _unknown_fields: Default::default(),
     };
-    let resp = tokio::time::timeout(Duration::from_secs(25), client.compute_batch_fingerprint(req))
-        .await
-        .ok()?
-        .ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(25),
+        client.compute_batch_fingerprint(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let item = resp.into_inner().results.into_iter().next()?;
-    Some((item.fingerprint?.fingerprint.to_vec(), item.dedup_status, item.winning_context.to_vec()))
+    Some((
+        item.fingerprint?.fingerprint.to_vec(),
+        item.dedup_status,
+        item.winning_context.to_vec(),
+    ))
 }
 
 async fn claim_until(
@@ -213,8 +223,10 @@ fn has_field(line: &str, key: &str, value: u64) -> bool {
     let needle = format!("{key}=");
     let mut rest = line;
     while let Some(at) = rest.find(&needle) {
-        let digits: String =
-            rest[at + needle.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = rest[at + needle.len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
         if digits.parse::<u64>() == Ok(value) {
             return true;
         }
@@ -279,7 +291,10 @@ async fn a_proactive_reshare_completes_over_the_real_network() {
     let s = Scratch::new("complete");
     // Consensus days are leader-stamped real-clock timestamps, so genesis is the spawn
     // instant — the cluster boots at day 0.
-    let opts = ClusterOpts { genesis_secs: common::now_secs(), ..OPTS };
+    let opts = ClusterOpts {
+        genesis_secs: common::now_secs(),
+        ..OPTS
+    };
     let mut cluster = common::spawn_cluster_in(&s.cfg, &opts, Some(&s.storage));
 
     // 1. Boot: 4 processes find each other and complete the four in-window gen-0 ceremonies.
@@ -316,12 +331,18 @@ async fn a_proactive_reshare_completes_over_the_real_network() {
         // The generation-1 share record exists and is owner-only (persisted by the ceremony
         // BEFORE the install line we just waited on could be logged).
         let share = dir.join(format!("share-e{EPOCH}-g1.bin"));
-        assert!(share.exists(), "node {i} holds no persisted generation-1 share: {share:?}");
+        assert!(
+            share.exists(),
+            "node {i} holds no persisted generation-1 share: {share:?}"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = std::fs::metadata(&share).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "node {i}'s share file must be owner-only, got {mode:04o}");
+            assert_eq!(
+                mode, 0o600,
+                "node {i}'s share file must be owner-only, got {mode:04o}"
+            );
         }
         // The round's dealer-log transcripts: finalize needed the full pinned set (>= t = 3
         // of 4 qualified logs for a reshare), and the ceremony persisted every pinned log it
@@ -346,7 +367,10 @@ async fn a_proactive_reshare_completes_over_the_real_network() {
     // 4. Every node serves the SAME F post-reshare (k_e refreshed shares, unchanged secret)…
     for i in 0..N {
         let f_after = fp_until(&opts, i, 12, 120, "post-reshare").await;
-        assert_eq!(f_after, f_before, "node {i} computes a DIFFERENT F after the reshare");
+        assert_eq!(
+            f_after, f_before,
+            "node {i} computes a DIFFERENT F after the reshare"
+        );
     }
     // …and a different transaction still differs (a real OPRF, not a cached answer).
     let f_other = fp_until(&opts, 0, 99, 60, "post-reshare, other tx").await;
@@ -361,7 +385,11 @@ async fn a_proactive_reshare_completes_over_the_real_network() {
         pbv2::DedupStatus::DEDUP_STATUS_DUPLICATE,
         "a fingerprint claimed BEFORE the reshare must still be a duplicate after it"
     );
-    assert_eq!(winner.as_slice(), &ctx_a[..], "the winning cursor is the pre-reshare claim");
+    assert_eq!(
+        winner.as_slice(),
+        &ctx_a[..],
+        "the winning cursor is the pre-reshare claim"
+    );
 
     // Observability, not assertion: whether this run needed the healing path. A fast box may
     // complete every first attempt (the deal re-sends exist to make that likely); a loaded

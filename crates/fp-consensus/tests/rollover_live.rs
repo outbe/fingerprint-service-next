@@ -44,16 +44,16 @@ use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Superviso
 use commonware_utils::ordered::Set;
 use futures::StreamExt as _;
 
+use fp_canonical::Calendar;
 use fp_consensus::keyring::{KeyringDkgChannel, KeyringDriver, KeyringParams};
 use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
 use fp_core::{EpochStatus, FpSuite, PsoFpV1};
 use fp_node::FpNode;
 use fp_p2p::{Ceremony, DirectGateway, DkgShare, EvalActor, EvalConfig, OprfError};
-use fp_state::management::LocalAgreement;
-use fp_canonical::Calendar;
 use fp_state::dedup::DedupConfig;
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
 use fp_state::management::canonical_window;
+use fp_state::management::LocalAgreement;
 
 type Suite = PsoFpV1;
 
@@ -115,8 +115,9 @@ async fn rollover_scenario(mut context: deterministic::Context) {
 
     // ---- identities: N peers, ONE per host (no separate gateway identity: node 0's own
     // Evaluate actor is the front door, exactly as in `node-full`) ----
-    let node_keys: Vec<ed25519::PrivateKey> =
-        (0..N).map(|_| ed25519::PrivateKey::random(&mut context)).collect();
+    let node_keys: Vec<ed25519::PrivateKey> = (0..N)
+        .map(|_| ed25519::PrivateKey::random(&mut context))
+        .collect();
     let node_pks: Vec<ed25519::PublicKey> = node_keys.iter().map(|k| k.public_key()).collect();
     let node_set: Set<ed25519::PublicKey> = Set::from_iter_dedup(node_pks.iter().cloned());
 
@@ -128,6 +129,7 @@ async fn rollover_scenario(mut context: deterministic::Context) {
             max_size: 1 << 20,
             disconnect_on_block: true,
             tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+            max_peers_per_set: commonware_utils::NZUsize!(64),
         },
         all_peers.clone(),
     )
@@ -137,7 +139,9 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     let quota = Quota::per_second(NonZeroU32::MAX);
     // The Simplex certificate scheme MUST be over the SAME identities as the p2p peers.
     let schemes: Vec<_> = (0..N)
-        .map(|i| ed_scheme::Scheme::signer(&namespace, node_set.clone(), node_keys[i].clone()).unwrap())
+        .map(|i| {
+            ed_scheme::Scheme::signer(&namespace, node_set.clone(), node_keys[i].clone()).unwrap()
+        })
         .collect();
 
     // ---- per node: register ALL channels up front (receivers are single-use). The FS
@@ -164,11 +168,18 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     }
 
     // ---- links: all-to-all, reliable ----
-    let link = Link { latency: Duration::from_millis(10), jitter: Duration::from_millis(1), success_rate: 1.0 };
+    let link = Link {
+        latency: Duration::from_millis(10),
+        jitter: Duration::from_millis(1),
+        success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+    };
     for a in &all_peers {
         for b in &all_peers {
             if a != b {
-                oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
+                oracle
+                    .add_link(a.clone(), b.clone(), link.clone())
+                    .await
+                    .unwrap();
             }
         }
     }
@@ -186,42 +197,49 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     let mut boot_handles = Vec::with_capacity(N);
     for (idx, key) in node_keys.iter().enumerate() {
         let (dtx, drx) = dkgs[idx].take().unwrap();
-        let (k, dset, nsc, epochs) = (key.clone(), node_set.clone(), dkg_ns.clone(), boot_epochs.clone());
-        boot_handles.push(context.child("boot_dkg").with_attribute("node", idx).spawn(move |c| async move {
-            let mut channel = KeyringDkgChannel::new(&c, dtx, drx, ());
-            let mut shares: BTreeMap<u32, DkgShare> = BTreeMap::new();
-            for e in epochs {
-                // Pre-install the round's (tagged) inbox, then settle — deals are one-shot,
-                // and a peer still lingering in the previous round's serve-grace must not
-                // miss them (the driver's run_round does the same).
-                let (tx, rx) = channel.round(fp_types::key_round(e, 0));
-                c.sleep(PHASE_TIMEOUT).await;
-                let share = Ceremony {
-                    sender: tx,
-                    receiver: rx,
-                    context: c.child("dkg"),
-                    my_key: k.clone(),
-                    dealer_set: dset.clone(),
-                    player_set: dset.clone(),
-                    prior_share: None,
-                    prior_att_share: None,
-                    round: fp_types::key_round(e, 0),
-                    namespace: nsc.clone(),
-                    previous: None,
-                    previous_att: None,
-                    phase_timeout: PHASE_TIMEOUT,
-                    agreement: LocalAgreement,
-                    store: common::MemShareStore::default(),
-                    keep: 2,
-                    min_acks: 0,
+        let (k, dset, nsc, epochs) = (
+            key.clone(),
+            node_set.clone(),
+            dkg_ns.clone(),
+            boot_epochs.clone(),
+        );
+        boot_handles.push(context.child("boot_dkg").with_attribute("node", idx).spawn(
+            move |c| async move {
+                let mut channel = KeyringDkgChannel::new(&c, dtx, drx, ());
+                let mut shares: BTreeMap<u32, DkgShare> = BTreeMap::new();
+                for e in epochs {
+                    // Pre-install the round's (tagged) inbox, then settle — deals are one-shot,
+                    // and a peer still lingering in the previous round's serve-grace must not
+                    // miss them (the driver's run_round does the same).
+                    let (tx, rx) = channel.round(fp_types::key_round(e, 0));
+                    c.sleep(PHASE_TIMEOUT).await;
+                    let share = Ceremony {
+                        sender: tx,
+                        receiver: rx,
+                        context: c.child("dkg"),
+                        my_key: k.clone(),
+                        dealer_set: dset.clone(),
+                        player_set: dset.clone(),
+                        prior_share: None,
+                        prior_att_share: None,
+                        round: fp_types::key_round(e, 0),
+                        namespace: nsc.clone(),
+                        previous: None,
+                        previous_att: None,
+                        phase_timeout: PHASE_TIMEOUT,
+                        agreement: LocalAgreement,
+                        store: common::MemShareStore::default(),
+                        keep: 2,
+                        min_acks: 0,
+                    }
+                    .run()
+                    .await
+                    .expect("boot DKG round ok");
+                    shares.insert(e, share);
                 }
-                .run()
-                .await
-                .expect("boot DKG round ok");
-                shares.insert(e, share);
-            }
-            shares
-        }));
+                shares
+            },
+        ));
     }
     let mut node_shares: Vec<BTreeMap<u32, DkgShare>> = Vec::with_capacity(N);
     for h in boot_handles {
@@ -229,13 +247,21 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     }
 
     // Genesis assertion (part 1): every node agrees on epoch 0's PK_e.
-    let boot_pks: BTreeMap<u32, _> =
-        boot_epochs.iter().map(|&e| (e, *node_shares[0][&e].sharing.public())).collect();
-    let boot_att_pks: BTreeMap<u32, _> =
-        boot_epochs.iter().map(|&e| (e, *node_shares[0][&e].att_sharing.public())).collect();
+    let boot_pks: BTreeMap<u32, _> = boot_epochs
+        .iter()
+        .map(|&e| (e, *node_shares[0][&e].sharing.public()))
+        .collect();
+    let boot_att_pks: BTreeMap<u32, _> = boot_epochs
+        .iter()
+        .map(|&e| (e, *node_shares[0][&e].att_sharing.public()))
+        .collect();
     for &e in &boot_epochs {
         for s in &node_shares {
-            assert_eq!(*s[&e].sharing.public(), boot_pks[&e], "epoch {e}: nodes disagree on PK_e");
+            assert_eq!(
+                *s[&e].sharing.public(),
+                boot_pks[&e],
+                "epoch {e}: nodes disagree on PK_e"
+            );
         }
     }
 
@@ -288,8 +314,12 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         .enumerate()
         .map(|(i, pk)| (i as u32, format!("node-{i}"), pk))
         .collect();
-    let members: Vec<(ed25519::PublicKey, u32)> =
-        node_set.iter().cloned().enumerate().map(|(i, pk)| (pk, i as u32)).collect();
+    let members: Vec<(ed25519::PublicKey, u32)> = node_set
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, pk)| (pk, i as u32))
+        .collect();
 
     // ---- per node: the ONE merged Evaluate actor, share ring installed with EVERY boot
     // epoch Pending — the D5 steady state — + its mailbox. Node 0's `CombineHandle` is kept:
@@ -316,31 +346,42 @@ async fn rollover_scenario(mut context: deterministic::Context) {
                 me: node_pks[idx].clone(),
                 node,
                 epoch: EPOCH_CUR,
-                sharing: shares[&EPOCH_CUR].sharing.clone(), att_sharing: shares[&EPOCH_CUR].att_sharing.clone(),
+                sharing: shares[&EPOCH_CUR].sharing.clone(),
+                att_sharing: shares[&EPOCH_CUR].att_sharing.clone(),
                 members: members.clone(),
                 need: N,
                 timeout: COMBINE_TIMEOUT,
                 active_generations: 3, // default; aligned with the FS directory above
                 // No seal state in this gate (no `"H"` is answered); the directory read is
                 // what a `"N"` — the successor-entry certification — is answered from.
-                seals: Some(std::sync::Arc::new(common::DirEntries(fs_handles[idx].clone()))),
+                seals: Some(std::sync::Arc::new(common::DirEntries(
+                    fs_handles[idx].clone(),
+                ))),
             },
         );
         if idx == 0 {
             for &e in &boot_epochs {
                 if e != EPOCH_CUR {
-                    mailbox.install_view(e, 0, shares[&e].sharing.clone(), shares[&e].att_sharing.clone());
+                    mailbox.install_view(
+                        e,
+                        0,
+                        shares[&e].sharing.clone(),
+                        shares[&e].att_sharing.clone(),
+                    );
                 }
             }
         }
         combines.push(combine);
         // DestructionAck submitter (S4): every erased share is confirmed through consensus.
         let ack_handle = fs_handles[idx].clone();
-        context.child("acks").with_attribute("node", idx).spawn(move |_| async move {
-            while let Some((epoch, node_id)) = erased_rx.next().await {
-                ack_handle.submit(FsCommand::DestructionAck { epoch, node_id });
-            }
-        });
+        context
+            .child("acks")
+            .with_attribute("node", idx)
+            .spawn(move |_| async move {
+                while let Some((epoch, node_id)) = erased_rx.next().await {
+                    ack_handle.submit(FsCommand::DestructionAck { epoch, node_id });
+                }
+            });
         mailboxes.push(mailbox);
     }
     let backend = DirectGateway::new(combines[0].fork("frontdoor"));
@@ -354,7 +395,8 @@ async fn rollover_scenario(mut context: deterministic::Context) {
             generation: 0,
             opens_day,
             expires_day,
-            sharing: node_shares[0][&e].sharing.clone(), att_sharing: node_shares[0][&e].att_sharing.clone(),
+            sharing: node_shares[0][&e].sharing.clone(),
+            att_sharing: node_shares[0][&e].att_sharing.clone(),
             members: finalize_members.clone(),
         });
     }
@@ -366,23 +408,30 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     for idx in 0..N {
         let bridge_handle = fs_handles[idx].clone();
         let bridge_mailbox = mailboxes[idx].clone();
-        context.child("bridge").with_attribute("node", idx).spawn(move |_| async move {
-            let Some(mut pings) = bridge_handle.subscribe().await else { return };
-            let mut retired = std::collections::BTreeSet::new();
-            while let Some((_h, now_secs)) = pings.recv().await {
-                let day = CAL.day_of(now_secs);
-                let Some(verdicts) = bridge_handle.epoch_statuses(day).await else { break };
-                if verdicts.is_empty() {
-                    continue;
-                }
-                for (&e, &status) in &verdicts {
-                    if status == EpochStatus::Expired && retired.insert(e) {
-                        bridge_mailbox.retire_epoch(e);
+        context
+            .child("bridge")
+            .with_attribute("node", idx)
+            .spawn(move |_| async move {
+                let Some(mut pings) = bridge_handle.subscribe().await else {
+                    return;
+                };
+                let mut retired = std::collections::BTreeSet::new();
+                while let Some((_h, now_secs)) = pings.recv().await {
+                    let day = CAL.day_of(now_secs);
+                    let Some(verdicts) = bridge_handle.epoch_statuses(day).await else {
+                        break;
+                    };
+                    if verdicts.is_empty() {
+                        continue;
                     }
+                    for (&e, &status) in &verdicts {
+                        if status == EpochStatus::Expired && retired.insert(e) {
+                            bridge_mailbox.retire_epoch(e);
+                        }
+                    }
+                    bridge_mailbox.apply_statuses(verdicts);
                 }
-                bridge_mailbox.apply_statuses(verdicts);
-            }
-        });
+            });
     }
 
     // ---- Genesis (part 2): epoch 0 SERVES from the very first deployment — and a
@@ -424,26 +473,33 @@ async fn rollover_scenario(mut context: deterministic::Context) {
             .map(|(e, s)| (e, common::to_round_output(s)))
             .collect::<BTreeMap<_, _>>();
         let signer = common::EntrySigner(DirectGateway::new(combines[idx].fork("entry_signer")));
-        context.child("keyring").with_attribute("node", idx).spawn(move |c| async move {
-            let dkg = common::CeremonyRound { ctx: c.child("dkg_round"), store: common::MemShareStore::default(), keep: 2 };
-            KeyringDriver {
-                ctx: c,
-                fs_handle: handle,
-                keyring_sender: ktx,
-                keyring_receiver: krx,
-                sink: common::EvalSink(mailbox),
-                dkg,
-                params,
-                initial,
-                // The D5 gen-0 ceremonies above ran externally (LocalAgreement, before the
-                // engines) — this scenario exercises the rollover/reshare/expiry paths.
-                boot: None,
-                stray: (), // no durable transcripts to serve in this harness
-                signer,
-            }
-            .run()
-            .await
-        });
+        context
+            .child("keyring")
+            .with_attribute("node", idx)
+            .spawn(move |c| async move {
+                let dkg = common::CeremonyRound {
+                    ctx: c.child("dkg_round"),
+                    store: common::MemShareStore::default(),
+                    keep: 2,
+                };
+                KeyringDriver {
+                    ctx: c,
+                    fs_handle: handle,
+                    keyring_sender: ktx,
+                    keyring_receiver: krx,
+                    sink: common::EvalSink(mailbox),
+                    dkg,
+                    params,
+                    initial,
+                    // The D5 gen-0 ceremonies above ran externally (LocalAgreement, before the
+                    // engines) — this scenario exercises the rollover/reshare/expiry paths.
+                    boot: None,
+                    stray: (), // no durable transcripts to serve in this harness
+                    signer,
+                }
+                .run()
+                .await
+            });
     }
 
     // ---- Rollover: epoch 1 finalizes (lead = 2 days → due from day 5) with a fresh,
@@ -457,17 +513,26 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         "rollover must land BEFORE opens_day({EPOCH_NEXT}) = {opens_next}; landed on day {day_at_finalize}"
     );
     let dir = fs_handles[0].directory().await.expect("directory");
-    let g0 = dir.get_generation(EPOCH_NEXT, 0, opens_next).expect("epoch 1 gen-0 record");
+    let g0 = dir
+        .get_generation(EPOCH_NEXT, 0, opens_next)
+        .expect("epoch 1 gen-0 record");
     let pk_next = g0.pk_e;
     for &e in &boot_epochs {
-        assert_ne!(pk_next.encode(), boot_pks[&e].encode(), "epoch 1 must have a FRESH key (not epoch {e}'s)");
+        assert_ne!(
+            pk_next.encode(),
+            boot_pks[&e].encode(),
+            "epoch 1 must have a FRESH key (not epoch {e}'s)"
+        );
     }
     // ---- Self-certifying directory: epoch 1's canonical entry chains to epoch 0's, and the
     // epoch-0 committee's threshold signature over it lands in the directory (the drivers'
     // `"N"` rounds + `CertifyEpoch`), verifiable under PK_0 by anyone holding the chain. ----
     assert!(
         wait_for(&context, || async {
-            fs_handles[0].directory().await.is_some_and(|d| d.entry(EPOCH_NEXT).is_some_and(|r| r.sig_prev.is_some()))
+            fs_handles[0]
+                .directory()
+                .await
+                .is_some_and(|d| d.entry(EPOCH_NEXT).is_some_and(|r| r.sig_prev.is_some()))
         })
         .await,
         "epoch 1's entry never got the epoch-0 committee's signature"
@@ -475,29 +540,51 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     let dir = fs_handles[0].directory().await.expect("directory");
     let e0 = dir.entry(0).expect("epoch 0 entry");
     let e1 = dir.entry(EPOCH_NEXT).expect("epoch 1 entry");
-    assert_eq!(e1.entry.prev_hash, e0.entry.digest(), "entry(1) chains to entry(0)");
+    assert_eq!(
+        e1.entry.prev_hash,
+        e0.entry.digest(),
+        "entry(1) chains to entry(0)"
+    );
     assert!(e0.sig_prev.is_none(), "epoch 0 has no predecessor");
     assert!(
-        PsoFpV1::verify_handle(&boot_att_pks[&0], &e1.entry.digest(), &e1.sig_prev.expect("signed")),
+        PsoFpV1::verify_handle(
+            &boot_att_pks[&0],
+            &e1.entry.digest(),
+            &e1.sig_prev.expect("signed")
+        ),
         "the signature verifies under PK_att(0) over entry(1)'s digest"
     );
     assert!(
-        !PsoFpV1::verify_handle(&boot_pks[&0], &e1.entry.digest(), &e1.sig_prev.expect("signed")),
+        !PsoFpV1::verify_handle(
+            &boot_pks[&0],
+            &e1.entry.digest(),
+            &e1.sig_prev.expect("signed")
+        ),
         "and not under epoch 0's OPRF key"
     );
     assert_eq!(
         e1.entry.pk_att,
-        fp_core::epoch_entry::g2_to_eip2537(&PsoFpV1::compress_key(&g0.pk_att).try_into().unwrap()).unwrap(),
+        fp_core::epoch_entry::g2_to_eip2537(&PsoFpV1::compress_key(&g0.pk_att).try_into().unwrap())
+            .unwrap(),
         "entry(1) names epoch 1's attestation key"
     );
 
     // Pending before opens_day: the directory verdict says so for every pre-open day, and
     // the data plane refuses to serve it (nodes hold it Pending → no shard answers).
-    assert_eq!(fs_handles[0].epoch_status(EPOCH_NEXT, opens_next - 1).await, Some(EpochStatus::Pending));
-    assert_eq!(fs_handles[0].epoch_status(EPOCH_NEXT, opens_next).await, Some(EpochStatus::Live));
+    assert_eq!(
+        fs_handles[0].epoch_status(EPOCH_NEXT, opens_next - 1).await,
+        Some(EpochStatus::Pending)
+    );
+    assert_eq!(
+        fs_handles[0].epoch_status(EPOCH_NEXT, opens_next).await,
+        Some(EpochStatus::Live)
+    );
     if current_day(&fs_handles[0]).await < opens_next {
         assert!(
-            backend.fingerprint_batch(EPOCH_NEXT, vec![PROBE.to_vec()]).await.is_err(),
+            backend
+                .fingerprint_batch(EPOCH_NEXT, vec![PROBE.to_vec()])
+                .await
+                .is_err(),
             "epoch 1 must NOT serve before its opens_day"
         );
     }
@@ -508,11 +595,17 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     let f_next = compute_fingerprint(&context, &backend, EPOCH_NEXT)
         .await
         .expect("epoch 1 must serve from its opens_day");
-    assert_ne!(f_next, f_at[&EPOCH_CUR], "fresh key ⇒ different fingerprint for the probe");
+    assert_ne!(
+        f_next, f_at[&EPOCH_CUR],
+        "fresh key ⇒ different fingerprint for the probe"
+    );
     let f_cur = compute_fingerprint(&context, &backend, EPOCH_CUR)
         .await
         .expect("epoch 0 must keep serving across the roll");
-    assert_eq!(f_cur, f_at[&EPOCH_CUR], "epoch 0's fingerprint drifted across the rollover");
+    assert_eq!(
+        f_cur, f_at[&EPOCH_CUR],
+        "epoch 0's fingerprint drifted across the rollover"
+    );
 
     // ---- Expiry (S4): past expires_day(0) = 27, the verdicts erase every node's epoch-0
     // share, the four DestructionAcks reach quorum(4) = 3 → is_destroyed, and node 0's own
@@ -533,7 +626,10 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     );
     // The directory keeps a public tombstone (clean EXPIRED replies, not amnesia).
     let past_expiry = canonical_window(0).1 + 1; // day 28
-    assert_eq!(fs_handles[0].epoch_status(0, past_expiry).await, Some(EpochStatus::Expired));
+    assert_eq!(
+        fs_handles[0].epoch_status(0, past_expiry).await,
+        Some(EpochStatus::Expired)
+    );
 
     // ---- Reshare of e+1: generation 1 of the rolled-over epoch preserves its PK_e. ----
     assert!(
@@ -547,8 +643,14 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         "epoch 1 never resharded to generation 1"
     );
     let dir = fs_handles[0].directory().await.expect("directory");
-    let g1 = dir.get_generation(EPOCH_NEXT, 1, opens_next).expect("epoch 1 gen-1 record");
-    assert_eq!(g1.pk_e.encode(), pk_next.encode(), "reshare of epoch 1 CHANGED PK_e — k_e not preserved");
+    let g1 = dir
+        .get_generation(EPOCH_NEXT, 1, opens_next)
+        .expect("epoch 1 gen-1 record");
+    assert_eq!(
+        g1.pk_e.encode(),
+        pk_next.encode(),
+        "reshare of epoch 1 CHANGED PK_e — k_e not preserved"
+    );
 }
 
 /// Compute the fingerprint for [`PROBE`] under `epoch` via node 0's front door, retrying
@@ -581,7 +683,11 @@ async fn current_day(handle: &FsMailbox<Suite>) -> u64 {
 /// Poll the directory until `epoch` is finalized; returns the consensus day the finalize
 /// was first OBSERVED on (an upper bound on its landing day — tight enough here, where a
 /// poll happens every 500 ms of simulated time and a day is 12 s of it).
-async fn wait_for_epoch_finalized<E: Clock>(ctx: &E, handle: &FsMailbox<Suite>, epoch: u32) -> Option<u64> {
+async fn wait_for_epoch_finalized<E: Clock>(
+    ctx: &E,
+    handle: &FsMailbox<Suite>,
+    epoch: u32,
+) -> Option<u64> {
     for _ in 0..2400 {
         let day = current_day(handle).await;
         if handle.epoch_status(epoch, day).await.is_some() {

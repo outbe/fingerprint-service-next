@@ -161,7 +161,9 @@ impl PersistedShare {
     /// Encode the body into a zeroizing buffer. Deliberately not `Encode::encode()`, which
     /// returns a `bytes::Bytes` that cannot be zeroized.
     fn to_body(&self) -> Zeroizing<Vec<u8>> {
-        let size = 1 + self.epoch.encode_size() + self.generation.encode_size()
+        let size = 1
+            + self.epoch.encode_size()
+            + self.generation.encode_size()
             + self.share.encode_size()
             + self.output.encode_size()
             + self.att_share.encode_size()
@@ -212,12 +214,14 @@ impl PersistedShare {
                 expect.1,
             );
         }
-        let n = NonZeroU32::new(u32::try_from(committee_size).unwrap_or(u32::MAX)).ok_or_else(|| {
-            anyhow::anyhow!(
-                "cannot read the DKG share file {}: this process resolved an EMPTY committee.",
-                path.display()
-            )
-        })?;
+        let n = NonZeroU32::new(u32::try_from(committee_size).unwrap_or(u32::MAX)).ok_or_else(
+            || {
+                anyhow::anyhow!(
+                    "cannot read the DKG share file {}: this process resolved an EMPTY committee.",
+                    path.display()
+                )
+            },
+        )?;
         let mut lane = |what: &str| -> anyhow::Result<(Share, DkgOutput)> {
             let share = Share::read(&mut buf).map_err(|_| {
                 anyhow::anyhow!(
@@ -238,9 +242,19 @@ impl PersistedShare {
         let (share, output) = lane("OPRF")?;
         let (att_share, att_output) = lane("attestation")?;
         if !buf.is_empty() {
-            anyhow::bail!("the DKG share file {} has trailing bytes after the record.", path.display());
+            anyhow::bail!(
+                "the DKG share file {} has trailing bytes after the record.",
+                path.display()
+            );
         }
-        Ok(Self { epoch, generation, share, output, att_share, att_output })
+        Ok(Self {
+            epoch,
+            generation,
+            share,
+            output,
+            att_share,
+            att_output,
+        })
     }
 }
 
@@ -277,8 +291,12 @@ pub fn ensure_writable(dir: &Path) -> anyhow::Result<()> {
     let probe = dir.join(PROBE_NAME);
     let _ = fs::remove_file(&probe);
     let mut file = open_owner_only(&probe)?;
-    file.write_all(b"probe")
-        .with_context(|| format!("writing a probe file in the node storage directory {}", dir.display()))?;
+    file.write_all(b"probe").with_context(|| {
+        format!(
+            "writing a probe file in the node storage directory {}",
+            dir.display()
+        )
+    })?;
     drop(file);
     fs::remove_file(&probe)
         .with_context(|| format!("removing the probe file {}", probe.display()))?;
@@ -294,7 +312,8 @@ fn open_owner_only(path: &Path) -> anyhow::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    opts.open(path).with_context(|| format!("creating {} (owner-only)", path.display()))
+    opts.open(path)
+        .with_context(|| format!("creating {} (owner-only)", path.display()))
 }
 
 /// Persist `record` durably and atomically: staging file → `sync_all` → `rename` → fsync the
@@ -319,7 +338,11 @@ pub fn write_share(dir: &Path, record: &PersistedShare) -> anyhow::Result<()> {
             .with_context(|| format!("fsyncing the DKG share file {}", tmp_path.display()))?;
     }
     fs::rename(&tmp_path, &final_path).with_context(|| {
-        format!("renaming {} into place as {}", tmp_path.display(), final_path.display())
+        format!(
+            "renaming {} into place as {}",
+            tmp_path.display(),
+            final_path.display()
+        )
     })?;
     sync_dir(dir)?;
     Ok(())
@@ -329,15 +352,21 @@ pub fn write_share(dir: &Path, record: &PersistedShare) -> anyhow::Result<()> {
 /// unlink could otherwise resurrect a deleted share — which is exactly the S4 hole this whole
 /// module is careful about.
 fn sync_dir(dir: &Path) -> anyhow::Result<()> {
-    let handle = fs::File::open(dir)
-        .with_context(|| format!("opening the node storage directory {} to fsync it", dir.display()))?;
+    let handle = fs::File::open(dir).with_context(|| {
+        format!(
+            "opening the node storage directory {} to fsync it",
+            dir.display()
+        )
+    })?;
     // A directory fsync is not portable; where it is refused, the rename/unlink is still ordered
     // by the filesystem and the `.tmp` sweep covers the rest.
     match handle.sync_all() {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
-        Err(e) => Err(anyhow::Error::new(e)
-            .context(format!("fsyncing the node storage directory {}", dir.display()))),
+        Err(e) => Err(anyhow::Error::new(e).context(format!(
+            "fsyncing the node storage directory {}",
+            dir.display()
+        ))),
     }
 }
 
@@ -351,8 +380,10 @@ pub fn list_shares(dir: &Path, epoch: u32) -> anyhow::Result<Vec<u32>> {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
-            return Err(anyhow::Error::new(e)
-                .context(format!("listing the node storage directory {}", dir.display())))
+            return Err(anyhow::Error::new(e).context(format!(
+                "listing the node storage directory {}",
+                dir.display()
+            )))
         }
     };
     let mut found = Vec::new();
@@ -391,8 +422,10 @@ pub fn epochs_on_disk(dir: &Path) -> anyhow::Result<std::collections::BTreeSet<u
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => {
-            return Err(anyhow::Error::new(e)
-                .context(format!("listing the node storage directory {}", dir.display())))
+            return Err(anyhow::Error::new(e).context(format!(
+                "listing the node storage directory {}",
+                dir.display()
+            )))
         }
     };
     let mut found = std::collections::BTreeSet::new();
@@ -418,8 +451,8 @@ pub fn epochs_on_disk(dir: &Path) -> anyhow::Result<std::collections::BTreeSet<u
 #[cfg(unix)]
 fn check_permissions_of(path: &Path, what: &str) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    let meta = fs::metadata(path)
-        .with_context(|| format!("reading the {what} {}", path.display()))?;
+    let meta =
+        fs::metadata(path).with_context(|| format!("reading the {what} {}", path.display()))?;
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
         anyhow::bail!(
@@ -448,7 +481,8 @@ pub fn read_share(
     let path = share_path(dir, epoch, generation);
     check_permissions_of(&path, "DKG share file")?;
     let body = Zeroizing::new(
-        fs::read(&path).with_context(|| format!("reading the DKG share file {}", path.display()))?,
+        fs::read(&path)
+            .with_context(|| format!("reading the DKG share file {}", path.display()))?,
     );
     PersistedShare::from_body(&body, &path, (epoch, generation), committee_size)
 }
@@ -474,13 +508,16 @@ pub fn load_epoch(
 pub fn prune_shares(dir: &Path, epoch: u32, keep: usize) -> anyhow::Result<Vec<u32>> {
     let keep = keep.max(1);
     let present = list_shares(dir, epoch)?;
-    let Some(&newest) = present.last() else { return Ok(Vec::new()) };
+    let Some(&newest) = present.last() else {
+        return Ok(Vec::new());
+    };
     let floor = newest.saturating_sub(keep as u32 - 1);
     let mut removed = Vec::new();
     for g in present.into_iter().filter(|g| *g < floor) {
         let path = share_path(dir, epoch, g);
-        fs::remove_file(&path)
-            .with_context(|| format!("deleting the superseded DKG share file {}", path.display()))?;
+        fs::remove_file(&path).with_context(|| {
+            format!("deleting the superseded DKG share file {}", path.display())
+        })?;
         removed.push(g);
     }
     if !removed.is_empty() {
@@ -529,7 +566,9 @@ pub fn delete_epoch(dir: &Path, epoch: u32) -> anyhow::Result<Vec<u32>> {
 /// [`delete_epoch`] for why) — and returns whether anything was unlinked (so the caller knows
 /// to fsync the directory).
 fn sweep_epoch_transcripts(dir: &Path, epoch: u32) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else { return false };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
     let mut swept = false;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -539,7 +578,9 @@ fn sweep_epoch_transcripts(dir: &Path, epoch: u32) -> bool {
         }
         // An interrupted transcript write retires with its epoch too.
         let clean = name.strip_suffix(TMP_SUFFIX).unwrap_or(name);
-        let Some((round, _)) = parse_transcript_name(clean) else { continue };
+        let Some((round, _)) = parse_transcript_name(clean) else {
+            continue;
+        };
         if fp_types::round_epoch(round) != epoch {
             continue;
         }
@@ -563,7 +604,10 @@ fn sweep_epoch_transcripts(dir: &Path, epoch: u32) -> bool {
 
 /// The path of the transcript file for `(round, digest)` under `dir`.
 pub fn transcript_path(dir: &Path, round: u64, digest: &[u8; 32]) -> PathBuf {
-    dir.join(format!("{LOG_PREFIX}{round}-{}{NAME_SUFFIX}", hex::encode(digest)))
+    dir.join(format!(
+        "{LOG_PREFIX}{round}-{}{NAME_SUFFIX}",
+        hex::encode(digest)
+    ))
 }
 
 /// `(round, digest)` if `name` is a complete transcript-file name. Anything else — a `.tmp`
@@ -609,7 +653,11 @@ pub fn write_transcript(
             .with_context(|| format!("fsyncing the DKG transcript file {}", tmp_path.display()))?;
     }
     fs::rename(&tmp_path, &final_path).with_context(|| {
-        format!("renaming {} into place as {}", tmp_path.display(), final_path.display())
+        format!(
+            "renaming {} into place as {}",
+            tmp_path.display(),
+            final_path.display()
+        )
     })?;
     sync_dir(dir)?;
     Ok(())
@@ -689,13 +737,17 @@ pub fn load_transcripts(dir: &Path, round: u64) -> Vec<([u8; 32], Vec<u8>)> {
 /// epoch through [`delete_epoch`] — so the fn exists for operational tooling and the seam's
 /// completeness.
 pub fn prune_transcripts(dir: &Path, round: u64) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     let mut swept = false;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let clean = name.strip_suffix(TMP_SUFFIX).unwrap_or(name);
-        let Some((r, _)) = parse_transcript_name(clean) else { continue };
+        let Some((r, _)) = parse_transcript_name(clean) else {
+            continue;
+        };
         if r != round {
             continue;
         }
@@ -777,7 +829,12 @@ impl fp_p2p::ShareStore for ShareFileStore {
         // an aged-out generation has no `Y_i` in the directory — so it is logged, not returned.
         match prune_shares(&self.dir, epoch, keep) {
             Ok(pruned) if !pruned.is_empty() => {
-                tracing::info!(epoch, ?pruned, keep, "pruned superseded persisted DKG shares");
+                tracing::info!(
+                    epoch,
+                    ?pruned,
+                    keep,
+                    "pruned superseded persisted DKG shares"
+                );
             }
             Ok(_) => {}
             Err(err) => tracing::warn!(
@@ -837,12 +894,21 @@ mod tests {
         )
         .expect("distinct player keys");
         let (output, shares) =
-            deal::<Var, ed25519::PublicKey, N3f1>(&mut rng, Mode::default(), players.clone()).expect("deal");
+            deal::<Var, ed25519::PublicKey, N3f1>(&mut rng, Mode::NonZeroCounter, players.clone())
+                .expect("deal");
         let (att_output, att_shares) =
-            deal::<Var, ed25519::PublicKey, N3f1>(&mut rng, Mode::default(), players).expect("deal");
+            deal::<Var, ed25519::PublicKey, N3f1>(&mut rng, Mode::NonZeroCounter, players)
+                .expect("deal");
         let share = shares.values()[0].clone();
         let att_share = att_shares.values()[0].clone();
-        PersistedShare { epoch, generation, share, output, att_share, att_output }
+        PersistedShare {
+            epoch,
+            generation,
+            share,
+            output,
+            att_share,
+            att_output,
+        }
     }
 
     #[test]
@@ -854,7 +920,11 @@ mod tests {
         let back = read_share(&dir, 7, 2, 4).expect("read");
         assert_eq!(back.epoch, 7);
         assert_eq!(back.generation, 2);
-        assert_eq!(back.index(), rec.index(), "round-trip changed the share index");
+        assert_eq!(
+            back.index(),
+            rec.index(),
+            "round-trip changed the share index"
+        );
         assert_eq!(
             back.share.public::<Var>().encode(),
             rec.share.public::<Var>().encode(),
@@ -875,7 +945,11 @@ mod tests {
             rec.att_sharing().public().encode(),
             "round-trip changed PK_att"
         );
-        assert_ne!(back.sharing().public().encode(), back.att_sharing().public().encode(), "two keys");
+        assert_ne!(
+            back.sharing().public().encode(),
+            back.att_sharing().public().encode(),
+            "two keys"
+        );
         assert_eq!(list_shares(&dir, 7).expect("list"), vec![2]);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -895,11 +969,19 @@ mod tests {
         );
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
-        let Err(e) = read_share(&dir, 1, 0, 4) else { panic!("0644 must be rejected") };
+        let Err(e) = read_share(&dir, 1, 0, 4) else {
+            panic!("0644 must be rejected")
+        };
         let msg = format!("{e:#}");
         assert!(msg.contains("readable beyond its owner"), "got: {msg}");
-        assert!(msg.contains("DKG share file"), "the wording must name what the file is: {msg}");
-        assert!(msg.contains(&path.display().to_string()), "must name the path: {msg}");
+        assert!(
+            msg.contains("DKG share file"),
+            "the wording must name what the file is: {msg}"
+        );
+        assert!(
+            msg.contains(&path.display().to_string()),
+            "must name the path: {msg}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -931,9 +1013,14 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt as _;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
             }
-            let Err(e) = read_share(&dir, 3, 0, 4) else { panic!("{why} must be rejected") };
+            let Err(e) = read_share(&dir, 3, 0, 4) else {
+                panic!("{why} must be rejected")
+            };
             let msg = format!("{e:#}");
-            assert!(msg.contains(&path.display().to_string()), "{why}: must name the path: {msg}");
+            assert!(
+                msg.contains(&path.display().to_string()),
+                "{why}: must name the path: {msg}"
+            );
             for window in bytes.windows(8) {
                 assert!(
                     !msg.as_bytes().windows(8).any(|w| w == window),
@@ -955,7 +1042,10 @@ mod tests {
         };
         assert!(format!("{e:#}").contains("2 participants"), "got: {e:#}");
         // …and it still reads under the size it was dealt at.
-        assert!(read_share(&dir, 0, 0, 5).is_ok(), "the record itself is intact");
+        assert!(
+            read_share(&dir, 0, 0, 5).is_ok(),
+            "the record itself is intact"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -966,7 +1056,11 @@ mod tests {
         write_share(&dir, &a_record(4, 1, 4)).expect("write");
         let stray = dir.join("share-e4-g9.bin.tmp");
         fs::write(&stray, b"garbage").expect("write stray");
-        assert_eq!(list_shares(&dir, 4).expect("list"), vec![1], "a .tmp is not a generation");
+        assert_eq!(
+            list_shares(&dir, 4).expect("list"),
+            vec![1],
+            "a .tmp is not a generation"
+        );
         assert!(!stray.exists(), "the .tmp must be swept");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -979,8 +1073,15 @@ mod tests {
         }
         assert_eq!(list_shares(&dir, 2).expect("list"), vec![0, 1, 2, 3, 4]);
         assert_eq!(prune_shares(&dir, 2, 3).expect("prune"), vec![0, 1]);
-        assert_eq!(list_shares(&dir, 2).expect("list"), vec![2, 3, 4], "keep=3 retains the newest 3");
-        assert!(prune_shares(&dir, 2, 3).expect("prune").is_empty(), "prune is idempotent");
+        assert_eq!(
+            list_shares(&dir, 2).expect("list"),
+            vec![2, 3, 4],
+            "keep=3 retains the newest 3"
+        );
+        assert!(
+            prune_shares(&dir, 2, 3).expect("prune").is_empty(),
+            "prune is idempotent"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -995,13 +1096,28 @@ mod tests {
         write_share(&dir, &a_record(6, 0, 4)).expect("write other epoch");
 
         assert_eq!(delete_epoch(&dir, 5).expect("delete"), vec![0, 1, 2]);
-        assert!(list_shares(&dir, 5).expect("list").is_empty(), "no generation of 5 may survive");
+        assert!(
+            list_shares(&dir, 5).expect("list").is_empty(),
+            "no generation of 5 may survive"
+        );
         for g in 0..3 {
-            assert!(!share_path(&dir, 5, g).exists(), "generation {g} is still on disk");
+            assert!(
+                !share_path(&dir, 5, g).exists(),
+                "generation {g} is still on disk"
+            );
         }
-        assert_eq!(list_shares(&dir, 6).expect("list"), vec![0], "another epoch is untouched");
-        assert!(delete_epoch(&dir, 5).expect("second delete").is_empty(), "absent is Ok");
-        assert!(delete_epoch(&dir.join("absent"), 5).expect("absent dir").is_empty());
+        assert_eq!(
+            list_shares(&dir, 6).expect("list"),
+            vec![0],
+            "another epoch is untouched"
+        );
+        assert!(
+            delete_epoch(&dir, 5).expect("second delete").is_empty(),
+            "absent is Ok"
+        );
+        assert!(delete_epoch(&dir.join("absent"), 5)
+            .expect("absent dir")
+            .is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1024,7 +1140,10 @@ mod tests {
         assert_eq!(parse_share_name("share-e0.bin"), None);
         assert_eq!(parse_share_name("node.key"), None);
         let p = share_path(Path::new("/data/node1"), 2907, 3);
-        assert_eq!(p.file_name().unwrap().to_str().unwrap(), "share-e2907-g3.bin");
+        assert_eq!(
+            p.file_name().unwrap().to_str().unwrap(),
+            "share-e2907-g3.bin"
+        );
     }
 
     // ----- dealer-log transcripts -----
@@ -1045,9 +1164,15 @@ mod tests {
         let store = ShareFileStore::new(dir.clone());
         let round = fp_types::key_round(2907, 3);
 
-        store.persist_log(round, &a_digest(1), b"signed dealer log one").expect("persist");
-        store.persist_log(round, &a_digest(2), b"signed dealer log two").expect("persist");
-        store.persist_log(round + 1, &a_digest(3), b"another round's log").expect("persist");
+        store
+            .persist_log(round, &a_digest(1), b"signed dealer log one")
+            .expect("persist");
+        store
+            .persist_log(round, &a_digest(2), b"signed dealer log two")
+            .expect("persist");
+        store
+            .persist_log(round + 1, &a_digest(3), b"another round's log")
+            .expect("persist");
 
         let mut logs = store.load_logs(round);
         logs.sort_by_key(|(d, _)| *d);
@@ -1060,7 +1185,10 @@ mod tests {
             "load_logs must return exactly this round's records, byte-for-byte"
         );
         assert_eq!(store.load_logs(round + 1).len(), 1, "rounds are disjoint");
-        assert!(store.load_logs(round + 2).is_empty(), "an unknown round is simply empty");
+        assert!(
+            store.load_logs(round + 2).is_empty(),
+            "an unknown round is simply empty"
+        );
 
         #[cfg(unix)]
         {
@@ -1083,16 +1211,27 @@ mod tests {
         let store = ShareFileStore::new(dir.clone());
         let round = fp_types::key_round(7, 0);
 
-        store.persist_log(round, &a_digest(9), b"the pinned bytes").expect("first persist");
-        store.persist_log(round, &a_digest(9), b"the pinned bytes").expect("re-persist is Ok");
+        store
+            .persist_log(round, &a_digest(9), b"the pinned bytes")
+            .expect("first persist");
+        store
+            .persist_log(round, &a_digest(9), b"the pinned bytes")
+            .expect("re-persist is Ok");
 
         let files: Vec<_> = fs::read_dir(&dir)
             .expect("list")
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().starts_with(LOG_PREFIX))
             .collect();
-        assert_eq!(files.len(), 1, "idempotent re-persist must not multiply files");
-        assert_eq!(store.load_logs(round), vec![(a_digest(9), b"the pinned bytes".to_vec())]);
+        assert_eq!(
+            files.len(),
+            1,
+            "idempotent re-persist must not multiply files"
+        );
+        assert_eq!(
+            store.load_logs(round),
+            vec![(a_digest(9), b"the pinned bytes".to_vec())]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1104,11 +1243,19 @@ mod tests {
         let dir = scratch("transcript-expiry");
         let store = ShareFileStore::new(dir.clone());
         write_share(&dir, &a_record(5, 0, 4)).expect("share fixture");
-        store.persist_log(fp_types::key_round(5, 0), &a_digest(1), b"gen-0 log").expect("persist");
-        store.persist_log(fp_types::key_round(5, 2), &a_digest(2), b"gen-2 log").expect("persist");
+        store
+            .persist_log(fp_types::key_round(5, 0), &a_digest(1), b"gen-0 log")
+            .expect("persist");
+        store
+            .persist_log(fp_types::key_round(5, 2), &a_digest(2), b"gen-2 log")
+            .expect("persist");
         let att = fp_types::att_round(fp_types::key_round(5, 0));
-        store.persist_log(att, &a_digest(5), b"attestation-lane log").expect("persist");
-        store.persist_log(fp_types::key_round(6, 0), &a_digest(3), b"other epoch").expect("persist");
+        store
+            .persist_log(att, &a_digest(5), b"attestation-lane log")
+            .expect("persist");
+        store
+            .persist_log(fp_types::key_round(6, 0), &a_digest(3), b"other epoch")
+            .expect("persist");
         // An interrupted transcript write of the expiring epoch retires with it.
         let stray = dir.join(format!(
             "{LOG_PREFIX}{}-{}{NAME_SUFFIX}{TMP_SUFFIX}",
@@ -1118,19 +1265,34 @@ mod tests {
         fs::write(&stray, b"torn").expect("stray fixture");
 
         assert_eq!(delete_epoch(&dir, 5).expect("delete"), vec![0]);
-        assert!(store.load_logs(fp_types::key_round(5, 0)).is_empty(), "gen-0 transcript survives");
-        assert!(store.load_logs(fp_types::key_round(5, 2)).is_empty(), "gen-2 transcript survives");
-        assert!(store.load_logs(att).is_empty(), "the attestation lane's transcript survives");
+        assert!(
+            store.load_logs(fp_types::key_round(5, 0)).is_empty(),
+            "gen-0 transcript survives"
+        );
+        assert!(
+            store.load_logs(fp_types::key_round(5, 2)).is_empty(),
+            "gen-2 transcript survives"
+        );
+        assert!(
+            store.load_logs(att).is_empty(),
+            "the attestation lane's transcript survives"
+        );
         assert!(!stray.exists(), "the epoch's .tmp straggler must be swept");
         assert_eq!(
             store.load_logs(fp_types::key_round(6, 0)).len(),
             1,
             "another epoch's transcripts are untouched"
         );
-        assert!(delete_epoch(&dir, 5).expect("second delete").is_empty(), "idempotent");
+        assert!(
+            delete_epoch(&dir, 5).expect("second delete").is_empty(),
+            "idempotent"
+        );
 
         store.prune_round(fp_types::key_round(6, 0));
-        assert!(store.load_logs(fp_types::key_round(6, 0)).is_empty(), "prune_round clears it");
+        assert!(
+            store.load_logs(fp_types::key_round(6, 0)).is_empty(),
+            "prune_round clears it"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1141,12 +1303,14 @@ mod tests {
         let dir = scratch("transcript-malformed");
         let store = ShareFileStore::new(dir.clone());
         let round = fp_types::key_round(3, 1);
-        store.persist_log(round, &a_digest(6), b"the real record").expect("persist");
+        store
+            .persist_log(round, &a_digest(6), b"the real record")
+            .expect("persist");
         for bad in [
-            format!("{LOG_PREFIX}{round}-nothex.bin"),                      // non-hex digest
-            format!("{LOG_PREFIX}{round}-{}.bin", hex::encode([7u8; 16])),  // short digest
+            format!("{LOG_PREFIX}{round}-nothex.bin"), // non-hex digest
+            format!("{LOG_PREFIX}{round}-{}.bin", hex::encode([7u8; 16])), // short digest
             format!("{LOG_PREFIX}notanumber-{}.bin", hex::encode(a_digest(8))), // bad round
-            format!("{LOG_PREFIX}{round}.bin"),                             // no digest at all
+            format!("{LOG_PREFIX}{round}.bin"),        // no digest at all
         ] {
             fs::write(dir.join(&bad), b"garbage").expect("bad fixture");
         }
@@ -1165,8 +1329,14 @@ mod tests {
         assert!(!tmp.exists(), "the .tmp must be swept on load");
         // The malformed names are not attributable to any epoch, so the S4 sweep leaves them
         // and, crucially, does not fail over them.
-        assert_eq!(delete_epoch(&dir, 3).expect("delete must not trip on garbage"), Vec::<u32>::new());
-        assert!(store.load_logs(round).is_empty(), "the real record retired with its epoch");
+        assert_eq!(
+            delete_epoch(&dir, 3).expect("delete must not trip on garbage"),
+            Vec::<u32>::new()
+        );
+        assert!(
+            store.load_logs(round).is_empty(),
+            "the real record retired with its epoch"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1177,7 +1347,11 @@ mod tests {
         let name = p.file_name().unwrap().to_str().unwrap().to_owned();
         assert_eq!(parse_transcript_name(&name), Some((round, a_digest(0xAB))));
         assert_eq!(parse_transcript_name("transcript-r12-zz.bin"), None);
-        assert_eq!(parse_transcript_name(&format!("{name}.tmp")), None, "a .tmp never parses");
+        assert_eq!(
+            parse_transcript_name(&format!("{name}.tmp")),
+            None,
+            "a .tmp never parses"
+        );
         assert_eq!(parse_transcript_name("share-e0-g0.bin"), None);
     }
 }

@@ -12,9 +12,9 @@ use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{Clock, Spawner};
+use fp_core::{csprng, FpSuite, GroupKey, Point};
 use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt};
-use fp_core::{csprng, FpSuite, GroupKey, Point};
 
 use crate::frame::Frame;
 use crate::oprf::{blind_batch, unblind_finalize};
@@ -76,7 +76,16 @@ impl GatewayClient {
         // Detached (`Handle` has no abort-on-drop): the actor exits when the request
         // stream closes (all handles dropped) or the p2p channel dies.
         drop(context.child("gw_client").spawn(move |ctx| {
-            gateway_client_actor(ctx, epoch, pk_e, gateway, timeout, sender, receiver, requests_rx)
+            gateway_client_actor(
+                ctx,
+                epoch,
+                pk_e,
+                gateway,
+                timeout,
+                sender,
+                receiver,
+                requests_rx,
+            )
         }));
         Self { epoch, requests }
     }
@@ -102,9 +111,18 @@ async fn gateway_client_actor<S, R, E>(
     let mut req_id = 0u64;
     while let Some(FrontdoorMessage::Combine { blinded, reply }) = requests.next().await {
         req_id += 1;
-        let result =
-            combine_round(&clock, epoch, &pk_e, &gateway, timeout, &mut sender, &mut receiver, req_id, &blinded)
-                .await;
+        let result = combine_round(
+            &clock,
+            epoch,
+            &pk_e,
+            &gateway,
+            timeout,
+            &mut sender,
+            &mut receiver,
+            req_id,
+            &blinded,
+        )
+        .await;
         let _ = reply.send(result); // a cancelled caller just drops its receiver
     }
 }
@@ -131,7 +149,12 @@ where
     let n = blinded.len();
     let sent = sender.send(
         Recipients::One(gateway.clone()),
-        Frame::Combine { rid: req_id, epoch, points: blinded.to_vec() }.encode(),
+        Frame::Combine {
+            rid: req_id,
+            epoch,
+            points: blinded.to_vec(),
+        }
+        .encode(),
         false,
     );
     if sent.is_empty() {
@@ -151,7 +174,9 @@ where
         match Frame::decode(buf.as_ref()) {
             // Only the reply to THIS request (by rid) counts.
             Ok(Frame::Failed { rid }) if rid == req_id => {
-                return Err(OprfError::Transport("gateway could not gather a quorum".into()));
+                return Err(OprfError::Transport(
+                    "gateway could not gather a quorum".into(),
+                ));
             }
             Ok(Frame::Combined { rid, sigmas }) if rid == req_id && sigmas.len() == n => {
                 // Trust anchor: σ_j MUST verify e(σ_j,g₂)==e(B_j,PK_e); the untrusted
@@ -169,7 +194,11 @@ where
 impl GatewayClient {
     /// Fingerprint a batch of canonical preimages keyed by `epoch` to their `F` values.
     /// One OPRF round through the configured gateway's `Combine`.
-    pub async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfError> {
+    pub async fn fingerprint_batch(
+        &self,
+        epoch: u32,
+        preimages: Vec<Vec<u8>>,
+    ) -> Result<Vec<Fr>, OprfError> {
         if epoch != self.epoch {
             return Err(OprfError::UnknownEpoch(epoch));
         }
@@ -178,7 +207,10 @@ impl GatewayClient {
         // gateway Combine (via the actor) → [k_e]B per point (verified vs PK_e) → unblind → finalize.
         let (tx, rx) = futures::channel::oneshot::channel();
         self.requests
-            .unbounded_send(FrontdoorMessage::Combine { blinded: blinded.clone(), reply: tx })
+            .unbounded_send(FrontdoorMessage::Combine {
+                blinded: blinded.clone(),
+                reply: tx,
+            })
             .map_err(|_| OprfError::Transport("gateway client actor closed".into()))?;
         let combined = rx
             .await

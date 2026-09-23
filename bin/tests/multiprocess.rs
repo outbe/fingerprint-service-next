@@ -87,10 +87,13 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> O
         transaction_data: Some(fp_data(units, settle)),
         _unknown_fields: Default::default(),
     };
-    let resp = tokio::time::timeout(Duration::from_secs(15), client.compute_single_fingerprint(req))
-        .await
-        .ok()?
-        .ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.compute_single_fingerprint(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
     Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
 }
 
@@ -113,12 +116,20 @@ async fn try_claim(
         attester: Bytes::new(),
         _unknown_fields: Default::default(),
     };
-    let resp = tokio::time::timeout(Duration::from_secs(25), client.compute_batch_fingerprint(req))
-        .await
-        .ok()?
-        .ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(25),
+        client.compute_batch_fingerprint(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let item = resp.into_inner().results.into_iter().next()?;
-    Some((item.fingerprint?.fingerprint.to_vec(), item.dedup_status, item.winning_context.to_vec(), item.fs_epoch))
+    Some((
+        item.fingerprint?.fingerprint.to_vec(),
+        item.dedup_status,
+        item.winning_context.to_vec(),
+        item.fs_epoch,
+    ))
 }
 
 async fn claim_until(
@@ -263,7 +274,10 @@ async fn get_sealed_once(
         fs_epoch,
         _unknown_fields: Default::default(),
     };
-    let resp = tokio::time::timeout(Duration::from_secs(25), client.get_sealed_batch(req)).await.ok()?.ok()?;
+    let resp = tokio::time::timeout(Duration::from_secs(25), client.get_sealed_batch(req))
+        .await
+        .ok()?
+        .ok()?;
     Some(resp.into_inner())
 }
 
@@ -293,7 +307,10 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // Consensus days are leader-stamped real-clock timestamps, so genesis is the spawn
     // instant — the cluster boots at day 0 and every settlement below derives from it.
     let genesis = common::now_secs();
-    let opts = ClusterOpts { genesis_secs: genesis, ..OPTS };
+    let opts = ClusterOpts {
+        genesis_secs: genesis,
+        ..OPTS
+    };
     // The stand-in L2 attester registry, up BEFORE the nodes: each node's phase 8 waits for
     // its first `attesters_snapshot` and refuses to start without one, so a cluster spawned
     // against a dead port would never serve at all.
@@ -323,8 +340,16 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     assert_eq!(fp_a.len(), 32, "F is a 32-byte field element");
 
     // The committee is a correct OPRF: same tx → same F, different tx → different F.
-    assert_eq!(fp_a, try_fp(&c0, 12, genesis).await.expect("second"), "same tx ⇒ same F");
-    assert_ne!(fp_a, try_fp(&c0, 99, genesis).await.expect("third"), "different tx ⇒ different F");
+    assert_eq!(
+        fp_a,
+        try_fp(&c0, 12, genesis).await.expect("second"),
+        "same tx ⇒ same F"
+    );
+    assert_ne!(
+        fp_a,
+        try_fp(&c0, 99, genesis).await.expect("third"),
+        "different tx ⇒ different F"
+    );
 
     // The launch-window backlog needs no backfill epochs: a settlement dated 20 days BEFORE
     // genesis saturates into epoch 0 (pre-genesis instants floor to day 0), so it must serve
@@ -334,9 +359,18 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // `multiprocess_epoch_rollover`, whose compressed calendar retires epoch 0 minutes
     // after boot.
     let settle_old = genesis - 20 * 86_400;
-    assert_eq!(fp_canonical::epoch_of(settle_old, genesis), 0, "pre-genesis settlements saturate into epoch 0");
-    let fp_old = fp_until(&c0, settle_old, 100).await.expect("a 20-day-old settlement must serve at boot");
-    assert_ne!(fp_a, fp_old, "distinct settlement instants yield distinct fingerprints");
+    assert_eq!(
+        fp_canonical::epoch_of(settle_old, genesis),
+        0,
+        "pre-genesis settlements saturate into epoch 0"
+    );
+    let fp_old = fp_until(&c0, settle_old, 100)
+        .await
+        .expect("a 20-day-old settlement must serve at boot");
+    assert_ne!(
+        fp_a, fp_old,
+        "distinct settlement instants yield distinct fingerprints"
+    );
 
     // Cross-process dedup: claim F under ctx_a on NODE 0, then claim the same F under a
     // different cursor on NODE 1 (a different OS process) → duplicate, resolved by the
@@ -346,19 +380,27 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     let c0v2 = opts.client_v2(0);
     let (f_a, status_a, _, epoch_a) = claim_until(&c0v2, 12, genesis, ctx_a, "first@node0").await;
     assert!(
-        matches!(status_a, pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT),
+        matches!(
+            status_a,
+            pbv2::DedupStatus::DEDUP_STATUS_FIRST | pbv2::DedupStatus::DEDUP_STATUS_IDEMPOTENT
+        ),
         "ctx_a must hold F, got {status_a:?}"
     );
 
     let c1v2 = opts.client_v2(1);
-    let (f_b, status_b, winner, _) = claim_until(&c1v2, 12, genesis, ctx_b, "duplicate@node1").await;
+    let (f_b, status_b, winner, _) =
+        claim_until(&c1v2, 12, genesis, ctx_b, "duplicate@node1").await;
     assert_eq!(f_a, f_b, "same tx yields the same F on every node");
     assert_eq!(
         status_b,
         pbv2::DedupStatus::DEDUP_STATUS_DUPLICATE,
         "same F under a different cursor, seen on a DIFFERENT node, must be a duplicate"
     );
-    assert_eq!(winner.as_slice(), &ctx_a[..], "the winning cursor is node 0's first claim");
+    assert_eq!(
+        winner.as_slice(),
+        &ctx_a[..],
+        "the winning cursor is node 0's first claim"
+    );
 
     // Seal ctx_a on node 0, then RECOVER the sealed record via GetSealedBatch on a
     // DIFFERENT node (the read serves finalized state, so a lost SealBatch response is
@@ -389,7 +431,11 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // satisfying it. This runs BEFORE the honest seal, so the cursor is still unsealed
     // afterwards: proof the refusal left nothing in replicated state.
     let stranger = [0x7C; 32];
-    assert_ne!(attester_address(&stranger), e2e_attester(), "the stranger really is another party");
+    assert_ne!(
+        attester_address(&stranger),
+        e2e_attester(),
+        "the stranger really is another party"
+    );
     assert_eq!(
         seal_once_with(&c0v2, signed_seal_req(&stranger, ctx_a, epoch_a, 1, f_fold)).await,
         Some(false),
@@ -406,7 +452,10 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "a request altered after signing must be refused"
     );
     assert!(
-        !get_sealed_once(&c1v2, ctx_a, epoch_a).await.expect("read").sealed,
+        !get_sealed_once(&c1v2, ctx_a, epoch_a)
+            .await
+            .expect("read")
+            .sealed,
         "a refused seal must leave the cursor unsealed"
     );
 
@@ -419,7 +468,11 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // enclave checks — the shapes, the delivered tag, and the pairing over the message this
     // caller rebuilds from what it sent plus the epoch/day the COMMITTEE stated.
     assert_eq!(sealed.group_key.len(), 96, "PK_e is a compressed G2 point");
-    assert_eq!(sealed.handle_sig.len(), 48, "the handle signature is a compressed G1 point");
+    assert_eq!(
+        sealed.handle_sig.len(),
+        48,
+        "the handle signature is a compressed G1 point"
+    );
     assert_eq!(
         sealed.dst.as_bytes(),
         PsoFpV1::DST_SEAL,
@@ -438,7 +491,11 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         sealed.worldwide_day,
     );
     assert!(
-        PsoFpV1::verify_handle_bytes(sealed.group_key.as_ref(), &handle_msg, sealed.handle_sig.as_ref()),
+        PsoFpV1::verify_handle_bytes(
+            sealed.group_key.as_ref(),
+            &handle_msg,
+            sealed.handle_sig.as_ref()
+        ),
         "the committee's seal certificate must verify under the delivered PK_e"
     );
     // A day the response did not state does not verify — the reason the day is signed at all.
@@ -452,7 +509,11 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         sealed.worldwide_day + 1,
     );
     assert!(
-        !PsoFpV1::verify_handle_bytes(sealed.group_key.as_ref(), &redated, sealed.handle_sig.as_ref()),
+        !PsoFpV1::verify_handle_bytes(
+            sealed.group_key.as_ref(),
+            &redated,
+            sealed.handle_sig.as_ref()
+        ),
         "a re-dated handle must not verify"
     );
     // Nor do other CONTENTS: the same cursor and attempt, one record more. This is what the
@@ -468,7 +529,11 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         sealed.worldwide_day,
     );
     assert!(
-        !PsoFpV1::verify_handle_bytes(sealed.group_key.as_ref(), &restated, sealed.handle_sig.as_ref()),
+        !PsoFpV1::verify_handle_bytes(
+            sealed.group_key.as_ref(),
+            &restated,
+            sealed.handle_sig.as_ref()
+        ),
         "a re-stated count must not verify"
     );
 
@@ -478,19 +543,39 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // The recovered record carries the fold the FS itself computed — and it equals the one this
     // caller derived independently from its own won records. Everything the record holds is a
     // fact the FS established; the unverifiable pre-plan aggregates are gone from the wire entirely.
-    assert_eq!(got.f_fold.as_ref(), &f_fold[..], "recovered fold matches the independently computed one");
+    assert_eq!(
+        got.f_fold.as_ref(),
+        &f_fold[..],
+        "recovered fold matches the independently computed one"
+    );
     // **The certificate is recoverable too, byte for byte, from a DIFFERENT node.** That is
     // the point of storing it in replicated state: node 1 never gathered this signature and
     // cannot re-derive it — it reads what consensus recorded.
-    assert_eq!(got.fs_epoch, sealed.fs_epoch, "recovered signing epoch matches");
-    assert_eq!(got.worldwide_day, sealed.worldwide_day, "recovered committee day matches");
+    assert_eq!(
+        got.fs_epoch, sealed.fs_epoch,
+        "recovered signing epoch matches"
+    );
+    assert_eq!(
+        got.worldwide_day, sealed.worldwide_day,
+        "recovered committee day matches"
+    );
     assert_eq!(got.group_key, sealed.group_key, "the same committee key");
     assert_eq!(got.dst, sealed.dst, "the same hash-to-curve tag");
-    assert_eq!(got.handle_sig, sealed.handle_sig, "byte-identical certificate on the read path");
-    assert!(!got.handle_sig.is_empty(), "and it is a real certificate, not two empties");
+    assert_eq!(
+        got.handle_sig, sealed.handle_sig,
+        "byte-identical certificate on the read path"
+    );
+    assert!(
+        !got.handle_sig.is_empty(),
+        "and it is a real certificate, not two empties"
+    );
     // The read is self-sufficient: the two remaining inputs of the signed message come back
     // with it, so this verification uses nothing but the response.
-    assert_eq!(got.attester.as_ref(), &e2e_attester()[..], "the attester the seal was recorded under");
+    assert_eq!(
+        got.attester.as_ref(),
+        &e2e_attester()[..],
+        "the attester the seal was recorded under"
+    );
     assert_eq!(got.seal_id.as_ref(), &E2E_SEAL_ID[..], "and the attempt id");
     let from_read = handle_message(
         &got.attester.as_ref().try_into().expect("20-byte attester"),
@@ -506,8 +591,13 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "the handle message rebuilt from the READ ALONE must verify"
     );
 
-    let unsealed = get_sealed_once(&c1v2, [0xEE_u8; 32], epoch_a).await.expect("read");
-    assert!(!unsealed.sealed, "an unsealed cursor reads back sealed=false");
+    let unsealed = get_sealed_once(&c1v2, [0xEE_u8; 32], epoch_a)
+        .await
+        .expect("read");
+    assert!(
+        !unsealed.sealed,
+        "an unsealed cursor reads back sealed=false"
+    );
 
     // THE L2 REVOCATION, over real processes. Everything above was authenticated against the
     // stub registry's finalized snapshot; flip the harness attester to `active: false` and
@@ -516,7 +606,11 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // signature, not the cursor — which is what the L2 source buys over a config list.
     l2.set_active(false);
     let status = seal_refused_until(&c0v2, ctx_a, epoch_a, 1, f_fold, "revoked@node0").await;
-    assert_eq!(status.code(), Code::PermissionDenied, "a revoked attester may not seal");
+    assert_eq!(
+        status.code(),
+        Code::PermissionDenied,
+        "a revoked attester may not seal"
+    );
     assert!(
         status.message().contains("not an active attester"),
         "the refusal must name the registry verdict, got: {}",
@@ -528,10 +622,17 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     );
     // Every node polls for itself, so the revocation is not one process's opinion.
     let status = seal_refused_until(&c1v2, ctx_a, epoch_a, 1, f_fold, "revoked@node1").await;
-    assert_eq!(status.code(), Code::PermissionDenied, "and on a different node too");
+    assert_eq!(
+        status.code(),
+        Code::PermissionDenied,
+        "and on a different node too"
+    );
     // The READ is not gated on the attester registry — a sealed batch stays recoverable.
     assert!(
-        get_sealed_once(&c1v2, ctx_a, epoch_a).await.expect("read").sealed,
+        get_sealed_once(&c1v2, ctx_a, epoch_a)
+            .await
+            .expect("read")
+            .sealed,
         "a revocation must not unseal what was sealed while the attester was active"
     );
 
@@ -560,7 +661,7 @@ const RO_EPOCH_LEN: u64 = 7 * RO_DAY;
 const RO_OPTS: ClusterOpts = ClusterOpts {
     n: N,
     light_nodes: 0,
-    seed: 8, // a different committee than the dedup gate (its own storage partitions)
+    seed: 8,         // a different committee than the dedup gate (its own storage partitions)
     genesis_secs: 0, // the gate sets the spawn instant (`common::now_secs`) per cluster
     base_port: RO_BASE_PORT,
     grpc_base: RO_GRPC_BASE,
@@ -581,14 +682,21 @@ const RO_OPTS: ClusterOpts = ClusterOpts {
 
 /// Fingerprint a settlement instant via v1 compute, retrying until it succeeds (`Some`) or
 /// the budget runs out (`None`) — the claim's epoch is derived from `settlement` server-side.
-async fn fp_until(client: &FingerprintServiceClient, settlement: u64, tries: usize) -> Option<Vec<u8>> {
+async fn fp_until(
+    client: &FingerprintServiceClient,
+    settlement: u64,
+    tries: usize,
+) -> Option<Vec<u8>> {
     for _ in 0..tries {
         let req = pb::ComputeSingleFingerprintRequest {
             transaction_data: Some(common::tx_data(12, 340_000_000_000_000_000, settlement)),
             _unknown_fields: Default::default(),
         };
-        if let Ok(Ok(resp)) =
-            tokio::time::timeout(Duration::from_secs(15), client.compute_single_fingerprint(req)).await
+        if let Ok(Ok(resp)) = tokio::time::timeout(
+            Duration::from_secs(15),
+            client.compute_single_fingerprint(req),
+        )
+        .await
         {
             if let Some(f) = resp.into_inner().fingerprint {
                 return Some(f.fingerprint.to_vec());
@@ -614,7 +722,10 @@ async fn multiprocess_epoch_rollover() {
     // The compressed calendar makes genesis-freshness load-bearing: at 12 s per day, a
     // genesis even minutes in the past would boot the cluster days past day 0.
     let genesis = common::now_secs();
-    let opts = ClusterOpts { genesis_secs: genesis, ..RO_OPTS };
+    let opts = ClusterOpts {
+        genesis_secs: genesis,
+        ..RO_OPTS
+    };
     let _cluster = common::spawn_cluster(&dir, &opts);
 
     let c0 = opts.client(0);
@@ -625,29 +736,47 @@ async fn multiprocess_epoch_rollover() {
     let settle_next = genesis + RO_EPOCH_LEN; // one compressed epoch on → epoch 1 (the rollover target)
     let cal = fp_canonical::Calendar::new(genesis, RO_DAY);
     assert_eq!(cal.epoch_of(settle_cur), 0);
-    assert_eq!(cal.epoch_of(settle_old), 0, "pre-genesis settlements saturate into epoch 0");
+    assert_eq!(
+        cal.epoch_of(settle_old),
+        0,
+        "pre-genesis settlements saturate into epoch 0"
+    );
     assert_eq!(cal.epoch_of(settle_next), 1);
 
     // Boot: the single gen-0 round keys epoch 0 and it serves. Budget: one driver round,
     // height-anchored — generous margin for a contended CI runner (the wait exits on
     // first success).
-    let f_cur = fp_until(&c0, settle_cur, 2400).await.expect("cluster never booted (gen-0 DKG)");
+    let f_cur = fp_until(&c0, settle_cur, 2400)
+        .await
+        .expect("cluster never booted (gen-0 DKG)");
     // The pre-genesis backlog fingerprints from the very first deployment, under the SAME
     // epoch-0 key (distinct F — the settlement instant is in the preimage).
-    let f_old = fp_until(&c0, settle_old, 100).await.expect("a pre-genesis settlement must serve at boot");
-    assert_ne!(f_old, f_cur, "distinct settlement instants yield distinct fingerprints");
+    let f_old = fp_until(&c0, settle_old, 100)
+        .await
+        .expect("a pre-genesis settlement must serve at boot");
+    assert_ne!(
+        f_old, f_cur,
+        "distinct settlement instants yield distinct fingerprints"
+    );
 
     // Rollover: epoch 1 goes Live at its boundary (day 7 = 84 s past genesis; the lead
     // window opens at day 5) with NO restart and NO config bump — the whole point.
     // Budget: a rejected probe fails fast (~200 ms/try), so 900 tries comfortably covers
     // the 84 s of wall time to the boundary.
-    let f_next = fp_until(&c0, settle_next, 900).await.expect("epoch 1 never rolled in");
+    let f_next = fp_until(&c0, settle_next, 900)
+        .await
+        .expect("epoch 1 never rolled in");
     assert_ne!(f_next, f_cur, "the rolled-in epoch has a fresh key");
 
     // Across the roll, epoch 0 keeps serving byte-stably… (asserted well inside the
     // ~252 s gap before its own expiry — see RO_EPOCH_LEN).
-    let f_cur2 = fp_until(&c0, settle_cur, 200).await.expect("epoch 0 must keep serving");
-    assert_eq!(f_cur2, f_cur, "epoch 0's fingerprint drifted across the roll");
+    let f_cur2 = fp_until(&c0, settle_cur, 200)
+        .await
+        .expect("epoch 0 must keep serving");
+    assert_eq!(
+        f_cur2, f_cur,
+        "epoch 0's fingerprint drifted across the roll"
+    );
 
     // …and once its window closes (expires_day 27 → dropped from day 28 = 336 s past
     // genesis), epoch 0 expires: shares erased (S4), gateway retired → the compute is rejected. Poll
@@ -665,14 +794,22 @@ async fn multiprocess_epoch_rollover() {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
-    assert_eq!(consecutive_rejects, 3, "epoch 0 must stop serving after its window closes");
+    assert_eq!(
+        consecutive_rejects, 3,
+        "epoch 0 must stop serving after its window closes"
+    );
 
     // The rejection above must be epoch 0's EXPIRY, not the committee having stopped
     // serving altogether: epoch 1's window runs to day 34, well past this boundary, so it
     // must still serve at this very moment. Without this control the expiry assertion
     // passes just as happily against a wholly broken gateway.
-    let f_next2 = fp_until(&c0, settle_next, 100).await.expect("epoch 1 is still in-window and must serve");
-    assert_eq!(f_next2, f_next, "epoch 1's fingerprint drifted across epoch 0's expiry");
+    let f_next2 = fp_until(&c0, settle_next, 100)
+        .await
+        .expect("epoch 1 is still in-window and must serve");
+    assert_eq!(
+        f_next2, f_next,
+        "epoch 1's fingerprint drifted across epoch 0's expiry"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

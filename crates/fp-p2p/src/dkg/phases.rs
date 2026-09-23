@@ -11,20 +11,20 @@ use bytes::Bytes;
 use commonware_codec::{Decode, Encode};
 use commonware_cryptography::bls12381::dkg::feldman_desmedt::{
     Dealer, DealerLog, DealerLogSummary, DealerPrivMsg, DealerPubMsg, Info, Logs, Player,
-    PlayerAck, SignedDealerLog, Verdict,
+    PlayerAck, SignedDealerLog,
 };
-use commonware_utils::ordered::Quorum;
 use commonware_cryptography::bls12381::primitives::group::Share;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
-use commonware_parallel::Sequential;
 use commonware_p2p::{Recipients, Sender};
+use commonware_parallel::Sequential;
 use commonware_runtime::Clock;
+use commonware_utils::ordered::Quorum;
 use commonware_utils::ordered::Set;
 use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt};
 
-use fp_state::management::{DkgAgreement, QualifiedLogs};
 use fp_core::csprng;
+use fp_state::management::{DkgAgreement, QualifiedLogs};
 
 use super::ceremony::{DkgError, DkgOutput, ShareStore};
 use super::frame::{digest32, DkgFrame, KeyLane};
@@ -41,7 +41,7 @@ const FETCH_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 /// waits for acks. The p2p layer buffers nothing for a mailbox that is momentarily full
 /// (`fp_types::BACKLOG` is a silent-drop threshold) and buffers nothing for a peer whose
 /// round inbox isn't installed yet, so the one-shot phase 1 unicast can vanish; re-dealing
-/// is dup-safe (`Player::dealer_message` returns `Verdict::Skip` for a dealer it already
+/// is dup-safe (`Player::dealer_message` returns `Ok(None)` for a dealer it already
 /// processed, and phase 2 filters `done` dealers before buffering), byte-identical on the
 /// wire (the same two frame kinds), and bounded (≤ this many resends × unacked players).
 const DEAL_RESENDS_PER_PHASE: u32 = 4;
@@ -130,9 +130,15 @@ impl fmt::Display for Unfinalizable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ResultsOmitted => {
-                write!(f, "the dealer omitted its results (its own too-many-reveals marker)")
+                write!(
+                    f,
+                    "the dealer omitted its results (its own too-many-reveals marker)"
+                )
             }
-            Self::TooManyReveals { reveals, max_reveals } => {
+            Self::TooManyReveals {
+                reveals,
+                max_reveals,
+            } => {
                 write!(f, "{reveals} reveals > f = {max_reveals}")
             }
             Self::ResultsPlayerSetMismatch => {
@@ -155,7 +161,10 @@ pub fn log_unfinalizable(
         DealerLogSummary::Ok { acks, reveals } => {
             let max_reveals = player_set.max_faults::<super::Faults>() as usize;
             if reveals.len() > max_reveals {
-                return Some(Unfinalizable::TooManyReveals { reveals: reveals.len(), max_reveals });
+                return Some(Unfinalizable::TooManyReveals {
+                    reveals: reveals.len(),
+                    max_reveals,
+                });
             }
             // `acks` and `reveals` partition the results' (deduped) keys, so full coverage
             // == disjoint membership + exact count.
@@ -172,7 +181,10 @@ pub fn log_unfinalizable(
 
 /// Render a poisoned-log list for an error/WARN line: `dealer <pk>: <reason>; …`.
 fn offenders(list: &[(PublicKey, Unfinalizable)]) -> String {
-    list.iter().map(|(pk, r)| format!("dealer {pk:?}: {r}")).collect::<Vec<_>>().join("; ")
+    list.iter()
+        .map(|(pk, r)| format!("dealer {pk:?}: {r}"))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// The shared deadline-bounded gather loop (phases 3 and 4): drain `rx` into
@@ -228,10 +240,18 @@ fn serve_fetch<S, St>(
     St: ShareStore,
 {
     if let Some(bytes) = signed_by_digest.get(&digest) {
-        sender.send(Recipients::One(from), lane.fetch_resp_raw(bytes.as_ref()), false);
+        sender.send(
+            Recipients::One(from),
+            lane.fetch_resp_raw(bytes.as_ref()),
+            false,
+        );
         return;
     }
-    if let Some((_, raw)) = store.load_logs(round).into_iter().find(|(d, _)| *d == digest) {
+    if let Some((_, raw)) = store
+        .load_logs(round)
+        .into_iter()
+        .find(|(d, _)| *d == digest)
+    {
         sender.send(Recipients::One(from), lane.fetch_resp_raw(&raw), false);
     }
 }
@@ -272,18 +292,22 @@ pub(super) fn phase_deal<S, E, St>(
 where
     S: Sender<PublicKey = PublicKey>,
 {
-    let (mut dealer, pub_msg, priv_msgs) =
-        Dealer::<Var, PrivateKey>::start::<Faults>(csprng(), ctx.info.clone(), my_key.clone(), prior_share)
-            .map_err(|e| DkgError::Protocol(format!("dealer start: {e:?}")))?;
+    let (mut dealer, pub_msg, priv_msgs) = Dealer::<Var, PrivateKey>::start::<Faults>(
+        csprng(),
+        ctx.info.clone(),
+        my_key.clone(),
+        prior_share,
+    )
+    .map_err(|e| DkgError::Protocol(format!("dealer start: {e:?}")))?;
     let mut others = Vec::with_capacity(ctx.player_set.len());
     let mut priv_frames = Vec::with_capacity(ctx.player_set.len());
     for (player_pk, priv_msg) in priv_msgs {
         if player_pk == ctx.my_pk {
             // Feed my own deal to my own player locally (don't rely on p2p
-            // self-delivery); ack it into my own dealer. `Verdict::Valid` is commonware
-            // 2026.5's `Some` — that API collapsed today's `Skip`/`Fault` into `None`, and
-            // neither is reachable for our own correctly-formed deal.
-            if let Verdict::Valid(ack) =
+            // self-delivery); ack it into my own dealer. commonware 2026.9 returns
+            // `Ok(None)` for a duplicate and `Err` for a rejected message; neither is
+            // reachable for our own correctly-formed deal.
+            if let Ok(Some(ack)) =
                 player.dealer_message::<Faults>(ctx.my_pk.clone(), pub_msg.clone(), priv_msg)
             {
                 let _ = dealer.receive_player_ack(ctx.my_pk.clone(), ack);
@@ -291,14 +315,20 @@ where
             }
         } else {
             let frame = ctx.frame(DkgFrame::DealerPriv(priv_msg));
-            ctx.sender.send(Recipients::One(player_pk.clone()), frame.clone(), false);
+            ctx.sender
+                .send(Recipients::One(player_pk.clone()), frame.clone(), false);
             priv_frames.push((player_pk.clone(), frame));
             others.push(player_pk);
         }
     }
     let pub_frame = ctx.frame(DkgFrame::DealerPub(pub_msg));
-    ctx.sender.send(Recipients::Some(others), pub_frame.clone(), false);
-    Ok(DealtRound { dealer, pub_frame, priv_frames })
+    ctx.sender
+        .send(Recipients::Some(others), pub_frame.clone(), false);
+    Ok(DealtRound {
+        dealer,
+        pub_frame,
+        priv_frames,
+    })
 }
 
 /// Phase 2 (ack): as a player, buffer each dealer's `(pub, priv)` halves until
@@ -324,7 +354,8 @@ where
     if am_dealer {
         done.insert(ctx.my_pk.clone()); // self handled in phase 1
     }
-    let mut bufs: HashMap<PublicKey, (Option<DealerPubMsg<Var>>, Option<DealerPrivMsg>)> = HashMap::new();
+    let mut bufs: HashMap<PublicKey, (Option<DealerPubMsg<Var>>, Option<DealerPrivMsg>)> =
+        HashMap::new();
     let deadline = ctx.context.sleep(ctx.phase_timeout).fuse();
     futures::pin_mut!(deadline);
     while done.len() < ctx.dealer_set.len() {
@@ -343,8 +374,11 @@ where
                 _ => {}
             },
         }
-        let ready: Vec<PublicKey> =
-            bufs.iter().filter(|(_, (p, v))| p.is_some() && v.is_some()).map(|(k, _)| k.clone()).collect();
+        let ready: Vec<PublicKey> = bufs
+            .iter()
+            .filter(|(_, (p, v))| p.is_some() && v.is_some())
+            .map(|(k, _)| k.clone())
+            .collect();
         for dpk in ready {
             let (p, v) = bufs.remove(&dpk).unwrap();
             let (p, v) = (p.unwrap(), v.unwrap());
@@ -358,7 +392,7 @@ where
             // already denies a faulty dealer the thing that matters: `done.insert` below
             // retires it either way, and with no ack from us its log cannot reach the
             // ack threshold needed to enter the qualified set.
-            if let Verdict::Valid(ack) = player.dealer_message::<Faults>(dpk.clone(), p, v) {
+            if let Ok(Some(ack)) = player.dealer_message::<Faults>(dpk.clone(), p, v) {
                 let frame = ctx.frame(DkgFrame::PlayerAck(ack));
                 ctx.sender.send(Recipients::One(dpk.clone()), frame, false);
                 acked_pubs.insert(dpk.clone(), pub_bytes.to_vec());
@@ -391,7 +425,11 @@ where
     S: Sender<PublicKey = PublicKey>,
     E: Clock,
 {
-    let DealtRound { mut dealer, pub_frame, priv_frames } = dealt;
+    let DealtRound {
+        mut dealer,
+        pub_frame,
+        priv_frames,
+    } = dealt;
     let mut acked: HashSet<PublicKey> = HashSet::new();
     acked.insert(ctx.my_pk.clone()); // self-ack from phase 1
     let resend_interval = ctx.phase_timeout / DEAL_RESENDS_PER_PHASE;
@@ -432,7 +470,12 @@ where
         }
     }
     let signed = dealer.finalize::<Faults>();
-    let others: Vec<PublicKey> = ctx.player_set.iter().filter(|p| **p != ctx.my_pk).cloned().collect();
+    let others: Vec<PublicKey> = ctx
+        .player_set
+        .iter()
+        .filter(|p| **p != ctx.my_pk)
+        .cloned()
+        .collect();
     let frame = ctx.frame(DkgFrame::DealerLog(signed.clone()));
     ctx.sender.send(Recipients::Some(others), frame, false);
     signed
@@ -456,7 +499,8 @@ where
     E: Clock,
 {
     let mut have: BTreeMap<PublicKey, Variants> = BTreeMap::new();
-    let ingest = |signed: SignedDealerLog<Var, PrivateKey>, have: &mut BTreeMap<PublicKey, Variants>| {
+    let ingest = |signed: SignedDealerLog<Var, PrivateKey>,
+                  have: &mut BTreeMap<PublicKey, Variants>| {
         let enc = signed.encode();
         let digest = digest32(enc.as_ref());
         if let Some((dpk, log)) = signed.check(&ctx.info) {
@@ -468,7 +512,10 @@ where
             // DoS / fork vector). Gate on the SIGNER `dpk`, not the p2p `from`: a
             // relay can forward a foreign-key log over its own authenticated link.
             if ctx.dealer_set.position(&dpk).is_some() {
-                have.entry(dpk).or_default().entry(digest).or_insert((log, enc));
+                have.entry(dpk)
+                    .or_default()
+                    .entry(digest)
+                    .or_insert((log, enc));
             }
         }
     };
@@ -554,8 +601,10 @@ where
     // refuse to propose at all if the drop sinks the set below the finalize floor.
     let mut dropped: Vec<(PublicKey, Unfinalizable)> = Vec::new();
     mine.retain(|(pk, digest)| {
-        let (log, _) =
-            have.get(pk).and_then(|v| v.get(digest)).expect("the proposal is built from `have`");
+        let (log, _) = have
+            .get(pk)
+            .and_then(|v| v.get(digest))
+            .expect("the proposal is built from `have`");
         match log_unfinalizable(log, player_set) {
             Some(reason) => {
                 dropped.push((pk.clone(), reason));
@@ -585,11 +634,15 @@ where
     }
     mine.sort_by(|a, b| a.0.cmp(&b.0));
     for (pk, digest) in &mine {
-        let (_, bytes) =
-            have.get(pk).and_then(|v| v.get(digest)).expect("the proposal is built from `have`");
+        let (_, bytes) = have
+            .get(pk)
+            .and_then(|v| v.get(digest))
+            .expect("the proposal is built from `have`");
         store
             .persist_log(round, digest, bytes.as_ref())
-            .map_err(|e| DkgError::Persistence(format!("persisting a proposable dealer log: {e}")))?;
+            .map_err(|e| {
+                DkgError::Persistence(format!("persisting a proposable dealer log: {e}"))
+            })?;
     }
     Ok(mine)
 }
@@ -604,7 +657,10 @@ pub(super) async fn phase_agree<A>(
 where
     A: DkgAgreement,
 {
-    agreement.agree(round, mine).await.map_err(|e| DkgError::Agreement(e.to_string()))
+    agreement
+        .agree(round, mine)
+        .await
+        .map_err(|e| DkgError::Agreement(e.to_string()))
 }
 
 /// Refuse a round whose PINNED canonical set can never pass finalize — the resume-path
@@ -643,10 +699,12 @@ pub(super) fn guard_pinned_finalizable(
             usable,
             required: required_commitments,
             offenders: if poisoned.is_empty() {
-                "no held log is poisoned — the pinned set itself is below the finalize floor"
-                    .into()
+                "no held log is poisoned — the pinned set itself is below the finalize floor".into()
             } else {
-                format!("statically-unfinalizable pinned log(s): {}", offenders(&poisoned))
+                format!(
+                    "statically-unfinalizable pinned log(s): {}",
+                    offenders(&poisoned)
+                )
             },
         });
     }
@@ -684,14 +742,18 @@ where
         if let Some((_, bytes)) = have.get(dpk).and_then(|v| v.get(digest)) {
             ctx.store
                 .persist_log(ctx.round, digest, bytes.as_ref())
-                .map_err(|e| DkgError::Persistence(format!("persisting a pinned dealer log: {e}")))?;
+                .map_err(|e| {
+                    DkgError::Persistence(format!("persisting a pinned dealer log: {e}"))
+                })?;
             continue;
         }
         // Load lazily, once: the common case (nothing pinned that we don't hold) never
         // touches the store.
-        let disk = on_disk
-            .get_or_insert_with(|| ctx.store.load_logs(ctx.round).into_iter().collect());
-        let Some(raw) = disk.get(digest) else { continue }; // left for phase 5a's peer fetch
+        let disk =
+            on_disk.get_or_insert_with(|| ctx.store.load_logs(ctx.round).into_iter().collect());
+        let Some(raw) = disk.get(digest) else {
+            continue;
+        }; // left for phase 5a's peer fetch
         let n_players =
             NonZeroU32::new(ctx.player_set.len() as u32).expect("player set checked non-empty");
         let Ok(signed) =
@@ -703,9 +765,14 @@ where
         if digest32(enc.as_ref()) != *digest {
             continue;
         }
-        let Some((signer, log)) = signed.check(&ctx.info) else { continue };
+        let Some((signer, log)) = signed.check(&ctx.info) else {
+            continue;
+        };
         if signer == *dpk && ctx.dealer_set.position(&signer).is_some() {
-            have.entry(signer).or_default().entry(*digest).or_insert((log, enc));
+            have.entry(signer)
+                .or_default()
+                .entry(*digest)
+                .or_insert((log, enc));
             seeded += 1;
         }
     }
@@ -735,8 +802,12 @@ pub(super) fn guard_pinned_consistency(
     acked_pubs: &BTreeMap<PublicKey, Vec<u8>>,
 ) -> Result<(), DkgError> {
     for (dpk, digest) in canonical {
-        let Some(pub_bytes) = acked_pubs.get(dpk) else { continue };
-        let Some((log, _)) = have.get(dpk).and_then(|v| v.get(digest)) else { continue };
+        let Some(pub_bytes) = acked_pubs.get(dpk) else {
+            continue;
+        };
+        let Some((log, _)) = have.get(dpk).and_then(|v| v.get(digest)) else {
+            continue;
+        };
         if !log.encode().starts_with(pub_bytes) {
             return Err(DkgError::Protocol(
                 "pinned dealer log commits to a different dealing than the one this attempt \
@@ -782,14 +853,20 @@ where
     if wanted.is_empty() {
         return Ok(());
     }
-    let peers: Vec<PublicKey> = ctx.player_set.iter().filter(|p| **p != ctx.my_pk).cloned().collect();
+    let peers: Vec<PublicKey> = ctx
+        .player_set
+        .iter()
+        .filter(|p| **p != ctx.my_pk)
+        .cloned()
+        .collect();
     let mut pending: HashSet<[u8; 32]> = wanted.keys().copied().collect();
     let deadline = ctx.context.sleep(ctx.phase_timeout).fuse();
     futures::pin_mut!(deadline);
     'fetch: loop {
         for d in &pending {
             let frame = ctx.frame(DkgFrame::FetchReq(*d));
-            ctx.sender.send(Recipients::Some(peers.clone()), frame, false);
+            ctx.sender
+                .send(Recipients::Some(peers.clone()), frame, false);
         }
         let retry = ctx.context.sleep(FETCH_RETRY_INTERVAL).fuse();
         futures::pin_mut!(retry);

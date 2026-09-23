@@ -68,7 +68,19 @@ mod tests {
         use crate::management::canonical_window;
         // Epochs across the whole u32 range the day arithmetic must stay exact over:
         // genesis, small, the spec-0002 V1 epoch, year-scale, and the extreme end.
-        let epochs: &[u32] = &[0, 1, 2, 51, 52, 2907, 2908, 10_000, 1_000_000, u32::MAX - 1, u32::MAX];
+        let epochs: &[u32] = &[
+            0,
+            1,
+            2,
+            51,
+            52,
+            2907,
+            2908,
+            10_000,
+            1_000_000,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
         for &e in epochs {
             let (opens, expires) = canonical_window(e);
             assert_eq!(
@@ -80,8 +92,14 @@ mod tests {
             // agree on where an epoch STARTS, not just where it ends).
             assert_eq!(epoch_of_day(opens), e, "epoch {e}: opens_day maps back");
             // The boundary semantics stay inclusive-through-expiry on both sides.
-            assert!(!is_expired(e, expires), "epoch {e}: live through expires_day inclusive");
-            assert!(is_expired(e, expires + 1), "epoch {e}: dropped the day after");
+            assert!(
+                !is_expired(e, expires),
+                "epoch {e}: live through expires_day inclusive"
+            );
+            assert!(
+                is_expired(e, expires + 1),
+                "epoch {e}: dropped the day after"
+            );
         }
     }
 }

@@ -154,7 +154,11 @@ impl L2AttesterRegistry {
     /// Swap in a fresh snapshot, logging what changed.
     fn install(&self, fresh: AttesterSnapshot) {
         let previous = self.snapshot.load_full();
-        let AttesterSnapshot { finalized_height, active, listed } = fresh;
+        let AttesterSnapshot {
+            finalized_height,
+            active,
+            listed,
+        } = fresh;
         match previous.as_deref() {
             // First snapshot of this process: say what the node will admit, once.
             None => info!(
@@ -348,7 +352,11 @@ mod tests {
 
     fn snapshot(height: u64, active: impl IntoIterator<Item = [u8; 20]>) -> AttesterSnapshot {
         let active: HashSet<[u8; 20]> = active.into_iter().collect();
-        AttesterSnapshot { finalized_height: height, listed: active.len(), active }
+        AttesterSnapshot {
+            finalized_height: height,
+            listed: active.len(),
+            active,
+        }
     }
 
     /// No snapshot ⇒ nobody may seal. The registry is useless before its first poll, and
@@ -367,7 +375,10 @@ mod tests {
         let reg = registry(Duration::from_secs(600));
         reg.install(snapshot(10, [A]));
         assert!(reg.is_active(&A));
-        assert!(!reg.is_active(&B), "an address the snapshot does not list is not an attester");
+        assert!(
+            !reg.is_active(&B),
+            "an address the snapshot does not list is not an attester"
+        );
         assert_eq!(reg.finalized_height(), Some(10));
         assert_eq!(reg.active_count(), Some(1));
     }
@@ -390,8 +401,15 @@ mod tests {
         let reg = registry(Duration::ZERO);
         reg.install(snapshot(10, [A]));
         std::thread::sleep(Duration::from_millis(5));
-        assert!(!reg.is_active(&A), "the address is listed, but the read is too old to trust");
-        assert_eq!(reg.finalized_height(), Some(10), "the stale snapshot is still readable");
+        assert!(
+            !reg.is_active(&A),
+            "the address is listed, but the read is too old to trust"
+        );
+        assert_eq!(
+            reg.finalized_height(),
+            Some(10),
+            "the stale snapshot is still readable"
+        );
     }
 
     /// The fail-closed warning is rate-limited: a stuck poller cannot flood the log, one
@@ -403,7 +421,10 @@ mod tests {
         for _ in 0..1_000 {
             reg.warn_rate_limited(|| emitted += 1);
         }
-        assert_eq!(emitted, 1, "one line per {WARN_EVERY:?} window, not one per seal");
+        assert_eq!(
+            emitted, 1,
+            "one line per {WARN_EVERY:?} window, not one per seal"
+        );
     }
 
     /// The boot wait returns as soon as a snapshot lands, and gives up at the deadline.
@@ -420,13 +441,19 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             installer.install(snapshot(42, [A]));
         });
-        assert_eq!(reg.wait_for_snapshot(Duration::from_secs(5)).await, Some(42));
+        assert_eq!(
+            reg.wait_for_snapshot(Duration::from_secs(5)).await,
+            Some(42)
+        );
     }
 
     /// The log helper prints public addresses, and an empty difference as `-`.
     #[test]
     fn address_lists_render_for_the_log() {
         assert_eq!(format_addresses([].iter()), "-");
-        assert_eq!(format_addresses([A].iter()), format!("0x{}", hex::encode(A)));
+        assert_eq!(
+            format_addresses([A].iter()),
+            format!("0x{}", hex::encode(A))
+        );
     }
 }

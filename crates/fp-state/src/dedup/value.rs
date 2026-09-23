@@ -32,7 +32,11 @@ pub struct DedupValue {
 impl DedupValue {
     /// A freshly-claimed value under `ctx` at `submit_height`.
     pub const fn claimed(ctx: LoaderContext, submit_height: u64) -> Self {
-        Self { ctx, submit_height, flags: FLAG_CLAIMED }
+        Self {
+            ctx,
+            submit_height,
+            flags: FLAG_CLAIMED,
+        }
     }
 }
 
@@ -50,7 +54,11 @@ impl Read for DedupValue {
         let ctx = LoaderContext::read(buf)?;
         let submit_height = u64::read(buf)?;
         let flags = u8::read(buf)?;
-        Ok(Self { ctx, submit_height, flags })
+        Ok(Self {
+            ctx,
+            submit_height,
+            flags,
+        })
     }
 }
 

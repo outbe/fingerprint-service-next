@@ -108,7 +108,8 @@ impl DestructionAckForwarder {
     pub(super) async fn run(mut self) {
         while let Some((epoch, node_id)) = self.erased.next().await {
             tracing::info!(epoch, node_id, "share erased — submitting DestructionAck");
-            self.fs_handle.submit(FsCommand::DestructionAck { epoch, node_id });
+            self.fs_handle
+                .submit(FsCommand::DestructionAck { epoch, node_id });
         }
     }
 }
@@ -149,15 +150,24 @@ pub struct LifecycleBridge {
     pub(super) watch_epoch: u32,
     /// The engine's boot stopwatch (for that log line).
     pub(super) boot_start: Instant,
-    /// The boot-seeded [`EpochServing::RelayOnly`] set: boot epochs with a recovered
-    /// directory record this host neither rejoined nor owes a gen-0 ceremony for (computed
-    /// by the lifecycle chain at construction — it knows the boot decision's split). The
-    /// bridge owns it from here and clears an epoch when a share install is observed.
-    pub(super) relay_only: BTreeSet<u32>,
+    /// The epochs this host holds (or is about to hold) share material for.
+    ///
+    /// Seeded from the boot decision — the epochs it rejoined from disk plus the ones it
+    /// owes a gen-0 ceremony for this run — and grown by the ShareInstalled feed below.
+    /// [`EpochServing::RelayOnly`] is then derived from it on EVERY verdict tick by
+    /// [`relay_only_for`], rather than carried as a boot-time deny-list.
+    ///
+    /// That direction is the point. A deny-list can only name epochs the boot decision saw,
+    /// so an epoch that opens LATER — which is every rollover — was never checked for share
+    /// material and fell through to `Live`, letting the node advertise a committee it
+    /// cannot serve. Asking "do I hold this one?" each tick covers the epochs boot never
+    /// knew about.
+    pub(super) have_shares: BTreeSet<u32>,
     /// The ShareInstalled feed — the §2.3 back-edge's observation seam: every bin-side
     /// `install_generation` call site (the rejoin loop and the keyring driver's `EvalSink`)
     /// reports its epoch here after a successful share-ring install, so a reshare
-    /// re-admission clears that epoch's RelayOnly. Chosen over threading share presence out
+    /// re-admission promotes that epoch out of RelayOnly. Chosen over threading share
+    /// presence out
     /// of the eval actor: the actor's ring is its own single-owner state, and every install
     /// already flows through these two call sites.
     pub(super) share_installed: mpsc::UnboundedReceiver<u32>,
@@ -182,7 +192,7 @@ impl LifecycleBridge {
             store,
             watch_epoch,
             boot_start,
-            mut relay_only,
+            mut have_shares,
             mut share_installed,
         } = self;
         let Some(mut pings) = fs_handle.subscribe().await else {
@@ -198,7 +208,7 @@ impl LifecycleBridge {
         // The authoritative per-epoch serving map (§2.3), single-owned here. Seeded now so
         // a boot-time RelayOnly set is visible in the log before the first verdict lands.
         let mut serving = BTreeMap::new();
-        advance_serving(&mut serving, &BTreeMap::new(), &[], &relay_only);
+        advance_serving(&mut serving, &BTreeMap::new(), &[], &BTreeSet::new());
         loop {
             commonware_macros::select! {
                 ping = pings.recv() => {
@@ -222,7 +232,8 @@ impl LifecycleBridge {
                     // with the next ping's verdicts. The returned held set is no longer
                     // discarded — it drives the EraseWithheld entries of the serving map.
                     let held = expiry.expiry_action(verdicts.clone(), &store, &mailbox);
-                    drain_installs(&mut share_installed, &mut relay_only);
+                    drain_installs(&mut share_installed, &mut have_shares);
+                    let relay_only = relay_only_for(&verdicts, &have_shares);
                     advance_serving(&mut serving, &verdicts, &held, &relay_only);
                 },
                 _ = ctx.sleep(S4_BACKSTOP_POLL) => {
@@ -253,7 +264,8 @@ impl LifecycleBridge {
                                      disk with no consensus ping to erase it — erasing now"
                                 );
                                 let held = expiry.expiry_action(verdicts.clone(), &store, &mailbox);
-                                drain_installs(&mut share_installed, &mut relay_only);
+                                drain_installs(&mut share_installed, &mut have_shares);
+                                let relay_only = relay_only_for(&verdicts, &have_shares);
                                 advance_serving(&mut serving, &verdicts, &held, &relay_only);
                             }
                         }
@@ -274,18 +286,41 @@ impl LifecycleBridge {
 /// events need no wakeup of their own, because a share install is itself ping-driven (the
 /// driver's rounds), so the very cadence that produced it also delivers the next tick. A
 /// closed feed (every sender gone — the plane is closing) just stops producing.
-fn drain_installs(feed: &mut mpsc::UnboundedReceiver<u32>, relay_only: &mut BTreeSet<u32>) {
+fn drain_installs(feed: &mut mpsc::UnboundedReceiver<u32>, have_shares: &mut BTreeSet<u32>) {
     // `Err` is Empty (nothing since the last tick) or Closed (every sender gone) — both
     // simply end the drain; a closed feed is re-consulted next tick at zero cost.
     while let Ok(epoch) = feed.try_recv() {
-        if relay_only.remove(&epoch) {
+        if have_shares.insert(epoch) {
             tracing::info!(
                 epoch,
-                "share installed for a relay-only epoch — re-admitted (RelayOnly → Live at \
+                "share installed — this host can answer for the epoch (RelayOnly → Live at \
                  the next verdict tick)"
             );
         }
     }
+}
+
+/// The epochs to serve in [`EpochServing::RelayOnly`]: every epoch consensus has a verdict
+/// for that this host holds no share material for.
+///
+/// Derived fresh each tick rather than carried from boot. An epoch whose window opens after
+/// this host booted — every rollover — is in `verdicts` but was never in the boot decision,
+/// so a boot-seeded set could not name it and it silently resolved to `Live`: the node then
+/// advertised a committee for an epoch it had no share for, and every request failed with
+/// "no committee serving epoch N".
+///
+/// `Expired` epochs are left out: their own verdict already outranks RelayOnly in
+/// [`serving_transition`], and naming them here would only add churn to the log.
+pub(crate) fn relay_only_for(
+    verdicts: &BTreeMap<u32, EpochStatus>,
+    have_shares: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
+    verdicts
+        .iter()
+        .filter(|(_, status)| **status != EpochStatus::Expired)
+        .map(|(epoch, _)| *epoch)
+        .filter(|epoch| !have_shares.contains(epoch))
+        .collect()
 }
 
 /// Advance the per-epoch serving map through the pure [`serving_transition`] and log it ON
@@ -328,7 +363,13 @@ pub struct DirectoryServerBridge {
 impl DirectoryServerBridge {
     /// Run until the FS plane closes (the served snapshot keeps answering even then).
     pub(super) async fn run(self, ctx: Ctx) {
-        let Self { fs_handle, boot_epochs, boot_start, sender, receiver } = self;
+        let Self {
+            fs_handle,
+            boot_epochs,
+            boot_start,
+            sender,
+            receiver,
+        } = self;
         // Poll until EVERY boot epoch's Finalize is visible (fresh this boot, or already
         // recovered), then snapshot the directory as the initial served record. Polling
         // (not the `subscribe()` used for refresh below) because pings fire only per NEWLY
@@ -340,7 +381,11 @@ impl DirectoryServerBridge {
         // boot set.)
         'wait: loop {
             for &e in &boot_epochs {
-                if fs_handle.epoch_status(e, canonical_window(e).0).await.is_none() {
+                if fs_handle
+                    .epoch_status(e, canonical_window(e).0)
+                    .await
+                    .is_none()
+                {
                     ctx.sleep(Duration::from_millis(200)).await;
                     continue 'wait;
                 }
@@ -348,7 +393,9 @@ impl DirectoryServerBridge {
             break;
         }
         tracing::info!(epochs = ?boot_epochs, boot_ms = boot_start.elapsed().as_millis() as u64, "epoch directory finalized in the FS log (time-to-directory)");
-        let Some(initial) = fs_handle.directory().await else { return };
+        let Some(initial) = fs_handle.directory().await else {
+            return;
+        };
         // The change-detection snapshot: EVERY epoch's latest generation (not just one
         // epoch's) — a rollover adds a key, a reshare bumps a value; either must refresh.
         let mut last = initial.latest_generations();
@@ -356,10 +403,18 @@ impl DirectoryServerBridge {
         tracing::info!("serving GetEpoch directory for light nodes (rollover- + reshare-aware)");
         // The refreshing GetEpoch server owns the p2p channels + the refresh inbox
         // (`DirectoryServer::start` owns its own spawn).
-        DirectoryServer::start(ctx.child("dir_serve"), sender, receiver, initial, refresh_rx);
+        DirectoryServer::start(
+            ctx.child("dir_serve"),
+            sender,
+            receiver,
+            initial,
+            refresh_rx,
+        );
         // Refresh feed: on each applied-height ping, if any (epoch, latest generation)
         // changed, re-snapshot and hand the fresh directory to the serving actor.
-        let Some(mut pings) = fs_handle.subscribe().await else { return };
+        let Some(mut pings) = fs_handle.subscribe().await else {
+            return;
+        };
         while pings.recv().await.is_some() {
             if let Some(dir) = fs_handle.directory().await {
                 let now = dir.latest_generations();

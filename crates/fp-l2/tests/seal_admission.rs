@@ -155,7 +155,10 @@ async fn the_l2_registry_admits_an_active_attester_and_refuses_a_suspended_one()
     let (attester, other) = (wire_address(&ATTESTER_SK), wire_address(&OTHER_SK));
     let stub = StubL2::spawn(snapshot_body(100, &[(&attester, true), (&other, false)])).await;
     let registry = start(&stub, Duration::from_millis(20), Duration::from_secs(600));
-    registry.wait_for_snapshot(Duration::from_secs(5)).await.expect("first snapshot");
+    registry
+        .wait_for_snapshot(Duration::from_secs(5))
+        .await
+        .expect("first snapshot");
 
     let dedup = RecordingDedup::default();
     let seals = dedup.seals.clone();
@@ -168,7 +171,10 @@ async fn the_l2_registry_admits_an_active_attester_and_refuses_a_suspended_one()
         .expect("an active attester may seal")
         .into_inner();
     assert!(resp.sealed);
-    assert_eq!(seals.lock().unwrap().as_slice(), &[attester_address(&ATTESTER_SK)]);
+    assert_eq!(
+        seals.lock().unwrap().as_slice(),
+        &[attester_address(&ATTESTER_SK)]
+    );
 
     // Listed but suspended on L2: a real signature by a real party, refused.
     let status = svc
@@ -176,19 +182,32 @@ async fn the_l2_registry_admits_an_active_attester_and_refuses_a_suspended_one()
         .await
         .expect_err("a suspended attester may not seal");
     assert_eq!(status.code(), Code::PermissionDenied);
-    assert_eq!(seals.lock().unwrap().len(), 1, "a refused seal must not reach consensus");
+    assert_eq!(
+        seals.lock().unwrap().len(),
+        1,
+        "a refused seal must not reach consensus"
+    );
 
     // Now L2 revokes the one that could seal. The request is byte-identical to the one that
     // was admitted a moment ago — only the registry moved.
-    stub.answer("200 OK", snapshot_body(101, &[(&attester, false), (&other, false)]));
-    eventually("the revocation lands", || !registry.is_active(&attester_address(&ATTESTER_SK)))
-        .await;
+    stub.answer(
+        "200 OK",
+        snapshot_body(101, &[(&attester, false), (&other, false)]),
+    );
+    eventually("the revocation lands", || {
+        !registry.is_active(&attester_address(&ATTESTER_SK))
+    })
+    .await;
     let status = svc
         .seal_batch(Request::new(signed_seal(&ATTESTER_SK)))
         .await
         .expect_err("a revoked attester may not seal");
     assert_eq!(status.code(), Code::PermissionDenied);
-    assert_eq!(seals.lock().unwrap().len(), 1, "the revoked seal reached nothing");
+    assert_eq!(
+        seals.lock().unwrap().len(),
+        1,
+        "the revoked seal reached nothing"
+    );
 }
 
 /// Before the first snapshot — and after one goes stale — the front door refuses everyone,
@@ -218,12 +237,18 @@ async fn a_missing_or_stale_snapshot_refuses_every_seal_at_the_front_door() {
 
     // …and with the poller running, the snapshot lands and is immediately too old to admit.
     tokio::spawn(poller.run());
-    registry.wait_for_snapshot(Duration::from_secs(5)).await.expect("a snapshot lands");
+    registry
+        .wait_for_snapshot(Duration::from_secs(5))
+        .await
+        .expect("a snapshot lands");
     tokio::time::sleep(Duration::from_millis(5)).await;
     let status = svc
         .seal_batch(Request::new(signed_seal(&ATTESTER_SK)))
         .await
         .expect_err("a stale snapshot ⇒ nobody seals");
     assert_eq!(status.code(), Code::PermissionDenied);
-    assert!(seals.lock().unwrap().is_empty(), "not one of these reached consensus");
+    assert!(
+        seals.lock().unwrap().is_empty(),
+        "not one of these reached consensus"
+    );
 }

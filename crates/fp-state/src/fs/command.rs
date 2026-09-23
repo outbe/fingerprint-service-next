@@ -17,12 +17,14 @@
 
 use std::num::NonZeroU32;
 
-use bytes::{Buf, BufMut};
-use commonware_codec::{EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt, Write};
-use commonware_cryptography::bls12381::primitives::sharing::ModeVersion;
-use fp_core::{FpSuite, IdentityPublic, Sharing};
 use crate::dedup::{ClaimEntry, LoaderContext, MAX_CLAIMS_PER_BATCH};
 use crate::management::QualifiedLogs;
+use bytes::{Buf, BufMut};
+use commonware_codec::{
+    EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt, Write,
+};
+use commonware_cryptography::bls12381::primitives::sharing::ModeVersion;
+use fp_core::{FpSuite, IdentityPublic, Sharing};
 // Decode bounds + the members codec live in [`crate::wire`] — the single source of truth
 // shared with the byte-compatible mgmt `Command` codec and fp-p2p's directory frame.
 use crate::wire::{members_size, read_members, write_members, MAX_PARTICIPANTS, MAX_QUALIFIED};
@@ -160,10 +162,18 @@ pub enum FsCommand<S: FpSuite> {
 impl<S: FpSuite> Clone for FsCommand<S> {
     fn clone(&self) -> Self {
         match self {
-            FsCommand::ClaimBatch { fs_epoch, claims } => {
-                FsCommand::ClaimBatch { fs_epoch: *fs_epoch, claims: claims.clone() }
-            }
-            FsCommand::Seal { ctx, fs_epoch, count, f_fold, attester, seal_id } => FsCommand::Seal {
+            FsCommand::ClaimBatch { fs_epoch, claims } => FsCommand::ClaimBatch {
+                fs_epoch: *fs_epoch,
+                claims: claims.clone(),
+            },
+            FsCommand::Seal {
+                ctx,
+                fs_epoch,
+                count,
+                f_fold,
+                attester,
+                seal_id,
+            } => FsCommand::Seal {
                 ctx: *ctx,
                 fs_epoch: *fs_epoch,
                 count: *count,
@@ -171,34 +181,51 @@ impl<S: FpSuite> Clone for FsCommand<S> {
                 attester: *attester,
                 seal_id: *seal_id,
             },
-            FsCommand::Certify { ctx, pool_epoch, fs_epoch, group_key, signature } => FsCommand::Certify {
+            FsCommand::Certify {
+                ctx,
+                pool_epoch,
+                fs_epoch,
+                group_key,
+                signature,
+            } => FsCommand::Certify {
                 ctx: *ctx,
                 pool_epoch: *pool_epoch,
                 fs_epoch: *fs_epoch,
                 group_key: *group_key,
                 signature: *signature,
             },
-            FsCommand::Evict { fs_epoch } => FsCommand::Evict { fs_epoch: *fs_epoch },
-            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
-                FsCommand::Finalize {
-                    epoch: *epoch,
-                    generation: *generation,
-                    opens_day: *opens_day,
-                    expires_day: *expires_day,
-                    sharing: sharing.clone(),
-                    att_sharing: att_sharing.clone(),
-                    members: members.clone(),
-                }
-            }
-            FsCommand::DestructionAck { epoch, node_id } => {
-                FsCommand::DestructionAck { epoch: *epoch, node_id: *node_id }
-            }
-            FsCommand::AgreeQualifiedLogs { round, qualified } => {
-                FsCommand::AgreeQualifiedLogs { round: *round, qualified: qualified.clone() }
-            }
-            FsCommand::CertifyEpoch { epoch, signature } => {
-                FsCommand::CertifyEpoch { epoch: *epoch, signature: *signature }
-            }
+            FsCommand::Evict { fs_epoch } => FsCommand::Evict {
+                fs_epoch: *fs_epoch,
+            },
+            FsCommand::Finalize {
+                epoch,
+                generation,
+                opens_day,
+                expires_day,
+                sharing,
+                att_sharing,
+                members,
+            } => FsCommand::Finalize {
+                epoch: *epoch,
+                generation: *generation,
+                opens_day: *opens_day,
+                expires_day: *expires_day,
+                sharing: sharing.clone(),
+                att_sharing: att_sharing.clone(),
+                members: members.clone(),
+            },
+            FsCommand::DestructionAck { epoch, node_id } => FsCommand::DestructionAck {
+                epoch: *epoch,
+                node_id: *node_id,
+            },
+            FsCommand::AgreeQualifiedLogs { round, qualified } => FsCommand::AgreeQualifiedLogs {
+                round: *round,
+                qualified: qualified.clone(),
+            },
+            FsCommand::CertifyEpoch { epoch, signature } => FsCommand::CertifyEpoch {
+                epoch: *epoch,
+                signature: *signature,
+            },
         }
     }
 }
@@ -211,7 +238,14 @@ impl<S: FpSuite> Write for FsCommand<S> {
                 fs_epoch.write(buf);
                 claims.write(buf);
             }
-            FsCommand::Seal { ctx, fs_epoch, count, f_fold, attester, seal_id } => {
+            FsCommand::Seal {
+                ctx,
+                fs_epoch,
+                count,
+                f_fold,
+                attester,
+                seal_id,
+            } => {
                 TAG_SEAL.write(buf);
                 ctx.write(buf);
                 fs_epoch.write(buf);
@@ -220,7 +254,13 @@ impl<S: FpSuite> Write for FsCommand<S> {
                 attester.write(buf);
                 seal_id.write(buf);
             }
-            FsCommand::Certify { ctx, pool_epoch, fs_epoch, group_key, signature } => {
+            FsCommand::Certify {
+                ctx,
+                pool_epoch,
+                fs_epoch,
+                group_key,
+                signature,
+            } => {
                 TAG_CERTIFY.write(buf);
                 ctx.write(buf);
                 pool_epoch.write(buf);
@@ -232,7 +272,15 @@ impl<S: FpSuite> Write for FsCommand<S> {
                 TAG_EVICT.write(buf);
                 fs_epoch.write(buf);
             }
-            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
+            FsCommand::Finalize {
+                epoch,
+                generation,
+                opens_day,
+                expires_day,
+                sharing,
+                att_sharing,
+                members,
+            } => {
                 TAG_FINALIZE.write(buf);
                 epoch.write(buf);
                 generation.write(buf);
@@ -268,7 +316,15 @@ impl<S: FpSuite> EncodeSize for FsCommand<S> {
             FsCommand::Seal { .. } => LoaderContext::SIZE + 4 + 8 + 32 + 20 + 32,
             FsCommand::Certify { .. } => LoaderContext::SIZE + 4 + 4 + 96 + 48,
             FsCommand::Evict { .. } => 4,
-            FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
+            FsCommand::Finalize {
+                epoch,
+                generation,
+                opens_day,
+                expires_day,
+                sharing,
+                att_sharing,
+                members,
+            } => {
                 epoch.encode_size()
                     + generation.encode_size()
                     + opens_day.encode_size()
@@ -277,8 +333,12 @@ impl<S: FpSuite> EncodeSize for FsCommand<S> {
                     + att_sharing.encode_size()
                     + members_size::<S>(members)
             }
-            FsCommand::DestructionAck { epoch, node_id } => epoch.encode_size() + node_id.encode_size(),
-            FsCommand::AgreeQualifiedLogs { round, qualified } => round.encode_size() + qualified.encode_size(),
+            FsCommand::DestructionAck { epoch, node_id } => {
+                epoch.encode_size() + node_id.encode_size()
+            }
+            FsCommand::AgreeQualifiedLogs { round, qualified } => {
+                round.encode_size() + qualified.encode_size()
+            }
             FsCommand::CertifyEpoch { .. } => 4 + 48,
         }
     }
@@ -301,7 +361,14 @@ impl<S: FpSuite> Read for FsCommand<S> {
                 let f_fold = <[u8; 32]>::read(buf)?;
                 let attester = <[u8; 20]>::read(buf)?;
                 let seal_id = <[u8; 32]>::read(buf)?;
-                Ok(FsCommand::Seal { ctx, fs_epoch, count, f_fold, attester, seal_id })
+                Ok(FsCommand::Seal {
+                    ctx,
+                    fs_epoch,
+                    count,
+                    f_fold,
+                    attester,
+                    seal_id,
+                })
             }
             TAG_CERTIFY => {
                 let ctx = LoaderContext::read(buf)?;
@@ -309,7 +376,13 @@ impl<S: FpSuite> Read for FsCommand<S> {
                 let fs_epoch = u32::read(buf)?;
                 let group_key = <[u8; 96]>::read(buf)?;
                 let signature = <[u8; 48]>::read(buf)?;
-                Ok(FsCommand::Certify { ctx, pool_epoch, fs_epoch, group_key, signature })
+                Ok(FsCommand::Certify {
+                    ctx,
+                    pool_epoch,
+                    fs_epoch,
+                    group_key,
+                    signature,
+                })
             }
             TAG_EVICT => {
                 let fs_epoch = u32::read(buf)?;
@@ -320,11 +393,22 @@ impl<S: FpSuite> Read for FsCommand<S> {
                 let generation = u32::read(buf)?;
                 let opens_day = u64::read(buf)?;
                 let expires_day = u64::read(buf)?;
-                let cfg = (NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"), ModeVersion::v0());
+                let cfg = (
+                    NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"),
+                    ModeVersion::v0(),
+                );
                 let sharing = Sharing::<S::Variant>::read_cfg(buf, &cfg)?;
                 let att_sharing = Sharing::<S::Variant>::read_cfg(buf, &cfg)?;
                 let members = read_members::<S>(buf, "FsCommand")?;
-                Ok(FsCommand::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members })
+                Ok(FsCommand::Finalize {
+                    epoch,
+                    generation,
+                    opens_day,
+                    expires_day,
+                    sharing,
+                    att_sharing,
+                    members,
+                })
             }
             TAG_DESTRUCTION_ACK => {
                 let epoch = u32::read(buf)?;
@@ -350,11 +434,11 @@ impl<S: FpSuite> Read for FsCommand<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::management::dkg::{DealtKey, LocalCommittee};
     use commonware_codec::{DecodeExt, Encode};
     use commonware_cryptography::Signer;
     use commonware_math::algebra::Random as _;
     use fp_core::{ed25519, PsoFpV1};
-    use crate::management::dkg::{DealtKey, LocalCommittee};
     use rand::{rngs::StdRng, SeedableRng};
 
     type Cmd = FsCommand<PsoFpV1>;
@@ -380,11 +464,22 @@ mod tests {
 
     fn dealt() -> DealtKey<PsoFpV1> {
         let mut rng = StdRng::seed_from_u64(0xF5);
-        LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-state-fs", 5).unwrap().dealt_key()
+        LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-state-fs", 5)
+            .unwrap()
+            .dealt_key()
     }
 
     fn members_of(d: &DealtKey<PsoFpV1>) -> Vec<(u32, String, IdentityPublic<PsoFpV1>)> {
-        d.shares.iter().map(|s| (s.index.get(), format!("n{}:0", s.index.get()), pk(s.index.get() as u64))).collect()
+        d.shares
+            .iter()
+            .map(|s| {
+                (
+                    s.index.get(),
+                    format!("n{}:0", s.index.get()),
+                    pk(s.index.get() as u64),
+                )
+            })
+            .collect()
     }
 
     fn qualified_of(d: &DealtKey<PsoFpV1>) -> QualifiedLogs<PsoFpV1> {
@@ -395,9 +490,15 @@ mod tests {
     fn dedup_variants_round_trip() {
         assert_roundtrip(&Cmd::ClaimBatch {
             fs_epoch: 12345,
-            claims: vec![ClaimEntry::new([1; 32], ctx(9)), ClaimEntry::new([2; 32], ctx(9))],
+            claims: vec![
+                ClaimEntry::new([1; 32], ctx(9)),
+                ClaimEntry::new([2; 32], ctx(9)),
+            ],
         });
-        assert_roundtrip(&Cmd::ClaimBatch { fs_epoch: 0, claims: vec![] });
+        assert_roundtrip(&Cmd::ClaimBatch {
+            fs_epoch: 0,
+            claims: vec![],
+        });
         assert_roundtrip(&Cmd::Seal {
             ctx: ctx(3),
             fs_epoch: 7,
@@ -414,12 +515,18 @@ mod tests {
             group_key: [0x6B; 96],
             signature: [0x51; 48],
         });
-        assert_roundtrip(&Cmd::CertifyEpoch { epoch: 9, signature: [0x51; 48] });
+        assert_roundtrip(&Cmd::CertifyEpoch {
+            epoch: 9,
+            signature: [0x51; 48],
+        });
     }
 
     #[test]
     fn destruction_ack_round_trips() {
-        assert_roundtrip(&Cmd::DestructionAck { epoch: 7, node_id: 3 });
+        assert_roundtrip(&Cmd::DestructionAck {
+            epoch: 7,
+            node_id: 3,
+        });
     }
 
     #[test]
@@ -430,7 +537,8 @@ mod tests {
             generation: 2,
             opens_day: 10,
             expires_day: 40,
-            sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
+            sharing: d.sharing.clone(),
+            att_sharing: d.att_sharing.clone(),
             members: members_of(&d),
         });
     }
@@ -438,14 +546,23 @@ mod tests {
     #[test]
     fn agree_qualified_logs_round_trips() {
         let d = dealt();
-        assert_roundtrip(&Cmd::AgreeQualifiedLogs { round: 5, qualified: qualified_of(&d) });
+        assert_roundtrip(&Cmd::AgreeQualifiedLogs {
+            round: 5,
+            qualified: qualified_of(&d),
+        });
     }
 
     #[test]
     fn tags_are_zero_through_seven() {
         let d = dealt();
         let cases: [(Cmd, u8); 8] = [
-            (Cmd::ClaimBatch { fs_epoch: 1, claims: vec![] }, 0),
+            (
+                Cmd::ClaimBatch {
+                    fs_epoch: 1,
+                    claims: vec![],
+                },
+                0,
+            ),
             (
                 Cmd::Seal {
                     ctx: ctx(1),
@@ -464,15 +581,43 @@ mod tests {
                     generation: 0,
                     opens_day: 0,
                     expires_day: 1,
-                    sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
+                    sharing: d.sharing.clone(),
+                    att_sharing: d.att_sharing.clone(),
                     members: members_of(&d),
                 },
                 3,
             ),
-            (Cmd::DestructionAck { epoch: 1, node_id: 1 }, 4),
-            (Cmd::AgreeQualifiedLogs { round: 1, qualified: qualified_of(&d) }, 5),
-            (Cmd::Certify { ctx: ctx(1), pool_epoch: 1, fs_epoch: 1, group_key: [0; 96], signature: [0; 48] }, 6),
-            (Cmd::CertifyEpoch { epoch: 1, signature: [0; 48] }, 7),
+            (
+                Cmd::DestructionAck {
+                    epoch: 1,
+                    node_id: 1,
+                },
+                4,
+            ),
+            (
+                Cmd::AgreeQualifiedLogs {
+                    round: 1,
+                    qualified: qualified_of(&d),
+                },
+                5,
+            ),
+            (
+                Cmd::Certify {
+                    ctx: ctx(1),
+                    pool_epoch: 1,
+                    fs_epoch: 1,
+                    group_key: [0; 96],
+                    signature: [0; 48],
+                },
+                6,
+            ),
+            (
+                Cmd::CertifyEpoch {
+                    epoch: 1,
+                    signature: [0; 48],
+                },
+                7,
+            ),
         ];
         for (cmd, tag) in &cases {
             assert_eq!(cmd.encode()[0], *tag, "wrong wire tag");
@@ -580,7 +725,8 @@ mod tests {
             generation: 2,
             opens_day: 10,
             expires_day: 40,
-            sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
+            sharing: d.sharing.clone(),
+            att_sharing: d.att_sharing.clone(),
             members: members_of(&d),
         };
         assert_eq!(

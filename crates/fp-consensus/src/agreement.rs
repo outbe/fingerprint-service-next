@@ -41,7 +41,11 @@ pub struct FsConsensusAgreement<E: Clock> {
 // needlessly demand it via the marker).
 impl<E: Clock + Clone> Clone for FsConsensusAgreement<E> {
     fn clone(&self) -> Self {
-        Self { handle: self.handle.clone(), clock: self.clock.clone(), timeout: self.timeout }
+        Self {
+            handle: self.handle.clone(),
+            clock: self.clock.clone(),
+            timeout: self.timeout,
+        }
     }
 }
 
@@ -50,7 +54,11 @@ impl<E: Clock> FsConsensusAgreement<E> {
     /// `timeout`. Use a generous `timeout` at the boot call site (one-shot, behind warmup) and
     /// a tighter one — margin over a real agreement round — for the recurring reshare driver.
     pub fn new(handle: FsMailbox<PsoFpV1>, clock: E, timeout: Duration) -> Self {
-        Self { handle, clock, timeout }
+        Self {
+            handle,
+            clock,
+            timeout,
+        }
     }
 }
 
@@ -70,7 +78,10 @@ impl<E: Clock> DkgAgreement for FsConsensusAgreement<E> {
                 )))
             }
         };
-        self.handle.submit(FsCommand::AgreeQualifiedLogs { round, qualified: mine });
+        self.handle.submit(FsCommand::AgreeQualifiedLogs {
+            round,
+            qualified: mine,
+        });
 
         // Outer deadline: pinned once, re-polled each iteration. A boundary that never
         // finalizes returns a retryable `Timeout` instead of blocking on the ping stream

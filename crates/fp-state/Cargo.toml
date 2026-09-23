@@ -28,4 +28,4 @@ thiserror.workspace = true
 
 [dev-dependencies]
 rand.workspace = true
-commonware-runtime = { version = "2026.7.0", features = ["test-utils"] }
+commonware-runtime = { version = "2026.9.0", features = ["test-utils"] }

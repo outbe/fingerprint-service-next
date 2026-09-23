@@ -92,13 +92,20 @@ impl<S: FpSuite> FpNode<S> {
     /// as the gateway pins and the directory publishes — the reshare crossover relies on all
     /// three windows staying aligned.
     pub fn with_generations_retained(n: usize) -> Self {
-        Self { keys: BTreeMap::new(), generations_retained: n.max(1), _marker: PhantomData }
+        Self {
+            keys: BTreeMap::new(),
+            generations_retained: n.max(1),
+            _marker: PhantomData,
+        }
     }
 
     /// The reshare generations this node currently holds for `epoch`, ascending (empty if the
     /// epoch is not installed). At most [`generations_retained`](FpNode::with_generations_retained).
     pub fn retained_generations(&self, epoch: u32) -> Vec<u32> {
-        self.keys.get(&epoch).map(|k| k.shares.keys().copied().collect()).unwrap_or_default()
+        self.keys
+            .get(&epoch)
+            .map(|k| k.shares.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     /// Install this node's share for `(epoch, generation)`. The initial `status` applies
@@ -106,17 +113,24 @@ impl<S: FpSuite> FpNode<S> {
     /// install (a new generation) PRESERVES the epoch's driven status — it does not regress
     /// `Live` back to the passed value. Keeps the last
     /// [`generations_retained`](FpNode::with_generations_retained) generations.
-    pub fn install_epoch(&mut self, epoch: u32, generation: u32, share: Share, status: EpochStatus) {
+    pub fn install_epoch(
+        &mut self,
+        epoch: u32,
+        generation: u32,
+        share: Share,
+        status: EpochStatus,
+    ) {
         // STATED GUARD (docs/engine-state-machine.md §2.3 reversibility table): `or_insert`
         // takes the passed `status` only when the epoch is NOT yet held — an install into an
         // already-held epoch must never regress its driven status (the eval actor always
         // passes `Pending` here, so a reshare generation landing in a Live epoch would
         // otherwise silently stop it serving until the next verdict tick). Pinned by
         // `install_into_live_never_regresses_to_pending` in `tests/node.rs`.
-        let key = self
-            .keys
-            .entry(epoch)
-            .or_insert(EpochKey { shares: BTreeMap::new(), att_shares: BTreeMap::new(), status });
+        let key = self.keys.entry(epoch).or_insert(EpochKey {
+            shares: BTreeMap::new(),
+            att_shares: BTreeMap::new(),
+            status,
+        });
         key.shares.insert(generation, share);
         // Keep only the last N generations — a superseded share's secret scalar zeroizes on
         // drop (intra-epoch forward secrecy, the point of proactive resharing).
@@ -201,7 +215,12 @@ impl<S: FpSuite> FpNode<S> {
     /// The node's participant index (`node_id`) for an installed `epoch` — committee-stable
     /// across reshare generations, so read from the newest generation's share.
     pub fn node_id(&self, epoch: u32) -> Result<u32, NodeError> {
-        let share = self.epoch_key(epoch)?.shares.values().next_back().ok_or(NodeError::UnknownEpoch(epoch))?;
+        let share = self
+            .epoch_key(epoch)?
+            .shares
+            .values()
+            .next_back()
+            .ok_or(NodeError::UnknownEpoch(epoch))?;
         Ok(share.index.get())
     }
 
@@ -217,7 +236,9 @@ impl<S: FpSuite> FpNode<S> {
         if key.status != EpochStatus::Live {
             return Err(NodeError::EpochNotLive(epoch));
         }
-        key.shares.get(&generation).ok_or(NodeError::UnknownGeneration(epoch, generation))
+        key.shares
+            .get(&generation)
+            .ok_or(NodeError::UnknownGeneration(epoch, generation))
     }
 
     /// An **owned** clone of the share for `(epoch, generation)`, subject to the identical
@@ -238,24 +259,38 @@ impl<S: FpSuite> FpNode<S> {
         if key.status != EpochStatus::Live {
             return Err(NodeError::EpochNotLive(epoch));
         }
-        key.att_shares.get(&generation).cloned().ok_or(NodeError::UnknownGeneration(epoch, generation))
+        key.att_shares
+            .get(&generation)
+            .cloned()
+            .ok_or(NodeError::UnknownGeneration(epoch, generation))
     }
 
     /// Evaluate already-decoded blinded points for a `Live` epoch → shards.
     /// Callers handling untrusted wire bytes should use
     /// [`evaluate_wire`](FpNode::evaluate_wire), which decodes (and thereby
     /// validates) the points first.
-    pub fn evaluate(&self, epoch: u32, generation: u32, blinded: &[Point<S>]) -> Result<Shards<S>, NodeError> {
+    pub fn evaluate(
+        &self,
+        epoch: u32,
+        generation: u32,
+        blinded: &[Point<S>],
+    ) -> Result<Shards<S>, NodeError> {
         let share = self.live_share(epoch, generation)?;
         // Shards are independent, so a batch is embarrassingly parallel — spread it
         // across all cores (`map_collect_vec` preserves request order). Small batches
         // stay serial to dodge the thread-dispatch overhead.
         let shards = if blinded.len() < PARALLEL_THRESHOLD {
-            blinded.iter().map(|b| S::node_eval(share, b).value).collect()
+            blinded
+                .iter()
+                .map(|b| S::node_eval(share, b).value)
+                .collect()
         } else {
             shard_pool().map_collect_vec(blinded.iter(), |b| S::node_eval(share, b).value)
         };
-        Ok(Shards { node_id: share.index.get(), shards })
+        Ok(Shards {
+            node_id: share.index.get(),
+            shards,
+        })
     }
 
     /// Evaluate **wire** blinded points (compressed-G1 bytes) for a `Live` epoch.
@@ -293,7 +328,8 @@ pub fn evaluate_wire_with<S: FpSuite, B: AsRef<[u8]> + Sync>(
     blinded: &[B],
 ) -> Result<Shards<S>, NodeError> {
     let eval_one = |(i, b): (usize, &B)| -> Result<Point<S>, NodeError> {
-        let p = <Point<S>>::decode(b.as_ref()).map_err(|e| NodeError::InvalidPoint(i, format!("{e:?}")))?;
+        let p = <Point<S>>::decode(b.as_ref())
+            .map_err(|e| NodeError::InvalidPoint(i, format!("{e:?}")))?;
         Ok(S::node_eval(share, &p).value)
     };
     let results: Vec<Result<Point<S>, NodeError>> = if blinded.len() < PARALLEL_THRESHOLD {
@@ -302,5 +338,8 @@ pub fn evaluate_wire_with<S: FpSuite, B: AsRef<[u8]> + Sync>(
         shard_pool().map_collect_vec(blinded.iter().enumerate(), eval_one)
     };
     let shards = results.into_iter().collect::<Result<Vec<_>, _>>()?;
-    Ok(Shards { node_id: share.index.get(), shards })
+    Ok(Shards {
+        node_id: share.index.get(),
+        shards,
+    })
 }

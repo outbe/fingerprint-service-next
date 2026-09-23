@@ -39,7 +39,9 @@ impl<S, E> DirectGateway<S, E> {
 impl<S: Clone, E: Spawner> DirectGateway<S, E> {
     /// A second backend over the same actor (see [`CombineHandle::fork`]).
     pub fn fork(&self, label: &'static str) -> Self {
-        Self { gateway: self.gateway.fork(label) }
+        Self {
+            gateway: self.gateway.fork(label),
+        }
     }
 }
 
@@ -52,7 +54,11 @@ where
 {
     /// Fingerprint a batch of canonical preimages keyed by `epoch` to their `F` values.
     /// One OPRF round: blind → gather+combine → verify σ vs `PK_e` → unblind → finalize.
-    pub async fn fingerprint_batch(&self, epoch: u32, preimages: Vec<Vec<u8>>) -> Result<Vec<Fr>, OprfError> {
+    pub async fn fingerprint_batch(
+        &self,
+        epoch: u32,
+        preimages: Vec<Vec<u8>>,
+    ) -> Result<Vec<Fr>, OprfError> {
         let batch_start = Instant::now();
         let (blinded, rhos) = blind_batch(&preimages);
         let blind_ms = batch_start.elapsed().as_millis() as u64;
@@ -91,7 +97,11 @@ where
         // the final combined-σ MSM verify. `combine_ms` here should ≈ the gather round's
         // `total_ms`; the gap is p2p/scheduling around the gather.
         tracing::debug!(
-            epoch, points = preimages.len(), blind_ms, combine_ms, verify_ms,
+            epoch,
+            points = preimages.len(),
+            blind_ms,
+            combine_ms,
+            verify_ms,
             total_ms = batch_start.elapsed().as_millis() as u64,
             "DirectGateway fingerprint_batch complete"
         );
@@ -131,12 +141,17 @@ where
         message: &[u8],
     ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
         let started = Instant::now();
-        let (signature, pk_att) = self.gateway.sign_handle(epoch, ctx, pool_epoch, message).await?;
+        let (signature, pk_att) = self
+            .gateway
+            .sign_handle(epoch, ctx, pool_epoch, message)
+            .await?;
         if !Suite::verify_handle(&pk_att, message, &signature) {
             return Err(OprfError::VerificationFailed);
         }
         tracing::debug!(
-            epoch, msg_len = message.len(), total_ms = started.elapsed().as_millis() as u64,
+            epoch,
+            msg_len = message.len(),
+            total_ms = started.elapsed().as_millis() as u64,
             "DirectGateway sign_seal_handle complete"
         );
         Ok((signature, pk_att))

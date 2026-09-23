@@ -87,7 +87,9 @@ pub struct ConfigAttesterRegistry {
 impl ConfigAttesterRegistry {
     /// Build the registry from parsed 20-byte addresses.
     pub fn new(addresses: impl IntoIterator<Item = [u8; 20]>) -> Self {
-        Self { addresses: addresses.into_iter().collect() }
+        Self {
+            addresses: addresses.into_iter().collect(),
+        }
     }
 
     /// How many attesters this node accepts (for the startup log — an operator should be able

@@ -12,13 +12,13 @@
 //! the default impls under [`crate::PsoFpV1`].
 
 use ark_ff::PrimeField;
+use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::bls12381::primitives::{
     group::{Scalar, Share, SmallScalar},
     ops::threshold,
     sharing::Sharing,
     variant::{PartialSignature, Variant},
 };
-use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::{BatchVerifier, Signer};
 use commonware_math::algebra::{Field, HashToGroup, Space};
 use commonware_parallel::Sequential;
@@ -95,7 +95,10 @@ pub trait FpSuite: 'static {
     /// blinded point, not a server-hashed message (spec-0004 §3.1).
     fn node_eval(share: &Share, b: &Point<Self>) -> PartialSignature<Self::Variant> {
         let value = share.private.expose(|s| *b * s);
-        PartialSignature { index: share.index, value }
+        PartialSignature {
+            index: share.index,
+            value,
+        }
     }
 
     /// Aggregator combine: Lagrange-interpolate `t` shards into `sigma = [k_e]B`
@@ -104,7 +107,7 @@ pub trait FpSuite: 'static {
         sharing: &Sharing<Self::Variant>,
         partials: &[PartialSignature<Self::Variant>],
     ) -> Result<Point<Self>, Error> {
-        threshold::recover::<Self::Variant, _, Self::Faults>(sharing, partials, &Sequential)
+        threshold::recover::<Self::Variant, _>(sharing, partials, &Sequential)
             .map_err(|e| Error::Recover(format!("{e:?}")))
     }
 
@@ -143,7 +146,9 @@ pub trait FpSuite: 'static {
             return true;
         }
         // Fresh 128-bit coefficients, drawn AFTER `points` is received.
-        let r: Vec<SmallScalar> = (0..messages.len()).map(|_| SmallScalar::random(&mut *rng)).collect();
+        let r: Vec<SmallScalar> = (0..messages.len())
+            .map(|_| SmallScalar::random(&mut *rng))
+            .collect();
         let s = <Point<Self> as Space<SmallScalar>>::msm(points, &r, &Sequential);
         let b = <Point<Self> as Space<SmallScalar>>::msm(messages, &r, &Sequential);
         Self::Variant::verify(pubkey, &b, &s).is_ok()
@@ -285,9 +290,10 @@ pub trait FpSuite: 'static {
     /// the bytes about to be put on the wire, is what guarantees an unverifiable certificate
     /// is never emitted.
     fn verify_handle_bytes(group_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-        let (Ok(pk_att), Ok(sig)) =
-            (<GroupKey<Self>>::decode(group_key), <Point<Self>>::decode(signature))
-        else {
+        let (Ok(pk_att), Ok(sig)) = (
+            <GroupKey<Self>>::decode(group_key),
+            <Point<Self>>::decode(signature),
+        ) else {
             return false;
         };
         Self::verify_handle(&pk_att, message, &sig)

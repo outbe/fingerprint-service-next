@@ -17,8 +17,10 @@ use commonware_consensus::marshal::core::{Actor as MarshalActor, Mailbox as Mars
 use commonware_consensus::marshal::standard::{Deferred, Standard};
 use commonware_consensus::marshal::{resolver, Config as MarshalConfig, Start};
 use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
-use commonware_consensus::simplex::types::{Activity as SimplexActivity, Context as SimplexContext, Finalization};
-use commonware_consensus::types::{Epoch, FixedEpocher, Height, ViewDelta};
+use commonware_consensus::simplex::types::{
+    Activity as SimplexActivity, Context as SimplexContext, Finalization,
+};
+use commonware_consensus::types::{Epoch, FixedEpocher, ViewDelta};
 use commonware_consensus::{Reporter, Reporters};
 // 2026.7 split the old `Scheme` trait in two: `Verifier` (the verification surface, which
 // now owns `certificate_codec_config_unbounded`) and `Scheme: Verifier` (the signing
@@ -64,7 +66,8 @@ type FsActivity = SimplexActivity<Sch, Digest>;
 pub(crate) type Marshaled<S, E> = Deferred<E, Sch, FsMailbox<S>, FsBlk<S>, FixedEpocher>;
 /// The consensus reporter fan-out (alto `engine.rs`): the marshal mailbox is the one real
 /// sink; the second slot is a typed no-op placeholder kept for alignment + future sinks.
-pub(crate) type FsReporter<S> = Reporters<FsActivity, MarshalMailbox<Sch, FsVariant<S>>, Option<NoopReporter>>;
+pub(crate) type FsReporter<S> =
+    Reporters<FsActivity, MarshalMailbox<Sch, FsVariant<S>>, Option<NoopReporter>>;
 /// The marshal actor over the FS block/variant (aliased to keep the [`FsEngine`] field readable).
 type FsMarshalActor<S, E> = MarshalActor<
     E,
@@ -76,7 +79,10 @@ type FsMarshalActor<S, E> = MarshalActor<
     Sequential,
 >;
 /// The marshal block-backfill resolver tuple (request receiver + resolver mailbox).
-type ResolverTuple = (resolver::handler::Receiver<Digest>, resolver::p2p::Mailbox<Digest, PublicKey>);
+type ResolverTuple = (
+    resolver::handler::Receiver<Digest>,
+    resolver::p2p::Mailbox<Digest, PublicKey>,
+);
 
 /// A no-op consensus [`Reporter`] occupying the second slot of the [`FsReporter`] fan-out.
 /// We have exactly one real consumer (the marshal mailbox), but adopt alto's `Reporters`
@@ -134,7 +140,14 @@ impl FsEngineConfig {
         blocks_per_epoch: NonZeroU64,
         partition_prefix: String,
     ) -> Self {
-        Self { me, calendar, mgmt, blocks_per_epoch, partition_prefix, tuning: FsEngineTuning::default() }
+        Self {
+            me,
+            calendar,
+            mgmt,
+            blocks_per_epoch,
+            partition_prefix,
+            tuning: FsEngineTuning::default(),
+        }
     }
 }
 
@@ -150,7 +163,9 @@ pub struct FsEngineTuning {
     /// idle pace can never be allowed to eat a whole leader turn) and `≤` the certification
     /// timeout (the alto pairing).
     pub leader_timeout: Duration,
-    /// Simplex certification timeout (`≥ leader_timeout`).
+    /// Simplex certification timeout. Must be STRICTLY greater than `leader_timeout` —
+    /// commonware 2026.9's `Config::assert` panics on equality, where it previously allowed
+    /// it.
     pub certification_timeout: Duration,
     /// Simplex per-view retry after a timed-out round.
     pub timeout_retry: Duration,
@@ -199,7 +214,8 @@ impl Default for FsEngineTuning {
         Self {
             mailbox_size: NonZeroUsize::new(1024).unwrap(),
             leader_timeout: Duration::from_secs(2),
-            certification_timeout: Duration::from_secs(2),
+            // Strictly greater than the leader timeout: 2026.9 asserts the inequality.
+            certification_timeout: Duration::from_secs(3),
             timeout_retry: Duration::from_secs(10),
             fetch_timeout: Duration::from_secs(1),
             activity_timeout_views: 10,
@@ -319,11 +335,22 @@ where
         PS: P2pSender<PublicKey = PublicKey>,
         PR: P2pReceiver<PublicKey = PublicKey>,
     {
-        let FsEngineConfig { me, calendar, mgmt, blocks_per_epoch, partition_prefix, tuning } = config;
+        let FsEngineConfig {
+            me,
+            calendar,
+            mgmt,
+            blocks_per_epoch,
+            partition_prefix,
+            tuning,
+        } = config;
         let genesis_block = fs_genesis_block::<S>(&calendar);
         let genesis_digest = genesis_block.digest();
 
-        let page_cache = CacheRef::from_pooler(&context, NonZeroU16::new(1024).unwrap(), NonZeroUsize::new(10).unwrap());
+        let page_cache = CacheRef::from_pooler(
+            &context,
+            NonZeroU16::new(1024).unwrap(),
+            NonZeroUsize::new(10).unwrap(),
+        );
 
         // (2) buffered block-gossip engine.
         let (buffer, buffer_mailbox) = buffered::Engine::<_, PublicKey, FsBlk<S>, _>::new(
@@ -347,7 +374,6 @@ where
                 peer_provider: peer_provider.clone(),
                 blocker: blocker.clone(),
                 mailbox_size: tuning.mailbox_size,
-                initial: tuning.resolver_initial,
                 timeout: tuning.resolver_timeout,
                 fetch_retry_timeout: tuning.resolver_fetch_retry,
                 priority_requests: false,
@@ -358,12 +384,19 @@ where
 
         // (4) durable archives: finalizations-by-height + finalized-blocks — the same
         // [`archive_config`] tuning, differing only in partition infix + value codec.
-        let finalizations: immutable::Archive<E, Digest, Finalization<Sch, Digest>> = immutable::Archive::init(
-            context.child("finalizations"),
-            archive_config(&partition_prefix, "fbh", Sch::certificate_codec_config_unbounded(), &page_cache, &tuning),
-        )
-        .await
-        .expect("init finalizations archive");
+        let finalizations: immutable::Archive<E, Digest, Finalization<Sch, Digest>> =
+            immutable::Archive::init(
+                context.child("finalizations"),
+                archive_config(
+                    &partition_prefix,
+                    "fbh",
+                    Sch::certificate_codec_config_unbounded(),
+                    &page_cache,
+                    &tuning,
+                ),
+            )
+            .await
+            .expect("init finalizations archive");
 
         let blocks: immutable::Archive<E, Digest, FsBlk<S>> = immutable::Archive::init(
             context.child("blocks"),
@@ -374,7 +407,8 @@ where
 
         // (5) marshal actor. Its third return value is the DURABLE processed cursor — the last
         // height it acked before this boot, or `None` if it never acked one.
-        let (marshal, marshal_mailbox, last_processed): (_, MarshalMailbox<Sch, FsVariant<S>>, Option<Height>) =
+        // 2026.9 returns a `Floor` (durable height + round bounds); only the height is used.
+        let (marshal, marshal_mailbox, floor): (_, MarshalMailbox<Sch, FsVariant<S>>, _) =
             MarshalActor::init(
                 context.child("marshal"),
                 finalizations,
@@ -385,7 +419,7 @@ where
                     start: Start::Genesis(genesis_block),
                     partition_prefix: partition_prefix.clone(),
                     mailbox_size: tuning.mailbox_size,
-                    view_retention_timeout: ViewDelta::new(10),
+                    view_retention: ViewDelta::new(10),
                     prunable_items_per_section: tuning.items_per_section,
                     page_cache: page_cache.clone(),
                     replay_buffer: tuning.replay_buffer,
@@ -406,7 +440,7 @@ where
         // lost" (halt — nothing will ever deliver them again). Hence the ordering: the store is
         // opened by the caller, recovered HERE (after marshal, before the applier exists), and
         // only then handed to the actor that applies blocks to it.
-        let resume_height = last_processed.map_or(0, |h| h.get().saturating_add(1));
+        let resume_height = floor.height().map_or(0, |h| h.get().saturating_add(1));
         // Whether the management snapshot is read back is the CALLER's call (see
         // `FsEngineConfig::mgmt`): it is always written, but restoring it while the DKG share is
         // non-durable makes a restarted node stuck rather than served.
@@ -421,9 +455,20 @@ where
         // exceeds the front actor's drain lag (~1).
         let (to_front, from_applier) = mpsc::unbounded_channel();
         let store_context = context.child("fs_store");
-        let applier = FsApplier::new(store_context.child("fs_applier"), state, calendar, applier_rx, to_front);
-        let (store_actor, fs_handle) =
-            FsStore::new(store_context, applier_mailbox, from_applier, genesis_digest, calendar.genesis_secs);
+        let applier = FsApplier::new(
+            store_context.child("fs_applier"),
+            state,
+            calendar,
+            applier_rx,
+            to_front,
+        );
+        let (store_actor, fs_handle) = FsStore::new(
+            store_context,
+            applier_mailbox,
+            from_applier,
+            genesis_digest,
+            calendar.genesis_secs,
+        );
 
         // (6) Deferred (== alto `Marshaled`): provides Automaton/Relay from our Application,
         // defers verify to marshal (park-on-miss backfill), and forwards finalized
@@ -495,10 +540,22 @@ where
     /// block-gossip engine is epoch-agnostic).
     pub fn start(
         self,
-        vote: (impl P2pSender<PublicKey = PublicKey>, impl P2pReceiver<PublicKey = PublicKey>),
-        certificate: (impl P2pSender<PublicKey = PublicKey>, impl P2pReceiver<PublicKey = PublicKey>),
-        resolver_simplex: (impl P2pSender<PublicKey = PublicKey>, impl P2pReceiver<PublicKey = PublicKey>),
-        broadcast: (impl P2pSender<PublicKey = PublicKey>, impl P2pReceiver<PublicKey = PublicKey>),
+        vote: (
+            impl P2pSender<PublicKey = PublicKey>,
+            impl P2pReceiver<PublicKey = PublicKey>,
+        ),
+        certificate: (
+            impl P2pSender<PublicKey = PublicKey>,
+            impl P2pReceiver<PublicKey = PublicKey>,
+        ),
+        resolver_simplex: (
+            impl P2pSender<PublicKey = PublicKey>,
+            impl P2pReceiver<PublicKey = PublicKey>,
+        ),
+        broadcast: (
+            impl P2pSender<PublicKey = PublicKey>,
+            impl P2pReceiver<PublicKey = PublicKey>,
+        ),
     ) -> (FsMailbox<S>, Vec<Handle<()>>) {
         // Per-epoch subchannel muxers over the three Simplex channels. The vote muxer
         // carries the backup channel: unrouted subchannel traffic (an epoch we are not
@@ -513,11 +570,14 @@ where
             )
             .with_backup()
             .build();
-            let run = self.mux_context.child("vote_mux_task").spawn(move |_| async move {
-                if let Err(e) = muxer.run().await {
-                    tracing::warn!(err = ?e, "fs vote muxer stopped");
-                }
-            });
+            let run = self
+                .mux_context
+                .child("vote_mux_task")
+                .spawn(move |_| async move {
+                    if let Err(e) = muxer.run().await {
+                        tracing::warn!(err = ?e, "fs vote muxer stopped");
+                    }
+                });
             (handle, run, backup)
         };
         let (cert_mux, cert_handle) = {
@@ -527,11 +587,14 @@ where
                 certificate.1,
                 self.mux_mailbox_size,
             );
-            let run = self.mux_context.child("cert_mux_task").spawn(move |_| async move {
-                if let Err(e) = muxer.run().await {
-                    tracing::warn!(err = ?e, "fs cert muxer stopped");
-                }
-            });
+            let run = self
+                .mux_context
+                .child("cert_mux_task")
+                .spawn(move |_| async move {
+                    if let Err(e) = muxer.run().await {
+                        tracing::warn!(err = ?e, "fs cert muxer stopped");
+                    }
+                });
             (handle, run)
         };
         let (resolver_mux, resolver_handle) = {
@@ -541,11 +604,14 @@ where
                 resolver_simplex.1,
                 self.mux_mailbox_size,
             );
-            let run = self.mux_context.child("resolver_mux_task").spawn(move |_| async move {
-                if let Err(e) = muxer.run().await {
-                    tracing::warn!(err = ?e, "fs resolver muxer stopped");
-                }
-            });
+            let run = self
+                .mux_context
+                .child("resolver_mux_task")
+                .spawn(move |_| async move {
+                    if let Err(e) = muxer.run().await {
+                        tracing::warn!(err = ?e, "fs resolver muxer stopped");
+                    }
+                });
             (handle, run)
         };
 
@@ -556,7 +622,8 @@ where
         // — then the ordered applier as the last listed handle.
         let handles = vec![
             self.buffer.start(broadcast),
-            self.marshal.start(self.marshaled, self.buffer_mailbox, self.resolver_tuple),
+            self.marshal
+                .start(self.marshaled, self.buffer_mailbox, self.resolver_tuple),
             self.store_actor.start(),
             vote_handle,
             cert_handle,

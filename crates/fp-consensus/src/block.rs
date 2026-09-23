@@ -73,7 +73,9 @@ impl<S: FpSuite, D: Digest, C: commonware_codec::Codec> FsBlock<S, D, C> {
         commands: &[FsCommand<S>],
     ) -> D {
         use commonware_codec::Encode;
-        let mut hasher = H::new();
+        // commonware 2026.9 dropped `Hasher::new`; `Hasher: Default` and `finalize`
+        // returns the reset hasher with the digest. The bytes hashed are unchanged.
+        let mut hasher = H::default();
         hasher.update(parent);
         hasher.update(&height.get().to_be_bytes());
         hasher.update(&timestamp_secs.to_be_bytes());
@@ -82,7 +84,7 @@ impl<S: FpSuite, D: Digest, C: commonware_codec::Codec> FsBlock<S, D, C> {
         for c in commands {
             hasher.update(&c.encode());
         }
-        hasher.finalize()
+        hasher.finalize().1
     }
 
     /// Build a block, computing its digest with hasher `H`.
@@ -93,8 +95,16 @@ impl<S: FpSuite, D: Digest, C: commonware_codec::Codec> FsBlock<S, D, C> {
         timestamp_secs: u64,
         commands: Vec<FsCommand<S>>,
     ) -> Self {
-        let digest = Self::compute_digest::<H>(&context, &parent, height, timestamp_secs, &commands);
-        Self { context, parent, height, timestamp_secs, commands, digest }
+        let digest =
+            Self::compute_digest::<H>(&context, &parent, height, timestamp_secs, &commands);
+        Self {
+            context,
+            parent,
+            height,
+            timestamp_secs,
+            commands,
+            digest,
+        }
     }
 }
 
@@ -119,7 +129,14 @@ impl<S: FpSuite, D: Digest, C: Read<Cfg = ()>> Read for FsBlock<S, D, C> {
         let range: RangeCfg<usize> = (0..=MAX_COMMANDS_PER_BLOCK).into();
         let commands = Vec::<FsCommand<S>>::read_cfg(r, &(range, ()))?;
         let digest = D::read(r)?;
-        Ok(Self { context, parent, height, timestamp_secs, commands, digest })
+        Ok(Self {
+            context,
+            parent,
+            height,
+            timestamp_secs,
+            commands,
+            digest,
+        })
     }
 }
 
@@ -147,16 +164,22 @@ impl<S: FpSuite, D: Digest, C: Clone + Send + Sync + 'static> Heightable for FsB
     }
 }
 
-impl<S: FpSuite, D: Digest, C: commonware_codec::Codec<Cfg = ()> + Clone + Send + Sync + 'static> Block
-    for FsBlock<S, D, C>
+impl<
+        S: FpSuite,
+        D: Digest,
+        C: commonware_codec::Codec<Cfg = ()> + Clone + Send + Sync + 'static,
+    > Block for FsBlock<S, D, C>
 {
     fn parent(&self) -> D {
         self.parent
     }
 }
 
-impl<S: FpSuite, D: Digest, C: commonware_codec::Codec<Cfg = ()> + Clone + Send + Sync + 'static> CertifiableBlock
-    for FsBlock<S, D, C>
+impl<
+        S: FpSuite,
+        D: Digest,
+        C: commonware_codec::Codec<Cfg = ()> + Clone + Send + Sync + 'static,
+    > CertifiableBlock for FsBlock<S, D, C>
 {
     type Context = C;
     fn context(&self) -> C {
@@ -179,28 +202,41 @@ mod tests {
             fs_epoch: 7,
             claims: vec![ClaimEntry::new([1; 32], LoaderContext::new([9; 32]))],
         }];
-        let parent = {
-            let mut h = Sha256::new();
-            h.update(b"parent");
-            h.finalize()
-        };
-        let block = FsBlock::<PsoFpV1, _, ()>::new::<Sha256>((), parent, Height::new(1), 1_700_000_000, cmds);
+        let parent = Sha256::hash(&[b"parent"]);
+        // commonware-codec 2026.9 dropped its `()` impl, so the context this round-trips
+        // through is the real one rather than the unit placeholder.
+        let context = crate::genesis::fs_genesis_context(&fp_canonical::Calendar::new(0, 86_400));
+        let block = FsBlock::<PsoFpV1, _, _>::new::<Sha256>(
+            context.clone(),
+            parent,
+            Height::new(1),
+            1_700_000_000,
+            cmds,
+        );
 
         // FsBlock/FsCommand have no `Eq`; round-trip is checked by re-encoding equality.
         let bytes = block.encode();
-        let decoded = FsBlock::<PsoFpV1, sha256::Digest, ()>::decode(bytes.clone()).unwrap();
+        let decoded =
+            FsBlock::<PsoFpV1, sha256::Digest, crate::engine::FsContext>::decode(bytes.clone())
+                .unwrap();
         assert_eq!(decoded.encode(), bytes, "round-trip not byte-stable");
         assert_eq!(decoded.commands.len(), 1);
         assert_eq!(decoded.height, Height::new(1));
         assert_eq!(decoded.timestamp_secs, 1_700_000_000);
 
         // A different command set yields a different digest (binds the payload).
-        let empty = FsBlock::<PsoFpV1, _, ()>::new::<Sha256>((), parent, Height::new(1), 1_700_000_000, Vec::new());
+        let empty = FsBlock::<PsoFpV1, _, _>::new::<Sha256>(
+            context.clone(),
+            parent,
+            Height::new(1),
+            1_700_000_000,
+            Vec::new(),
+        );
         assert_ne!(empty.digest(), block.digest());
 
         // A different timestamp yields a different digest (binds the clock).
-        let later = FsBlock::<PsoFpV1, _, ()>::new::<Sha256>(
-            (),
+        let later = FsBlock::<PsoFpV1, _, _>::new::<Sha256>(
+            context.clone(),
             parent,
             Height::new(1),
             1_700_000_001,

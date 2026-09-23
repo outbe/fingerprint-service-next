@@ -25,7 +25,9 @@ use futures::StreamExt as _;
 use rand_core::Rng;
 
 use fp_core::{EpochStatus, FpSuite};
-use fp_state::dedup::{ClaimEntry, ClaimOutcome, DedupValue, LoaderContext, PoolSum, SealHandle, SealRecord};
+use fp_state::dedup::{
+    ClaimEntry, ClaimOutcome, DedupValue, LoaderContext, PoolSum, SealHandle, SealRecord,
+};
 use fp_state::fs::{FsCommand, FsRejection};
 use fp_state::management::{EpochDirectory, EpochEntryRecord, QualifiedLogs};
 
@@ -82,47 +84,88 @@ pub enum FsStoreMessage<S: FpSuite> {
     /// `Finalize` / `DestructionAck` and dedup `Evict` ride this).
     Submit { command: FsCommand<S> },
     /// Synchronously claim a page: submit, then reply once finalized + applied.
-    Claim { command: FsCommand<S>, response: oneshot::Sender<Result<Vec<ClaimOutcome>, FsSubmitError>> },
+    Claim {
+        command: FsCommand<S>,
+        response: oneshot::Sender<Result<Vec<ClaimOutcome>, FsSubmitError>>,
+    },
     /// Synchronously seal a batch: submit, then reply with the sealed handle once finalized.
-    Seal { command: FsCommand<S>, response: oneshot::Sender<Result<SealHandle, FsSubmitError>> },
+    Seal {
+        command: FsCommand<S>,
+        response: oneshot::Sender<Result<SealHandle, FsSubmitError>>,
+    },
     /// Synchronously certify a sealed batch: submit and reply once the certificate is applied.
     /// Shares the seal waiter map — the apply yields the same `Sealed` outcome, now carrying
     /// the certificate.
-    Certify { command: FsCommand<S>, response: oneshot::Sender<Result<SealHandle, FsSubmitError>> },
+    Certify {
+        command: FsCommand<S>,
+        response: oneshot::Sender<Result<SealHandle, FsSubmitError>>,
+    },
     /// The canonical qualified-dealer-log set agreed for a DKG round (the `DkgAgreement`
     /// seam polls this).
-    DkgQualified { round: u64, response: oneshot::Sender<Option<QualifiedLogs<S>>> },
+    DkgQualified {
+        round: u64,
+        response: oneshot::Sender<Option<QualifiedLogs<S>>>,
+    },
     /// The finalized epoch's day-derived status, if the epoch is in the directory (the
     /// keyring lifecycle bridge polls this to promote Pending → Live → Expired).
-    EpochStatus { epoch: u32, day: u64, response: oneshot::Sender<Option<EpochStatus>> },
+    EpochStatus {
+        epoch: u32,
+        day: u64,
+        response: oneshot::Sender<Option<EpochStatus>>,
+    },
     /// The day-derived status of EVERY finalized epoch — the whole-map verdict the
     /// multi-epoch lifecycle bridge feeds to the share ring each height ping (D4: an epoch
     /// missing from the map is treated as Pending downstream, never Expired).
-    EpochStatuses { day: u64, response: oneshot::Sender<BTreeMap<u32, EpochStatus>> },
+    EpochStatuses {
+        day: u64,
+        response: oneshot::Sender<BTreeMap<u32, EpochStatus>>,
+    },
     /// Whether ≥ quorum distinct nodes have acked erasure of `epoch`'s key (S4 complete) —
     /// the read surface for the DestructionAck loop.
-    IsDestroyed { epoch: u32, response: oneshot::Sender<bool> },
+    IsDestroyed {
+        epoch: u32,
+        response: oneshot::Sender<bool>,
+    },
     /// A snapshot clone of the current canonical [`EpochDirectory`] — what the p2p
     /// `DirectoryServer` answers `GetEpoch` from (so a storage-less light node can bootstrap
     /// its gateway).
-    Directory { response: oneshot::Sender<EpochDirectory<S>> },
+    Directory {
+        response: oneshot::Sender<EpochDirectory<S>>,
+    },
     /// One epoch's canonical entry record — a keyed read, so `GetEpoch` and the seal
     /// responses never clone the whole directory for one entry.
-    EpochEntry { epoch: u32, response: oneshot::Sender<Option<EpochEntryRecord<S>>> },
+    EpochEntry {
+        epoch: u32,
+        response: oneshot::Sender<Option<EpochEntryRecord<S>>>,
+    },
     /// Subscribe to applied-block pings: `(height, timestamp_secs)` per applied finalized
     /// block — the ONE clock the keyring driver and lifecycle bridge read
     /// (`docs/consensus-time.md` §11.2: the ping carries the timestamp so subscribers never
     /// re-read the block).
-    Subscribe { response: oneshot::Sender<mpsc::Receiver<(u64, u64)>> },
+    Subscribe {
+        response: oneshot::Sender<mpsc::Receiver<(u64, u64)>>,
+    },
     /// Query the committed state root.
     CommittedRoot { response: oneshot::Sender<[u8; 32]> },
     /// Query the `(ctx, fs_epoch)` pool sum — Phase 7's per-pool read model, beside
     /// `CommittedRoot` (see [`FsMailbox::pool_sum`]).
-    PoolSum { ctx: LoaderContext, fs_epoch: u32, response: oneshot::Sender<Option<PoolSum>> },
+    PoolSum {
+        ctx: LoaderContext,
+        fs_epoch: u32,
+        response: oneshot::Sender<Option<PoolSum>>,
+    },
     /// Query whether `(fs_epoch, F)` is claimed.
-    IsClaimed { fs_epoch: u32, f: [u8; 32], response: oneshot::Sender<Option<DedupValue>> },
+    IsClaimed {
+        fs_epoch: u32,
+        f: [u8; 32],
+        response: oneshot::Sender<Option<DedupValue>>,
+    },
     /// Query the finalized seal record for a batch cursor, if sealed (`GetSealedBatch`).
-    SealOf { ctx: LoaderContext, fs_epoch: u32, response: oneshot::Sender<Option<SealRecord>> },
+    SealOf {
+        ctx: LoaderContext,
+        fs_epoch: u32,
+        response: oneshot::Sender<Option<SealRecord>>,
+    },
 }
 
 /// A cloneable handle to the FS actor: the Simplex `Application`, the marshal `Reporter`,
@@ -144,7 +187,9 @@ pub struct FsMailbox<S: FpSuite> {
 // Manual `Clone` so the suite marker `S` need not be `Clone`.
 impl<S: FpSuite> Clone for FsMailbox<S> {
     fn clone(&self) -> Self {
-        Self { sender: self.sender.clone() }
+        Self {
+            sender: self.sender.clone(),
+        }
     }
 }
 
@@ -168,10 +213,15 @@ impl<S: FpSuite> FsMailbox<S> {
     /// Synchronously claim a page of fingerprints under one cursor: submit and **await
     /// finalization**, returning the per-entry first / duplicate outcomes. Errors are
     /// typed ([`FsSubmitError`]): deterministic rejection / mempool-full / actor closed.
-    pub async fn claim(&self, fs_epoch: u32, claims: Vec<ClaimEntry>) -> Result<Vec<ClaimOutcome>, FsSubmitError> {
+    pub async fn claim(
+        &self,
+        fs_epoch: u32,
+        claims: Vec<ClaimEntry>,
+    ) -> Result<Vec<ClaimOutcome>, FsSubmitError> {
         let command = FsCommand::ClaimBatch { fs_epoch, claims };
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::Claim { command, response });
+        self.sender
+            .send_lossy(FsStoreMessage::Claim { command, response });
         rx.await.unwrap_or(Err(FsSubmitError::Closed))
     }
 
@@ -192,9 +242,17 @@ impl<S: FpSuite> FsMailbox<S> {
         attester: [u8; 20],
         seal_id: [u8; 32],
     ) -> Result<SealHandle, FsSubmitError> {
-        let command = FsCommand::Seal { ctx, fs_epoch, count, f_fold, attester, seal_id };
+        let command = FsCommand::Seal {
+            ctx,
+            fs_epoch,
+            count,
+            f_fold,
+            attester,
+            seal_id,
+        };
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::Seal { command, response });
+        self.sender
+            .send_lossy(FsStoreMessage::Seal { command, response });
         rx.await.unwrap_or(Err(FsSubmitError::Closed))
     }
 
@@ -216,9 +274,16 @@ impl<S: FpSuite> FsMailbox<S> {
         group_key: [u8; 96],
         signature: [u8; 48],
     ) -> Result<SealHandle, FsSubmitError> {
-        let command = FsCommand::Certify { ctx, pool_epoch, fs_epoch, group_key, signature };
+        let command = FsCommand::Certify {
+            ctx,
+            pool_epoch,
+            fs_epoch,
+            group_key,
+            signature,
+        };
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::Certify { command, response });
+        self.sender
+            .send_lossy(FsStoreMessage::Certify { command, response });
         rx.await.unwrap_or(Err(FsSubmitError::Closed))
     }
 
@@ -226,7 +291,8 @@ impl<S: FpSuite> FsMailbox<S> {
     /// what the consensus-backed `DkgAgreement` seam polls after submitting its proposal.
     pub async fn dkg_qualified(&self, round: u64) -> Option<QualifiedLogs<S>> {
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::DkgQualified { round, response });
+        self.sender
+            .send_lossy(FsStoreMessage::DkgQualified { round, response });
         rx.await.ok().flatten()
     }
 
@@ -235,7 +301,11 @@ impl<S: FpSuite> FsMailbox<S> {
     /// promote a locally-held share Pending → Live → Expired from consensus state.
     pub async fn epoch_status(&self, epoch: u32, day: u64) -> Option<EpochStatus> {
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::EpochStatus { epoch, day, response });
+        self.sender.send_lossy(FsStoreMessage::EpochStatus {
+            epoch,
+            day,
+            response,
+        });
         rx.await.ok().flatten()
     }
 
@@ -246,7 +316,8 @@ impl<S: FpSuite> FsMailbox<S> {
     /// an all-Pending verdict.
     pub async fn epoch_statuses(&self, day: u64) -> Option<BTreeMap<u32, EpochStatus>> {
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::EpochStatuses { day, response });
+        self.sender
+            .send_lossy(FsStoreMessage::EpochStatuses { day, response });
         rx.await.ok()
     }
 
@@ -255,7 +326,8 @@ impl<S: FpSuite> FsMailbox<S> {
     /// the FS actor has closed.
     pub async fn is_destroyed(&self, epoch: u32) -> bool {
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::IsDestroyed { epoch, response });
+        self.sender
+            .send_lossy(FsStoreMessage::IsDestroyed { epoch, response });
         rx.await.unwrap_or(false)
     }
 
@@ -265,7 +337,8 @@ impl<S: FpSuite> FsMailbox<S> {
     /// and gateway to the committee. `None` only if the FS actor has already closed.
     pub async fn directory(&self) -> Option<EpochDirectory<S>> {
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::Directory { response });
+        self.sender
+            .send_lossy(FsStoreMessage::Directory { response });
         rx.await.ok()
     }
 
@@ -274,7 +347,8 @@ impl<S: FpSuite> FsMailbox<S> {
     /// if the FS actor has closed; the inner `None` if the directory holds no entry.
     pub async fn epoch_entry(&self, epoch: u32) -> Option<Option<EpochEntryRecord<S>>> {
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::EpochEntry { epoch, response });
+        self.sender
+            .send_lossy(FsStoreMessage::EpochEntry { epoch, response });
         rx.await.ok()
     }
 
@@ -282,14 +356,16 @@ impl<S: FpSuite> FsMailbox<S> {
     /// finalized block.
     pub async fn subscribe(&self) -> Option<mpsc::Receiver<(u64, u64)>> {
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::Subscribe { response });
+        self.sender
+            .send_lossy(FsStoreMessage::Subscribe { response });
         rx.await.ok()
     }
 
     /// The committed state root.
     pub async fn committed_root(&self) -> [u8; 32] {
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::CommittedRoot { response });
+        self.sender
+            .send_lossy(FsStoreMessage::CommittedRoot { response });
         rx.await.unwrap_or([0u8; 32])
     }
 
@@ -310,14 +386,22 @@ impl<S: FpSuite> FsMailbox<S> {
     /// consulting this read.
     pub async fn pool_sum(&self, ctx: LoaderContext, fs_epoch: u32) -> Option<PoolSum> {
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::PoolSum { ctx, fs_epoch, response });
+        self.sender.send_lossy(FsStoreMessage::PoolSum {
+            ctx,
+            fs_epoch,
+            response,
+        });
         rx.await.ok().flatten()
     }
 
     /// Whether `(fs_epoch, F)` is claimed, and under which cursor.
     pub async fn is_claimed(&self, fs_epoch: u32, f: [u8; 32]) -> Option<DedupValue> {
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::IsClaimed { fs_epoch, f, response });
+        self.sender.send_lossy(FsStoreMessage::IsClaimed {
+            fs_epoch,
+            f,
+            response,
+        });
         rx.await.ok().flatten()
     }
 
@@ -334,7 +418,11 @@ impl<S: FpSuite> FsMailbox<S> {
     /// existing (unauthenticated) exposure with claim/seal.
     pub async fn seal_of(&self, ctx: LoaderContext, fs_epoch: u32) -> Option<SealRecord> {
         let (response, rx) = oneshot::channel();
-        self.sender.send_lossy(FsStoreMessage::SealOf { ctx, fs_epoch, response });
+        self.sender.send_lossy(FsStoreMessage::SealOf {
+            ctx,
+            fs_epoch,
+            response,
+        });
         rx.await.ok().flatten()
     }
 }
@@ -346,16 +434,31 @@ where
     type SigningScheme = Sch;
     type Context = FsContext;
     type Block = FsBlk<S>;
+    /// No per-proposal input beyond the context and ancestry (commonware 2026.9).
+    type Input = ();
 
-    async fn propose(&mut self, context: (E, Self::Context), mut ancestry: impl Ancestry<FsBlk<S>>) -> Option<FsBlk<S>> {
+    async fn propose(
+        &mut self,
+        context: (E, Self::Context),
+        mut ancestry: impl Ancestry<FsBlk<S>>,
+        (): Self::Input,
+    ) -> Option<FsBlk<S>> {
         // `Deferred` supplies the parent via the ancestry stream (park-on-miss backfill), so
         // pull it asynchronously instead of `peek`-ing an inline ancestry.
         let parent = ancestry.next().await?;
-        let parent_ref = (parent.digest(), parent.height().get(), parent.timestamp_secs);
+        let parent_ref = (
+            parent.digest(),
+            parent.height().get(),
+            parent.timestamp_secs,
+        );
         let (response, rx) = oneshot::channel();
         // Embed the leader's consensus context in the block — Deferred matches `block.context()`
         // against the consensus context on recovery / certify.
-        self.sender.send_lossy(FsStoreMessage::Build { parent: Some(parent_ref), context: context.1, response });
+        self.sender.send_lossy(FsStoreMessage::Build {
+            parent: Some(parent_ref),
+            context: context.1,
+            response,
+        });
         let (block, pace) = rx.await.ok().flatten()?;
         // Idle pacing (relocated off the propose critical path): the actor computes the residual
         // min-inter-block delay from the LAST COMMIT (post-commit state), so `pace` is ZERO
@@ -368,7 +471,11 @@ where
         Some(block)
     }
 
-    async fn verify(&mut self, context: (E, Self::Context), mut ancestry: impl Ancestry<FsBlk<S>>) -> bool {
+    async fn verify(
+        &mut self,
+        context: (E, Self::Context),
+        mut ancestry: impl Ancestry<FsBlk<S>>,
+    ) -> bool {
         // Deferred handles parent digest + height contiguity and yields the ancestry as
         // `[block, parent, …]`; command validity stays decided deterministically at apply
         // time. What IS verified here — the first semantic check on this seam — is the
@@ -385,8 +492,12 @@ where
         // A lagging timestamp (`ts == parent.ts`) is always valid — the next honest
         // leader's `max(parent, now)` re-anchors the clock — so there is no lower bound
         // against wall time to veto honest proposals with.
-        let Some(block) = ancestry.next().await else { return false };
-        let Some(parent) = ancestry.next().await else { return false };
+        let Some(block) = ancestry.next().await else {
+            return false;
+        };
+        let Some(parent) = ancestry.next().await else {
+            return false;
+        };
         if block.timestamp_secs < parent.timestamp_secs {
             return false;
         }
@@ -446,7 +557,9 @@ mod tests {
         );
         let (mut mailbox, _rx) = FsMailbox::<PsoFpV1>::channel();
         let stream = ancestry::from_iter([Arc::new(block), Arc::new(parent)]);
-        mailbox.verify((context, fs_genesis_context(&CAL)), stream).await
+        mailbox
+            .verify((context, fs_genesis_context(&CAL)), stream)
+            .await
     }
 
     /// The consensus-clock verification table (`docs/consensus-time.md` §3.3): monotone
@@ -461,14 +574,38 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let now = 0u64; // deterministic runtime: UNIX_EPOCH at start
             let cases: &[(u64, u64, bool, &str)] = &[
-                (now, now, true, "equal stamps (frozen clock) are valid — no block-rate ceiling"),
-                (now + 3, now + 2, false, "a regressing timestamp is permanently invalid"),
-                (now, now + MAX_AHEAD_DRIFT_SECS, true, "the drift bound is inclusive"),
-                (now, now + MAX_AHEAD_DRIFT_SECS + 1, false, "one second beyond the bound is rejected"),
+                (
+                    now,
+                    now,
+                    true,
+                    "equal stamps (frozen clock) are valid — no block-rate ceiling",
+                ),
+                (
+                    now + 3,
+                    now + 2,
+                    false,
+                    "a regressing timestamp is permanently invalid",
+                ),
+                (
+                    now,
+                    now + MAX_AHEAD_DRIFT_SECS,
+                    true,
+                    "the drift bound is inclusive",
+                ),
+                (
+                    now,
+                    now + MAX_AHEAD_DRIFT_SECS + 1,
+                    false,
+                    "one second beyond the bound is rejected",
+                ),
             ];
             for (i, &(parent_ts, ts, want, note)) in cases.iter().enumerate() {
                 let label: &'static str = ["v0", "v1", "v2", "v3"][i];
-                assert_eq!(verdict(context.child(label), parent_ts, ts).await, want, "{note}");
+                assert_eq!(
+                    verdict(context.child(label), parent_ts, ts).await,
+                    want,
+                    "{note}"
+                );
             }
         });
     }

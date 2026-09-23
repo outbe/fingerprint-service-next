@@ -108,26 +108,35 @@ pub enum Command<S: FpSuite> {
 impl<S: FpSuite> Clone for Command<S> {
     fn clone(&self) -> Self {
         match self {
-            Command::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
-                Command::Finalize {
-                    epoch: *epoch,
-                    generation: *generation,
-                    opens_day: *opens_day,
-                    expires_day: *expires_day,
-                    sharing: sharing.clone(),
-                    att_sharing: att_sharing.clone(),
-                    members: members.clone(),
-                }
-            }
-            Command::DestructionAck { epoch, node_id } => {
-                Command::DestructionAck { epoch: *epoch, node_id: *node_id }
-            }
-            Command::AgreeQualifiedLogs { round, qualified } => {
-                Command::AgreeQualifiedLogs { round: *round, qualified: qualified.clone() }
-            }
-            Command::CertifyEpoch { epoch, signature } => {
-                Command::CertifyEpoch { epoch: *epoch, signature: *signature }
-            }
+            Command::Finalize {
+                epoch,
+                generation,
+                opens_day,
+                expires_day,
+                sharing,
+                att_sharing,
+                members,
+            } => Command::Finalize {
+                epoch: *epoch,
+                generation: *generation,
+                opens_day: *opens_day,
+                expires_day: *expires_day,
+                sharing: sharing.clone(),
+                att_sharing: att_sharing.clone(),
+                members: members.clone(),
+            },
+            Command::DestructionAck { epoch, node_id } => Command::DestructionAck {
+                epoch: *epoch,
+                node_id: *node_id,
+            },
+            Command::AgreeQualifiedLogs { round, qualified } => Command::AgreeQualifiedLogs {
+                round: *round,
+                qualified: qualified.clone(),
+            },
+            Command::CertifyEpoch { epoch, signature } => Command::CertifyEpoch {
+                epoch: *epoch,
+                signature: *signature,
+            },
         }
     }
 }
@@ -138,7 +147,15 @@ impl<S: FpSuite> Clone for Command<S> {
 impl<S: FpSuite> Write for Command<S> {
     fn write(&self, buf: &mut impl BufMut) {
         match self {
-            Command::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
+            Command::Finalize {
+                epoch,
+                generation,
+                opens_day,
+                expires_day,
+                sharing,
+                att_sharing,
+                members,
+            } => {
                 TAG_FINALIZE.write(buf);
                 epoch.write(buf);
                 generation.write(buf);
@@ -170,7 +187,15 @@ impl<S: FpSuite> Write for Command<S> {
 impl<S: FpSuite> EncodeSize for Command<S> {
     fn encode_size(&self) -> usize {
         1 + match self {
-            Command::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
+            Command::Finalize {
+                epoch,
+                generation,
+                opens_day,
+                expires_day,
+                sharing,
+                att_sharing,
+                members,
+            } => {
                 epoch.encode_size()
                     + generation.encode_size()
                     + opens_day.encode_size()
@@ -179,8 +204,12 @@ impl<S: FpSuite> EncodeSize for Command<S> {
                     + att_sharing.encode_size()
                     + members_size::<S>(members)
             }
-            Command::DestructionAck { epoch, node_id } => epoch.encode_size() + node_id.encode_size(),
-            Command::AgreeQualifiedLogs { round, qualified } => round.encode_size() + qualified.encode_size(),
+            Command::DestructionAck { epoch, node_id } => {
+                epoch.encode_size() + node_id.encode_size()
+            }
+            Command::AgreeQualifiedLogs { round, qualified } => {
+                round.encode_size() + qualified.encode_size()
+            }
             Command::CertifyEpoch { .. } => 4 + 48,
         }
     }
@@ -195,11 +224,22 @@ impl<S: FpSuite> Read for Command<S> {
                 let generation = u32::read(buf)?;
                 let opens_day = u64::read(buf)?;
                 let expires_day = u64::read(buf)?;
-                let cfg = (NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"), ModeVersion::v0());
+                let cfg = (
+                    NonZeroU32::new(MAX_PARTICIPANTS).expect("nonzero"),
+                    ModeVersion::v0(),
+                );
                 let sharing = Sharing::<S::Variant>::read_cfg(buf, &cfg)?;
                 let att_sharing = Sharing::<S::Variant>::read_cfg(buf, &cfg)?;
                 let members = read_members::<S>(buf, "Command")?;
-                Ok(Command::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members })
+                Ok(Command::Finalize {
+                    epoch,
+                    generation,
+                    opens_day,
+                    expires_day,
+                    sharing,
+                    att_sharing,
+                    members,
+                })
             }
             TAG_DESTRUCTION_ACK => {
                 let epoch = u32::read(buf)?;
@@ -291,9 +331,23 @@ impl<S: FpSuite> ManagementState<S> {
     /// so `Err` implies no snapshot is owed either.
     pub fn apply(&mut self, command: Command<S>) -> Result<Changed, CommitteeError> {
         match command {
-            Command::Finalize { epoch, generation, opens_day, expires_day, sharing, att_sharing, members } => {
-                self.directory.finalize_epoch(epoch, generation, &sharing, &att_sharing, &members, opens_day, expires_day)
-            }
+            Command::Finalize {
+                epoch,
+                generation,
+                opens_day,
+                expires_day,
+                sharing,
+                att_sharing,
+                members,
+            } => self.directory.finalize_epoch(
+                epoch,
+                generation,
+                &sharing,
+                &att_sharing,
+                &members,
+                opens_day,
+                expires_day,
+            ),
             Command::DestructionAck { epoch, node_id } => {
                 // `BTreeSet::insert` reports whether this node had already acked — a duplicate
                 // ack mutates nothing (and cannot have created the entry, or it would be new).
@@ -310,7 +364,10 @@ impl<S: FpSuite> ManagementState<S> {
                 }
                 Ok(Changed::from(inserted || newly_destroyed))
             }
-            Command::AgreeQualifiedLogs { round, mut qualified } => {
+            Command::AgreeQualifiedLogs {
+                round,
+                mut qualified,
+            } => {
                 // Normalize order so agreement is independent of proposal order.
                 qualified.sort_by(|a, b| a.0.cmp(&b.0));
                 match self.dkg_agreements.get(&round) {
@@ -324,7 +381,9 @@ impl<S: FpSuite> ManagementState<S> {
                     }
                 }
             }
-            Command::CertifyEpoch { epoch, signature } => self.directory.certify_epoch(epoch, &signature),
+            Command::CertifyEpoch { epoch, signature } => {
+                self.directory.certify_epoch(epoch, &signature)
+            }
         }
     }
 
@@ -364,7 +423,9 @@ impl<S: FpSuite> ManagementState<S> {
         keep_generations: usize,
         calendar: Calendar,
     ) -> Result<Self, CommitteeError> {
-        let mut directory = EpochDirectory::new().with_keep_generations(keep_generations).with_calendar(calendar);
+        let mut directory = EpochDirectory::new()
+            .with_keep_generations(keep_generations)
+            .with_calendar(calendar);
         // Entries first: they were built from the generation the epoch FIRST appeared with
         // (since pruned, possibly) and signed by the previous committee, so the replay below
         // must find them present rather than rebuild them from whatever generation survived.
@@ -438,7 +499,9 @@ mod tests {
 
     fn dealt() -> DealtKey<Suite> {
         let mut rng = StdRng::seed_from_u64(0xF1);
-        LocalCommittee::<Suite>::generate(&mut rng, b"mgmt-codec", 5).unwrap().dealt_key()
+        LocalCommittee::<Suite>::generate(&mut rng, b"mgmt-codec", 5)
+            .unwrap()
+            .dealt_key()
     }
 
     /// `Command::Finalize` (carrying the ed25519 p2p keys) round-trips byte-for-byte through
@@ -450,24 +513,39 @@ mod tests {
         let members: Vec<(u32, String, IdentityPublic<Suite>)> = d
             .shares
             .iter()
-            .map(|s| (s.index.get(), format!("node-{}:9000", s.index.get()), pk(s.index.get() as u64)))
+            .map(|s| {
+                (
+                    s.index.get(),
+                    format!("node-{}:9000", s.index.get()),
+                    pk(s.index.get() as u64),
+                )
+            })
             .collect();
         let cmd = Command::<Suite>::Finalize {
             epoch: 2907,
             generation: 1,
             opens_day: 10,
             expires_day: 40,
-            sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
+            sharing: d.sharing.clone(),
+            att_sharing: d.att_sharing.clone(),
             members,
         };
         let bytes = cmd.encode();
         assert_eq!(bytes.len(), cmd.encode_size(), "encode_size mismatch");
         let back = Command::<Suite>::decode(bytes.clone()).expect("decode");
-        assert_eq!(back.encode(), bytes, "Command::Finalize round-trip not byte-stable");
+        assert_eq!(
+            back.encode(),
+            bytes,
+            "Command::Finalize round-trip not byte-stable"
+        );
         // The decoded members carry the exact ed25519 keys (not just the endpoints).
         if let Command::Finalize { members, .. } = back {
             assert_eq!(members.len(), 5);
-            assert_eq!(members[0].2, pk(members[0].0 as u64), "p2p key survived the round-trip");
+            assert_eq!(
+                members[0].2,
+                pk(members[0].0 as u64),
+                "p2p key survived the round-trip"
+            );
         } else {
             panic!("decoded a different variant");
         }
@@ -482,7 +560,12 @@ mod tests {
 
         // First agreement for round 7 (proposed in arbitrary order).
         let proposed = vec![(b.clone(), [2u8; 32]), (a.clone(), [1u8; 32])];
-        assert!(state.apply(Command::AgreeQualifiedLogs { round: 7, qualified: proposed }).is_ok());
+        assert!(state
+            .apply(Command::AgreeQualifiedLogs {
+                round: 7,
+                qualified: proposed
+            })
+            .is_ok());
 
         // Stored sorted by dealer key (order-independent agreement).
         let mut expected = vec![(a.clone(), [1u8; 32]), (b.clone(), [2u8; 32])];
@@ -491,17 +574,32 @@ mod tests {
 
         // Idempotent: the same set (any order) is accepted, state unchanged.
         let same = vec![(a.clone(), [1u8; 32]), (b.clone(), [2u8; 32])];
-        assert!(state.apply(Command::AgreeQualifiedLogs { round: 7, qualified: same }).is_ok());
+        assert!(state
+            .apply(Command::AgreeQualifiedLogs {
+                round: 7,
+                qualified: same
+            })
+            .is_ok());
         assert_eq!(state.dkg_qualified(7), Some(&expected));
 
         // Conflict: a different set for round 7 is rejected, original untouched.
         let conflicting = vec![(a, [1u8; 32]), (c.clone(), [9u8; 32])];
-        let err = state.apply(Command::AgreeQualifiedLogs { round: 7, qualified: conflicting }).unwrap_err();
+        let err = state
+            .apply(Command::AgreeQualifiedLogs {
+                round: 7,
+                qualified: conflicting,
+            })
+            .unwrap_err();
         assert!(matches!(err, CommitteeError::DkgAgreementConflict(7)));
         assert_eq!(state.dkg_qualified(7), Some(&expected));
 
         // A different round is independent; an un-agreed round is None.
-        assert!(state.apply(Command::AgreeQualifiedLogs { round: 8, qualified: vec![(c, [9u8; 32])] }).is_ok());
+        assert!(state
+            .apply(Command::AgreeQualifiedLogs {
+                round: 8,
+                qualified: vec![(c, [9u8; 32])]
+            })
+            .is_ok());
         assert!(state.dkg_qualified(9).is_none());
     }
 }

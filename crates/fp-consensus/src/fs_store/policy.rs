@@ -90,7 +90,9 @@ pub(crate) fn select_block_commands<'a, S: FpSuite + 'a>(
 /// A [`std::time::SystemTime`] as Unix seconds (saturating at 0 for a pre-epoch clock) —
 /// the one conversion the leader's stamp and the verifier's drift bound share.
 pub(crate) fn unix_secs(t: std::time::SystemTime) -> u64 {
-    t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// The idle residual pace for a freshly-built block: `ZERO` for a command-carrying block,
@@ -125,7 +127,11 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
     /// `clock.current()`/`last_finalized_at` subtraction to the call site and pass the elapsed
     /// `Duration` so this wrapper dissolves into the pure fn.
     pub(crate) fn idle_pace(&self, block: &FsBlk<S>) -> Duration {
-        let elapsed = self.clock.current().duration_since(self.last_finalized_at).unwrap_or_default();
+        let elapsed = self
+            .clock
+            .current()
+            .duration_since(self.last_finalized_at)
+            .unwrap_or_default();
         idle_pace(!block.commands.is_empty(), elapsed)
     }
 }
@@ -140,8 +146,8 @@ mod tests {
     use commonware_cryptography::Digestible;
     use commonware_runtime::{deterministic, Runner, Supervisor};
     use commonware_utils::channel::mpsc;
-    use fp_core::PsoFpV1;
     use fp_canonical::Calendar;
+    use fp_core::PsoFpV1;
     use fp_state::dedup::{ClaimEntry, DedupConfig, LoaderContext};
 
     /// The production calendar at genesis 0 — the unit-test deployment calendar.
@@ -153,7 +159,10 @@ mod tests {
         let claims = (0..n)
             .map(|i| ClaimEntry::new([tag; 32], LoaderContext::new([(i % 251) as u8; 32])))
             .collect();
-        FsCommand::ClaimBatch { fs_epoch: 0, claims }
+        FsCommand::ClaimBatch {
+            fs_epoch: 0,
+            claims,
+        }
     }
 
     /// `FsCommand` has no `PartialEq` (deliberately — wire identity is the codec's), so the
@@ -167,7 +176,11 @@ mod tests {
     ) {
         assert_eq!(selected.len(), want, "{note}");
         for (i, (s, p)) in selected.iter().zip(pending).enumerate() {
-            assert_eq!(s.encode(), p.encode(), "{note}: index {i} must match the submit-order prefix");
+            assert_eq!(
+                s.encode(),
+                p.encode(),
+                "{note}: index {i} must match the submit-order prefix"
+            );
         }
     }
 
@@ -180,7 +193,10 @@ mod tests {
         let pending: [FsCommand<PsoFpV1>; 0] = [];
         for budget in [0usize, 1, MAX_BLOCK_BYTES] {
             let selected = select_block_commands(&pending, budget);
-            assert!(selected.is_empty(), "budget {budget}: empty mempool must select nothing");
+            assert!(
+                selected.is_empty(),
+                "budget {budget}: empty mempool must select nothing"
+            );
         }
     }
 
@@ -197,8 +213,17 @@ mod tests {
         // Budget strictly below the head's own size — head still selected, alone.
         for budget in [0usize, 1, head_sz - 1] {
             let selected = select_block_commands(&pending, budget);
-            assert_is_prefix(&selected, &pending, 1, &format!("budget {budget}: oversized head taken alone"));
-            assert_eq!(selected[0].encode(), head.encode(), "budget {budget}: the HEAD is what's taken");
+            assert_is_prefix(
+                &selected,
+                &pending,
+                1,
+                &format!("budget {budget}: oversized head taken alone"),
+            );
+            assert_eq!(
+                selected[0].encode(),
+                head.encode(),
+                "budget {budget}: the HEAD is what's taken"
+            );
         }
     }
 
@@ -219,7 +244,12 @@ mod tests {
         ];
         for &(budget, want, note) in cases {
             let selected = select_block_commands(&pending, budget);
-            assert_is_prefix(&selected, &pending, want, &format!("budget {budget}: {note}"));
+            assert_is_prefix(
+                &selected,
+                &pending,
+                want,
+                &format!("budget {budget}: {note}"),
+            );
         }
     }
 
@@ -229,7 +259,10 @@ mod tests {
     fn budget_splits_across_many_small_commands() {
         let pending: Vec<_> = (0..10u8).map(|t| claim_batch(t, 2)).collect();
         let each = pending[0].encode_size();
-        assert!(pending.iter().all(|c| c.encode_size() == each), "uniform sizes for the table");
+        assert!(
+            pending.iter().all(|c| c.encode_size() == each),
+            "uniform sizes for the table"
+        );
 
         let cases: &[(usize, usize, &str)] = &[
             (each * 10, 10, "everything fits exactly"),
@@ -240,7 +273,12 @@ mod tests {
         ];
         for &(budget, want, note) in cases {
             let selected = select_block_commands(&pending, budget);
-            assert_is_prefix(&selected, &pending, want, &format!("budget {budget}: {note}"));
+            assert_is_prefix(
+                &selected,
+                &pending,
+                want,
+                &format!("budget {budget}: {note}"),
+            );
         }
     }
 
@@ -257,11 +295,20 @@ mod tests {
         let selected = select_block_commands(&pending, budget);
 
         assert!(!selected.is_empty(), "at least one command is always taken");
-        assert!(selected.len() < pending.len(), "the cap must engage and leave a remainder");
+        assert!(
+            selected.len() < pending.len(),
+            "the cap must engage and leave a remainder"
+        );
         let used: usize = selected.iter().map(|c| c.encode_size()).sum();
-        assert!(used <= budget, "selected {used} B must fit the {budget} B command budget");
+        assert!(
+            used <= budget,
+            "selected {used} B must fit the {budget} B command budget"
+        );
         let next = pending[selected.len()].encode_size();
-        assert!(used + next > budget, "selection must be maximal — the next command would cross the budget");
+        assert!(
+            used + next > budget,
+            "selection must be maximal — the next command would cross the budget"
+        );
     }
 
     // ── idle pace: table test over the pure `idle_pace` ────────────────────────────────────
@@ -272,14 +319,54 @@ mod tests {
     #[test]
     fn idle_pace_residual_table() {
         let cases: &[(bool, Duration, Duration, &str)] = &[
-            (false, Duration::ZERO, IDLE_PACE_INTERVAL, "zero elapsed → full residual interval"),
-            (false, Duration::from_millis(300), Duration::from_millis(400), "mid-window → exact remainder"),
-            (false, Duration::from_millis(699), Duration::from_millis(1), "one ms before the edge"),
-            (false, IDLE_PACE_INTERVAL, Duration::ZERO, "exactly at the window edge → zero"),
-            (false, Duration::from_secs(5), Duration::ZERO, "beyond the window → never delayed"),
-            (false, Duration::MAX, Duration::ZERO, "saturation → zero, no overflow"),
-            (true, Duration::ZERO, Duration::ZERO, "command-carrying block → zero even at zero elapsed"),
-            (true, Duration::from_millis(300), Duration::ZERO, "command-carrying block → zero mid-window"),
+            (
+                false,
+                Duration::ZERO,
+                IDLE_PACE_INTERVAL,
+                "zero elapsed → full residual interval",
+            ),
+            (
+                false,
+                Duration::from_millis(300),
+                Duration::from_millis(400),
+                "mid-window → exact remainder",
+            ),
+            (
+                false,
+                Duration::from_millis(699),
+                Duration::from_millis(1),
+                "one ms before the edge",
+            ),
+            (
+                false,
+                IDLE_PACE_INTERVAL,
+                Duration::ZERO,
+                "exactly at the window edge → zero",
+            ),
+            (
+                false,
+                Duration::from_secs(5),
+                Duration::ZERO,
+                "beyond the window → never delayed",
+            ),
+            (
+                false,
+                Duration::MAX,
+                Duration::ZERO,
+                "saturation → zero, no overflow",
+            ),
+            (
+                true,
+                Duration::ZERO,
+                Duration::ZERO,
+                "command-carrying block → zero even at zero elapsed",
+            ),
+            (
+                true,
+                Duration::from_millis(300),
+                Duration::ZERO,
+                "command-carrying block → zero mid-window",
+            ),
         ];
         for &(has_commands, elapsed, want, note) in cases {
             assert_eq!(idle_pace(has_commands, elapsed), want, "{note}");
@@ -309,10 +396,20 @@ mod tests {
             // test never applies a block.
             let (applier_mailbox, applier_rx) = ApplierMailbox::channel();
             let (to_front, from_applier) = mpsc::unbounded_channel();
-            let _applier =
-                FsApplier::new(context.child("fs_applier"), state, CAL, applier_rx, to_front);
-            let (mut store, _handle) =
-                FsStore::new(context.child("store"), applier_mailbox, from_applier, genesis, CAL.genesis_secs);
+            let _applier = FsApplier::new(
+                context.child("fs_applier"),
+                state,
+                CAL,
+                applier_rx,
+                to_front,
+            );
+            let (mut store, _handle) = FsStore::new(
+                context.child("store"),
+                applier_mailbox,
+                from_applier,
+                genesis,
+                CAL.genesis_secs,
+            );
 
             // 40 claim batches of 1000 entries (~64 KB each, ~2.5 MB total) — far over the 1 MiB
             // frame. Mirrors the throughput test's 48 concurrent 1000-tx claims piling up.
@@ -322,7 +419,10 @@ mod tests {
                 let claims = (0..PER_BATCH)
                     .map(|i| ClaimEntry::new([b as u8; 32], LoaderContext::new([i as u8; 32])))
                     .collect();
-                store.push(FsCommand::ClaimBatch { fs_epoch: 0, claims });
+                store.push(FsCommand::ClaimBatch {
+                    fs_epoch: 0,
+                    claims,
+                });
             }
 
             let block = store.build(None, fs_genesis_context(&CAL));
@@ -335,8 +435,14 @@ mod tests {
             );
             // ... the cap engaged (not all 40 batches fit) so a remainder is left for the next
             // block, and at least one command is always taken (the head can't wedge).
-            assert!(block.commands.len() < BATCHES, "the cap must leave a remainder for the next block");
-            assert!(!block.commands.is_empty(), "at least one command is always taken");
+            assert!(
+                block.commands.len() < BATCHES,
+                "the cap must leave a remainder for the next block"
+            );
+            assert!(
+                !block.commands.is_empty(),
+                "at least one command is always taken"
+            );
         });
     }
 }

@@ -18,8 +18,20 @@ fn p2p_key(seed: u64) -> IdentityPublic<PsoFpV1> {
     ed25519::PrivateKey::random(StdRng::seed_from_u64(seed)).public_key()
 }
 
-fn members(dealt: &fp_state::management::dkg::DealtKey<PsoFpV1>) -> Vec<(u32, String, IdentityPublic<PsoFpV1>)> {
-    dealt.shares.iter().map(|s| (s.index.get(), format!("n{}:0", s.index.get()), p2p_key(s.index.get() as u64))).collect()
+fn members(
+    dealt: &fp_state::management::dkg::DealtKey<PsoFpV1>,
+) -> Vec<(u32, String, IdentityPublic<PsoFpV1>)> {
+    dealt
+        .shares
+        .iter()
+        .map(|s| {
+            (
+                s.index.get(),
+                format!("n{}:0", s.index.get()),
+                p2p_key(s.index.get() as u64),
+            )
+        })
+        .collect()
 }
 
 /// Build a representative command log: finalize two epochs, reshare A (same
@@ -31,22 +43,52 @@ fn sample_log(rng: &mut StdRng) -> (Vec<Command<PsoFpV1>>, GroupKey<PsoFpV1>) {
     let dealt_b = comm_b.dealt_key();
 
     // Reshare A: keep 6, add 1 — same PK_e, new Y_i/members.
-    let spec: Vec<MemberSpec> = (0..6).map(MemberSpec::Continuing).chain([MemberSpec::New]).collect();
+    let spec: Vec<MemberSpec> = (0..6)
+        .map(MemberSpec::Continuing)
+        .chain([MemberSpec::New])
+        .collect();
     let resh_a = comm_a.reshare(rng, b"dkg", 1, &spec).unwrap();
     let dealt_a2 = resh_a.dealt_key();
 
     let (ao, ax) = canonical_window(A);
     let (bo, bx) = canonical_window(B);
     let log = vec![
-        Command::Finalize { epoch: A, generation: 0, opens_day: ao, expires_day: ax, sharing: dealt_a.sharing.clone(), att_sharing: dealt_a.att_sharing.clone(), members: members(&dealt_a) },
-        Command::Finalize { epoch: B, generation: 0, opens_day: bo, expires_day: bx, sharing: dealt_b.sharing.clone(), att_sharing: dealt_b.att_sharing.clone(), members: members(&dealt_b) },
+        Command::Finalize {
+            epoch: A,
+            generation: 0,
+            opens_day: ao,
+            expires_day: ax,
+            sharing: dealt_a.sharing.clone(),
+            att_sharing: dealt_a.att_sharing.clone(),
+            members: members(&dealt_a),
+        },
+        Command::Finalize {
+            epoch: B,
+            generation: 0,
+            opens_day: bo,
+            expires_day: bx,
+            sharing: dealt_b.sharing.clone(),
+            att_sharing: dealt_b.att_sharing.clone(),
+            members: members(&dealt_b),
+        },
         // Reshare A as generation 1 (same PK_e, refreshed Y_i) — coexists with gen 0.
-        Command::Finalize { epoch: A, generation: 1, opens_day: ao, expires_day: ax, sharing: dealt_a2.sharing.clone(), att_sharing: dealt_a2.att_sharing.clone(), members: members(&dealt_a2) },
+        Command::Finalize {
+            epoch: A,
+            generation: 1,
+            opens_day: ao,
+            expires_day: ax,
+            sharing: dealt_a2.sharing.clone(),
+            att_sharing: dealt_a2.att_sharing.clone(),
+            members: members(&dealt_a2),
+        },
     ];
     let mut log = log;
     // 5 of B's nodes confirm erasure (t=5 ⇒ destroyed).
     for s in dealt_b.shares.iter().take(5) {
-        log.push(Command::DestructionAck { epoch: B, node_id: s.index.get() });
+        log.push(Command::DestructionAck {
+            epoch: B,
+            node_id: s.index.get(),
+        });
     }
     // PK_e of A must be preserved across the reshare command.
     assert_eq!(dealt_a2.sharing.public(), dealt_a.sharing.public());
@@ -92,20 +134,43 @@ fn same_log_yields_identical_state() {
 #[test]
 fn split_brain_finalize_is_rejected() {
     let mut rng = StdRng::seed_from_u64(0x6);
-    let a = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"dkg", 7).unwrap().dealt_key();
-    let b = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"dkg", 7).unwrap().dealt_key();
+    let a = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"dkg", 7)
+        .unwrap()
+        .dealt_key();
+    let b = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"dkg", 7)
+        .unwrap()
+        .dealt_key();
     let (o, x) = canonical_window(A);
 
     let mut state = ManagementState::<PsoFpV1>::new();
     assert!(state
-        .apply(Command::Finalize { epoch: A, generation: 0, opens_day: o, expires_day: x, sharing: a.sharing.clone(), att_sharing: a.att_sharing.clone(), members: members(&a) })
+        .apply(Command::Finalize {
+            epoch: A,
+            generation: 0,
+            opens_day: o,
+            expires_day: x,
+            sharing: a.sharing.clone(),
+            att_sharing: a.att_sharing.clone(),
+            members: members(&a)
+        })
         .unwrap()
         .is_yes());
 
     // Different PK_e, same epoch ⇒ rejected; state unchanged.
-    let err = state.apply(Command::Finalize { epoch: A, generation: 0, opens_day: o, expires_day: x, sharing: b.sharing.clone(), att_sharing: b.att_sharing.clone(), members: members(&b) });
+    let err = state.apply(Command::Finalize {
+        epoch: A,
+        generation: 0,
+        opens_day: o,
+        expires_day: x,
+        sharing: b.sharing.clone(),
+        att_sharing: b.att_sharing.clone(),
+        members: members(&b),
+    });
     assert!(matches!(err, Err(CommitteeError::SplitBrain(A))));
-    assert_eq!(state.directory().get(A, o).unwrap().pk_e, *a.sharing.public());
+    assert_eq!(
+        state.directory().get(A, o).unwrap().pk_e,
+        *a.sharing.public()
+    );
 }
 
 /// Destruction acks below `t` don't mark the key destroyed; duplicate acks from
@@ -113,21 +178,40 @@ fn split_brain_finalize_is_rejected() {
 #[test]
 fn destruction_acks_need_threshold() {
     let mut rng = StdRng::seed_from_u64(0x7);
-    let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"dkg", 7).unwrap().dealt_key();
+    let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"dkg", 7)
+        .unwrap()
+        .dealt_key();
     let (o, x) = canonical_window(A);
     let mut state = ManagementState::<PsoFpV1>::new();
     assert!(state
-        .apply(Command::Finalize { epoch: A, generation: 0, opens_day: o, expires_day: x, sharing: dealt.sharing.clone(), att_sharing: dealt.att_sharing.clone(), members: members(&dealt) })
+        .apply(Command::Finalize {
+            epoch: A,
+            generation: 0,
+            opens_day: o,
+            expires_day: x,
+            sharing: dealt.sharing.clone(),
+            att_sharing: dealt.att_sharing.clone(),
+            members: members(&dealt)
+        })
         .unwrap()
         .is_yes());
 
     // 4 distinct acks (< t=5), plus a duplicate — not destroyed.
     for s in dealt.shares.iter().take(4) {
-        assert!(state.apply(Command::DestructionAck { epoch: A, node_id: s.index.get() }).unwrap().is_yes());
+        assert!(state
+            .apply(Command::DestructionAck {
+                epoch: A,
+                node_id: s.index.get()
+            })
+            .unwrap()
+            .is_yes());
     }
     assert!(
         !state
-            .apply(Command::DestructionAck { epoch: A, node_id: dealt.shares[0].index.get() })
+            .apply(Command::DestructionAck {
+                epoch: A,
+                node_id: dealt.shares[0].index.get()
+            })
             .unwrap()
             .is_yes(),
         "a duplicate ack mutates nothing, so it owes no durable snapshot"
@@ -137,7 +221,10 @@ fn destruction_acks_need_threshold() {
 
     // The 5th distinct ack tips it over t.
     assert!(state
-        .apply(Command::DestructionAck { epoch: A, node_id: dealt.shares[4].index.get() })
+        .apply(Command::DestructionAck {
+            epoch: A,
+            node_id: dealt.shares[4].index.get()
+        })
         .unwrap()
         .is_yes());
     assert!(state.is_destroyed(A));
@@ -164,7 +251,8 @@ fn restore_replays_ascending_so_retention_drops_the_oldest_generation() {
                 generation: g,
                 opens_day: o,
                 expires_day: x,
-                sharing: dealt.sharing.clone(), att_sharing: dealt.att_sharing.clone(),
+                sharing: dealt.sharing.clone(),
+                att_sharing: dealt.att_sharing.clone(),
                 members: members(&dealt),
             })
             .unwrap()
@@ -174,7 +262,9 @@ fn restore_replays_ascending_so_retention_drops_the_oldest_generation() {
     let snapshot = state.snapshot();
 
     // Restored under N = 3: the NEWEST three survive.
-    let restored = ManagementState::<PsoFpV1>::restore(snapshot, 3, fp_canonical::Calendar::production(0)).expect("restore");
+    let restored =
+        ManagementState::<PsoFpV1>::restore(snapshot, 3, fp_canonical::Calendar::production(0))
+            .expect("restore");
     assert_eq!(
         restored.directory().list_generations(A),
         vec![1, 2, 3],
@@ -188,8 +278,16 @@ fn restore_replays_ascending_so_retention_drops_the_oldest_generation() {
     );
 
     // Restored under a LARGER N: nothing extra appears, nothing is lost.
-    let restored_wide = ManagementState::<PsoFpV1>::restore(state.snapshot(), 9, fp_canonical::Calendar::production(0)).expect("restore");
-    assert_eq!(restored_wide.directory().list_generations(A), vec![0, 1, 2, 3]);
+    let restored_wide = ManagementState::<PsoFpV1>::restore(
+        state.snapshot(),
+        9,
+        fp_canonical::Calendar::production(0),
+    )
+    .expect("restore");
+    assert_eq!(
+        restored_wide.directory().list_generations(A),
+        vec![0, 1, 2, 3]
+    );
 }
 
 /// `destroyed` is PATH-DEPENDENT and therefore snapshotted verbatim, never recomputed: acks that
@@ -200,14 +298,22 @@ fn restore_replays_ascending_so_retention_drops_the_oldest_generation() {
 #[test]
 fn restore_keeps_destruction_bookkeeping_verbatim() {
     let mut rng = StdRng::seed_from_u64(0x52);
-    let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"dkg", 7).unwrap().dealt_key();
+    let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"dkg", 7)
+        .unwrap()
+        .dealt_key();
     let (o, x) = canonical_window(A);
     let mut state = ManagementState::<PsoFpV1>::new();
 
     // Every node acks BEFORE the Finalize: the tally is complete, but no committee size was
     // known when each ack applied, so the epoch is not destroyed.
     for s in &dealt.shares {
-        assert!(state.apply(Command::DestructionAck { epoch: A, node_id: s.index.get() }).unwrap().is_yes());
+        assert!(state
+            .apply(Command::DestructionAck {
+                epoch: A,
+                node_id: s.index.get()
+            })
+            .unwrap()
+            .is_yes());
     }
     assert!(state
         .apply(Command::Finalize {
@@ -215,16 +321,29 @@ fn restore_keeps_destruction_bookkeeping_verbatim() {
             generation: 0,
             opens_day: o,
             expires_day: x,
-            sharing: dealt.sharing.clone(), att_sharing: dealt.att_sharing.clone(),
+            sharing: dealt.sharing.clone(),
+            att_sharing: dealt.att_sharing.clone(),
             members: members(&dealt),
         })
         .unwrap()
         .is_yes());
     assert_eq!(state.ack_count(A), 7);
-    assert!(!state.is_destroyed(A), "a Finalize after the acks never re-tests the tally");
+    assert!(
+        !state.is_destroyed(A),
+        "a Finalize after the acks never re-tests the tally"
+    );
 
-    let restored = ManagementState::<PsoFpV1>::restore(state.snapshot(), 3, fp_canonical::Calendar::production(0)).expect("restore");
-    assert_eq!(restored.ack_count(A), 7, "the ack tally is restored verbatim");
+    let restored = ManagementState::<PsoFpV1>::restore(
+        state.snapshot(),
+        3,
+        fp_canonical::Calendar::production(0),
+    )
+    .expect("restore");
+    assert_eq!(
+        restored.ack_count(A),
+        7,
+        "the ack tally is restored verbatim"
+    );
     assert!(
         !restored.is_destroyed(A),
         "destroyed must be restored verbatim, not recomputed from acks + directory"
@@ -239,7 +358,9 @@ fn a_member_outside_the_sharing_fails_the_restore_loudly() {
     use fp_state::management::{MgmtSnapshot, SnapshotEpoch, SnapshotGeneration};
 
     let mut rng = StdRng::seed_from_u64(0x53);
-    let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"dkg", 5).unwrap().dealt_key();
+    let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"dkg", 5)
+        .unwrap()
+        .dealt_key();
     let (o, x) = canonical_window(A);
     let mut tampered = members(&dealt);
     tampered.push((999, "ghost:0".into(), p2p_key(999))); // no share in this sharing
@@ -252,7 +373,8 @@ fn a_member_outside_the_sharing_fails_the_restore_loudly() {
                 generation: 0,
                 opens_day: o,
                 expires_day: x,
-                sharing: dealt.sharing.clone(), att_sharing: dealt.att_sharing.clone(),
+                sharing: dealt.sharing.clone(),
+                att_sharing: dealt.att_sharing.clone(),
                 members: tampered,
             }],
         }],
@@ -260,9 +382,18 @@ fn a_member_outside_the_sharing_fails_the_restore_loudly() {
         destroyed: Default::default(),
         dkg_agreements: Default::default(),
     };
-    let err = ManagementState::<PsoFpV1>::restore(snapshot, 3, fp_canonical::Calendar::production(0)).map(|_| ()).unwrap_err();
+    let err =
+        ManagementState::<PsoFpV1>::restore(snapshot, 3, fp_canonical::Calendar::production(0))
+            .map(|_| ())
+            .unwrap_err();
     assert!(
-        matches!(err, CommitteeError::UnknownMember { epoch: A, node_id: 999 }),
+        matches!(
+            err,
+            CommitteeError::UnknownMember {
+                epoch: A,
+                node_id: 999
+            }
+        ),
         "a corrupt member must fail the restore, not produce a served record: {err:?}"
     );
 }
@@ -282,14 +413,28 @@ fn snapshot_restore_preserves_everything_served() {
     let agreed: Vec<(IdentityPublic<PsoFpV1>, [u8; 32])> =
         (1..=3u64).map(|i| (p2p_key(i), [i as u8; 32])).collect();
     assert!(state
-        .apply(Command::AgreeQualifiedLogs { round: A as u64, qualified: agreed })
+        .apply(Command::AgreeQualifiedLogs {
+            round: A as u64,
+            qualified: agreed
+        })
         .unwrap()
         .is_yes());
     let qualified = state.dkg_qualified(A as u64).cloned();
-    assert!(qualified.is_some(), "the agreement is in the pre-snapshot state");
-    assert!(state.is_destroyed(B), "B reached its destruction quorum pre-snapshot");
+    assert!(
+        qualified.is_some(),
+        "the agreement is in the pre-snapshot state"
+    );
+    assert!(
+        state.is_destroyed(B),
+        "B reached its destruction quorum pre-snapshot"
+    );
 
-    let restored = ManagementState::<PsoFpV1>::restore(state.snapshot(), 3, fp_canonical::Calendar::production(0)).expect("restore");
+    let restored = ManagementState::<PsoFpV1>::restore(
+        state.snapshot(),
+        3,
+        fp_canonical::Calendar::production(0),
+    )
+    .expect("restore");
     let (ao, _) = canonical_window(A);
     for epoch in [A, B] {
         let before = state.directory().get(epoch, ao).expect("served before");
@@ -305,9 +450,15 @@ fn snapshot_restore_preserves_everything_served() {
             assert_eq!(b.node_id, a.node_id);
             assert_eq!(b.endpoint, a.endpoint);
             assert_eq!(b.p2p_key, a.p2p_key);
-            assert_eq!(b.verification_key, a.verification_key, "Y_i re-derived identically");
+            assert_eq!(
+                b.verification_key, a.verification_key,
+                "Y_i re-derived identically"
+            );
         }
-        assert_eq!(state.directory().list_generations(epoch), restored.directory().list_generations(epoch));
+        assert_eq!(
+            state.directory().list_generations(epoch),
+            restored.directory().list_generations(epoch)
+        );
         assert_eq!(state.ack_count(epoch), restored.ack_count(epoch));
         assert_eq!(state.is_destroyed(epoch), restored.is_destroyed(epoch));
     }

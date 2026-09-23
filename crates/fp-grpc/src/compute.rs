@@ -11,12 +11,12 @@ use pilota::FastStr;
 use tracing::{debug, warn};
 use volo_grpc::{Request, Response, Status};
 
-use fp_canonical::{Calendar, SchemePolicy};
-use fp_core::fr_to_be32;
 use crate::convert::{fingerprint_parts, preimage_from};
 use crate::error::{fp_error_to_status, invalid_argument, FpError};
-use crate::oprf_backend::OprfBackend;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
+use crate::oprf_backend::OprfBackend;
+use fp_canonical::{Calendar, SchemePolicy};
+use fp_core::fr_to_be32;
 
 /// The v1 compute-only service over any [`OprfBackend`]. Cheap to clone (the backend
 /// and the scheme policy are behind `Arc`s), so a single backend can serve both v1
@@ -31,7 +31,11 @@ pub struct ComputeService<B> {
 
 impl<B> Clone for ComputeService<B> {
     fn clone(&self) -> Self {
-        Self { oprf: self.oprf.clone(), schemes: self.schemes.clone(), calendar: self.calendar }
+        Self {
+            oprf: self.oprf.clone(),
+            schemes: self.schemes.clone(),
+            calendar: self.calendar,
+        }
     }
 }
 
@@ -46,7 +50,11 @@ impl<B: OprfBackend> ComputeService<B> {
     /// The calendar defaults to production days at genesis 0; production wiring sets the
     /// deployment calendar via [`Self::with_calendar`].
     pub fn from_arc(oprf: Arc<B>) -> Self {
-        Self { oprf, schemes: Arc::new(SchemePolicy::default()), calendar: Calendar::production(0) }
+        Self {
+            oprf,
+            schemes: Arc::new(SchemePolicy::default()),
+            calendar: Calendar::production(0),
+        }
     }
 
     /// Accept the given financial-institution identifier schemes instead of the default set — the
@@ -77,7 +85,11 @@ impl<B: OprfBackend> ComputeService<B> {
 
     fn to_fingerprint(be: [u8; 32]) -> pb::Fingerprint {
         let (fingerprint, compact_fingerprint) = fingerprint_parts(be);
-        pb::Fingerprint { fingerprint, compact_fingerprint, _unknown_fields: Default::default() }
+        pb::Fingerprint {
+            fingerprint,
+            compact_fingerprint,
+            _unknown_fields: Default::default(),
+        }
     }
 }
 
@@ -110,7 +122,9 @@ impl<B: OprfBackend> pb::FingerprintService for ComputeService<B> {
             })?
             .into_iter()
             .next()
-            .ok_or_else(|| fp_error_to_status(FpError::Internal("empty fingerprint result".into())))?;
+            .ok_or_else(|| {
+                fp_error_to_status(FpError::Internal("empty fingerprint result".into()))
+            })?;
         Ok(Response::new(pb::ComputeSingleFingerprintResponse {
             fingerprint: Some(Self::to_fingerprint(fr_to_be32(&f))),
             _unknown_fields: Default::default(),
@@ -141,16 +155,23 @@ impl<B: OprfBackend> pb::FingerprintService for ComputeService<B> {
                 data.direction.inner(),
             )
             .map_err(fp_error_to_status)?;
-            by_epoch.entry(epoch).or_default().push((item.item_id.clone(), preimage));
+            by_epoch
+                .entry(epoch)
+                .or_default()
+                .push((item.item_id.clone(), preimage));
         }
 
         let mut results = Vec::with_capacity(batch.len());
         for (epoch, items) in by_epoch {
             let (ids, preimages): (Vec<FastStr>, Vec<Vec<u8>>) = items.into_iter().unzip();
-            let fingerprints = self.oprf.fingerprint_batch(epoch, preimages).await.map_err(|e| {
-                warn!(epoch, error = %e, "v1 ComputeBatchFingerprint failed");
-                fp_error_to_status(FpError::from(e))
-            })?;
+            let fingerprints = self
+                .oprf
+                .fingerprint_batch(epoch, preimages)
+                .await
+                .map_err(|e| {
+                    warn!(epoch, error = %e, "v1 ComputeBatchFingerprint failed");
+                    fp_error_to_status(FpError::from(e))
+                })?;
             for (item_id, f) in ids.into_iter().zip(fingerprints.iter()) {
                 results.push(pb::compute_batch_fingerprint_response::ItemFingerprint {
                     item_id,

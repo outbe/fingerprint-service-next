@@ -88,8 +88,10 @@ pub fn recover_attester(
         v @ (0 | 1) => v,
         v => return Err(AttesterSigError::BadRecoveryByte(v)),
     };
-    let recovery_id = RecoveryId::try_from(recovery).map_err(|_| AttesterSigError::BadRecoveryByte(sig[64]))?;
-    let signature = Signature::from_slice(&sig[..64]).map_err(|_| AttesterSigError::MalformedScalars)?;
+    let recovery_id =
+        RecoveryId::try_from(recovery).map_err(|_| AttesterSigError::BadRecoveryByte(sig[64]))?;
+    let signature =
+        Signature::from_slice(&sig[..64]).map_err(|_| AttesterSigError::MalformedScalars)?;
     // Low-s, checked before recovery: `normalize_s` returns the canonical half, so a signature
     // that is not already its own normalisation carried the high half. (Recovery itself does
     // not care, which is exactly why the check has to be explicit here.)
@@ -113,7 +115,8 @@ pub fn recover_attester(
 ///
 /// If `secret_key` is not a valid secp256k1 scalar (zero, or ≥ the group order).
 pub fn sign_as_attester(secret_key: &[u8; 32], message: &[u8]) -> [u8; ATTESTER_SIG_LEN] {
-    let signing = k256::ecdsa::SigningKey::from_bytes(secret_key.into()).expect("a valid secp256k1 scalar");
+    let signing =
+        k256::ecdsa::SigningKey::from_bytes(secret_key.into()).expect("a valid secp256k1 scalar");
     let prehash = Keccak256::digest(message);
     // RFC 6979 deterministic nonce; k256 normalises `s` to the low half for secp256k1.
     let (signature, recovery_id) = signing.sign_prehash_recoverable(&prehash);
@@ -130,7 +133,8 @@ pub fn sign_as_attester(secret_key: &[u8; 32], message: &[u8]) -> [u8; ATTESTER_
 ///
 /// If `secret_key` is not a valid secp256k1 scalar (zero, or ≥ the group order).
 pub fn attester_address(secret_key: &[u8; 32]) -> [u8; ATTESTER_ADDRESS_LEN] {
-    let signing = k256::ecdsa::SigningKey::from_bytes(secret_key.into()).expect("a valid secp256k1 scalar");
+    let signing =
+        k256::ecdsa::SigningKey::from_bytes(secret_key.into()).expect("a valid secp256k1 scalar");
     address_of(signing.verifying_key())
 }
 
@@ -168,7 +172,10 @@ mod tests {
         let sig = sign_as_attester(&SK_ONE, msg);
         assert_eq!(sig.len(), 65);
         assert!(matches!(sig[64], 27 | 28), "v is Ethereum's 27/28");
-        assert_eq!(hex::encode(recover_attester(msg, &sig).expect("recovers")), ADDRESS_ONE);
+        assert_eq!(
+            hex::encode(recover_attester(msg, &sig).expect("recovers")),
+            ADDRESS_ONE
+        );
     }
 
     #[test]
@@ -187,7 +194,11 @@ mod tests {
     fn a_signature_over_other_bytes_does_not_recover_the_signer() {
         let sig = sign_as_attester(&SK_ONE, b"message A");
         match recover_attester(b"message B", &sig) {
-            Ok(other) => assert_ne!(hex::encode(other), ADDRESS_ONE, "must not recover the real signer"),
+            Ok(other) => assert_ne!(
+                hex::encode(other),
+                ADDRESS_ONE,
+                "must not recover the real signer"
+            ),
             Err(AttesterSigError::Unrecoverable) => {}
             Err(e) => panic!("unexpected error {e}"),
         }
@@ -200,7 +211,10 @@ mod tests {
         let msg = b"raw v";
         let mut sig = sign_as_attester(&SK_ONE, msg);
         sig[64] -= 27;
-        assert_eq!(hex::encode(recover_attester(msg, &sig).expect("recovers")), ADDRESS_ONE);
+        assert_eq!(
+            hex::encode(recover_attester(msg, &sig).expect("recovers")),
+            ADDRESS_ONE
+        );
     }
 
     /// Any other `v` is named, not guessed at: `2`/`3` (the x-reduced ids) and `29` are out of
@@ -212,7 +226,11 @@ mod tests {
         for v in [2u8, 3, 26, 29, 255] {
             let mut bad = sig;
             bad[64] = v;
-            assert_eq!(recover_attester(msg, &bad), Err(AttesterSigError::BadRecoveryByte(v)), "v={v}");
+            assert_eq!(
+                recover_attester(msg, &bad),
+                Err(AttesterSigError::BadRecoveryByte(v)),
+                "v={v}"
+            );
         }
     }
 
@@ -231,9 +249,15 @@ mod tests {
         flipped[64] = if sig[64] == 27 { 28 } else { 27 };
         // Sanity: the twin really is the other half of the same signature.
         assert_ne!(&flipped[32..64], &sig[32..64]);
-        assert_eq!(recover_attester(msg, &flipped), Err(AttesterSigError::HighS));
+        assert_eq!(
+            recover_attester(msg, &flipped),
+            Err(AttesterSigError::HighS)
+        );
         // ...while the low-s original still recovers, so the refusal is about `s`, not the flip.
-        assert_eq!(hex::encode(recover_attester(msg, &sig).expect("recovers")), ADDRESS_ONE);
+        assert_eq!(
+            hex::encode(recover_attester(msg, &sig).expect("recovers")),
+            ADDRESS_ONE
+        );
     }
 
     /// An all-zero (or otherwise out-of-range) scalar pair is not a signature.
@@ -241,6 +265,9 @@ mod tests {
     fn malformed_scalars_are_refused() {
         let mut sig = [0u8; ATTESTER_SIG_LEN];
         sig[64] = 27;
-        assert_eq!(recover_attester(b"x", &sig), Err(AttesterSigError::MalformedScalars));
+        assert_eq!(
+            recover_attester(b"x", &sig),
+            Err(AttesterSigError::MalformedScalars)
+        );
     }
 }

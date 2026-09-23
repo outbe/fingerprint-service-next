@@ -35,14 +35,14 @@ fp-config = { path = "../crates/fp-config" }
 fp-canonical = { path = "../crates/fp-canonical" }
 fp-types = { path = "../crates/fp-types" } # shared namespaces + channel ids + the Suite alias
 # commonware runtime (tokio) + real authenticated p2p + identities + Simplex.
-commonware-runtime = "2026.7.0"
-commonware-p2p = "2026.7.0"
-commonware-consensus = "2026.7.0"
+commonware-runtime = "2026.9.0"
+commonware-p2p = "2026.9.0"
+commonware-consensus = "2026.9.0"
 commonware-cryptography.workspace = true
 commonware-codec.workspace = true # the ONLY public path between a `PrivateKey` and its 32 raw bytes
 commonware-math.workspace = true
 commonware-utils.workspace = true
-commonware-macros = { version = "2026.7.0", features = ["std"] }
+commonware-macros = { version = "2026.9.0", features = ["std"] }
 ark-bn254.workspace = true # `Fr` — the fingerprint element the OprfBackend adapter passes through
 # Binary glue.
 tokio = { version = "1", features = ["full"] }
@@ -61,5 +61,5 @@ zeroize = "1" # scrub the decoded private-key bytes on the way in and out of a k
 pilota = "0.13"
 # In-process light-node wiring test: build the committee + directory + light node on the
 # deterministic runtime + simulated p2p network, and call the gRPC service directly.
-commonware-runtime = { version = "2026.7.0", features = ["test-utils"] }
+commonware-runtime = { version = "2026.9.0", features = ["test-utils"] }
 volo-grpc = "0.12"

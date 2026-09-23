@@ -8,10 +8,10 @@ use commonware_cryptography::Signer;
 use commonware_math::algebra::Random;
 use rand::{rngs::StdRng, SeedableRng};
 
-use fp_state::management::dkg::Ceremony;
-use fp_state::management::{canonical_window, EpochDirectory};
 use fp_core::{ed25519, EpochStatus, FpSuite, PsoFpV1};
 use fp_node::{FpNode, NodeError};
+use fp_state::management::dkg::Ceremony;
+use fp_state::management::{canonical_window, EpochDirectory};
 
 /// A deterministic dummy ed25519 p2p key from a seed (the directory just carries it here).
 fn p2p_key(seed: u64) -> ed25519::PublicKey {
@@ -37,10 +37,30 @@ fn node_follows_directory_through_expiry() {
     // DKG, then publish the epoch in the directory over its canonical window.
     let dealt = Ceremony::<PsoFpV1>::run_local(&mut rng, b"PSO-FP-v1-dkg", 7).expect("DKG");
     let (opens, expires) = canonical_window(EPOCH);
-    let members: Vec<(u32, String, ed25519::PublicKey)> =
-        dealt.shares.iter().map(|s| (s.index.get(), format!("node-{}:0", s.index.get()), p2p_key(s.index.get() as u64))).collect();
+    let members: Vec<(u32, String, ed25519::PublicKey)> = dealt
+        .shares
+        .iter()
+        .map(|s| {
+            (
+                s.index.get(),
+                format!("node-{}:0", s.index.get()),
+                p2p_key(s.index.get() as u64),
+            )
+        })
+        .collect();
     let mut dir = EpochDirectory::<PsoFpV1>::new();
-    assert!(dir.finalize_epoch(EPOCH, 0, &dealt.sharing, &dealt.att_sharing, &members, opens, expires).unwrap().is_yes());
+    assert!(dir
+        .finalize_epoch(
+            EPOCH,
+            0,
+            &dealt.sharing,
+            &dealt.att_sharing,
+            &members,
+            opens,
+            expires
+        )
+        .unwrap()
+        .is_yes());
 
     // One committee node installs its share (initially Pending, pre-open).
     let mut node = FpNode::<PsoFpV1>::new();
@@ -73,7 +93,11 @@ fn node_follows_directory_through_expiry() {
     // participant index captured pre-erasure (the DestructionAck's `node_id`).
     let my_id = dealt.shares[0].index.get();
     let erased = sync(&mut node, &dir, expires + 1);
-    assert_eq!(erased, vec![(EPOCH, my_id)], "share must be erased on expiry, with its node_id");
+    assert_eq!(
+        erased,
+        vec![(EPOCH, my_id)],
+        "share must be erased on expiry, with its node_id"
+    );
     assert!(!node.is_live(EPOCH));
     // The secret is gone — the node no longer even holds the epoch.
     assert!(matches!(
@@ -86,7 +110,11 @@ fn node_follows_directory_through_expiry() {
     assert_eq!(dir.status(EPOCH, expires + 1), Some(EpochStatus::Expired));
     let info = dir.get(EPOCH, expires + 1).expect("tombstone present");
     assert_eq!(info.status, EpochStatus::Expired);
-    assert_eq!(&info.pk_e, dealt.sharing.public(), "PK_e still served for verification");
+    assert_eq!(
+        &info.pk_e,
+        dealt.sharing.public(),
+        "PK_e still served for verification"
+    );
 }
 
 /// A node only erases epochs the directory expires — concurrent live epochs are
@@ -97,23 +125,45 @@ fn sync_erases_only_expired_epochs() {
     let dealt = Ceremony::<PsoFpV1>::run_local(&mut rng, b"ns", 7).expect("DKG");
 
     let mut dir = EpochDirectory::<PsoFpV1>::new();
-    let members: Vec<(u32, String, ed25519::PublicKey)> =
-        dealt.shares.iter().map(|s| (s.index.get(), format!("n{}:0", s.index.get()), p2p_key(s.index.get() as u64))).collect();
+    let members: Vec<(u32, String, ed25519::PublicKey)> = dealt
+        .shares
+        .iter()
+        .map(|s| {
+            (
+                s.index.get(),
+                format!("n{}:0", s.index.get()),
+                p2p_key(s.index.get() as u64),
+            )
+        })
+        .collect();
     let mut node = FpNode::<PsoFpV1>::new();
     // Two epochs the node holds; reuse the same sharing for the test.
     for e in [EPOCH, EPOCH + 4] {
         let (o, x) = canonical_window(e);
-        assert!(dir.finalize_epoch(e, 0, &dealt.sharing, &dealt.att_sharing, &members, o, x).unwrap().is_yes());
+        assert!(dir
+            .finalize_epoch(e, 0, &dealt.sharing, &dealt.att_sharing, &members, o, x)
+            .unwrap()
+            .is_yes());
         node.install_epoch(e, 0, dealt.shares[0].clone(), EpochStatus::Pending);
     }
 
     // A day where EPOCH has expired but EPOCH+4 is still live.
     let (open_next, _) = canonical_window(EPOCH + 4);
     let (_, expires_first) = canonical_window(EPOCH);
-    assert!(open_next > expires_first, "windows are disjoint at this day");
+    assert!(
+        open_next > expires_first,
+        "windows are disjoint at this day"
+    );
 
     let erased = node.apply_status(|e| dir.status(e, open_next).unwrap_or(EpochStatus::Expired));
-    assert_eq!(erased, vec![(EPOCH, dealt.shares[0].index.get())], "only the expired epoch erased");
+    assert_eq!(
+        erased,
+        vec![(EPOCH, dealt.shares[0].index.get())],
+        "only the expired epoch erased"
+    );
     assert!(node.is_live(EPOCH + 4), "live epoch retained");
-    assert!(matches!(node.node_id(EPOCH), Err(NodeError::UnknownEpoch(EPOCH))));
+    assert!(matches!(
+        node.node_id(EPOCH),
+        Err(NodeError::UnknownEpoch(EPOCH))
+    ));
 }

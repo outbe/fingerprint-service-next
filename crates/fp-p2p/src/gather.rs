@@ -16,9 +16,9 @@ use commonware_p2p::{Recipients, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Spawner};
 use commonware_utils::Participant;
+use fp_core::{csprng, FpSuite, GroupKey, PartialSignature, Point, Share, Sharing};
 use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt};
-use fp_core::{csprng, FpSuite, GroupKey, PartialSignature, Point, Share, Sharing};
 
 use crate::frame::{compress_point, decode_points, Frame, PointBytes};
 use crate::{OprfError, Suite, Var};
@@ -35,11 +35,20 @@ pub(crate) struct Membership {
 }
 
 impl Membership {
-    pub(crate) fn new(sharing: &Sharing<Var>, att_sharing: &Sharing<Var>, members: &[(PublicKey, u32)]) -> Self {
+    pub(crate) fn new(
+        sharing: &Sharing<Var>,
+        att_sharing: &Sharing<Var>,
+        members: &[(PublicKey, u32)],
+    ) -> Self {
         let keys_of = |sharing: &Sharing<Var>| {
             members
                 .iter()
-                .filter_map(|(_, i)| sharing.partial_public(Participant::new(*i)).ok().map(|y| (*i, y)))
+                .filter_map(|(_, i)| {
+                    sharing
+                        .partial_public(Participant::new(*i))
+                        .ok()
+                        .map(|y| (*i, y))
+                })
                 .collect()
         };
         Self {
@@ -190,8 +199,11 @@ where
         // the pinned generation is not yet in our ring), re-adding a recipient whose frame is
         // silently discarded and defeating the `sent.is_empty() && local.is_none()` fast-fail.
         let self_member = m.index_of.contains_key(me);
-        let remote: Vec<PublicKey> =
-            if self_member { m.endpoints.iter().filter(|e| *e != me).cloned().collect() } else { m.endpoints.clone() };
+        let remote: Vec<PublicKey> = if self_member {
+            m.endpoints.iter().filter(|e| *e != me).cloned().collect()
+        } else {
+            m.endpoints.clone()
+        };
         // --- fan-out SEND instrumentation ---
         // Log, per round, WHICH committee node (by share index) the Q ("Evaluate") frame is
         // fanned out to and whether the p2p send layer ACCEPTED it. NOTE what `Sender::send`'s
@@ -204,11 +216,25 @@ where
         // The request frame differs per kind; everything after it — the local shard, the
         // collect loop, the per-shard verify, the combine — is shared verbatim.
         let request = match kind {
-            RequestKind::Oprf => Frame::Evaluate { rid, epoch, generation, points: points.clone() },
-            RequestKind::Handle(ctx, pool_epoch) => {
-                Frame::SignHandle { rid, epoch, generation, ctx: *ctx, pool_epoch }
-            }
-            RequestKind::Entry(target) => Frame::SignEntry { rid, epoch, generation, target },
+            RequestKind::Oprf => Frame::Evaluate {
+                rid,
+                epoch,
+                generation,
+                points: points.clone(),
+            },
+            RequestKind::Handle(ctx, pool_epoch) => Frame::SignHandle {
+                rid,
+                epoch,
+                generation,
+                ctx: *ctx,
+                pool_epoch,
+            },
+            RequestKind::Entry(target) => Frame::SignEntry {
+                rid,
+                epoch,
+                generation,
+                target,
+            },
         };
         let send_t0 = Instant::now();
         let sent = sender.send(Recipients::Some(remote.clone()), request.encode(), false);
@@ -216,9 +242,19 @@ where
         // The per-index breakdown Vecs (incl. the O(n²) `dropped` set-difference) are built only
         // when `debug` is actually enabled — this runs on every hot-path round.
         if tracing::enabled!(tracing::Level::DEBUG) {
-            let requested: Vec<u32> = remote.iter().filter_map(|pk| m.index_of.get(pk).copied()).collect();
-            let accepted: Vec<u32> = sent.iter().filter_map(|pk| m.index_of.get(pk).copied()).collect();
-            let dropped: Vec<u32> = requested.iter().copied().filter(|i| !accepted.contains(i)).collect();
+            let requested: Vec<u32> = remote
+                .iter()
+                .filter_map(|pk| m.index_of.get(pk).copied())
+                .collect();
+            let accepted: Vec<u32> = sent
+                .iter()
+                .filter_map(|pk| m.index_of.get(pk).copied())
+                .collect();
+            let dropped: Vec<u32> = requested
+                .iter()
+                .copied()
+                .filter(|i| !accepted.contains(i))
+                .collect();
             tracing::debug!(
                 rid, epoch, generation, local = self_member,
                 n_committee = m.endpoints.len(), n_accepted = accepted.len(), n_dropped = dropped.len(),
@@ -227,7 +263,9 @@ where
             );
         }
         if sent.is_empty() && local.is_none() {
-            return Err(OprfError::Transport("no nodes accepted the evaluate request".into()));
+            return Err(OprfError::Transport(
+                "no nodes accepted the evaluate request".into(),
+            ));
         }
         let fanout_at = Instant::now();
         // --- IN-PROCESS SELF-SHARD ---
@@ -297,25 +335,37 @@ where
             wait_total += wait_t0.elapsed();
             // Node response: decode + confirm it's this round's shards (filter by rid — the
             // inbox can carry other rounds' late replies).
-            let Ok(Frame::Shards { rid: got_rid, generation: got_gen, shards, .. }) = Frame::decode(buf.as_ref()) else {
+            let Ok(Frame::Shards {
+                rid: got_rid,
+                generation: got_gen,
+                shards,
+                ..
+            }) = Frame::decode(buf.as_ref())
+            else {
                 continue;
             };
             if got_rid != rid || got_gen != generation || shards.len() != n {
                 continue;
             }
             // Authenticate by the p2p sender; use ITS share index, never the self-reported id.
-            let Some(&idx) = m.index_of.get(&from) else { continue };
+            let Some(&idx) = m.index_of.get(&from) else {
+                continue;
+            };
             if good.iter().any(|(i, _)| *i == idx) {
                 continue;
             }
             // Record this node's shard-arrival latency (post fan-out) BEFORE the CPU-bound verify,
             // so `arrivals` measures response-arrival, not verify time.
             arrivals.push((idx, fanout_at.elapsed().as_millis() as u64));
-            let Some(y) = m.keys_for(&kind).get(&idx) else { continue };
+            let Some(y) = m.keys_for(&kind).get(&idx) else {
+                continue;
+            };
             // Decode + S2-subgroup-check the raw shard bytes in parallel across cores (deferred
             // out of the codec). A malformed point drops the whole frame — the rejection the
             // codec used to do inline. Order-preserving, so shards[j] stays aligned to blinded[j].
-            let Some(shards) = decode_points(&shards) else { continue };
+            let Some(shards) = decode_points(&shards) else {
+                continue;
+            };
             // Per-shard verify against Y_{e,idx} on THIS round's blinded points — BATCHED into
             // ONE pairing (all n shards at once) instead of n. A faulty node's shards fail the
             // batch and are dropped. This is also the backstop that makes routing mistakes
@@ -339,7 +389,8 @@ where
                 .child("shard_verify")
                 .shared(true)
                 .spawn(move |_| async move {
-                    let ok = Suite::verify_shard_batch(&y_owned, &blinded_c, &shards, &mut csprng());
+                    let ok =
+                        Suite::verify_shard_batch(&y_owned, &blinded_c, &shards, &mut csprng());
                     (ok, shards)
                 })
                 .await
@@ -359,14 +410,21 @@ where
         let combine_one = |j: usize| -> Result<Point<Suite>, OprfError> {
             let partials: Vec<PartialSignature<Var>> = good
                 .iter()
-                .map(|(id, sh)| PartialSignature { index: Participant::new(*id), value: sh[j] })
+                .map(|(id, sh)| PartialSignature {
+                    index: Participant::new(*id),
+                    value: sh[j],
+                })
                 .collect();
             Suite::combine(sharing, &partials).map_err(|e| OprfError::Combine(format!("{e:?}")))
         };
-        let combined: Result<Vec<Point<Suite>>, OprfError> = if n < fp_core::OPRF_PARALLEL_THRESHOLD {
+        let combined: Result<Vec<Point<Suite>>, OprfError> = if n < fp_core::OPRF_PARALLEL_THRESHOLD
+        {
             (0..n).map(combine_one).collect()
         } else {
-            fp_core::oprf_pool().map_collect_vec(0..n, combine_one).into_iter().collect()
+            fp_core::oprf_pool()
+                .map_collect_vec(0..n, combine_one)
+                .into_iter()
+                .collect()
         };
         // One line per successful gather round: the full CPU-vs-wait breakdown + per-node arrivals.
         // Per batch, so `debug` — the timeout above is the one that matters at the default level.

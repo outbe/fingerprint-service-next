@@ -91,7 +91,12 @@ const VECTORS: &[Vector] = &[
 fn canonical_matches_spec0002_bytes() {
     for v in VECTORS {
         let bytes = canonical(v.raw_bank, v.ccy, v.base, v.atto, v.dir, v.secs).unwrap();
-        assert_eq!(hex::encode(&bytes), v.canonical_hex, "canonical(tx) byte mismatch for {}", v.raw_bank);
+        assert_eq!(
+            hex::encode(&bytes),
+            v.canonical_hex,
+            "canonical(tx) byte mismatch for {}",
+            v.raw_bank
+        );
     }
 }
 
@@ -136,7 +141,12 @@ fn one_second_difference_changes_preimage() {
 #[test]
 fn bank_id_normalization_matches_spec0002() {
     for v in VECTORS {
-        assert_eq!(normalize_bank_id(v.raw_bank).unwrap(), v.norm_bank, "norm {}", v.raw_bank);
+        assert_eq!(
+            normalize_bank_id(v.raw_bank).unwrap(),
+            v.norm_bank,
+            "norm {}",
+            v.raw_bank
+        );
     }
 }
 
@@ -144,24 +154,42 @@ fn bank_id_normalization_matches_spec0002() {
 #[test]
 fn first_colon_split_preserves_inner_colons() {
     assert_eq!(normalize_bank_id("dbc:GB:NWBK").unwrap(), "dbc:GB:NWBK");
-    assert_eq!(normalize_bank_id("  DBC : gb:nwbk ").unwrap(), "dbc:GB:NWBK");
+    assert_eq!(
+        normalize_bank_id("  DBC : gb:nwbk ").unwrap(),
+        "dbc:GB:NWBK"
+    );
 }
 
 /// `bic`: lowercase input, 11→8 `XXX`-branch strip, spaces removed.
 #[test]
 fn bic_uppercases_and_strips_xxx_branch() {
-    assert_eq!(normalize_bank_id("BIC:nwbkgb2lXXX").unwrap(), "bic:NWBKGB2L");
-    assert_eq!(normalize_bank_id("bic: nwbk gb2l ").unwrap(), "bic:NWBKGB2L");
+    assert_eq!(
+        normalize_bank_id("BIC:nwbkgb2lXXX").unwrap(),
+        "bic:NWBKGB2L"
+    );
+    assert_eq!(
+        normalize_bank_id("bic: nwbk gb2l ").unwrap(),
+        "bic:NWBKGB2L"
+    );
     assert_eq!(normalize_bank_id("bic:NWBKGB2L").unwrap(), "bic:NWBKGB2L");
-    assert_eq!(normalize_bank_id("bic:NWBKGB2L123").unwrap(), "bic:NWBKGB2L123");
+    assert_eq!(
+        normalize_bank_id("bic:NWBKGB2L123").unwrap(),
+        "bic:NWBKGB2L123"
+    );
 }
 
 /// Numeric schemes keep leading zeros and case verbatim (spaces removed).
 #[test]
 fn numeric_schemes_keep_leading_zeros() {
     assert_eq!(normalize_bank_id("aba:021000021").unwrap(), "aba:021000021");
-    assert_eq!(normalize_bank_id("aba: 0210 00021 ").unwrap(), "aba:021000021");
-    assert_eq!(normalize_bank_id("clabe:002010077777777771").unwrap(), "clabe:002010077777777771");
+    assert_eq!(
+        normalize_bank_id("aba: 0210 00021 ").unwrap(),
+        "aba:021000021"
+    );
+    assert_eq!(
+        normalize_bank_id("clabe:002010077777777771").unwrap(),
+        "clabe:002010077777777771"
+    );
 }
 
 /// The default policy accepts `dbc` + `aba` and produces bytes identical to the
@@ -172,10 +200,20 @@ fn default_policy_accepts_dbc_and_aba() {
     let policy = SchemePolicy::default();
     for v in &VECTORS[..2] {
         // dbc, aba
-        let strict = canonical_with_policy(&policy, v.raw_bank, v.ccy, v.base, v.atto, v.dir, v.secs).unwrap();
-        assert_eq!(hex::encode(&strict), v.canonical_hex, "policy path must not change the bytes");
+        let strict =
+            canonical_with_policy(&policy, v.raw_bank, v.ccy, v.base, v.atto, v.dir, v.secs)
+                .unwrap();
+        assert_eq!(
+            hex::encode(&strict),
+            v.canonical_hex,
+            "policy path must not change the bytes"
+        );
     }
-    for raw in ["bic:NWBKGB2L", "infsc:SBIN0001234", "clabe:002010077777777771"] {
+    for raw in [
+        "bic:NWBKGB2L",
+        "infsc:SBIN0001234",
+        "clabe:002010077777777771",
+    ] {
         let scheme = raw.split(':').next().unwrap().to_string();
         assert_eq!(
             canonical_with_policy(&policy, raw, 826, 1, 0, Direction::Debit, 1_758_628_800),
@@ -193,15 +231,28 @@ fn configured_policy_gates_its_own_set() {
     let dbc_only = SchemePolicy::new(["DBC"]).unwrap();
     assert!(dbc_only.accepts("dbc"));
     assert_eq!(
-        canonical_with_policy(&dbc_only, "aba:021000021", 840, 100, 0, Direction::Debit, 1_758_628_800),
+        canonical_with_policy(
+            &dbc_only,
+            "aba:021000021",
+            840,
+            100,
+            0,
+            Direction::Debit,
+            1_758_628_800
+        ),
         Err(CanonError::UnsupportedScheme("aba".to_string())),
     );
 
     let with_bic = SchemePolicy::new([" Bic ", "bic", "dbc"]).unwrap();
-    assert_eq!(with_bic.schemes().collect::<Vec<_>>(), ["bic", "dbc"], "trimmed, lowercased, deduped");
+    assert_eq!(
+        with_bic.schemes().collect::<Vec<_>>(),
+        ["bic", "dbc"],
+        "trimmed, lowercased, deduped"
+    );
     assert_eq!(with_bic.to_string(), "bic, dbc");
     let v = &VECTORS[2]; // bic
-    let bytes = canonical_with_policy(&with_bic, v.raw_bank, v.ccy, v.base, v.atto, v.dir, v.secs).unwrap();
+    let bytes =
+        canonical_with_policy(&with_bic, v.raw_bank, v.ccy, v.base, v.atto, v.dir, v.secs).unwrap();
     assert_eq!(hex::encode(&bytes), v.canonical_hex);
 }
 
@@ -209,11 +260,23 @@ fn configured_policy_gates_its_own_set() {
 /// silently at the first transaction.
 #[test]
 fn malformed_scheme_list_is_rejected() {
-    assert_eq!(SchemePolicy::new(Vec::<String>::new()), Err(SchemePolicyError::Empty));
-    assert_eq!(SchemePolicy::new([" "]), Err(SchemePolicyError::InvalidScheme(" ".to_string())));
+    assert_eq!(
+        SchemePolicy::new(Vec::<String>::new()),
+        Err(SchemePolicyError::Empty)
+    );
+    assert_eq!(
+        SchemePolicy::new([" "]),
+        Err(SchemePolicyError::InvalidScheme(" ".to_string()))
+    );
     // A pasted `{scheme}:{value}` or an inner space is a config typo, not a scheme.
-    assert_eq!(SchemePolicy::new(["dbc:"]), Err(SchemePolicyError::InvalidScheme("dbc:".to_string())));
-    assert_eq!(SchemePolicy::new(["dbc", "a ba"]), Err(SchemePolicyError::InvalidScheme("a ba".to_string())));
+    assert_eq!(
+        SchemePolicy::new(["dbc:"]),
+        Err(SchemePolicyError::InvalidScheme("dbc:".to_string()))
+    );
+    assert_eq!(
+        SchemePolicy::new(["dbc", "a ba"]),
+        Err(SchemePolicyError::InvalidScheme("a ba".to_string()))
+    );
 }
 
 /// The scheme gate runs before normalization, so a structurally broken
@@ -236,10 +299,16 @@ fn policy_path_keeps_structural_errors() {
 #[test]
 fn unfingerprintable_inputs_are_rejected() {
     assert_eq!(normalize_bank_id(""), Err(CanonError::MissingScheme));
-    assert_eq!(normalize_bank_id("NWBKGB2L"), Err(CanonError::MissingScheme)); // no scheme
+    assert_eq!(
+        normalize_bank_id("NWBKGB2L"),
+        Err(CanonError::MissingScheme)
+    ); // no scheme
     assert_eq!(normalize_bank_id(":value"), Err(CanonError::EmptyScheme));
     assert_eq!(normalize_bank_id("bic:   "), Err(CanonError::EmptyValue));
-    assert_eq!(canonical("", 826, 1, 0, Direction::Debit, 1), Err(CanonError::MissingScheme));
+    assert_eq!(
+        canonical("", 826, 1, 0, Direction::Debit, 1),
+        Err(CanonError::MissingScheme)
+    );
 }
 
 /// Direction byte round-trips and rejects out-of-range values.

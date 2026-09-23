@@ -127,7 +127,11 @@ pub trait DedupBackend: Send + Sync + 'static {
 pub struct NoDedup;
 
 impl DedupBackend for NoDedup {
-    async fn claim(&self, _fs_epoch: u32, _entries: Vec<ClaimEntry>) -> Result<Vec<ClaimOutcome>, DedupBackendError> {
+    async fn claim(
+        &self,
+        _fs_epoch: u32,
+        _entries: Vec<ClaimEntry>,
+    ) -> Result<Vec<ClaimOutcome>, DedupBackendError> {
         Err(DedupBackendError::NotConfigured)
     }
 
@@ -154,7 +158,11 @@ impl DedupBackend for NoDedup {
         Err(DedupBackendError::NotConfigured)
     }
 
-    async fn get_sealed_batch(&self, _ctx: LoaderContext, _fs_epoch: u32) -> Result<Option<SealRecord>, DedupBackendError> {
+    async fn get_sealed_batch(
+        &self,
+        _ctx: LoaderContext,
+        _fs_epoch: u32,
+    ) -> Result<Option<SealRecord>, DedupBackendError> {
         Err(DedupBackendError::NotConfigured)
     }
 

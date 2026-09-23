@@ -69,10 +69,13 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> O
         transaction_data: Some(common::tx_data(units, 340_000_000_000_000_000, settle)),
         _unknown_fields: Default::default(),
     };
-    let resp = tokio::time::timeout(Duration::from_secs(15), client.compute_single_fingerprint(req))
-        .await
-        .ok()?
-        .ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.compute_single_fingerprint(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
     Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
 }
 
@@ -101,7 +104,10 @@ async fn light_node_joins_a_real_committee_and_keeps_its_links() {
     // Consensus days are leader-stamped real-clock timestamps, so genesis is the spawn
     // instant — the cluster boots at day 0 and every settlement below derives from it.
     let genesis = common::now_secs();
-    let opts = ClusterOpts { genesis_secs: genesis, ..OPTS };
+    let opts = ClusterOpts {
+        genesis_secs: genesis,
+        ..OPTS
+    };
     let _cluster = common::spawn_cluster(&dir, &opts);
 
     // The committee boots (mesh formation + the gen-0 driver rounds + the Finalize a light
@@ -116,18 +122,26 @@ async fn light_node_joins_a_real_committee_and_keeps_its_links() {
     // over the wire.
     let light = opts.light_client(0);
     let fp_light = fp_until(&light, 12, genesis, 400, "light0").await;
-    assert_eq!(fp_light, fp_full, "light-node F must equal the committee's F");
+    assert_eq!(
+        fp_light, fp_full,
+        "light-node F must equal the committee's F"
+    );
 
     // Sustained: an Evaluate link that is torn down by a stray consensus frame re-forms on a
     // dial cooldown, so a churning light node answers intermittently at best. Every call in
     // this window must succeed.
     for round in 0..10 {
         let units = 100 + round as u64;
-        let want = try_fp(&full, units, genesis).await.expect("committee still serving");
+        let want = try_fp(&full, units, genesis)
+            .await
+            .expect("committee still serving");
         let got = try_fp(&light, units, genesis).await.unwrap_or_else(|| {
             panic!("light node stopped serving at round {round} — its Evaluate links are churning")
         });
-        assert_eq!(got, want, "light-node F diverged from the committee's at round {round}");
+        assert_eq!(
+            got, want,
+            "light-node F diverged from the committee's at round {round}"
+        );
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 

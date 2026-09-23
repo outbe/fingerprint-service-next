@@ -109,9 +109,14 @@ where
     where
         Self: 'a;
 
-    fn check(&mut self, recipients: Recipients<PublicKey>) -> Result<Self::Checked<'_>, SystemTime> {
+    fn check(
+        &mut self,
+        recipients: Recipients<PublicKey>,
+    ) -> Result<Self::Checked<'_>, SystemTime> {
         let tag = self.tag;
-        self.inner.check(recipients).map(|inner| TaggedChecked { inner, tag })
+        self.inner
+            .check(recipients)
+            .map(|inner| TaggedChecked { inner, tag })
     }
 }
 
@@ -265,7 +270,10 @@ where
         let (tx, rx) = fmpsc::unbounded();
         let _ = self.set_inbox.unbounded_send((round, tx));
         (
-            TaggedSender { inner: self.sender.clone(), tag: round.to_be_bytes() },
+            TaggedSender {
+                inner: self.sender.clone(),
+                tag: round.to_be_bytes(),
+            },
             RoundReceiver { rx },
         )
     }
@@ -330,6 +338,7 @@ mod tests {
                     max_size: 1 << 20,
                     disconnect_on_block: true,
                     tracked_peer_sets: NonZeroUsize::new(1).unwrap(),
+                    max_peers_per_set: commonware_utils::NZUsize!(64),
                 },
                 peers.clone(),
             )
@@ -341,12 +350,15 @@ mod tests {
             let link = Link {
                 latency: Duration::from_millis(5),
                 jitter: Duration::from_millis(0),
-                success_rate: 1.0,
+                success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
             };
             for x in &peers {
                 for y in &peers {
                     if x != y {
-                        oracle.add_link(x.clone(), y.clone(), link.clone()).await.unwrap();
+                        oracle
+                            .add_link(x.clone(), y.clone(), link.clone())
+                            .await
+                            .unwrap();
                     }
                 }
             }
@@ -361,19 +373,35 @@ mod tests {
             b_tx.send(Recipients::One(a.clone()), tagged(7, b"deal"), false);
             let (from, buf) = round_rx.recv().await.expect("round inbox open");
             assert_eq!(from, b, "admitted frame keeps its authenticated sender");
-            assert_eq!(buf.as_ref(), b"deal", "tag must be stripped for the ceremony");
+            assert_eq!(
+                buf.as_ref(),
+                b"deal",
+                "tag must be stripped for the ceremony"
+            );
 
             // 2. Stray round, fetch-shaped: the responder's reply comes back re-tagged with
             //    the STRAY round's id, on the same channel.
-            b_tx.send(Recipients::One(a.clone()), tagged(9, b"fetch-shaped"), false);
+            b_tx.send(
+                Recipients::One(a.clone()),
+                tagged(9, b"fetch-shaped"),
+                false,
+            );
             let (from, buf) = b_rx.recv().await.expect("probe channel open");
             assert_eq!(from, a, "the reply comes from the reader's node");
-            assert_eq!(buf.as_ref(), tagged(9, b"served-9").as_ref(), "reply = stray tag ‖ responder bytes");
+            assert_eq!(
+                buf.as_ref(),
+                tagged(9, b"served-9").as_ref(),
+                "reply = stray tag ‖ responder bytes"
+            );
 
             // 3. Stray round, NOT fetch-shaped: consulted, refused, dropped (no reply) —
             //    then an active-round frame right behind it still flows to the inbox.
             b_tx.send(Recipients::One(a.clone()), tagged(9, b"drop-me"), false);
-            b_tx.send(Recipients::One(a.clone()), tagged(7, b"fetch-shaped"), false);
+            b_tx.send(
+                Recipients::One(a.clone()),
+                tagged(7, b"fetch-shaped"),
+                false,
+            );
             let (_, buf) = round_rx.recv().await.expect("round inbox open");
             assert_eq!(
                 buf.as_ref(),
@@ -384,7 +412,11 @@ mod tests {
             // 4. The completed-ceremony shape (the lone-straggler case): the round's
             //    receiver is dropped, so its OWN tag is stray traffic now — served.
             drop(round_rx);
-            b_tx.send(Recipients::One(a.clone()), tagged(7, b"fetch-shaped"), false);
+            b_tx.send(
+                Recipients::One(a.clone()),
+                tagged(7, b"fetch-shaped"),
+                false,
+            );
             let (_, buf) = b_rx.recv().await.expect("probe channel open");
             assert_eq!(
                 buf.as_ref(),

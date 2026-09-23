@@ -11,14 +11,14 @@ use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{Clock, Spawner};
-use futures::channel::mpsc;
-use futures::{FutureExt, StreamExt};
 use fp_core::{EpochStatus, FpSuite, Sharing};
 use fp_node::{evaluate_wire_with, FpNode};
+use futures::channel::mpsc;
+use futures::{FutureExt, StreamExt};
 
 use crate::frame::{
-    compress_point, peek_combine_epoch, peek_eval_header, peek_tag_rid, Frame, TAG_COMBINE, TAG_EVALUATE,
-    TAG_SHARDS, TAG_SIGN_ENTRY, TAG_SIGN_HANDLE,
+    compress_point, peek_combine_epoch, peek_eval_header, peek_tag_rid, Frame, TAG_COMBINE,
+    TAG_EVALUATE, TAG_SHARDS, TAG_SIGN_ENTRY, TAG_SIGN_HANDLE,
 };
 use crate::gather::{GatherRound, Membership, RequestKind};
 use crate::{Suite, Var};
@@ -36,7 +36,11 @@ pub(crate) struct GenView {
 }
 
 impl GenView {
-    pub(crate) fn new(sharing: Sharing<Var>, att_sharing: Sharing<Var>, members: &[(PublicKey, u32)]) -> Self {
+    pub(crate) fn new(
+        sharing: Sharing<Var>,
+        att_sharing: Sharing<Var>,
+        members: &[(PublicKey, u32)],
+    ) -> Self {
         Self {
             membership: Arc::new(Membership::new(&sharing, &att_sharing, members)),
             sharing: Arc::new(sharing),
@@ -118,10 +122,17 @@ impl<S, R, E> EvalActor<S, R, E> {
         pending.insert(rid, inbox);
         // Pin the LATEST generation of this epoch (an epoch present in `views` always has ≥ 1
         // generation — `InstallView` inserts before pruning, `RetireEpoch` removes the whole key).
-        let (&generation, view) = gens.iter().next_back().expect("epoch present ⇒ non-empty generation map");
+        let (&generation, view) = gens
+            .iter()
+            .next_back()
+            .expect("epoch present ⇒ non-empty generation map");
         let member = view.membership.contains(me);
-        let local = member.then(|| node.live_share_cloned(epoch, generation).ok()).flatten();
-        let local_att = member.then(|| node.live_att_share_cloned(epoch, generation).ok()).flatten();
+        let local = member
+            .then(|| node.live_share_cloned(epoch, generation).ok())
+            .flatten();
+        let local_att = member
+            .then(|| node.live_att_share_cloned(epoch, generation).ok())
+            .flatten();
         Some(RoundStart {
             rid,
             generation,
@@ -139,7 +150,10 @@ impl<S, R, E> EvalActor<S, R, E> {
     /// finalized epochs, so a just-installed rollover share whose `Finalize` hasn't applied yet
     /// would otherwise be erased before it could go Live. Returns the `(epoch, node_id)` pairs
     /// erased (the `DestructionAck` feed).
-    fn apply_verdicts(node: &mut FpNode<Suite>, verdicts: &BTreeMap<u32, EpochStatus>) -> Vec<(u32, u32)> {
+    fn apply_verdicts(
+        node: &mut FpNode<Suite>,
+        verdicts: &BTreeMap<u32, EpochStatus>,
+    ) -> Vec<(u32, u32)> {
         node.apply_status(|e| verdicts.get(&e).copied().unwrap_or(EpochStatus::Pending))
     }
 }
@@ -162,7 +176,11 @@ where
     pub fn start(
         context: E,
         config: EvalConfig<S, R>,
-    ) -> (EvalMailbox, CombineHandle<S, E>, mpsc::UnboundedReceiver<(u32, u32)>) {
+    ) -> (
+        EvalMailbox,
+        CombineHandle<S, E>,
+        mpsc::UnboundedReceiver<(u32, u32)>,
+    ) {
         let EvalConfig {
             sender,
             receiver,
@@ -177,8 +195,10 @@ where
             active_generations,
             seals,
         } = config;
-        let views =
-            BTreeMap::from([(epoch, BTreeMap::from([(0u32, GenView::new(sharing, att_sharing, &members))]))]);
+        let views = BTreeMap::from([(
+            epoch,
+            BTreeMap::from([(0u32, GenView::new(sharing, att_sharing, &members))]),
+        )]);
         // Erased-share feed — UNBOUNDED by contract: it carries at most ONE event per
         // (epoch, node) per process life (a share is erased exactly once), so depth is bounded
         // by the number of epochs the process ever holds. The receiver may be dropped (tests, a
@@ -220,8 +240,16 @@ where
             }
             .run()
         }));
-        let mailbox = EvalMailbox { tx: to_actor.clone() };
-        let handle = CombineHandle { sender, clock: context, need, timeout, to_actor };
+        let mailbox = EvalMailbox {
+            tx: to_actor.clone(),
+        };
+        let handle = CombineHandle {
+            sender,
+            clock: context,
+            need,
+            timeout,
+            to_actor,
+        };
         (mailbox, handle, erased_rx)
     }
 
@@ -581,7 +609,15 @@ where
             client,
             client_req_id,
         } = round;
-        let RoundStart { rid, generation, sharing, membership, local, me, .. } = start;
+        let RoundStart {
+            rid,
+            generation,
+            sharing,
+            membership,
+            local,
+            me,
+            ..
+        } = start;
         // Decode HERE, not on the actor loop. `Frame::Combine.points` is a `Vec<Point<Suite>>`,
         // so the codec decompresses and S2-subgroup-checks every point serially — and a peer
         // chooses that vector's length (bounded only by `MAX_POINTS` / the p2p frame cap). Doing
@@ -589,8 +625,15 @@ where
         // every peer's `"Q"` for the duration, which is the one thing this actor must never do.
         // A malformed batch just drops the round: the client's own deadline covers it, and the
         // inbox drop below deregisters us.
-        let Ok(Frame::Combine { points: blinded, .. }) = Frame::decode(raw.as_ref()) else {
-            tracing::debug!(rid, client_rid = client_req_id, "combine round dropped: undecodable point batch");
+        let Ok(Frame::Combine {
+            points: blinded, ..
+        }) = Frame::decode(raw.as_ref())
+        else {
+            tracing::debug!(
+                rid,
+                client_rid = client_req_id,
+                "combine round dropped: undecodable point batch"
+            );
             return;
         };
         let gathered = GatherRound {
@@ -613,7 +656,11 @@ where
         .run()
         .await;
         let reply = match gathered {
-            Ok(sigmas) => Frame::Combined { rid: client_req_id, sigmas }.encode(),
+            Ok(sigmas) => Frame::Combined {
+                rid: client_req_id,
+                sigmas,
+            }
+            .encode(),
             // Signal failure promptly so the client doesn't wait out its own deadline — but leave
             // a server-side breadcrumb first (the `Failed` frame carries no reason).
             Err(e) => {
@@ -641,7 +688,9 @@ mod tests {
         type A = EvalActor<(), (), ()>;
 
         let mut rng = StdRng::seed_from_u64(0xD4);
-        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"verdicts", 4).unwrap().dealt_key();
+        let dealt = LocalCommittee::<Suite>::generate(&mut rng, b"verdicts", 4)
+            .unwrap()
+            .dealt_key();
         let my_id = dealt.shares[0].index.get();
 
         let mut node = FpNode::<Suite>::new();
@@ -651,7 +700,10 @@ mod tests {
         // Epoch 1 goes Live; epoch 2 is ABSENT from the map (e.g. its Finalize hasn't
         // applied yet) → it must stay held (Pending), not be erased.
         let verdicts = BTreeMap::from([(1u32, EpochStatus::Live)]);
-        assert!(A::apply_verdicts(&mut node, &verdicts).is_empty(), "nothing may be erased");
+        assert!(
+            A::apply_verdicts(&mut node, &verdicts).is_empty(),
+            "nothing may be erased"
+        );
         assert!(node.is_live(1));
         assert!(!node.is_live(2), "missing verdict → Pending");
         assert!(node.node_id(2).is_ok(), "epoch 2 still held");
