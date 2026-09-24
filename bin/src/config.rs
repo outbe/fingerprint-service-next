@@ -89,6 +89,18 @@ pub struct NodeConfig {
     /// `mesh.committee_peers`, derived and never configured. Keep it stable for the life of this
     /// host's data directory; changing it orphans the existing store.
     pub index: usize,
+    /// **Per-host, both modes.** Cap on distinct identities at one p2p peer-set index
+    /// (default 64, [`crate::mesh::DEFAULT_MAX_PEERS_PER_SET`]).
+    ///
+    /// This is a REAL ceiling, not a hint: the transport panics on a peer set above it, and
+    /// [`Config::load`] rejects a value below this deployment's declared peer count so that
+    /// panic becomes a config error. It is also a memory knob — commonware preallocates each
+    /// p2p channel's inbound mailbox at `max_peers_per_set × quota.burst_size()`, about
+    /// 14 MiB of mailbox per peer per node — so raise it deliberately, with the RAM to match.
+    /// Every host should carry the same value; a host that sets it lower panics where its
+    /// peers do not.
+    #[serde(default = "NodeConfig::default_max_peers_per_set")]
+    pub max_peers_per_set: usize,
     /// **Seed mode only.** Deterministic seed for the committee's ed25519 identities.
     #[serde(default)]
     pub seed: Option<u64>,
@@ -245,6 +257,13 @@ pub struct SeedParams {
     pub light_nodes: usize,
 }
 
+impl NodeConfig {
+    /// Default `max_peers_per_set` — the one value, owned by [`crate::mesh`].
+    fn default_max_peers_per_set() -> usize {
+        crate::mesh::DEFAULT_MAX_PEERS_PER_SET
+    }
+}
+
 /// Which addressing mode a config selects. Chosen by the PRESENCE of `mesh { }` — nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityMode<'a> {
@@ -376,6 +395,9 @@ impl Config {
         // Committee shape: mode-aware, because `size`/`index` mean different things (and are
         // absent) under an explicit `mesh { }` block.
         cfg.validate_committee_index()?;
+        // A peer set above the cap PANICS inside the transport, so turn the operator-visible
+        // case — a mesh declared larger than the cap allows — into a load error instead.
+        cfg.validate_max_peers_per_set()?;
         // Reject a malformed scheme list here rather than at the first request.
         cfg.fingerprint.scheme_policy()?;
         // Reject an invalid calendar (epoch_len_secs not a positive multiple of 7) at load,
@@ -518,6 +540,29 @@ impl Config {
     /// there is nothing to check here: the committee size is `mesh.committee_peers.len()` (
     /// checked when the mesh is resolved) and `node.index` is storage identity, not a position
     /// in the committee.
+    /// `node.max_peers_per_set` must be non-zero and at least this deployment's declared peer
+    /// count (committee + light hosts). Both modes: the tracked p2p map is one set.
+    fn validate_max_peers_per_set(&self) -> anyhow::Result<()> {
+        let cap = self.node.max_peers_per_set;
+        if cap == 0 {
+            anyhow::bail!("node.max_peers_per_set must be >= 1");
+        }
+        let declared = match self.mesh.as_ref() {
+            Some(mesh) => mesh.committee_peers.len() + mesh.light_peers.len(),
+            None => match self.mode()? {
+                IdentityMode::Seed(seed) => seed.size + seed.light_nodes,
+                IdentityMode::Mesh(_) => 0,
+            },
+        };
+        if cap < declared {
+            anyhow::bail!(
+                "node.max_peers_per_set {cap} is below the {declared} peers this config \
+                 declares; the p2p transport panics on a peer set above the cap"
+            );
+        }
+        Ok(())
+    }
+
     fn validate_committee_index(&self) -> anyhow::Result<()> {
         let IdentityMode::Seed(seed) = self.mode()? else {
             return Ok(());
@@ -795,6 +840,47 @@ mod tests {
             err.contains("committee_peers"),
             "error should be path-qualified to the peer list, got: {err}"
         );
+    }
+
+    /// `node.max_peers_per_set` is a real ceiling — the transport panics above it — so a
+    /// config declaring more peers than the cap allows must fail at LOAD, not at the first
+    /// oversized peer set. The default admits a normal committee without being set at all.
+    #[test]
+    fn max_peers_per_set_must_cover_the_declared_peers() {
+        let with_cap = |cap: &str, extra: &str| {
+            format!(
+                "node {{ seed = 7, size = 4, index = 0, base_port = 29000{cap}{extra} }}\n\
+                 grpc {{ listen = \"127.0.0.1:53000\" }}\n"
+            )
+        };
+
+        // Defaulted: a 4-node committee plus 2 light slots is well inside 64.
+        let cfg: Config =
+            fp_config::load_str(&with_cap("", ", light_nodes = 2")).expect("parses");
+        assert_eq!(cfg.node.max_peers_per_set, crate::mesh::DEFAULT_MAX_PEERS_PER_SET);
+        cfg.validate_max_peers_per_set().expect("the default covers a small committee");
+
+        // Below the declared peer count (4 committee + 2 light = 6) ⇒ rejected by name.
+        let cfg: Config =
+            fp_config::load_str(&with_cap(", max_peers_per_set = 5", ", light_nodes = 2"))
+                .expect("parses");
+        let Err(e) = cfg.validate_max_peers_per_set() else {
+            panic!("a cap below the declared peers must be rejected")
+        };
+        let msg = e.to_string();
+        assert!(msg.contains("max_peers_per_set"), "got: {msg}");
+        assert!(msg.contains('6'), "the error must name the declared count, got: {msg}");
+
+        // Zero is rejected outright — it cannot become a `NonZeroUsize` for the transport.
+        let cfg: Config =
+            fp_config::load_str(&with_cap(", max_peers_per_set = 0", "")).expect("parses");
+        assert!(cfg.validate_max_peers_per_set().is_err(), "zero must be rejected");
+
+        // Raising it is allowed: that is the knob a bigger mesh with the RAM turns.
+        let cfg: Config =
+            fp_config::load_str(&with_cap(", max_peers_per_set = 1024", "")).expect("parses");
+        cfg.validate_max_peers_per_set().expect("a raised cap is accepted");
+        assert_eq!(cfg.node.max_peers_per_set, 1024);
     }
 
     /// A typo'd `mesh { }` key is likewise rejected rather than defaulted.
