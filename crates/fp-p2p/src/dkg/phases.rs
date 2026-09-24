@@ -39,7 +39,7 @@ const FETCH_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 /// How many deal re-sends fit in one phase 3 window: a dealer re-unicasts its `(pub, priv)`
 /// pair to each not-yet-acked player every `phase_timeout / DEAL_RESENDS_PER_PHASE` while it
 /// waits for acks. The p2p layer buffers nothing for a mailbox that is momentarily full
-/// (`fp_types::BACKLOG` is a silent-drop threshold) and buffers nothing for a peer whose
+/// (a full inbound mailbox is a silent-drop threshold) and buffers nothing for a peer whose
 /// round inbox isn't installed yet, so the one-shot phase 1 unicast can vanish; re-dealing
 /// is dup-safe (`Player::dealer_message` returns `Ok(None)` for a dealer it already
 /// processed, and phase 2 filters `done` dealers before buffering), byte-identical on the
@@ -410,7 +410,7 @@ where
 /// While waiting, the deal is **re-sent** to each not-yet-acked player every
 /// `phase_timeout / `[`DEAL_RESENDS_PER_PHASE`]: the phase 1 `(pub, priv)` unicast is
 /// one-shot and the p2p layer silently drops a frame at a full inbound mailbox
-/// (`fp_types::BACKLOG`) or an uninstalled round inbox, and a player whose deal vanished
+/// or an uninstalled round inbox, and a player whose deal vanished
 /// ends up in this log only as a *reveal* — too many of those (`> f`) make the log
 /// permanently unverifiable, and pinning such a log poisons the round for every retry.
 /// Re-sending is dup-safe and wire-identical (see the const's doc); the happy path exits

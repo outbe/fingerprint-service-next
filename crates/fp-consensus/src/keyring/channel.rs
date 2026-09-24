@@ -265,7 +265,8 @@ where
     /// id — with the reader.
     pub fn round(&mut self, round: u64) -> (TaggedSender<S>, RoundReceiver) {
         // UNBOUNDED: one round's DKG frames, already rate-bounded upstream by the p2p layer
-        // (`fp_types::DKG_QUOTA_PER_S` = 1024/s + `fp_types::BACKLOG` = 256 per channel) and
+        // (`fp_types::DKG_QUOTA_PER_S` = 1024/s, behind a bounded inbound mailbox that drops
+        // at capacity) and
         // drained for at most one round's phase deadlines before the inbox is swapped out.
         let (tx, rx) = fmpsc::unbounded();
         let _ = self.set_inbox.unbounded_send((round, tx));
