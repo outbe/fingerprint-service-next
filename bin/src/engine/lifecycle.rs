@@ -49,6 +49,14 @@ use fp_types::{Suite, FS_NAMESPACE, MAX_MSG, P2P_NAMESPACE};
 
 use crate::boot::{Artifacts, BootDecision};
 use crate::config::{AttesterSource, Config};
+
+/// This host's p2p peer-set cap, as the transport wants it. `Config::load` has already
+/// rejected zero and any value below the declared peer count, so the conversion cannot fail
+/// on a loaded config.
+fn max_peers_per_set(cfg: &Config) -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(cfg.node.max_peers_per_set)
+        .expect("node.max_peers_per_set is validated non-zero at config load")
+}
 use crate::fs_adapter::{FsBackendAdapter, SealReader};
 use crate::keyring_adapter::{CeremonyRound, EntrySigner, EvalSink, StrayTranscriptServer};
 use crate::light_sync;
@@ -375,7 +383,13 @@ impl Resolved {
             share_store,
         } = self;
         let quotas = ChannelQuotas::new();
-        let node_cfg = p2p.lookup_config(my_key.clone(), P2P_NAMESPACE, listen, MAX_MSG);
+        let node_cfg = p2p.lookup_config(
+            my_key.clone(),
+            P2P_NAMESPACE,
+            listen,
+            MAX_MSG,
+            max_peers_per_set(&core.cfg),
+        );
         let (mut node_net, mut node_oracle) = Network::new(core.ctx.child("node_net"), node_cfg);
         let _ = node_oracle.track(0, mesh);
         let channels = NodeChannels::register_all(&mut node_net, &quotas);
@@ -1579,7 +1593,13 @@ impl LightResolved {
             p2p,
         } = self;
         let quotas = ChannelQuotas::new();
-        let node_cfg = p2p.lookup_config(my_key, P2P_NAMESPACE, listen, MAX_MSG);
+        let node_cfg = p2p.lookup_config(
+            my_key,
+            P2P_NAMESPACE,
+            listen,
+            MAX_MSG,
+            max_peers_per_set(&core.cfg),
+        );
         let (mut net, mut oracle) = Network::new(core.ctx.child("light_net"), node_cfg);
         let _ = oracle.track(0, mesh);
         let LightChannels { eval, directory } = LightChannels::register(&mut net, &quotas);

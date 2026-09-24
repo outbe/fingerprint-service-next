@@ -28,25 +28,21 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
 
-/// Cap on distinct identities at one peer-set index (commonware 2026.9). The transport
-/// PANICS on a peer set that exceeds it, and the mesh's set is the live node directory,
-/// which grows as operators join — so this wants to be a ceiling, not today's membership.
+/// Default cap on distinct identities at one peer-set index (`node.max_peers_per_set`).
 ///
-/// It can no longer be set generously. 2026.9 dropped `Channels::register`'s explicit
-/// `backlog` argument and now PREALLOCATES each channel's inbound mailbox at
-/// `MAX_PEERS_PER_SET × quota.burst_size()`, summing them for the router's own mailbox. At
-/// 1024 that is `1024 × 11_584` slots ≈ 14 GiB of mailbox per process before a single frame
-/// arrives — four co-located nodes then OOM any 8 GiB-class host, CI runners included.
-/// 64 is the largest power of two that fits: ~900 MiB per node, ~3.6 GiB for a four-node
-/// cluster. 128 would be ~1.8 GiB per node and blow a 7 GiB runner again.
+/// The transport PANICS on a peer set that exceeds this, and the mesh's set is the live node
+/// directory, which grows as operators join — so it wants to be a ceiling, not today's
+/// membership. It can no longer be set generously by default. commonware 2026.9 dropped
+/// `Channels::register`'s explicit `backlog` argument and now PREALLOCATES each channel's
+/// inbound mailbox at `max_peers_per_set × quota.burst_size()`, summing them for the router's
+/// own mailbox. At 1024 that is `1024 × 11_584` slots ≈ 14 GiB of mailbox per process before a
+/// single frame arrives; four co-located nodes then OOM any 8 GiB-class host.
 ///
-/// The ceiling is therefore REAL now: a peer set above 64 panics the transport. Raising it
-/// means capping the quotas' burst (which is what `fp_types::BACKLOG` used to bound) in the
-/// same change, not editing this number alone.
-const MAX_PEERS_PER_SET: std::num::NonZeroUsize = match std::num::NonZeroUsize::new(64) {
-    Some(n) => n,
-    None => unreachable!(),
-};
+/// Measured on a four-node cluster, same test and host: 1024 peaks at 19.2 GiB, 64 at 6.0 GiB.
+/// 64 is the largest power of two that fits such a cluster on an 8 GiB-class host, so it is the
+/// default a small committee gets for free. A deployment with the RAM for a bigger mesh raises
+/// `node.max_peers_per_set`, budgeting ~14 MiB of mailbox per peer per node.
+pub const DEFAULT_MAX_PEERS_PER_SET: usize = 64;
 
 use anyhow::Context as _;
 use commonware_codec::DecodeExt as _;
@@ -238,10 +234,11 @@ impl P2pPolicy {
         namespace: &[u8],
         listen: SocketAddr,
         max_message_size: u32,
+        max_peers_per_set: std::num::NonZeroUsize,
     ) -> lookup::Config<ed25519::PrivateKey> {
         match self {
             Self::Local => {
-                lookup::Config::local(key, namespace, listen, MAX_PEERS_PER_SET, max_message_size)
+                lookup::Config::local(key, namespace, listen, max_peers_per_set, max_message_size)
             }
             Self::Mesh {
                 profile,
@@ -254,14 +251,14 @@ impl P2pPolicy {
                         key,
                         namespace,
                         listen,
-                        MAX_PEERS_PER_SET,
+                        max_peers_per_set,
                         max_message_size,
                     ),
                     MeshProfile::Local => lookup::Config::local(
                         key,
                         namespace,
                         listen,
-                        MAX_PEERS_PER_SET,
+                        max_peers_per_set,
                         max_message_size,
                     ),
                 };
@@ -913,6 +910,12 @@ fn is_loopback_ingress(ingress: &Ingress) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default cap, as a config-validated `NonZeroUsize` — what `Config::load` hands the
+    /// engine for a deployment that does not set `node.max_peers_per_set`.
+    fn test_max_peers() -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(DEFAULT_MAX_PEERS_PER_SET).expect("nonzero default")
+    }
 
     /// The mesh derivation is a **cross-process correctness invariant**: under
     /// `authenticated::lookup` a peer must be known, with the same key AND the same address, on
@@ -1629,7 +1632,7 @@ mod tests {
                 bypass_ip_check: true,
                 tuning,
             }
-            .lookup_config(key(), b"ns", listen, 1 << 20)
+            .lookup_config(key(), b"ns", listen, 1 << 20, test_max_peers())
         };
 
         // The defaults land regardless of profile: 128/s per IP, 256/s per subnet, 30 s cooldown.
@@ -1667,7 +1670,7 @@ mod tests {
 
         // …and the values the tuning does NOT govern stay the profile's own.
         let reference =
-            lookup::Config::recommended(key(), b"ns", listen, MAX_PEERS_PER_SET, 1 << 20);
+            lookup::Config::recommended(key(), b"ns", listen, test_max_peers(), 1 << 20);
         assert_eq!(tuned.dial_frequency, reference.dial_frequency);
         assert_eq!(tuned.block_duration, reference.block_duration);
         assert_eq!(tuned.handshake_timeout, reference.handshake_timeout);
