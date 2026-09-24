@@ -282,10 +282,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-profile
+      # --test-threads=1, as the multiprocess gate already does: `mesh_dns`'s three gates
+      # each spawn a full 4-node cluster, and libtest's default parallelism is the runner's
+      # core count, so two clusters run at once. Each is ~6 GiB of node processes, which
+      # OOM-kills a 7 GiB runner ~40s in (exit 143, "runner has received a shutdown signal",
+      # no test failure to point at). `mesh_mode` is a single test and passes either way; it
+      # carries the flag so the two lines cannot drift apart.
       - name: mesh_mode + mesh_dns (--ignored, ci profile)
         run: |
-          cargo test -p fp-bin --test mesh_mode --profile ci --locked -- --ignored --nocapture
-          cargo test -p fp-bin --test mesh_dns --profile ci --locked -- --ignored --nocapture
+          cargo test -p fp-bin --test mesh_mode --profile ci --locked -- --ignored --nocapture --test-threads=1
+          cargo test -p fp-bin --test mesh_dns --profile ci --locked -- --ignored --nocapture --test-threads=1
 
   # The PRODUCTION handshake profile. Deliberately manual: `recommended` admits one inbound
   # handshake per source IP per 5s, and four loopback nodes share one IP, so committee formation
