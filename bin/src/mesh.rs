@@ -30,9 +30,20 @@ use std::time::Duration;
 
 /// Cap on distinct identities at one peer-set index (commonware 2026.9). The transport
 /// PANICS on a peer set that exceeds it, and the mesh's set is the live node directory,
-/// which grows as operators join — so this is a generous ceiling rather than a bound
-/// derived from today's membership.
-const MAX_PEERS_PER_SET: std::num::NonZeroUsize = match std::num::NonZeroUsize::new(1024) {
+/// which grows as operators join — so this wants to be a ceiling, not today's membership.
+///
+/// It can no longer be set generously. 2026.9 dropped `Channels::register`'s explicit
+/// `backlog` argument and now PREALLOCATES each channel's inbound mailbox at
+/// `MAX_PEERS_PER_SET × quota.burst_size()`, summing them for the router's own mailbox. At
+/// 1024 that is `1024 × 11_584` slots ≈ 14 GiB of mailbox per process before a single frame
+/// arrives — four co-located nodes then OOM any 8 GiB-class host, CI runners included.
+/// 64 is the largest power of two that fits: ~900 MiB per node, ~3.6 GiB for a four-node
+/// cluster. 128 would be ~1.8 GiB per node and blow a 7 GiB runner again.
+///
+/// The ceiling is therefore REAL now: a peer set above 64 panics the transport. Raising it
+/// means capping the quotas' burst (which is what `fp_types::BACKLOG` used to bound) in the
+/// same change, not editing this number alone.
+const MAX_PEERS_PER_SET: std::num::NonZeroUsize = match std::num::NonZeroUsize::new(64) {
     Some(n) => n,
     None => unreachable!(),
 };
