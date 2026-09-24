@@ -28,9 +28,9 @@ too: the FS-plane ids moved down. Old → new, one line each:
 
 ## 1. P2P channels
 
-Constants, quotas, `MAX_MSG` (1 MiB) and `BACKLOG` (256) all live in one block
-in `crates/fp-types/src/lib.rs` (ids `:31-64`, framing `:66-75`, quotas
-`:77-100`). Registration happens exactly twice, both in
+Constants, quotas and `MAX_MSG` (1 MiB) all live in one block in
+`crates/fp-types/src/lib.rs` (ids `:31-64`, framing `:66-67`, quotas
+`:68-102`). Registration happens exactly twice, both in
 `bin/src/engine/channels.rs`: `NodeChannels::register_all` (a full node — all
 eight) and `LightChannels::register` + `drain_fs_plane` (a light node —
 Evaluate + directory, plus the five FS-plane drain sinks).
@@ -84,21 +84,25 @@ priv) / `A`(player ack) / `L`(signed log) / `Q`(fetch-by-digest request) /
 its own channel (`EvalActor::run` for 1, `dkg_reader` for 0), so the letter
 spaces are disjoint by construction.
 
-### Quota and BACKLOG semantics (verified against commonware-p2p 2026.7.0)
+### Quota and mailbox semantics (verified against commonware-p2p 2026.9.0)
 
-What actually happens at the limits, per the `authenticated::lookup` peer
-actor (`commonware-p2p-2026.7.0/src/authenticated/lookup/actors/peer/actor.rs`,
-receive handler):
+A channel's quota is both its rate and its size. 2026.7 took the mailbox
+capacity as an argument to `Channels::register` — a flat `fp_types::BACKLOG` of
+256 — and 2026.9 removed that argument, deriving the capacity as
+`node.max_peers_per_set x quota.burst_size()` and PREALLOCATING it. So the
+eval channel's mailbox is `64 x 10_000` slots, not 256, and raising a quota now
+raises resident memory on every node (see `fp_bin::mesh::DEFAULT_MAX_PEERS_PER_SET`).
+The behaviour at the limits is unchanged:
 
 - **Quota exceeded** (per peer, per channel): the peer's receive loop
   `sleep`s until the rate limiter admits the frame — inbound from that one
   connection stalls (all channels of that peer, since one loop reads the
   connection). Backpressure at the transport, no drop.
-- **BACKLOG full** (256 queued frames a registered channel's owner hasn't
-  drained): the frame is **silently dropped** — not blocked, not a
+- **Mailbox full** (that many queued frames a registered channel's owner
+  hasn't drained): the frame is **silently dropped** — not blocked, not a
   disconnect. The channel mailbox is an unreliable bounded mailbox whose
   overflow policy rejects (`UnreliablePolicy for Inbound` returns `false`,
-  `.../lookup/channels.rs`), and the source comments the intent: "We
+  `.../authenticated/channels.rs`), and the source comments the intent: "We
   intentionally drop messages when the application buffer is full rather
   than blocking" (blocking would also stall Ping processing and kill the
   connection).

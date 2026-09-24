@@ -2,7 +2,7 @@
 //! retired note at the end of `bin/tests/restart.rs` documented as impossible: a 4-node
 //! `node-full` cluster with an aggressive `reshare_interval_blocks` used to fail its first
 //! reshare round inside the ceremony (`player finalize: DkgFailed`, typically a dropped priv
-//! frame — `fp_types::BACKLOG` drops silently at a full mailbox), and then EVERY retry failed
+//! frame — the p2p layer drops silently at a full inbound mailbox), and then EVERY retry failed
 //! with `could not fetch N agreed dealer log(s)`: `AgreeQualifiedLogs` had pinned the round's
 //! qualified set forever (S6), but the signed dealer logs behind those digests lived only in
 //! the failed attempt's round memory and its serve-grace window — after the attempt returned

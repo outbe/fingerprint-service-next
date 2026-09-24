@@ -167,7 +167,8 @@ pub enum RoundError {
 /// answers only the fixed-33-byte fetch-request frame, from the durable round store — the
 /// shape check runs before any disk read). Total inbound rate is already quota-bounded
 /// upstream by the DKG channel's ingress limit (`fp_types::DKG_QUOTA_PER_S` = 1024/s per
-/// peer + `fp_types::BACKLOG`), which bounds the responder's disk reads exactly as it
+/// peer, behind the channel's bounded inbound mailbox), which bounds the responder's disk
+/// reads exactly as it
 /// bounds ceremony traffic.
 ///
 /// Like every seam here, it speaks raw bytes only (the frame codec is fp-p2p's), so the

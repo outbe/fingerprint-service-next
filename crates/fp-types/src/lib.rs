@@ -65,20 +65,22 @@ pub const FS_BROADCAST_CHANNEL: u64 = 7;
 
 /// Maximum authenticated-p2p frame size (1 MiB).
 pub const MAX_MSG: u32 = 1 << 20;
-/// Per-channel inbound mailbox capacity — a DROP threshold, not backpressure (verified
-/// against commonware-p2p 2026.7, `authenticated/lookup`): each registered channel gets a
-/// bounded mailbox of this size; the peer actor enqueues inbound frames non-blocking and
-/// the channel's overflow policy rejects at capacity (`Inbound::handle` returns `false`),
-/// so a frame arriving at a full mailbox is silently discarded — deliberate upstream, as
-/// blocking would stall the same read loop that services keep-alive pings. The per-channel
-/// quota (below) is the actual backpressure: exceeding it sleeps that peer's read loop.
-pub const BACKLOG: usize = 256;
-
 // ----- Per-channel inbound quotas, messages/second (shared across the binaries; MUST match).
 // Differentiated per channel (alto validator/main.rs style): the request-driven DKG and the hot
 // OPRF Evaluate path stay high; the always-on FS-consensus channels get lower steady quotas so a
 // flood on one channel can't starve the Simplex timers. `NonZeroU32` so binaries can feed
-// `Quota::per_second` directly. -----
+// `Quota::per_second` directly.
+//
+// Each value is a rate AND a size. `Quota::per_second(n)` bursts `n`, and commonware-p2p
+// 2026.9 sizes every channel's inbound mailbox at `node.max_peers_per_set x burst`,
+// PREALLOCATED (2026.7 took the capacity as an argument instead — a flat 256 — which is why
+// these numbers used to cost nothing). That mailbox is a DROP threshold, not backpressure:
+// the peer actor enqueues non-blocking and the overflow policy rejects at capacity
+// (`Inbound::handle` returns `false`), so a frame arriving at a full mailbox is silently
+// discarded — deliberate upstream, as blocking would stall the same read loop that services
+// keep-alive pings. The quota is the actual backpressure: exceeding it sleeps that peer's
+// read loop. Raising one of these raises resident memory on every node; see
+// `fp_bin::mesh::DEFAULT_MAX_PEERS_PER_SET` for the measurements. -----
 
 use std::num::NonZeroU32;
 
