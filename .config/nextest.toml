@@ -16,3 +16,18 @@ test-threads = "num-cpus"
 
 [profile.ci.junit]
 path = "junit.xml"
+
+# The cluster e2e gates. Each one brings up a multi-node network and runs for
+# minutes, so both of `ci`'s settings are wrong here: a retry would triple a
+# six-minute job, and the 5-minute default kill inherited from `default` would
+# terminate a perfectly healthy run.
+[profile.e2e]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "10m", terminate-after = 2 }
+# These tests bind fixed ports and share a loopback address; they were run
+# with --test-threads=1 under cargo test and must stay serial.
+test-threads = 1
+
+[profile.e2e.junit]
+path = "junit.xml"
