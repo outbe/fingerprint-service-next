@@ -30,3 +30,8 @@ blst = "0.3.13"
 # Only to implement `commonware_utils::Faults` for the tests' Byzantine log-crafting model
 # (the trait's method signature names `num_traits::ToPrimitive`).
 num-traits = "0.2"
+
+# Inherit [workspace.lints]. Without this the table at the workspace root
+# applies to nothing.
+[lints]
+workspace = true

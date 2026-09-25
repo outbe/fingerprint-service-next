@@ -29,3 +29,8 @@ thiserror.workspace = true
 [dev-dependencies]
 fp-canonical = { path = "../fp-canonical" }
 serde_json.workspace = true # the vendored epoch-entry parity fixture (tests/epoch_entry_parity.rs)
+
+# Inherit [workspace.lints]. Without this the table at the workspace root
+# applies to nothing.
+[lints]
+workspace = true

@@ -1,0 +1,80 @@
+# cargo-deny configuration. Run locally with `cargo deny check`.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+# Each entry needs a reason and, where one exists, the upgrade that retires
+# it. An ignore without a reason is indistinguishable from an oversight.
+ignore = []
+
+[bans]
+# Warn first: the duplicate-version count here is inherited from upstream
+# graphs we do not pick versions in. Promote to deny after reading a report.
+multiple-versions = "warn"
+# The real target is a PUBLISHED `version = "*"`; an intra-workspace path dep
+# has no version requirement by design, and `allow-wildcard-paths` exempts
+# only crates marked `publish = false`.
+wildcards = "warn"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+  # rustls is the TLS stack here. An openssl arriving transitively means
+  # something pulled in native-tls, which drags a C dependency and a second
+  # TLS implementation along with it.
+  { name = "openssl" },
+  { name = "openssl-sys" },
+]
+skip = []
+skip-tree = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# This project is GPL-3.0-only, which makes the list below a GPL-3
+# COMPATIBILITY list rather than a "permissive licences we like" list.
+# MPL-2.0 is compatible via MPL 2.0 section 3.3, except for a file
+# stamped "Incompatible With Secondary Licenses" — which cargo-deny
+# cannot see, so a new MPL crate is worth a glance at its headers.
+# Deliberately absent: GPL-2.0-only, AGPL-3.0-*, CDDL-*, EPL-*,
+# BSD-4-Clause, SSPL-*, BUSL-*, Elastic-2.0.
+private = { ignore = true }
+unused-allowed-license = "warn"
+allow = [
+  "GPL-3.0-only",
+  "MIT",
+  "MIT-0",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-1-Clause",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "0BSD",
+  "CC0-1.0",
+  "ISC",
+  "Unlicense",
+  "Unicode-3.0",
+  "Zlib",
+  "CDLA-Permissive-2.0",
+  "MPL-2.0",
+  "LGPL-2.1-or-later",
+  "LicenseRef-rustls-webpki",
+]
+exceptions = []
+
+[[licenses.clarify]]
+name = "rustls-webpki"
+expression = "LicenseRef-rustls-webpki"
+license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
+
+[sources]
+unknown-registry = "deny"
+# A git dependency is code no registry yanked, no advisory database indexes
+# and no review gate saw. Listing the hosts makes adding one a decision.
+unknown-git = "deny"
+allow-git = [
+  # the Poseidon2 implementation shared with the chain, tagged.
+  "https://github.com/psonet/pso-poseidon",
+]

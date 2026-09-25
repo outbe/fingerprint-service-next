@@ -10,3 +10,8 @@ thiserror.workspace = true
 
 [dev-dependencies]
 hex.workspace = true
+
+# Inherit [workspace.lints]. Without this the table at the workspace root
+# applies to nothing.
+[lints]
+workspace = true

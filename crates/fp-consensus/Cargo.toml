@@ -51,3 +51,8 @@ ark-bn254.workspace = true
 # The reshare test stands up `node_serve` over an `FpNode` keyring.
 fp-node = { path = "../fp-node" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Inherit [workspace.lints]. Without this the table at the workspace root
+# applies to nothing.
+[lints]
+workspace = true

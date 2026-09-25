@@ -63,3 +63,8 @@ pilota = "0.13"
 # deterministic runtime + simulated p2p network, and call the gRPC service directly.
 commonware-runtime = { version = "2026.9.0", features = ["test-utils"] }
 volo-grpc = "0.12"
+
+# Inherit [workspace.lints]. Without this the table at the workspace root
+# applies to nothing.
+[lints]
+workspace = true
