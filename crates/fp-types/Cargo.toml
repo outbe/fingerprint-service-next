@@ -15,3 +15,8 @@ fp-core = { path = "../fp-core" }
 # exactly that reason.)
 commonware-codec.workspace = true
 bytes = "1"
+
+# Inherit [workspace.lints]. Without this the table at the workspace root
+# applies to nothing.
+[lints]
+workspace = true

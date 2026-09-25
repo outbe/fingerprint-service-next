@@ -58,3 +58,8 @@ k256.workspace = true
 
 [build-dependencies]
 volo-build = "0.12"
+
+# Inherit [workspace.lints]. Without this the table at the workspace root
+# applies to nothing.
+[lints]
+workspace = true

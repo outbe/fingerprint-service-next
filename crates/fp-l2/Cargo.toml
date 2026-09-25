@@ -41,3 +41,8 @@ fp-types = { path = "../fp-types" }
 ark-bn254.workspace = true
 volo-grpc = "0.12"
 pilota = "0.13"
+
+# Inherit [workspace.lints]. Without this the table at the workspace root
+# applies to nothing.
+[lints]
+workspace = true

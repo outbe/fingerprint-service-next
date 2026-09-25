@@ -16,3 +16,8 @@ pilota = "0.13"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
+
+# Inherit [workspace.lints]. Without this the table at the workspace root
+# applies to nothing.
+[lints]
+workspace = true
