@@ -253,6 +253,9 @@ pub struct Configured {
 impl Configured {
     /// Enter the chain: start the boot stopwatch over a loaded config.
     pub fn new(ctx: Ctx, cfg: Config) -> Self {
+        if let Some(metrics) = &cfg.metrics {
+            crate::telemetry::spawn(&ctx, metrics.listen);
+        }
         Self {
             core: Core {
                 ctx,

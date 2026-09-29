@@ -327,6 +327,14 @@ pub struct GrpcConfig {
     pub listen: SocketAddr,
 }
 
+/// The Prometheus scrape listener.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsConfig {
+    /// `host:port` serving `GET /metrics`.
+    pub listen: SocketAddr,
+}
+
 /// Tracing verbosity.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
