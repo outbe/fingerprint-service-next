@@ -63,6 +63,7 @@ committee { combine_timeout_ms, ... }
 dedup     { enabled, genesis_secs, block_interval_secs, ... }   # genesis_secs: EVERY node (epochs count from it); the rest node-full only
 fingerprint { financial_institution_id_schemes = ["dbc", "aba"] }
 grpc      { listen = "0.0.0.0:PORT" }
+metrics   { listen = "127.0.0.1:PORT" }                         # optional: Prometheus GET /metrics, unauthenticated
 log       { level = "info" }
 ```
 
@@ -275,8 +276,9 @@ same `committee_fp`; a host that differs is the one with the divergent list.
 - **Failover** — the `N3f1` survive-one-fault behavior is already proven at the process level
   by `bin/tests/throughput.rs` (kill-one-of-five keeps serving) and `bin/tests/multiprocess.rs`
   (cross-node dedup/seal survives a node loss); a deployment-level drill is an operator step.
-- **Metrics/Prometheus** endpoint and **mTLS** at the public edge (the code has a `tls` feature +
-  `serve_mtls`; provision certs) — later milestones.
+- **Prometheus scrape config and alert rules** for the optional `metrics { }` endpoint.
+- **mTLS** at the public edge (the code has a `tls` feature + `serve_mtls`; provision certs) —
+  a later milestone.
 
 ### Still not solved by mesh mode
 
