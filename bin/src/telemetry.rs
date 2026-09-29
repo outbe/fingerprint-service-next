@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use commonware_runtime::{Metrics, Spawner as _, Supervisor as _};
+use commonware_runtime::{Clock as _, Metrics, Spawner as _, Supervisor as _};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tracing::{info, warn};
@@ -15,6 +15,11 @@ use crate::engine::channels::Ctx;
 const MAX_REQUEST: usize = 4 * 1024;
 /// Per-connection deadline for reading the request and writing the response.
 const CONN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Deadline for the request head alone: connections are served one at a time, so a client
+/// that connects and never sends must not hold the loop for the whole `CONN_TIMEOUT`.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+/// Pause after a failed `accept()` (e.g. EMFILE), which otherwise fails again immediately.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// `TcpListener::bind` skips `SO_REUSEADDR`, and every scrape leaves a `TIME_WAIT` socket on
 /// the port, so a node restarted under monitoring could not rebind without it.
@@ -47,6 +52,7 @@ pub fn spawn(context: &Ctx, addr: SocketAddr) {
                 Ok(v) => v,
                 Err(e) => {
                     warn!("metrics: accept: {e}");
+                    ctx.sleep(ACCEPT_BACKOFF).await;
                     continue;
                 }
             };
@@ -61,23 +67,10 @@ pub fn spawn(context: &Ctx, addr: SocketAddr) {
 
 /// Read one request, answer it, drop the connection (`Connection: close`).
 async fn serve_one<M: Metrics>(mut stream: TcpStream, metrics: &M) {
-    let mut buf = Vec::with_capacity(256);
-    let mut chunk = [0u8; 512];
-    loop {
-        match stream.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_REQUEST {
-                    break;
-                }
-            }
-            Err(e) => {
-                warn!("metrics: read: {e}");
-                return;
-            }
-        }
-    }
+    let Ok(buf) = tokio::time::timeout(REQUEST_TIMEOUT, read_head(&mut stream)).await else {
+        return;
+    };
+    let Some(buf) = buf else { return };
 
     let head = String::from_utf8_lossy(&buf);
     let mut parts = head.split_whitespace();
@@ -106,6 +99,27 @@ async fn serve_one<M: Metrics>(mut stream: TcpStream, metrics: &M) {
         return;
     }
     let _ = stream.flush().await;
+}
+
+/// Read until the end of the request head, capped at `MAX_REQUEST`; `None` on a read error.
+async fn read_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 512];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) => return Some(buf),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_REQUEST {
+                    return Some(buf);
+                }
+            }
+            Err(e) => {
+                warn!("metrics: read: {e}");
+                return None;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -153,6 +167,33 @@ mod tests {
                 other.starts_with("HTTP/1.1 404"),
                 "unknown path 404s: {other:.40}"
             );
+        });
+    }
+
+    #[test]
+    fn a_silent_client_does_not_stall_the_next_scrape() {
+        let cfg = commonware_runtime::tokio::Config::default();
+        commonware_runtime::tokio::Runner::new(cfg).start(|ctx| async move {
+            let probe = TcpListener::bind("127.0.0.1:0").await.expect("probe bind");
+            let addr = probe.local_addr().expect("addr");
+            drop(probe);
+            spawn(&ctx, addr);
+
+            let mut silent = None;
+            for _ in 0..50 {
+                if let Ok(s) = TcpStream::connect(addr).await {
+                    silent = Some(s);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let _silent = silent.expect("metrics endpoint accepted");
+
+            let body = tokio::time::timeout(Duration::from_secs(3), scrape(addr, "/metrics"))
+                .await
+                .expect("a scrape queued behind a silent client must finish within 3 s")
+                .expect("scrape");
+            assert!(body.starts_with("HTTP/1.1 200 OK"), "200, got: {body:.40}");
         });
     }
 
