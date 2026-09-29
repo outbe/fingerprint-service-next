@@ -78,6 +78,7 @@ const BASE: ClusterOpts = ClusterOpts {
     // The statically provisioned attester list (`attesters.addresses`) — this gate is not
     // about where the set comes from. The L2 read is exercised by `multiprocess.rs`.
     l2_rpc_port: None,
+    metrics_base: None,
 };
 
 /// A per-test pair of directories: `cfg` holds the configs + logs, `storage` is `FP_STORAGE_DIR`.
