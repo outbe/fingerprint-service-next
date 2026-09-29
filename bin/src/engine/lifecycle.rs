@@ -28,6 +28,7 @@ use anyhow::Context as _;
 use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
 use commonware_p2p::authenticated::lookup::{self, Network};
 use commonware_p2p::{Address, AddressableManager};
+use commonware_runtime::telemetry::metrics::{Gauge, MetricsExt as _};
 use commonware_runtime::{Clock, Handle, Spawner, Supervisor};
 use commonware_utils::ordered::{Map, Set};
 use futures::channel::mpsc;
@@ -171,6 +172,8 @@ struct Core {
     ctx: Ctx,
     cfg: Config,
     boot_start: Instant,
+    /// `node_serving`: flipped alongside the gRPC health. Dropping it unregisters the metric.
+    serving: Gauge,
 }
 
 impl Core {
@@ -256,11 +259,16 @@ impl Configured {
         if let Some(metrics) = &cfg.metrics {
             crate::telemetry::spawn(&ctx, metrics.listen);
         }
+        let serving = ctx.child("node").gauge(
+            "serving",
+            "1 while this node serves gRPC, 0 while booting or halted",
+        );
         Self {
             core: Core {
                 ctx,
                 cfg,
                 boot_start: Instant::now(),
+                serving,
             },
         }
     }
@@ -1559,6 +1567,7 @@ impl Serving {
         // dedup when it is enabled, so its health name stays NOT_SERVING otherwise.
         let health = fp_grpc::HealthReporter::full();
         health.set(fp_grpc::health::OVERALL, true);
+        core.serving.set(1);
         health.set(fp_grpc::health::V1_COMPUTE, true);
         if core.cfg.dedup.enabled {
             health.set(fp_grpc::health::V2_FINGERPRINT, true);
@@ -1571,6 +1580,7 @@ impl Serving {
             result = server => {
                 // The server returned on its own (bind failure / fatal transport error).
                 health.set_all(false);
+                core.serving.set(0);
                 ordered_teardown(fs_engine_handles, net_handles);
                 result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))
             },
@@ -1579,6 +1589,7 @@ impl Serving {
                 // in-flight Watch streams one bounded beat to flush the NOT_SERVING update
                 // before their transport dies with the process (see `HEALTH_FLUSH_GRACE`).
                 health.set_all(false);
+                core.serving.set(0);
                 core.ctx.sleep(HEALTH_FLUSH_GRACE).await;
                 ordered_teardown(fs_engine_handles, net_handles);
                 Err(BootError::PlaneClosed(anyhow::anyhow!(
@@ -1922,11 +1933,13 @@ impl LightServing {
         // SERVICE_UNKNOWN rather than a false NOT_SERVING.
         let health = fp_grpc::HealthReporter::compute_only();
         health.set(fp_grpc::health::OVERALL, true);
+        core.serving.set(1);
         health.set(fp_grpc::health::V1_COMPUTE, true);
         let result = fp_grpc::serve_compute(core.cfg.grpc.listen, service, health.clone()).await;
         // The server only returns on failure; flip health all the same in case a straggling
         // Watch stream outlives it by a beat.
         health.set_all(false);
+        core.serving.set(0);
         ordered_teardown(Vec::new(), net_handles);
         result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))
     }
@@ -1958,5 +1971,23 @@ mod tests {
             back.chain().nth(1).unwrap().to_string(),
             "mount is read-only"
         );
+    }
+
+    #[test]
+    fn a_configured_node_reports_not_serving() {
+        use commonware_runtime::{Metrics as _, Runner as _};
+        let cfg: crate::config::Config = fp_config::load_str(
+            "node { seed = 7, size = 4, index = 0, base_port = 18100 }\n\
+             grpc { listen = \"127.0.0.1:18000\" }\n",
+        )
+        .unwrap();
+        commonware_runtime::tokio::Runner::default().start(|ctx| async move {
+            let configured = super::Configured::new(ctx, cfg);
+            let dump = configured.core.ctx.encode();
+            assert!(
+                dump.lines().any(|l| l == "node_serving 0"),
+                "a booting node must export node_serving 0, got:\n{dump}"
+            );
+        });
     }
 }
