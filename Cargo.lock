@@ -3716,7 +3716,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -3770,8 +3770,8 @@ dependencies = [
 
 [[package]]
 name = "pso-poseidon"
-version = "0.4.0"
-source = "git+https://github.com/psonet/pso-poseidon?tag=v0.4.0#14fbb4616af90189a38b50449e026b7f5762f74b"
+version = "0.5.0"
+source = "git+https://github.com/psonet/pso-poseidon?tag=v0.5.0#48e0f9a7f1d8bd3b5ea6592a22fc6642451c4a02"
 dependencies = [
  "ark-bn254",
  "ark-ff",
