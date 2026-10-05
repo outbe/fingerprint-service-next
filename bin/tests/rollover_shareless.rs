@@ -71,8 +71,10 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("fp-ro-shareless-{}", std::process::id()));
+    /// `tag` keeps the two gates in this binary (one process, run in parallel) apart.
+    fn new(tag: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("fp-ro-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (cfg, storage) = (root.join("cfg"), root.join("storage"));
         std::fs::create_dir_all(&cfg).unwrap();
@@ -121,7 +123,18 @@ async fn try_fp(client: &FingerprintServiceClient, settle: u64) -> Option<Vec<u8
 /// Poll node 0 until `settlement`'s epoch answers, or give up. Exits on first success, so a
 /// healthy cluster pays only what it needs.
 async fn fp_until(opts: &ClusterOpts, settlement: u64, tries: usize) -> Option<Vec<u8>> {
-    let client = opts.client(0);
+    fp_until_on(opts, 0, settlement, tries).await
+}
+
+/// [`fp_until`] through node `i`'s own front door — the restarted node's, when the question
+/// is whether THAT node can drive a compute for the epoch.
+async fn fp_until_on(
+    opts: &ClusterOpts,
+    i: usize,
+    settlement: u64,
+    tries: usize,
+) -> Option<Vec<u8>> {
+    let client = opts.client(i);
     for _ in 0..tries {
         if let Some(f) = try_fp(&client, settlement).await {
             return Some(f);
@@ -162,7 +175,7 @@ fn log_since(dir: &Path, i: usize, from: usize) -> String {
 #[ignore = "heavy multi-process e2e: spawns N node-full processes and rides a real epoch \
             boundary; run with --ignored"]
 async fn a_rolled_epoch_without_a_local_share_relays_instead_of_serving() {
-    let s = Scratch::new();
+    let s = Scratch::new("shareless");
     let genesis = common::now_secs();
     let opts = ClusterOpts {
         genesis_secs: genesis,
@@ -242,7 +255,74 @@ async fn a_rolled_epoch_without_a_local_share_relays_instead_of_serving() {
         f_next2, f_next,
         "epoch 1's fingerprint drifted across the restart"
     );
+    // …and RelayOnly means what it says: the shareless node itself still drives the compute,
+    // gathering from the members that hold shares. Without an installed view it answers
+    // "no committee serving epoch 1" instead.
+    let f_relayed = fp_until_on(&opts, SHARELESS, settle_next, 300)
+        .await
+        .expect("the shareless node must relay epoch 1 through the committee");
+    assert_eq!(f_relayed, f_next, "a relayed compute must match the served one");
     cluster.assert_all_running("after the shareless restart");
+
+    let _ = std::fs::remove_dir_all(s.cfg.parent().unwrap());
+}
+
+/// The restart incident itself: a node restarted after a rollover, its epoch-1 share INTACT
+/// on disk. The boot decision used to walk only the boot set (`[0]`), so the share was never
+/// read back and epoch 1 got no view — the restarted node answered every epoch-1 compute
+/// with "no committee serving epoch 1" until the epoch expired. It must rejoin epoch 1 from
+/// disk and come back `Live`, serving it through its own front door.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "heavy multi-process e2e: spawns N node-full processes and rides a real epoch \
+            boundary; run with --ignored"]
+async fn a_restart_after_rollover_rejoins_the_rolled_epoch_from_disk() {
+    let s = Scratch::new("rejoin");
+    let genesis = common::now_secs();
+    let opts = ClusterOpts {
+        genesis_secs: genesis,
+        seed: 62,
+        base_port: 29_700,
+        grpc_base: 53_700,
+        client_name: "fp-ro-rejoin",
+        ..BASE
+    };
+    let mut cluster = common::spawn_cluster_in(&s.cfg, &opts, Some(&s.storage));
+
+    let settle_next = genesis + RO_EPOCH_LEN; // epoch 1 — the rollover target
+    fp_until(&opts, genesis, 2400)
+        .await
+        .expect("cluster never booted (gen-0 DKG)");
+    let f_next = fp_until(&opts, settle_next, 1200)
+        .await
+        .expect("epoch 1 never rolled in");
+    assert!(
+        !s.share_files(SHARELESS, 1).is_empty(),
+        "node {SHARELESS} must hold an epoch-1 share after the roll"
+    );
+
+    // Restart with every share left in place.
+    let log_mark = common::read_log(&s.cfg, &format!("node{SHARELESS}")).len();
+    cluster.kill_one(SHARELESS);
+    let child = common::respawn_full_node(&s.cfg, &opts, SHARELESS, Some(&s.storage));
+    cluster.replace(SHARELESS, child);
+
+    // THE GATE: epoch 1 is served by the restarted node, through its own front door.
+    let f_after = fp_until_on(&opts, SHARELESS, settle_next, 600)
+        .await
+        .expect(
+            "the restarted node must serve epoch 1 from its on-disk share — \
+             \"no committee serving epoch 1\" is the incident this gate exists for",
+        );
+    assert_eq!(f_after, f_next, "epoch 1's fingerprint drifted across the restart");
+    assert!(
+        log_contains_within(&s.cfg, SHARELESS, log_mark, "1: Live", 600).await,
+        "node {SHARELESS} must hold epoch 1 Live after rejoining it from disk"
+    );
+    assert!(
+        !log_since(&s.cfg, SHARELESS, log_mark).contains("1: RelayOnly"),
+        "node {SHARELESS} held its epoch-1 share on disk, yet came back RelayOnly for it"
+    );
+    cluster.assert_all_running("after the rejoin restart");
 
     let _ = std::fs::remove_dir_all(s.cfg.parent().unwrap());
 }
