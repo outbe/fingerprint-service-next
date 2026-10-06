@@ -33,6 +33,13 @@
 //! halt halts the whole boot. A rejoined epoch also stops the driver's "RESTART GAP" log from
 //! firing: the epoch is recovered *and* this process now holds its chain.
 //!
+//! The same rule also covers every **rolled-over** epoch the recovered directory still holds
+//! in-window ([`BootDecision::restore_epochs`]) — the boot set alone is `[0]`, so without this a
+//! restart after a rollover never read the later epoch's share back. One difference: a
+//! rolled-over epoch with a directory record but no share file is
+//! [`shareless`](BootDecision::shareless) (RelayOnly), not a halt — the rest of the committee
+//! ran that rollover and serves it.
+//!
 //! # The expiry ordering
 //!
 //! [`Expiry::expiry_action`] is the S4 forward-secrecy erase, and its whole content is an
@@ -413,7 +420,9 @@ impl RejoinEpoch {
 
 /// The WHOLE-boot decision: [`BootPlan::decide`] lifted over the boot set (the engine
 /// computes it once via [`schedule::boot_epochs`] and reuses it here, for the keyring
-/// driver, and for the directory-server bridge).
+/// driver, and for the directory-server bridge) AND over every later epoch the recovered
+/// directory still holds in-window — the rolled-over epochs (see
+/// [`BootDecision::restore_epochs`]).
 pub struct BootDecision {
     /// In-window epochs with NEITHER artifact — exactly [`schedule::partition_boot_epochs`]'
     /// `to_dkg` half: the gen-0 ceremonies the keyring driver's boot half still owes. This node
@@ -421,14 +430,42 @@ pub struct BootDecision {
     pub to_dkg: Vec<u32>,
     /// The epochs this host rejoins from disk, keyed by epoch.
     pub rejoins: BTreeMap<u32, RejoinEpoch>,
+    /// Rolled-over epochs (outside the boot set) the directory holds in-window but this host
+    /// has NO share file for — it missed that epoch's rollover ceremony, or lost the file. Not
+    /// a halt: the epoch was born by a rollover the rest of the committee ran, so the host
+    /// comes up [`EpochServing::RelayOnly`] for it — view installed, gathering and relaying,
+    /// unable to answer `"Q"` until a reshare round re-admits it.
+    pub shareless: BTreeSet<u32>,
 }
 
 impl BootDecision {
-    /// Decide the whole boot: run [`BootPlan::decide`] for every epoch of `boot_epochs`
-    /// (ascending, from [`schedule::boot_epochs`]) against the recovered directory and the
-    /// per-epoch loads in `persisted` (a missing key = nothing on disk for that epoch; entries
-    /// for epochs outside `boot_epochs` are ignored — out-of-window share files are the expiry
-    /// verdicts' job, [`Expiry::expiry_action`], never a boot concern).
+    /// Every epoch the boot decision covers, ascending: the boot set, plus every epoch the
+    /// recovered directory records whose window has not closed by `day`.
+    ///
+    /// The second half is the rolled-over epochs. The boot set is fixed at `[0]` (only epoch 0
+    /// is born at boot), so a node restarted after a rollover would otherwise never read the
+    /// later epoch's share file back, nor install its view — the eval actor would hold no
+    /// view for it, and every compute keyed to it would fail with "no committee serving epoch
+    /// N" for the rest of its window, on a node whose share sits intact on disk.
+    ///
+    /// The engine loads the persisted shares for exactly these epochs before calling
+    /// [`Self::decide`], which walks the same list.
+    pub fn restore_epochs(boot_epochs: &[u32], dir: &EpochDirectory<Suite>, day: u64) -> Vec<u32> {
+        let mut epochs: BTreeSet<u32> = boot_epochs.iter().copied().collect();
+        epochs.extend(
+            dir.latest_generations()
+                .keys()
+                .copied()
+                .filter(|&e| canonical_window(e).1 >= day),
+        );
+        epochs.into_iter().collect()
+    }
+
+    /// Decide the whole boot: run [`BootPlan::decide`] for every epoch of
+    /// [`Self::restore_epochs`] against the recovered directory and the per-epoch loads in
+    /// `persisted` (a missing key = nothing on disk for that epoch; entries for any other
+    /// epoch are ignored — out-of-window share files are the expiry verdicts' job,
+    /// [`Expiry::expiry_action`], never a boot concern).
     ///
     /// `day` is consensus "today" (the engine dates a restart off the first applied-height
     /// ping; a fresh network uses day 0 — genesis — where the whole boot set is in-window by
@@ -442,6 +479,10 @@ impl BootDecision {
     /// complete, or an epoch that expired while the node was down) belongs to
     /// [`Expiry::expiry_action`], which re-fires on every height ping.
     ///
+    /// A rolled-over epoch (outside `boot_epochs`) with no share file on disk is
+    /// [`shareless`](Self::shareless), not a halt — see that field. Every other rule applies
+    /// to it unchanged: a share file the directory contradicts still halts.
+    ///
     /// `Err` is the FIRST halt message, verbatim — one inconsistent epoch halts the whole boot,
     /// because serving the others while silently skipping it is indistinguishable from data loss
     /// for the operator.
@@ -454,9 +495,10 @@ impl BootDecision {
         artifacts: &Artifacts,
     ) -> Result<Self, String> {
         let recovered: BTreeSet<u32> = dir.latest_generations().keys().copied().collect();
-        let (to_dkg, already_finalized) = schedule::partition_boot_epochs(boot_epochs, &recovered);
+        let (to_dkg, _) = schedule::partition_boot_epochs(boot_epochs, &recovered);
         let mut rejoins = BTreeMap::new();
-        for &epoch in boot_epochs {
+        let mut shareless = BTreeSet::new();
+        for epoch in Self::restore_epochs(boot_epochs, dir, day) {
             if canonical_window(epoch).1 < day {
                 tracing::info!(
                     epoch,
@@ -467,6 +509,16 @@ impl BootDecision {
                 continue;
             }
             let records = persisted.remove(&epoch).unwrap_or_default();
+            let rolled_over = !boot_epochs.contains(&epoch);
+            if rolled_over && records.is_empty() {
+                tracing::warn!(
+                    epoch,
+                    "boot: no share file for rolled-over epoch {epoch} — relaying for it, cannot \
+                     answer its \"Q\" until a reshare round re-admits this host"
+                );
+                shareless.insert(epoch);
+                continue;
+            }
             match BootPlan::decide(&records, dir, epoch, my_pk, day, artifacts) {
                 BootPlan::RunDkg => {
                     // Neither artifact ⇒ not recovered ⇒ the partition's to_dkg half.
@@ -493,10 +545,14 @@ impl BootDecision {
             }
         }
         debug_assert!(
-            rejoins.keys().all(|e| already_finalized.contains(e)),
+            rejoins.keys().all(|e| recovered.contains(e)),
             "a rejoin is by definition an already-finalized epoch"
         );
-        Ok(Self { to_dkg, rejoins })
+        Ok(Self {
+            to_dkg,
+            rejoins,
+            shareless,
+        })
     }
 
     /// The rejoined epochs in the keyring driver's `initial` chain-map shape
@@ -1233,6 +1289,118 @@ mod tests {
             decision.rejoins.len(),
             1,
             "expires_day itself is still in-window"
+        );
+    }
+
+    // ----- rolled-over epochs (outside the boot set) -----
+
+    /// The boot epoch is `EPOCH - 1`; `EPOCH` is the one a rollover produced. Both are
+    /// finalized under the same committee, so one identity holds a share in each.
+    const BOOT: u32 = EPOCH - 1;
+
+    /// A directory holding both the boot epoch and the rolled-over epoch.
+    fn a_rolled_over_directory(c: &Committee) -> EpochDirectory<Suite> {
+        let mut dir = a_directory(c, BOOT, &[0]);
+        let (opens, expires) = canonical_window(EPOCH);
+        dir.finalize_epoch(EPOCH, 0, &c.sharing, &c.att_sharing, &c.members, opens, expires)
+            .expect("finalize")
+            .is_yes()
+            .then_some(())
+            .expect("a fresh epoch mutates the directory");
+        dir
+    }
+
+    /// Node `i`'s persisted generation-0 record for `epoch`.
+    fn record_of(c: &Committee, i: usize, epoch: u32) -> PersistedShare {
+        PersistedShare {
+            epoch,
+            generation: 0,
+            share: c.records[i].share.clone(),
+            output: c.records[i].output.clone(),
+            att_share: c.records[i].att_share.clone(),
+            att_output: c.records[i].att_output.clone(),
+        }
+    }
+
+    /// The production incident: a node restarted after a rollover held the rolled-over
+    /// epoch's share on disk, but the decision only walked the boot set, so the share was
+    /// never read back and the epoch never got a view — "no committee serving epoch N". The
+    /// rolled-over epoch must rejoin exactly like a boot epoch, and seed its driver chain.
+    #[test]
+    fn a_rolled_over_epoch_with_its_share_rejoins() {
+        let c = committee(13, 4, EPOCH, 0);
+        let dir = a_rolled_over_directory(&c);
+        let me = c.keys[1].public_key();
+        assert_eq!(
+            BootDecision::restore_epochs(&[BOOT], &dir, day()),
+            vec![BOOT, EPOCH],
+            "an in-window rolled-over epoch is restored alongside the boot set"
+        );
+        let persisted = BTreeMap::from([
+            (BOOT, vec![record_of(&c, 1, BOOT)]),
+            (EPOCH, vec![record_of(&c, 1, EPOCH)]),
+        ]);
+        let decision = BootDecision::decide(&[BOOT], persisted, &dir, &me, day(), &artifacts())
+            .expect("a consistent rolled-over epoch must not halt");
+        assert_eq!(
+            decision.rejoins.keys().copied().collect::<Vec<_>>(),
+            vec![BOOT, EPOCH]
+        );
+        assert!(decision.shareless.is_empty());
+        assert!(decision.to_dkg.is_empty());
+        assert_eq!(
+            decision.initial_chains().keys().copied().collect::<Vec<_>>(),
+            vec![BOOT, EPOCH],
+            "the rolled-over epoch's chain resumes in the driver"
+        );
+    }
+
+    /// A host that missed the rollover ceremony (or lost the file) has a directory record
+    /// and no share for the rolled-over epoch. Unlike the boot epoch, that is not a halt: the
+    /// rest of the committee serves it, so this host comes up shareless — RelayOnly.
+    #[test]
+    fn a_rolled_over_epoch_without_its_share_is_shareless_not_a_halt() {
+        let c = committee(14, 4, EPOCH, 0);
+        let dir = a_rolled_over_directory(&c);
+        let me = c.keys[2].public_key();
+        let persisted = BTreeMap::from([(BOOT, vec![record_of(&c, 2, BOOT)])]);
+        let decision = BootDecision::decide(&[BOOT], persisted, &dir, &me, day(), &artifacts())
+            .expect("a missing rolled-over share must not halt the boot");
+        assert_eq!(decision.rejoins.keys().copied().collect::<Vec<_>>(), vec![BOOT]);
+        assert_eq!(decision.shareless, BTreeSet::from([EPOCH]));
+    }
+
+    /// The relaxation is ONLY for a missing file: a rolled-over share the directory
+    /// contradicts halts exactly as a boot epoch's would.
+    #[test]
+    fn a_contradicted_rolled_over_share_still_halts() {
+        let c = committee(15, 4, EPOCH, 0);
+        let foreign = committee(16, 4, EPOCH, 0);
+        let dir = a_rolled_over_directory(&c);
+        let me = c.keys[0].public_key();
+        let persisted = BTreeMap::from([
+            (BOOT, vec![record_of(&c, 0, BOOT)]),
+            (EPOCH, vec![record_of(&foreign, 0, EPOCH)]),
+        ]);
+        let Err(err) = BootDecision::decide(&[BOOT], persisted, &dir, &me, day(), &artifacts())
+        else {
+            panic!("a rolled-over share from another DKG must halt")
+        };
+        assert!(err.contains("SPLIT BRAIN, caught locally"), "{err}");
+    }
+
+    /// A rolled-over epoch whose window has closed is not restored at all — its record is the
+    /// S4 tombstone, exactly as for a boot epoch.
+    #[test]
+    fn an_expired_rolled_over_epoch_is_not_restored() {
+        let c = committee(17, 4, EPOCH, 0);
+        let dir = a_rolled_over_directory(&c);
+        let expired_day = canonical_window(EPOCH).1 + 1;
+        assert_eq!(
+            BootDecision::restore_epochs(&[BOOT], &dir, expired_day),
+            vec![BOOT],
+            "the boot set is always listed (decide skips it if expired); a closed rolled-over \
+             epoch is not"
         );
     }
 

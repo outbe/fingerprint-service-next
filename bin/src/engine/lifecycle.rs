@@ -668,8 +668,10 @@ impl FsRecovered {
                 .await
                 .context("FS actor closed before the boot decision")
                 .map_err(BootError::PlaneClosed)?;
+            // The boot set plus every rolled-over epoch still in-window: a restart after a
+            // rollover must read that epoch's share back too, not only epoch 0's.
             let mut persisted = BTreeMap::new();
-            for &e in &boot_epochs {
+            for e in BootDecision::restore_epochs(&boot_epochs, &dir, day) {
                 let records = sharefile::load_epoch(&share_dir, e, n)
                     .with_context(|| {
                         format!("reading this host's persisted DKG shares for epoch {e}")
@@ -853,18 +855,19 @@ impl BootDecided {
             .child("destruction_ack")
             .spawn(move |_| forwarder.run());
 
-        // The share-material seed (docs/engine-state-machine.md §2.3): the boot epochs this
-        // host either rejoined from disk or owes a gen-0 ceremony for this run. Its
-        // complement within `boot_epochs` is the old RelayOnly seed, so boot behaviour is
-        // unchanged — but the bridge now re-derives RelayOnly from this set on every
-        // verdict tick, which is what lets it name an epoch that opens AFTER boot.
+        // The share-material seed (docs/engine-state-machine.md §2.3): every epoch this host
+        // either rejoined from disk — boot set AND rolled-over epochs — or owes a gen-0
+        // ceremony for this run. The bridge re-derives RelayOnly from this set on every
+        // verdict tick, which is what lets it name an epoch that opens AFTER boot; a
+        // rolled-over epoch restored from disk must be in it, or it reads as RelayOnly.
         //
         // Only the boot decision knows this split, which is why it is computed here; the
         // bridge grows it from the ShareInstalled feed thereafter.
-        let have_shares: BTreeSet<u32> = boot_epochs
+        let have_shares: BTreeSet<u32> = decision
+            .to_dkg
             .iter()
             .copied()
-            .filter(|e| decision.to_dkg.contains(e) || decision.rejoins.contains_key(e))
+            .chain(decision.rejoins.keys().copied())
             .collect();
         // The ShareInstalled feed: both bin-side `install_generation` call sites (the
         // rejoin loop and the driver's `EvalSink`) report each installed epoch, so a
@@ -948,8 +951,10 @@ impl EvalPlaneUp {
     /// REJOIN FROM DISK: install every rejoined epoch's persisted generations into the
     /// share ring — reliable installs, exactly the keyring driver's own install path
     /// (`EvalMailbox::install_generation`; the actor holds them Pending until the lifecycle
-    /// verdicts promote them). The pinned VIEW rides the post-gate directory install
-    /// ([`BootComplete::start_serving`]), same as a driver-DKG'd epoch. These shares are
+    /// verdicts promote them). A boot epoch's pinned VIEW rides the post-gate directory
+    /// install ([`BootComplete::start_serving`]), same as a driver-DKG'd epoch; a rolled-over
+    /// epoch (rejoined or shareless) is already finalized, so its view is installed here,
+    /// from the decision's directory snapshot. These shares are
     /// already durable — they came FROM disk — so the persist-before-serve invariant holds
     /// here trivially.
     ///
@@ -1026,6 +1031,34 @@ impl EvalPlaneUp {
                 boot_ms = core.boot_ms(),
                 "REJOINED on the durable DKG shares — share ring restored from disk; \
                  skipping these epochs' gen-0 ceremonies and Finalize submissions"
+            );
+        }
+        // Rolled-over epochs get their pinned VIEW here, from the decision's directory
+        // snapshot: they were finalized before this boot, so the post-gate install in
+        // `start_serving` (which walks only the boot set) has nothing to wait for — and no
+        // driver round will ever install them, since the driver only installs views for rounds
+        // it runs itself. Without this a restarted host holds no view for the epoch and every
+        // compute keyed to it fails "no committee serving epoch N". Shareless ones too: the
+        // view is what lets a RelayOnly host gather and relay for the committee.
+        let rolled_over = decision
+            .rejoins
+            .keys()
+            .chain(&decision.shareless)
+            .copied()
+            .filter(|e| !boot_epochs.contains(e));
+        for e in rolled_over {
+            let generation = dir_at_decision
+                .latest_generation(e)
+                .expect("a rolled-over epoch is decided only from a directory record");
+            let info = dir_at_decision
+                .get_generation(e, generation, canonical_window(e).0)
+                .expect("the latest generation's record is present");
+            mailbox.install_view(e, generation, info.sharing, info.att_sharing);
+            tracing::info!(
+                epoch = e,
+                generation,
+                share = decision.rejoins.contains_key(&e),
+                "rolled-over epoch restored — view installed"
             );
         }
 
