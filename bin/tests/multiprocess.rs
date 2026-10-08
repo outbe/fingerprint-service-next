@@ -46,6 +46,7 @@ const GRPC_BASE: u16 = 53_000; // node i's gRPC → +i
 /// takes its attester set from it (`l2 { rpc_url = "http://127.0.0.1:47546" }`), so the
 /// seal assertions below run through the production L2 read rather than a config list.
 const L2_RPC_PORT: u16 = 47_546;
+const METRICS_BASE: u16 = 57_000; // node i's `/metrics` → +i
 
 const OPTS: ClusterOpts = ClusterOpts {
     n: N,
@@ -71,6 +72,7 @@ const OPTS: ClusterOpts = ClusterOpts {
     // node authenticates it. The rollover gate below (and every other e2e) keeps the static
     // list, so both sources stay covered.
     l2_rpc_port: Some(L2_RPC_PORT),
+    metrics_base: Some(METRICS_BASE),
 };
 
 fn fp_data(units: u64, settle: u64) -> pb::TransactionFingerprintData {
@@ -338,6 +340,35 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     }
     let fp_a = fp_a.expect("cluster never booted (multi-process DKG did not complete)");
     assert_eq!(fp_a.len(), 32, "F is a 32-byte field element");
+
+    // Every node exports its own serving state and its view of the committee.
+    for i in 0..N as u16 {
+        let port = METRICS_BASE + i;
+        let mut dump = String::new();
+        for _ in 0..300 {
+            dump = common::scrape(port).await.unwrap_or_default();
+            if dump.lines().any(|l| l == "node_serving 1") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(
+            dump.lines().any(|l| l == "node_serving 1"),
+            "node {i} never exported node_serving 1:\n{dump}"
+        );
+        assert!(
+            dump.lines()
+                .any(|l| l == "node_net_tracker_directory_tracked 3"),
+            "node {i} must track the 3 other committee members:\n{dump}"
+        );
+        assert_eq!(
+            dump.lines()
+                .filter(|l| l.starts_with("node_net_tracker_directory_connected{"))
+                .count(),
+            3,
+            "node {i} must be connected to the 3 other committee members:\n{dump}"
+        );
+    }
 
     // The committee is a correct OPRF: same tx → same F, different tx → different F.
     assert_eq!(
@@ -678,6 +709,7 @@ const RO_OPTS: ClusterOpts = ClusterOpts {
     // about where the attester set comes from (`multiprocess_dkg_and_cross_node_dedup`
     // covers the L2 read).
     l2_rpc_port: None,
+    metrics_base: None,
 };
 
 /// Fingerprint a settlement instant via v1 compute, retrying until it succeeds (`Some`) or

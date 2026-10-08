@@ -20,7 +20,8 @@
 //! (this host's durable DKG shares, one file per `(epoch, generation)`), [`boot`] (the pure
 //! share-vs-directory boot decision + the S4 disk-before-memory expiry ordering), [`mesh`]
 //! (identity/address derivation and resolution), [`light_sync`] (`node-light`'s boot
-//! fetch/probe + directory-sync actor + decision rules), and [`init_tracing`].
+//! fetch/probe + directory-sync actor + decision rules), [`telemetry`] (the Prometheus
+//! `/metrics` endpoint), and [`init_tracing`].
 
 pub mod boot;
 pub mod config;
@@ -32,6 +33,7 @@ pub mod light_sync;
 pub mod mesh;
 pub mod oprf_adapter;
 pub mod sharefile;
+pub mod telemetry;
 
 /// Install the tracing subscriber both binaries boot with. `RUST_LOG` wins when set (so a
 /// traced benchmark can dial in per-component targets like

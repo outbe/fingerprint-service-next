@@ -304,9 +304,25 @@ pub struct ClusterOpts {
     /// The two are mutually exclusive by config, so this is a choice, not an addition — and
     /// both paths stay covered across the e2e gates.
     pub l2_rpc_port: Option<u16>,
+    /// `Some(base)` ⇒ every process serves `metrics { }` on the gRPC port layout re-based at
+    /// `base` (node `i` → `+i`, light slot `i` → `+n+i`). `None` writes no `metrics` block.
+    pub metrics_base: Option<u16>,
 }
 
 impl ClusterOpts {
+    /// The `metrics { }` line for port slot `slot`, or nothing when [`Self::metrics_base`]
+    /// is unset.
+    fn metrics_block(&self, slot: usize) -> String {
+        self.metrics_base
+            .map(|base| {
+                format!(
+                    "metrics {{ listen = \"127.0.0.1:{}\" }}\n",
+                    base + slot as u16
+                )
+            })
+            .unwrap_or_default()
+    }
+
     /// v1 (compute-only) gRPC client for node `i`.
     pub fn client(&self, i: usize) -> FingerprintServiceClient {
         let addr: SocketAddr = ([127, 0, 0, 1], self.grpc_base + i as u16).into();
@@ -420,6 +436,21 @@ fn hex_address(address: &[u8; 20]) -> String {
     address.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// `GET /metrics` on a local node; `None` while nothing listens yet.
+pub async fn scrape(port: u16) -> Option<String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .ok()?;
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.ok()?;
+    Some(response)
+}
+
 /// The wall clock as Unix seconds — what a gate sets `genesis_secs` to at spawn, so the
 /// cluster's consensus calendar opens at ≈ day 0 (see [`ClusterOpts::genesis_secs`]).
 pub fn now_secs() -> u64 {
@@ -471,6 +502,7 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
             ),
             None => format!("attesters {{ addresses = [\"0x{attester}\"] }}\n"),
         };
+        let metrics = opts.metrics_block(i);
         std::fs::write(
             &cfg_path,
             format!(
@@ -479,6 +511,7 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
                  dedup {{ {dedup} }}\n\
                  {attester_source}\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
+                 {metrics}\
                  log {{ level = \"{}\" }}\n",
                 opts.seed,
                 opts.n,
@@ -504,6 +537,7 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
     // committee node's.
     for i in 0..opts.light_nodes {
         let cfg_path = dir.join(format!("light{i}.conf"));
+        let metrics = opts.metrics_block(opts.n + i);
         std::fs::write(
             &cfg_path,
             format!(
@@ -511,6 +545,7 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
                  committee {{ combine_timeout_ms = {} }}\n\
                  dedup {{ genesis_secs = {}, epoch_len_secs = {} }}\n\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
+                 {metrics}\
                  log {{ level = \"{}\" }}\n",
                 opts.seed,
                 opts.n,
@@ -697,6 +732,7 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
             dedup.push_str(&format!(", rollover_lead_days = {lead}"));
         }
         let cfg_path = dir.join(format!("node{i}.conf"));
+        let metrics = opts.metrics_block(i);
         std::fs::write(
             &cfg_path,
             format!(
@@ -709,6 +745,7 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
                  dedup {{ {dedup} }}\n\
                  fingerprint {{ financial_institution_id_schemes = [\"dbc\", \"aba\"] }}\n\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
+                 {metrics}\
                  log {{ level = \"{}\" }}\n",
                 opts.base_port + i as u16,
                 dir.join(format!("node{i}.key")).display(),

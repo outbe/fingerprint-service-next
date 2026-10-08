@@ -63,6 +63,7 @@ const BASE: ClusterOpts = ClusterOpts {
     rust_log: Some("warn,node_full=info,fp_bin=info,fp_consensus=info"),
     client_name: "fp-ro-shareless",
     l2_rpc_port: None,
+    metrics_base: None,
 };
 
 struct Scratch {

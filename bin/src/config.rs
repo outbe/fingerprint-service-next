@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 pub use fp_config::{
-    AttestersConfig, DedupConfig, FingerprintConfig, GrpcConfig, L2Config, LogConfig,
+    AttestersConfig, DedupConfig, FingerprintConfig, GrpcConfig, L2Config, LogConfig, MetricsConfig,
 };
 
 /// One validator process's config.
@@ -66,6 +66,9 @@ pub struct Config {
     pub l2: Option<L2Config>,
     /// The gRPC front door (`grpc { … }`).
     pub grpc: GrpcConfig,
+    /// The Prometheus scrape endpoint (`metrics { … }`). Absent ⇒ not served.
+    #[serde(default)]
+    pub metrics: Option<MetricsConfig>,
     /// Tracing (`log { … }`).
     #[serde(default)]
     pub log: LogConfig,
@@ -619,6 +622,23 @@ mod tests {
         assert_eq!(cfg.committee.directory_refresh_secs, 30);
         assert_eq!(cfg.grpc.listen.port(), 53000);
         assert_eq!(cfg.log.level, "warn");
+    }
+
+    #[test]
+    fn metrics_block_is_optional_and_parses_listen() {
+        let base = "node { seed = 7, size = 4, index = 0, base_port = 18100 }\n\
+                    grpc { listen = \"127.0.0.1:18000\" }\n";
+        let cfg: Config = fp_config::load_str(base).unwrap();
+        assert_eq!(cfg.metrics, None);
+
+        let with = format!("{base}metrics {{ listen = \"0.0.0.0:19000\" }}\n");
+        let cfg: Config = fp_config::load_str(&with).unwrap();
+        assert_eq!(
+            cfg.metrics,
+            Some(fp_config::MetricsConfig {
+                listen: "0.0.0.0:19000".parse().unwrap()
+            })
+        );
     }
 
     /// Every `committee { }` default VALUE pinned — the config-default packing (free fns →

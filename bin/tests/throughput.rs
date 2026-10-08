@@ -75,6 +75,7 @@ const OPTS: ClusterOpts = ClusterOpts {
     // The statically provisioned attester list (`attesters.addresses`) — this gate is not
     // about where the set comes from. The L2 read is exercised by `multiprocess.rs`.
     l2_rpc_port: None,
+    metrics_base: None,
 };
 
 fn env_u64(key: &str, default: u64) -> u64 {
