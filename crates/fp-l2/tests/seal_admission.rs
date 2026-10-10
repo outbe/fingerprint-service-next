@@ -25,7 +25,7 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pb;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintService as _;
 use fp_grpc::oprf_backend::{HandleCertificate, OprfBackend, OprfBackendError};
 use fp_grpc::{AttesterRegistry, FingerprintService};
-use fp_types::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord};
+use fp_types::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord, SealState};
 
 use common::{eventually, snapshot_body, start, StubL2};
 
@@ -60,6 +60,7 @@ impl OprfBackend for NoCommittee {
         _fs_epoch: u32,
         _ctx: [u8; 32],
         _pool_epoch: u32,
+        _seal_id: [u8; 32],
         _message: Vec<u8>,
     ) -> Result<HandleCertificate, OprfBackendError> {
         unreachable!("no signing epoch ⇒ no round")
@@ -101,6 +102,7 @@ impl DedupBackend for RecordingDedup {
                 attester,
                 seal_id,
                 certificate: None,
+                state: SealState::Proposed,
             },
         })
     }
@@ -108,6 +110,7 @@ impl DedupBackend for RecordingDedup {
         &self,
         _ctx: LoaderContext,
         _pool_epoch: u32,
+        _seal_id: [u8; 32],
         _fs_epoch: u32,
         _group_key: [u8; 96],
         _signature: [u8; 48],
@@ -118,6 +121,7 @@ impl DedupBackend for RecordingDedup {
         &self,
         _ctx: LoaderContext,
         _fs_epoch: u32,
+        _seal_id: Option<[u8; 32]>,
     ) -> Result<Option<SealRecord>, DedupBackendError> {
         Ok(None)
     }

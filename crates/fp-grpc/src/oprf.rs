@@ -300,6 +300,7 @@ impl OprfBackend for InProcessOprf {
         fs_epoch: u32,
         _ctx: [u8; 32],
         _pool_epoch: u32,
+        _seal_id: [u8; 32],
         message: Vec<u8>,
     ) -> Result<HandleCertificate, OprfBackendError> {
         // `ctx` is what would travel to the committee; in process there is no frame, and the

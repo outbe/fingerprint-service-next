@@ -87,8 +87,9 @@ pub(crate) enum RequestKind<'a> {
     /// The seal handle (`"H"`): the batch CURSOR travels, and each node rebuilds the handle
     /// message from its own seal record before hashing it under `DST_SEAL` and signing with
     /// its ATTESTATION share. The caller chooses neither the point nor the message, and the
-    /// OPRF key — which does evaluate caller-chosen points — never signs.
-    Handle(&'a [u8; 32], u32),
+    /// OPRF key — which does evaluate caller-chosen points — never signs. Carries the cursor,
+    /// the pool epoch and the attempt's `seal_id`.
+    Handle(&'a [u8; 32], u32, &'a [u8; 32]),
     /// The epoch directory entry (`"N"`): the target epoch NUMBER travels, and each node
     /// hashes the digest of the entry ITS OWN directory holds for it — the same no-oracle
     /// shape as [`Handle`](Self::Handle), for the chain's certification.
@@ -222,12 +223,13 @@ where
                 generation,
                 points: points.clone(),
             },
-            RequestKind::Handle(ctx, pool_epoch) => Frame::SignHandle {
+            RequestKind::Handle(ctx, pool_epoch, seal_id) => Frame::SignHandle {
                 rid,
                 epoch,
                 generation,
                 ctx: *ctx,
                 pool_epoch,
+                seal_id: *seal_id,
             },
             RequestKind::Entry(target) => Frame::SignEntry {
                 rid,

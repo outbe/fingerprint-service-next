@@ -41,17 +41,21 @@ pub enum DedupError {
         current_day: u64,
     },
 
-    /// A `Seal` for `ctx` conflicts with a prior seal recorded for the same batch
-    /// (different `cfold`/`total_c`/`count`). Re-sealing with identical values is a
-    /// silent idempotent no-op (`FR-5`); only a *different* seal is a conflict, and
-    /// it is rejected identically on every node (a divergence signal).
+    /// A `Seal` for `ctx` conflicts with what the pool already holds: the same `seal_id`
+    /// with a different `count`/`f_fold` or attester (an attempt is immutable once proposed),
+    /// an attester other than the one the pool's first attempt named, or — once an attempt
+    /// is `SealState::Confirmed` — a new attempt or a replay of any other. Re-sealing an attempt
+    /// with identical values is a silent idempotent no-op (`FR-5`), and a fresh `seal_id`
+    /// over an open pool is a new attempt, not a conflict. Rejected identically on every node
+    /// (a divergence signal).
     #[error("loader_context {ctx:?}: seal conflicts with a prior seal for the same batch")]
     SealConflict {
         /// The batch cursor whose seal conflicts.
         ctx: LoaderContext,
     },
 
-    /// A `Certify` named a cursor that is not sealed. There is no record to attach the
+    /// A `Certify` named an attempt (`ctx`, pool, `seal_id`) that was never proposed. There is
+    /// no record to attach the
     /// committee's statement to, and no handle message it could have been made over: the
     /// message binds the record's count, fold and day. Deterministic on every node — the same
     /// ordered log yields the same seal store — so it is a rejection, not a fault.
@@ -87,15 +91,17 @@ pub enum DedupError {
         fs_epoch: u32,
     },
 
-    /// A **new** first-claim was attempted under a `ctx` that is already `SEALED` — the
-    /// post-seal claim freeze (`ClaimAfterSeal`). A sealed batch's claim set is immutable,
-    /// so growing it post-seal is refused; the whole `ClaimBatch` is rejected (leaving
-    /// state unchanged). Idempotent re-claims (the `F` is already claimed under this ctx)
-    /// and `Duplicate`s (the `F` is held by another cursor) are **not** new claims — they
-    /// add nothing to the sealed pool and are allowed, so a full replay of a sealed batch
-    /// is a harmless no-op.
-    #[error("loader_context {ctx:?}: new claim rejected — the batch is already sealed")]
-    ClaimAfterSeal {
+    /// A **new** first-claim was attempted under a `ctx` whose pool is already confirmed — the
+    /// post-confirmation claim freeze (this was `ClaimAfterSeal` while a seal request froze the
+    /// pool by itself). Only an attempt in `SealState::Confirmed`
+    /// freezes; a `Proposed` one (what a `Seal` request cuts) leaves the pool open. A confirmed
+    /// batch's claim set is immutable, so growing it is refused; the whole `ClaimBatch` is
+    /// rejected (leaving state unchanged). Idempotent re-claims (the `F` is already claimed
+    /// under this ctx) and `Duplicate`s (the `F` is held by another cursor) are **not** new
+    /// claims — they add nothing to the pool and are allowed, so a full replay of a confirmed
+    /// batch is a harmless no-op.
+    #[error("loader_context {ctx:?}: new claim rejected — the batch is already confirmed")]
+    ClaimAfterConfirm {
         /// The sealed batch cursor a new claim targeted.
         ctx: LoaderContext,
     },

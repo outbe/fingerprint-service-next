@@ -119,7 +119,8 @@ where
     /// committee: gather the attestation shards, combine, and **verify the result against
     /// `PK_att`** before returning it.
     ///
-    /// Only `ctx` and `pool_epoch` (which of the cursor's seals) travel; `message` is this
+    /// Only `ctx`, `pool_epoch` (which of the cursor's seals) and `seal_id` (which attempt at
+    /// it) travel; `message` is this
     /// host's own rendering of the handle, rebuilt from
     /// the seal record it holds, and is what the gathered shards are verified against. Every
     /// signer rebuilds the same bytes from its own state, so a disagreement about the batch
@@ -138,12 +139,13 @@ where
         epoch: u32,
         ctx: &[u8; 32],
         pool_epoch: u32,
+        seal_id: &[u8; 32],
         message: &[u8],
     ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
         let started = Instant::now();
         let (signature, pk_att) = self
             .gateway
-            .sign_handle(epoch, ctx, pool_epoch, message)
+            .sign_handle(epoch, ctx, pool_epoch, seal_id, message)
             .await?;
         if !Suite::verify_handle(&pk_att, message, &signature) {
             return Err(OprfError::VerificationFailed);

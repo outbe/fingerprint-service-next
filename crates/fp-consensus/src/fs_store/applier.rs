@@ -79,6 +79,7 @@ pub(crate) enum ApplierMessage<S: FpSuite> {
     SealOf {
         ctx: LoaderContext,
         fs_epoch: u32,
+        seal_id: Option<[u8; 32]>,
         response: oneshot::Sender<Option<SealRecord>>,
     },
 }
@@ -155,16 +156,18 @@ impl<S: FpSuite> ApplierMailbox<S> {
             response,
         });
     }
-    /// Route the seal-by-cursor lookup.
+    /// Route the seal lookup: the attempt `seal_id` names, or the pool's current one.
     pub(crate) fn seal_of(
         &self,
         ctx: LoaderContext,
         fs_epoch: u32,
+        seal_id: Option<[u8; 32]>,
         response: oneshot::Sender<Option<SealRecord>>,
     ) {
         self.sender.send_lossy(ApplierMessage::SealOf {
             ctx,
             fs_epoch,
+            seal_id,
             response,
         });
     }
@@ -341,9 +344,12 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
                         let v = self.state().is_claimed(fs_epoch, &f).await.ok().flatten();
                         response.send_lossy(v);
                     }
-                    ApplierMessage::SealOf { ctx, fs_epoch, response } => {
-                        let v = self.state().seal_of(&ctx, fs_epoch).await.ok().flatten();
-                        response.send_lossy(v);
+                    ApplierMessage::SealOf { ctx, fs_epoch, seal_id, response } => {
+                        let v = match seal_id {
+                            Some(id) => self.state().attempt_of(&ctx, fs_epoch, &id).await,
+                            None => self.state().seal_of(&ctx, fs_epoch).await,
+                        };
+                        response.send_lossy(v.ok().flatten());
                     }
                 }
             },

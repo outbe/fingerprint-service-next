@@ -274,6 +274,8 @@ async fn get_sealed_once(
     let req = pbv2::GetSealedBatchRequest {
         loader_context: Bytes::copy_from_slice(&ctx),
         fs_epoch,
+        // No attempt named: the pool's current one, which here is the only one.
+        seal_id: Bytes::new(),
         _unknown_fields: Default::default(),
     };
     let resp = tokio::time::timeout(Duration::from_secs(25), client.get_sealed_batch(req))
@@ -571,6 +573,11 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     let got = get_sealed_until(&c1v2, ctx_a, epoch_a, "get-sealed@node1").await;
     assert!(got.sealed, "sealed ctx must be recoverable on another node");
     assert_eq!(got.count, 1, "recovered count matches");
+    assert_eq!(
+        got.state,
+        pbv2::SealState::SEAL_STATE_PROPOSED,
+        "a seal request proposes; nothing settles it here"
+    );
     // The recovered record carries the fold the FS itself computed — and it equals the one this
     // caller derived independently from its own won records. Everything the record holds is a
     // fact the FS established; the unverifiable pre-plan aggregates are gone from the wire entirely.

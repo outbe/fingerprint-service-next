@@ -84,8 +84,9 @@ pub trait DedupBackend: Send + Sync + 'static {
         seal_id: [u8; 32],
     ) -> impl Future<Output = Result<SealHandle, DedupBackendError>> + Send;
 
-    /// Attach the committee's certificate to an already-sealed cursor; await finalization;
-    /// return the record as replicated state now holds it.
+    /// Attach the committee's certificate to the proposed attempt `seal_id` at the cursor's
+    /// `pool_epoch` pool; await finalization; return the record as replicated state now holds
+    /// it.
     ///
     /// A second command rather than part of `seal`, because the signature covers the record
     /// the seal produces (its count, fold and day). The apply verifies the certificate on
@@ -97,18 +98,21 @@ pub trait DedupBackend: Send + Sync + 'static {
         &self,
         ctx: LoaderContext,
         pool_epoch: u32,
+        seal_id: [u8; 32],
         fs_epoch: u32,
         group_key: [u8; 96],
         signature: [u8; 48],
     ) -> impl Future<Output = Result<SealHandle, DedupBackendError>> + Send;
 
-    /// Read the finalized seal record for a batch cursor (`GetSealedBatch`), or `None` if
-    /// the ctx is not sealed. A pure read of finalized state (no consensus submission), so a
-    /// lost seal response is recoverable (`FR-3`).
+    /// Read a finalized seal record (`GetSealedBatch`): the attempt `seal_id` names, or with
+    /// `None` the pool's current attempt (the `Confirmed` one, else the latest proposal); `None`
+    /// if there is no such record. A pure read of finalized state (no consensus submission),
+    /// so a lost seal response is recoverable (`FR-3`).
     fn get_sealed_batch(
         &self,
         ctx: LoaderContext,
         fs_epoch: u32,
+        seal_id: Option<[u8; 32]>,
     ) -> impl Future<Output = Result<Option<SealRecord>, DedupBackendError>> + Send;
 
     /// Read `epoch`'s canonical directory entry and predecessor signature (`GetEpoch`, and
@@ -151,6 +155,7 @@ impl DedupBackend for NoDedup {
         &self,
         _ctx: LoaderContext,
         _pool_epoch: u32,
+        _seal_id: [u8; 32],
         _fs_epoch: u32,
         _group_key: [u8; 96],
         _signature: [u8; 48],
@@ -162,6 +167,7 @@ impl DedupBackend for NoDedup {
         &self,
         _ctx: LoaderContext,
         _fs_epoch: u32,
+        _seal_id: Option<[u8; 32]>,
     ) -> Result<Option<SealRecord>, DedupBackendError> {
         Err(DedupBackendError::NotConfigured)
     }

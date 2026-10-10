@@ -34,10 +34,15 @@ use crate::{OprfError, Suite, Var};
 /// consensus engine — the same seam shape `fp-grpc`'s `DedupBackend` uses, adapted by the
 /// binary at wiring time over exactly the read `GetSealedBatch` serves.
 pub trait SealLookup: Send + Sync + 'static {
-    /// The finalized seal record for the `(ctx, pool_epoch)` pool, or `None` if this node's
-    /// state does not establish one (unsealed, or not yet applied here). Boxed rather than an `async fn` so the actor
-    /// can hold this behind `dyn`.
-    fn seal_of(&self, ctx: LoaderContext, pool_epoch: u32) -> BoxFuture<'_, Option<SealRecord>>;
+    /// The finalized record of the attempt `seal_id` at the `(ctx, pool_epoch)` pool, or `None`
+    /// if this node's state does not establish one (not proposed, or not yet applied here).
+    /// Boxed rather than an `async fn` so the actor can hold this behind `dyn`.
+    fn attempt_of(
+        &self,
+        ctx: LoaderContext,
+        pool_epoch: u32,
+        seal_id: [u8; 32],
+    ) -> BoxFuture<'_, Option<SealRecord>>;
 
     /// The digest of the canonical directory entry this node's finalized directory holds for
     /// `epoch`, or `None` if it holds none — the message a `"N"` frame is answered over. A
@@ -381,12 +386,13 @@ where
         epoch: u32,
         ctx: &[u8; 32],
         pool_epoch: u32,
+        seal_id: &[u8; 32],
         message: &[u8],
     ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
         self.sign_point(
             epoch,
             Suite::handle_point(message),
-            RequestKind::Handle(ctx, pool_epoch),
+            RequestKind::Handle(ctx, pool_epoch, seal_id),
         )
         .await
     }
