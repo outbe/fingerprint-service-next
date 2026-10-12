@@ -104,6 +104,20 @@ jobs:
           fetch-depth: 0 # cog reads the full history + tags
           persist-credentials: false
 
+      # The self-hosted runner has no shellcheck and no sudo to apt-get it, so fetch the
+      # pinned release binary, as actionlint is below. Its own step: the PATH entry only takes
+      # effect from the next step on, and actionlint must find it there.
+      - name: Install shellcheck
+        env:
+          SHELLCHECK_VERSION: "0.10.0"
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/shellcheck-bin"
+          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
+            | tar -xJC "${RUNNER_TEMP}/shellcheck-bin" --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          echo "${RUNNER_TEMP}/shellcheck-bin" >> "$GITHUB_PATH"
+          "${RUNNER_TEMP}/shellcheck-bin/shellcheck" --version
+
       # Cheapest first: a malformed workflow or a broken `run:` block is caught in seconds,
       # before the job spends ten minutes on a Rust build to say the same thing.
       - name: actionlint (workflow syntax + embedded shell)
@@ -113,9 +127,9 @@ jobs:
           set -euo pipefail
           curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
             | tar -xzC "${RUNNER_TEMP}" actionlint
-          # ubuntu-latest ships shellcheck, so actionlint also lints every `run:` block in
-          # the workflows. (Do not start this comment with the tool's name — shellcheck
-          # would parse the line as one of its own directives.)
+          # The step above puts shellcheck on PATH, so actionlint also lints every `run:`
+          # block in the workflows. (Do not start this comment with the tool's name —
+          # shellcheck would parse the line as one of its own directives.)
           "${RUNNER_TEMP}/actionlint" -color
 
       # actionlint's shellcheck pass only reaches shell that lives INSIDE a workflow. The
