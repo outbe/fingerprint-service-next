@@ -60,26 +60,27 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # Runners are ephemeral, so no run ever reuses another's incremental state: the
-  # incremental artifacts are pure cost — slower codegen, and hundreds of MB added to
-  # every cache upload.
+  # sccache refuses to cache incremental compilation units, so incremental artifacts would be
+  # pure cost — slower codegen and a bigger target dir on every run.
   CARGO_INCREMENTAL: 0
 
-# Cache policy. The repo shares one 10GB Actions cache budget across every ref, and eviction is
-# repo-wide LRU — so a PR that stores its own entries stops restoring main's, main's entry goes
-# cold, and the next cold run rebuilds from scratch. Three things keep PR caching without that cost:
+# Cache policy. The self-hosted runner mounts a persistent cache into every job container as
+# /permanent-cache, and the self-hosted jobs keep their build state there instead of in the
+# Actions cache service (cf. psonet/pso-chain-next):
 #
-#   1. Jobs whose artifacts are interchangeable share one entry. The three `[profile.ci]` gates
-#      all run `cargo nextest run --cargo-profile ci` over the same dependency graph, so they
-#      share `ci-profile` rather than storing it once per job — a PR's footprint is three, not
-#      four. `check` and `test` deliberately do NOT share: same graph, but clippy stores
-#      dependencies as check-mode `.rmeta` and a test build needs their `.rlib`. Sharing a key
-#      means whichever finishes first defines the entry, and a clippy entry cannot serve a link.
-#   2. The `release`-profile entries are restore-only off main (`build`, `throughput`, and
-#      release.yml's `release-binaries`). Their RUSTFLAGS differ from every other job's, so a PR
-#      that stored one would add ~1GB that only a later release build could ever restore.
-#   3. The `cleanup` job deletes a PR's entries when it closes, so the space comes back at merge
-#      rather than waiting to be evicted — and what it evicted would have been main's.
+#   - CARGO_HOME (registry, git deps, installed cargo tools) and MISE_DATA_DIR (toolchains) are
+#     shared by every job.
+#   - An sccache store is shared by every job except `coverage`, whose instrumented objects never
+#     match anything another job compiled. It is what lets one job reuse dependencies another
+#     job already built, across the per-job target dirs below.
+#   - CARGO_TARGET_DIR is one per job (/permanent-cache/target/<job>). The jobs build different
+#     shapes — clippy's check-mode `.rmeta`, the test build's `.rlib`, the `ci` and `release`
+#     profiles, the instrumented coverage build — and one shared dir would fingerprint-split and
+#     rebuild constantly. The gates get one each because they run concurrently, and a shared dir
+#     would make one queue on cargo's build lock behind the other.
+#
+# None of these jobs writes the Actions cache any more, so the `cleanup` job below is kept only
+# for entries an older run of this workflow left behind.
 jobs:
   # ------------------------------------------------------------------ #
   # Stage 1 — check. Everything that can reject a commit without
@@ -108,6 +109,12 @@ jobs:
       run:
         shell: bash
     timeout-minutes: 30
+    env:
+      CARGO_HOME: /permanent-cache/cargo
+      MISE_DATA_DIR: /permanent-cache/mise
+      SCCACHE_DIR: /permanent-cache/sccache
+      RUSTC_WRAPPER: sccache
+      CARGO_TARGET_DIR: /permanent-cache/target/check
     steps:
       # ubuntu:24.04 is bare: git must exist before checkout. cmake + clang are what aws-lc-sys's
       # build script needs. The checkout belongs to the runner's host uid while git runs as root
@@ -120,6 +127,20 @@ jobs:
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3 shellcheck
           git config --system --add safe.directory '*'
+          mkdir -p /permanent-cache/cargo /permanent-cache/mise /permanent-cache/sccache \
+                   /permanent-cache/bin "$CARGO_TARGET_DIR"
+      - name: Install sccache
+        run: |
+          set -euxo pipefail
+          SCCACHE_VER=v0.8.2
+          SCCACHE_BIN=/permanent-cache/bin/sccache
+          if [ ! -x "$SCCACHE_BIN" ]; then
+            curl -fsSL "https://github.com/mozilla/sccache/releases/download/${SCCACHE_VER}/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl.tar.gz" \
+              | tar -xz -C /tmp
+            install -m755 "/tmp/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl/sccache" "$SCCACHE_BIN"
+          fi
+          install -m755 "$SCCACHE_BIN" /usr/local/bin/sccache
+          sccache --version
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # cog reads the full history + tags
@@ -192,19 +213,13 @@ jobs:
           # (2026.9.2 → 404 on every job). Bump deliberately.
           version: 2026.9.2
           install: true
-          cache: true
+          cache: false # MISE_DATA_DIR is on /permanent-cache
       # clippy: the lint; rustfmt: fp-grpc's volo-build protobuf codegen runs it.
       - run: rustup component add clippy rustfmt
       # The gRPC IDL, before the Rust build: buf.yaml names the module the release
       # pipeline pushes to the BSR, so a commit that cannot lint must stop here.
       - name: buf lint (gRPC IDL)
         run: buf lint
-      # Deliberately its own entry, NOT shared with `test`. The two walk the same dependency
-      # graph, but `cargo clippy` is a check: it stores dependencies as `.rmeta` only, while
-      # a test build needs their full `.rlib` codegen. Sharing one key was measured and reverted
-      # — clippy finishes first, wins the save race, and `test` then restores a 472MB entry that
-      # cannot satisfy a link, rebuilding all 371 dependencies (8.2min vs 6.5min).
-      - uses: Swatinem/rust-cache@v2
       - name: clippy (all targets, warnings = errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -223,6 +238,12 @@ jobs:
       run:
         shell: bash
     timeout-minutes: 30
+    env:
+      CARGO_HOME: /permanent-cache/cargo
+      MISE_DATA_DIR: /permanent-cache/mise
+      SCCACHE_DIR: /permanent-cache/sccache
+      RUSTC_WRAPPER: sccache
+      CARGO_TARGET_DIR: /permanent-cache/target/test
     steps:
       - name: Install base tooling
         run: |
@@ -232,6 +253,20 @@ jobs:
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3
           git config --system --add safe.directory '*'
+          mkdir -p /permanent-cache/cargo /permanent-cache/mise /permanent-cache/sccache \
+                   /permanent-cache/bin "$CARGO_TARGET_DIR"
+      - name: Install sccache
+        run: |
+          set -euxo pipefail
+          SCCACHE_VER=v0.8.2
+          SCCACHE_BIN=/permanent-cache/bin/sccache
+          if [ ! -x "$SCCACHE_BIN" ]; then
+            curl -fsSL "https://github.com/mozilla/sccache/releases/download/${SCCACHE_VER}/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl.tar.gz" \
+              | tar -xz -C /tmp
+            install -m755 "/tmp/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl/sccache" "$SCCACHE_BIN"
+          fi
+          install -m755 "$SCCACHE_BIN" /usr/local/bin/sccache
+          sccache --version
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
@@ -240,10 +275,8 @@ jobs:
           # (2026.9.2 → 404 on every job). Bump deliberately.
           version: 2026.9.2
           install: true
-          cache: true
+          cache: false # MISE_DATA_DIR is on /permanent-cache
       - run: rustup component add rustfmt
-      # Own entry — see the note in `check`: a clippy cache cannot serve a test build.
-      - uses: Swatinem/rust-cache@v2
       # The workspace unit/integration suite. Includes the deterministic live-consensus
       # test (fp-consensus `marshal_live`: claim -> seal -> replay -> a proposed seal leaves
       # the pool open, over a 4-node simulated network) — the CI-speed half of the I0 gate.
@@ -267,7 +300,7 @@ jobs:
             echo "::notice::python3 unavailable; skipping the flaky-test report"
             exit 0
           }
-          python3 .github/scripts/warn_flaky.py target/nextest/ci/junit.xml
+          python3 .github/scripts/warn_flaky.py "${CARGO_TARGET_DIR}/nextest/ci/junit.xml"
 
       # nextest builds and runs each test in its own process, which is what
       # makes retries and partitioning possible — but it cannot run doctests.
@@ -293,6 +326,12 @@ jobs:
       run:
         shell: bash
     timeout-minutes: 45
+    env:
+      CARGO_HOME: /permanent-cache/cargo
+      MISE_DATA_DIR: /permanent-cache/mise
+      SCCACHE_DIR: /permanent-cache/sccache
+      RUSTC_WRAPPER: sccache
+      CARGO_TARGET_DIR: /permanent-cache/target/e2e-gate
     steps:
       - name: Install base tooling
         run: |
@@ -302,6 +341,20 @@ jobs:
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3
           git config --system --add safe.directory '*'
+          mkdir -p /permanent-cache/cargo /permanent-cache/mise /permanent-cache/sccache \
+                   /permanent-cache/bin "$CARGO_TARGET_DIR"
+      - name: Install sccache
+        run: |
+          set -euxo pipefail
+          SCCACHE_VER=v0.8.2
+          SCCACHE_BIN=/permanent-cache/bin/sccache
+          if [ ! -x "$SCCACHE_BIN" ]; then
+            curl -fsSL "https://github.com/mozilla/sccache/releases/download/${SCCACHE_VER}/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl.tar.gz" \
+              | tar -xz -C /tmp
+            install -m755 "/tmp/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl/sccache" "$SCCACHE_BIN"
+          fi
+          install -m755 "$SCCACHE_BIN" /usr/local/bin/sccache
+          sccache --version
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
@@ -310,14 +363,8 @@ jobs:
           # (2026.9.2 → 404 on every job). Bump deliberately.
           version: 2026.9.2
           install: true
-          cache: true
+          cache: false # MISE_DATA_DIR is on /permanent-cache
       - run: rustup component add rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # `ci-profile` is one cache entry shared by every job that builds the `ci` profile
-          # (this one, mesh-gate, recommended-profile). They compile the same dependency
-          # graph, so keying per job just built it twice into two entries.
-          shared-key: ci-profile
       # The cross-process e2e (`bin/tests/multiprocess.rs`, #[ignore]d by default): spawns
       # a real multi-node `node-full` committee, boots the distributed DKG, then drives the
       # unchanged TP compute path (v1 ComputeSingle/Batch) AND the hardened dedup/seal path
@@ -351,6 +398,12 @@ jobs:
       run:
         shell: bash
     timeout-minutes: 45
+    env:
+      CARGO_HOME: /permanent-cache/cargo
+      MISE_DATA_DIR: /permanent-cache/mise
+      SCCACHE_DIR: /permanent-cache/sccache
+      RUSTC_WRAPPER: sccache
+      CARGO_TARGET_DIR: /permanent-cache/target/mesh-gate
     steps:
       - name: Install base tooling
         run: |
@@ -360,6 +413,20 @@ jobs:
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3
           git config --system --add safe.directory '*'
+          mkdir -p /permanent-cache/cargo /permanent-cache/mise /permanent-cache/sccache \
+                   /permanent-cache/bin "$CARGO_TARGET_DIR"
+      - name: Install sccache
+        run: |
+          set -euxo pipefail
+          SCCACHE_VER=v0.8.2
+          SCCACHE_BIN=/permanent-cache/bin/sccache
+          if [ ! -x "$SCCACHE_BIN" ]; then
+            curl -fsSL "https://github.com/mozilla/sccache/releases/download/${SCCACHE_VER}/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl.tar.gz" \
+              | tar -xz -C /tmp
+            install -m755 "/tmp/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl/sccache" "$SCCACHE_BIN"
+          fi
+          install -m755 "$SCCACHE_BIN" /usr/local/bin/sccache
+          sccache --version
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
@@ -368,11 +435,8 @@ jobs:
           # (2026.9.2 → 404 on every job). Bump deliberately.
           version: 2026.9.2
           install: true
-          cache: true
+          cache: false # MISE_DATA_DIR is on /permanent-cache
       - run: rustup component add rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci-profile
       # --test-threads=1, as the multiprocess gate already does: `mesh_dns`'s three gates
       # each spawn a full 4-node cluster, and libtest's default parallelism is the runner's
       # core count, so two clusters run at once. Each is ~6 GiB of node processes, which
@@ -406,6 +470,12 @@ jobs:
       run:
         shell: bash
     timeout-minutes: 45
+    env:
+      CARGO_HOME: /permanent-cache/cargo
+      MISE_DATA_DIR: /permanent-cache/mise
+      SCCACHE_DIR: /permanent-cache/sccache
+      RUSTC_WRAPPER: sccache
+      CARGO_TARGET_DIR: /permanent-cache/target/recommended-profile
     steps:
       - name: Install base tooling
         run: |
@@ -415,6 +485,20 @@ jobs:
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3
           git config --system --add safe.directory '*'
+          mkdir -p /permanent-cache/cargo /permanent-cache/mise /permanent-cache/sccache \
+                   /permanent-cache/bin "$CARGO_TARGET_DIR"
+      - name: Install sccache
+        run: |
+          set -euxo pipefail
+          SCCACHE_VER=v0.8.2
+          SCCACHE_BIN=/permanent-cache/bin/sccache
+          if [ ! -x "$SCCACHE_BIN" ]; then
+            curl -fsSL "https://github.com/mozilla/sccache/releases/download/${SCCACHE_VER}/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl.tar.gz" \
+              | tar -xz -C /tmp
+            install -m755 "/tmp/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl/sccache" "$SCCACHE_BIN"
+          fi
+          install -m755 "$SCCACHE_BIN" /usr/local/bin/sccache
+          sccache --version
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
@@ -423,11 +507,8 @@ jobs:
           # (2026.9.2 → 404 on every job). Bump deliberately.
           version: 2026.9.2
           install: true
-          cache: true
+          cache: false # MISE_DATA_DIR is on /permanent-cache
       - run: rustup component add rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci-profile
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -453,6 +534,11 @@ jobs:
     timeout-minutes: 45
     env:
       FP_TP_CONCURRENCY: "16"
+      CARGO_HOME: /permanent-cache/cargo
+      MISE_DATA_DIR: /permanent-cache/mise
+      SCCACHE_DIR: /permanent-cache/sccache
+      RUSTC_WRAPPER: sccache
+      CARGO_TARGET_DIR: /permanent-cache/target/throughput
     steps:
       - name: Install base tooling
         run: |
@@ -462,6 +548,20 @@ jobs:
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3
           git config --system --add safe.directory '*'
+          mkdir -p /permanent-cache/cargo /permanent-cache/mise /permanent-cache/sccache \
+                   /permanent-cache/bin "$CARGO_TARGET_DIR"
+      - name: Install sccache
+        run: |
+          set -euxo pipefail
+          SCCACHE_VER=v0.8.2
+          SCCACHE_BIN=/permanent-cache/bin/sccache
+          if [ ! -x "$SCCACHE_BIN" ]; then
+            curl -fsSL "https://github.com/mozilla/sccache/releases/download/${SCCACHE_VER}/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl.tar.gz" \
+              | tar -xz -C /tmp
+            install -m755 "/tmp/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl/sccache" "$SCCACHE_BIN"
+          fi
+          install -m755 "$SCCACHE_BIN" /usr/local/bin/sccache
+          sccache --version
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
@@ -470,16 +570,8 @@ jobs:
           # (2026.9.2 → 404 on every job). Bump deliberately.
           version: 2026.9.2
           install: true
-          cache: true
+          cache: false # MISE_DATA_DIR is on /permanent-cache
       - run: rustup component add rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # Stays on its own entry: this is the one gate still building `release`, so it shares
-          # no artifacts with the `ci`-profile gates. It is also an entry PRs never write —
-          # a manual measurement dispatched from a branch would store ~1GB that no other run can
-          # restore, which is exactly the budget pressure the rest of this policy removes.
-          shared-key: release-profile
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -515,6 +607,11 @@ jobs:
       RUSTFLAGS: "-D warnings -C target-cpu=x86-64-v3"
       CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64-v3"
       CXXFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64-v3"
+      CARGO_HOME: /permanent-cache/cargo
+      MISE_DATA_DIR: /permanent-cache/mise
+      SCCACHE_DIR: /permanent-cache/sccache
+      RUSTC_WRAPPER: sccache
+      CARGO_TARGET_DIR: /permanent-cache/target/build
     steps:
       - name: Install base tooling
         run: |
@@ -524,6 +621,20 @@ jobs:
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3
           git config --system --add safe.directory '*'
+          mkdir -p /permanent-cache/cargo /permanent-cache/mise /permanent-cache/sccache \
+                   /permanent-cache/bin "$CARGO_TARGET_DIR"
+      - name: Install sccache
+        run: |
+          set -euxo pipefail
+          SCCACHE_VER=v0.8.2
+          SCCACHE_BIN=/permanent-cache/bin/sccache
+          if [ ! -x "$SCCACHE_BIN" ]; then
+            curl -fsSL "https://github.com/mozilla/sccache/releases/download/${SCCACHE_VER}/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl.tar.gz" \
+              | tar -xz -C /tmp
+            install -m755 "/tmp/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl/sccache" "$SCCACHE_BIN"
+          fi
+          install -m755 "$SCCACHE_BIN" /usr/local/bin/sccache
+          sccache --version
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -534,16 +645,8 @@ jobs:
           # (2026.9.2 → 404 on every job). Bump deliberately.
           version: 2026.9.2
           install: true
-          cache: true
+          cache: false # MISE_DATA_DIR is on /permanent-cache
       - run: rustup component add rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # Shared with release.yml's `release-binaries` — same profile, same RUSTFLAGS, same
-          # graph, so the tag build restores what main's last pipeline built. Saved only from
-          # main: a PR storing ~1GB of `release` artifacts is the budget pressure the cache
-          # policy above exists to avoid.
-          shared-key: release-binaries
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build release binaries + smoke
         run: ./scripts/ci/build-release-binaries.sh
       # Kept for 7 days as the build evidence for this commit (and to hand a maintainer a
@@ -558,9 +661,9 @@ jobs:
         with:
           name: release-binaries-${{ github.sha }}
           path: |
-            target/release/node-full
-            target/release/node-light
-            target/release/cli
+            ${{ env.CARGO_TARGET_DIR }}/release/node-full
+            ${{ env.CARGO_TARGET_DIR }}/release/node-light
+            ${{ env.CARGO_TARGET_DIR }}/release/cli
           if-no-files-found: error
           retention-days: 7
 
@@ -653,6 +756,9 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+    env:
+      CARGO_HOME: /permanent-cache/cargo
+      CARGO_TARGET_DIR: /permanent-cache/target/coverage
     steps:
       - name: Install base tooling
         run: |
@@ -662,10 +768,14 @@ jobs:
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3
           git config --system --add safe.directory '*'
+          mkdir -p /permanent-cache/cargo "$CARGO_TARGET_DIR"
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           components: llvm-tools-preview
+          # Its built-in rust-cache would duplicate CARGO_HOME and the target dir, which
+          # already live on /permanent-cache.
+          cache: false
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov,cargo-nextest
@@ -790,13 +900,10 @@ jobs:
   # Reclaim a PR's Actions cache entries the moment it closes. The repo has one 10GB cache
   # budget shared by every ref, and eviction is repo-wide LRU. A PR's entries are scoped to
   # `refs/pull/<n>/merge` and are unreachable from any other ref the moment the PR is gone —
-  # but they keep occupying the budget until something evicts them, and the least-recently-used
-  # entry is usually main's (a merged PR's cache was touched minutes ago; main's `ci-profile`
-  # entry was last restored on the previous push). That is the eviction that hurts: it costs
-  # the next main run an 11-minute cold build.
+  # but they keep occupying the budget until something evicts them.
   #
-  # Deleting on close means PR caching is paid for out of the PR's own lifetime. See the cache
-  # policy comment above for the other half (sharing one entry per dependency graph).
+  # The jobs above no longer write Actions cache entries (see the cache policy comment at the
+  # top), so this only clears what a PR's older runs of this workflow stored.
   # ------------------------------------------------------------------ #
   cleanup:
     name: cleanup PR caches
