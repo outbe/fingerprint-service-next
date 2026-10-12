@@ -240,40 +240,37 @@ message SealBatchRequest {
   // signs, and the BDP echo-checks the value it sent.
   bytes attester = 13;
 
-  // REQUIRED. The batch's seal id: 32 bytes, **supplied by the BDP**, one per **batch** —
-  // NOT per attempt. Empty or not-32-bytes ⇒ `INVALID_ARGUMENT`.
+  // REQUIRED. The **attempt's** seal id: 32 bytes, **supplied by the BDP**. Empty or
+  // not-32-bytes ⇒ `INVALID_ARGUMENT`. The service does not derive it and does not care how
+  // it is derived, only that one attempt keeps one id and that attempts differ.
   //
-  //     seal_id = SHA-256("bdp-seal-id-v1" ‖ loader_context ‖ u64le(sequence))
+  // A sync re-run from the same cursor keeps `loader_context` (the batch) and proposes a new
+  // **attempt** under a new id: attempts at one batch share the cursor's claim pool, a later
+  // attempt claims more and proposes the whole pool, and every attempt keeps its own record
+  // and certificate until settlement chooses one. See the retry semantics below.
   //
-  // Both inputs are stable until the batch commits — the cursor is the batch's own, and
-  // `sequence` is the batch's position in the BDP's commitment — so **every attempt at one
-  // batch derives the identical id**. That is what makes an honest retry recognisable as
-  // one; see the retry semantics below.
-  //
-  // Neither input is secret — the cursor is rederivable and `sequence` is on the wire in
-  // the BDP's commitment — so the id binds nothing on its own. What binds it is the
-  // attester's signature over it (above) and the committee's (`handle_sig`). The FS needs
-  // it because it is in the handle message and does not derive it; it is recorded with the
-  // seal, so a re-seal of the same cursor under a DIFFERENT id is refused as equivocation
-  // rather than sealed twice.
+  // The id binds nothing on its own; what binds it is the attester's signature over it
+  // (above) and the committee's (`handle_sig`). The FS needs it because it is in the handle
+  // message, and because it names the attempt.
   bytes seal_id = 14;
 
   // **Retry semantics.** A `SealBatch` whose response was lost is re-sent with the
-  // *identical* tuple `(loader_context, attester, seal_id, count, f_fold)` — the seal id is
-  // per batch, and the other four are the batch's established contents — and the FS answers
-  // it **idempotently**: the original `SealRecord` and the original certificate, byte for
-  // byte, with no second seal and no second signature.
+  // *identical* tuple `(loader_context, attester, seal_id, count, f_fold)` and the FS
+  // answers it **idempotently**: that attempt's original record and certificate, byte for
+  // byte, with no second signature — even after a later attempt has grown the pool.
   //
-  // A re-seal of an already-sealed cursor whose `seal_id`, `attester`, `count` or `f_fold`
-  // differs is **equivocation**, not a retry: one sealed cursor may not carry two
-  // certificates stating different contents or naming different sealers. It is refused —
-  // `ABORTED` with `DedupRejectedError` (a seal conflict) — and the stored record is
-  // unchanged.
+  // A **new attempt** — the same `loader_context` and `attester` under a new `seal_id` — is
+  // accepted while the batch is only proposed (`SEAL_STATE_PROPOSED`), if `count` and
+  // `f_fold` describe the cursor's claim pool as it stands. It is a sibling of the earlier
+  // attempts, not a replacement: each stays recoverable by its `seal_id`.
   //
-  // The consequence for the proposer is worth stating plainly: **a retry whose contents
-  // changed cannot seal that cursor.** It does not get a second certificate under a new id;
-  // it completes uncertified, and the next batch derives a new cursor (and therefore a new
-  // seal id) to seal under.
+  // Refused as **equivocation** — `ABORTED` with `DedupRejectedError` (a seal conflict),
+  // the stored records unchanged:
+  // - the same `seal_id` with a different `count` or `f_fold`: an attempt is immutable once
+  //   proposed;
+  // - a different `attester` than the one the pool's first attempt named;
+  // - any new attempt, or any attempt but the chosen one, once settlement has chosen an
+  //   attempt (`SEAL_STATE_CONFIRMED`).
 }
 
 message SealBatchResponse {
@@ -442,25 +439,34 @@ message GetEpochResponse {
 
 // Recover a sealed batch's finalized record from FS state (so a lost SealBatch response
 // is FULLY recoverable, certificate included — FR-3). A pure read of finalized state:
-// nothing is submitted and **nothing is signed**. The cursor is the only input — everything
-// the handle message binds is already an established fact on the record.
+// nothing is submitted and **nothing is signed**. Everything the handle message binds is
+// already an established fact on the record.
 //
-// **Retry semantics.** This is the read half of the same rule `SealBatchRequest` states.
-// The seal id is per **batch** (`SHA-256("bdp-seal-id-v1" ‖ loader_context ‖
-// u64le(sequence))`, both inputs stable until the batch commits), so a lost response is
-// recovered either by re-sending the identical `SealBatch` tuple — answered idempotently
-// with the original record and the original certificate — or by reading the cursor back
-// here, which returns those same bytes without re-signing anything. A re-seal of a sealed
-// cursor under a different `seal_id`, attester, count or fold is equivocation and is
-// refused (`DedupRejectedError`, a seal conflict); such a retry never seals that cursor,
-// completes uncertified, and the next batch derives a new cursor.
+// **Retry semantics.** This is the read half of the rule `SealBatchRequest` states. A lost
+// response is recovered either by re-sending the identical `SealBatch` tuple — answered
+// idempotently with that attempt's original record and certificate — or by reading the
+// attempt back here by its `seal_id`, which returns those same bytes without re-signing
+// anything.
 message GetSealedBatchRequest {
   bytes loader_context = 1;  // the batch cursor to look up
   uint32 fs_epoch = 2;       // which of the cursor's seals: the claim pool it was sealed for
+
+  // OPTIONAL. Which attempt at the pool to read. Set (32 bytes): that attempt's record, or
+  // `sealed = false` if no such attempt was proposed. Empty: the pool's current attempt —
+  // the one settlement chose (`SEAL_STATE_CONFIRMED`) once there is one, otherwise the most
+  // recently proposed. Any other length ⇒ `INVALID_ARGUMENT`.
+  bytes seal_id = 3;
+}
+
+// Where a seal attempt is in the two-step seal.
+enum SealState {
+  SEAL_STATE_UNSPECIFIED = 0;  // no record (`sealed = false`)
+  SEAL_STATE_PROPOSED = 1;     // proposed and certifiable; the batch's claim pool stays open
+  SEAL_STATE_CONFIRMED = 2;       // chosen by settlement; the claim pool is frozen
 }
 
 message GetSealedBatchResponse {
-  bool sealed = 1;            // false ⇒ the cursor is not (yet) sealed; the fields below are unset
+  bool sealed = 1;            // true ⇒ a seal record exists (see `state`); false ⇒ none, and the fields below are unset
   uint64 count = 4;           // the record count the FS bound to its claim pool
   uint64 applied_height = 5;  // the finalized height the seal was applied at
 
@@ -525,6 +531,12 @@ message GetSealedBatchResponse {
   // The certificate's signing epoch's directory entry, exactly as `SealBatchResponse`
   // returns it. Unset without a certificate, or when this node's directory does not hold it.
   EpochEntry epoch_entry = 14;
+
+  // The attempt's state. `SEAL_STATE_PROPOSED` until settlement chooses an attempt for the
+  // pool; the chosen one then reads `SEAL_STATE_CONFIRMED` and the pool is frozen. Nothing in
+  // this service moves an attempt to `SEAL_STATE_CONFIRMED` yet (settlement confirmation is not
+  // wired), so every record currently reads `SEAL_STATE_PROPOSED`.
+  SealState state = 15;
 }
 
 /**

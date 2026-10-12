@@ -160,10 +160,12 @@ pub enum FsStoreMessage<S: FpSuite> {
         f: [u8; 32],
         response: oneshot::Sender<Option<DedupValue>>,
     },
-    /// Query the finalized seal record for a batch cursor, if sealed (`GetSealedBatch`).
+    /// Query a finalized seal record (`GetSealedBatch`): the attempt `seal_id` names, or with
+    /// none the pool's current attempt (the `Confirmed` one, else the latest proposal).
     SealOf {
         ctx: LoaderContext,
         fs_epoch: u32,
+        seal_id: Option<[u8; 32]>,
         response: oneshot::Sender<Option<SealRecord>>,
     },
 }
@@ -261,7 +263,7 @@ impl<S: FpSuite> FsMailbox<S> {
     /// it, so the caller answers from the stored certificate rather than from the signature it
     /// happens to have in hand.
     ///
-    /// The apply is validated on every replica (`FsState::apply`): the cursor must be sealed,
+    /// The apply is validated on every replica (`FsState::apply`): the attempt must be proposed,
     /// `group_key` must be the one the finalized directory holds for `fs_epoch`, and the
     /// signature must verify over the handle message rebuilt from the record. A certificate
     /// this node cannot get past that check comes back [`FsSubmitError::Rejected`] — and a
@@ -270,6 +272,7 @@ impl<S: FpSuite> FsMailbox<S> {
         &self,
         ctx: LoaderContext,
         pool_epoch: u32,
+        seal_id: [u8; 32],
         fs_epoch: u32,
         group_key: [u8; 96],
         signature: [u8; 48],
@@ -277,6 +280,7 @@ impl<S: FpSuite> FsMailbox<S> {
         let command = FsCommand::Certify {
             ctx,
             pool_epoch,
+            seal_id,
             fs_epoch,
             group_key,
             signature,
@@ -416,11 +420,35 @@ impl<S: FpSuite> FsMailbox<S> {
     /// authentication that gates the whole client surface (arrives with the identity milestone)
     /// before it can be trusted against a hostile caller; until then it shares the front door's
     /// existing (unauthenticated) exposure with claim/seal.
+    ///
+    /// With several attempts at the pool, this is its current one: the `Confirmed` attempt once
+    /// settlement has chosen it, otherwise the latest proposal. [`Self::attempt_of`] names one.
     pub async fn seal_of(&self, ctx: LoaderContext, fs_epoch: u32) -> Option<SealRecord> {
+        self.seal_record(ctx, fs_epoch, None).await
+    }
+
+    /// The finalized record of the attempt `seal_id` at the `(ctx, fs_epoch)` pool, if it was
+    /// proposed. Routed like [`Self::seal_of`].
+    pub async fn attempt_of(
+        &self,
+        ctx: LoaderContext,
+        fs_epoch: u32,
+        seal_id: [u8; 32],
+    ) -> Option<SealRecord> {
+        self.seal_record(ctx, fs_epoch, Some(seal_id)).await
+    }
+
+    async fn seal_record(
+        &self,
+        ctx: LoaderContext,
+        fs_epoch: u32,
+        seal_id: Option<[u8; 32]>,
+    ) -> Option<SealRecord> {
         let (response, rx) = oneshot::channel();
         self.sender.send_lossy(FsStoreMessage::SealOf {
             ctx,
             fs_epoch,
+            seal_id,
             response,
         });
         rx.await.ok().flatten()

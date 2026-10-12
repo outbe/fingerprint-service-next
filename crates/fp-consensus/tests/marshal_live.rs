@@ -20,7 +20,7 @@ use fp_canonical::Calendar;
 use fp_consensus::{FsEngine, FsEngineConfig, FsSubmitError};
 use fp_core::{EpochStatus, PsoFpV1};
 use fp_state::dedup::{
-    BucketAccumulator, ClaimEntry, ClaimStatus, DedupConfig, DedupError, LoaderContext,
+    BucketAccumulator, ClaimEntry, ClaimStatus, DedupConfig, DedupError, LoaderContext, SealState,
     SumAccumulator,
 };
 use fp_state::fs::{FsCommand, FsRejection, FsState, MgmtRestore};
@@ -290,42 +290,46 @@ fn live_marshal_fs_converges() {
             "identical re-seal must return the original record"
         );
 
-        // Equivocation over the replicated log: the SAME cursor, count and fold under a
-        // different attempt id is a `SealConflict` on every node — one sealed cursor may not
-        // carry two certificates naming different attempts. (The identical tuple above stayed
-        // idempotent, so this refusal is about the attester pair and nothing else.)
-        let other_attempt = fs_handles[3]
-            .seal(ctx_10, 0, 1, fold_10, ATTESTER, [0x11; 32])
+        // Equivocation over the replicated log: the SAME attempt id with other aggregates is a
+        // `SealConflict` on every node — an attempt is immutable once proposed, and the conflict
+        // is checked before the count binding this count would also fail.
+        let mutated = fs_handles[3]
+            .seal(ctx_10, 0, 2, fold_10, ATTESTER, SEAL_ID)
             .await;
         assert!(
             matches!(
-                other_attempt,
+                mutated,
                 Err(FsSubmitError::Rejected(FsRejection::Dedup(
                     DedupError::SealConflict { .. }
                 )))
             ),
-            "a re-seal under another seal_id must conflict, got {other_attempt:?}"
+            "the same seal_id with other aggregates must conflict, got {mutated:?}"
         );
 
-        // ClaimAfterSeal freeze (over the replicated log): a NEW claim under the now-SEALED
-        // cursor 10 is rejected on every node — submitted on a DIFFERENT node than sealed.
-        let frozen = fs_handles[2]
+        // The two-step seal (over the replicated log): a `Seal` request only PROPOSES, so the
+        // record is `Proposed` and cursor 10's pool stays open — a NEW claim under it is
+        // `Claimed` on every node (submitted on a DIFFERENT node than sealed), not frozen.
+        // `ClaimAfterConfirm` attaches only once settlement confirms the record, which nothing on
+        // the live path does yet.
+        assert_eq!(
+            sealed.record.state,
+            SealState::Proposed,
+            "a request proposes"
+        );
+        let open = fs_handles[2]
             .claim(
                 0,
                 vec![ClaimEntry::new([99; 32], LoaderContext::new([10; 32]))],
             )
-            .await;
+            .await
+            .expect("a claim under a proposed ctx finalizes");
         assert!(
-            matches!(
-                frozen,
-                Err(FsSubmitError::Rejected(FsRejection::Dedup(
-                    DedupError::ClaimAfterSeal { .. }
-                )))
-            ),
-            "a new claim under a sealed ctx must be frozen, got {frozen:?}"
+            matches!(open[0].status, ClaimStatus::Claimed),
+            "a new claim under a proposed ctx must not be frozen, got {:?}",
+            open[0].status
         );
 
-        // But an idempotent re-claim of the sealed batch's own record stays allowed — a full
+        // And an idempotent re-claim of the sealed batch's own record stays Idempotent — a full
         // replay of a sealed batch is harmless end-to-end.
         let replayed = fs_handles[3]
             .claim(
@@ -339,6 +343,41 @@ fn live_marshal_fs_converges() {
             "re-claim of the sealed set must be Idempotent, got {:?}",
             replayed[0].status
         );
+
+        // A second attempt: the sync re-run from the same cursor keeps `ctx`, proposes
+        // under a fresh seal id, and folds the whole grown pool. Accepted while the pool is only
+        // proposed; both attempts are then held on every replica, and the pool's current attempt
+        // is the latest.
+        let retry_id = [0x5E; 32];
+        let fold_10_grown = fold_of(&[([1; 32], ctx_10), ([99; 32], ctx_10)]);
+        let second = fs_handles[0]
+            .seal(ctx_10, 0, 2, fold_10_grown, ATTESTER, retry_id)
+            .await
+            .expect("a second attempt over the grown pool finalizes");
+        assert_eq!(second.record.count, 2);
+        assert_eq!(second.record.seal_id, retry_id);
+        assert_eq!(second.record.state, SealState::Proposed);
+        // The submitting node has applied it; poll the others until they have too.
+        for h in &fs_handles {
+            let mut current = None;
+            for _ in 0..120 {
+                current = h.seal_of(ctx_10, 0).await;
+                if current == Some(second.record) {
+                    break;
+                }
+                context.sleep(Duration::from_millis(500)).await;
+            }
+            assert_eq!(
+                current,
+                Some(second.record),
+                "replicas diverged on the current attempt"
+            );
+            assert_eq!(
+                h.attempt_of(ctx_10, 0, SEAL_ID).await,
+                Some(sealed.record),
+                "the first attempt is kept beside the second"
+            );
+        }
 
         // Lifecycle: node 0 records the epoch directory THROUGH consensus with a generation-0
         // Finalize; every replica finalizes it and can read back the day-derived status via the

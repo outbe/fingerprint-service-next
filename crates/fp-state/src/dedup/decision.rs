@@ -15,26 +15,28 @@ use super::error::DedupError;
 use super::state::ClaimStatus;
 use super::value::DedupValue;
 
-/// The per-entry claim verdict (`FR-7` + the post-seal freeze): given what the authoritative
-/// store holds for this `(fs_epoch, F)` — `existing` — and whether the claiming cursor is
-/// already SEALED, decide the entry's fate.
+/// The per-entry claim verdict (`FR-7` + the post-confirmation freeze): given what the
+/// authoritative store holds for this `(fs_epoch, F)` — `existing` — and whether the claiming
+/// cursor's pool is already CONFIRMED, decide the entry's fate. "Confirmed" is a pool whose head
+/// is `SealState::Confirmed`; a `Proposed` attempt (what a `Seal` request cuts) passes
+/// `ctx_confirmed = false`.
 ///
-/// * `None`, ctx unsealed → [`ClaimStatus::Claimed`] (a first claim; the caller records it).
-/// * `None`, ctx **sealed** → [`DedupError::ClaimAfterSeal`]: a sealed batch's claim set is
-///   immutable, so a brand-new first-claim under it is frozen (the caller rejects the whole
-///   batch before any mutation).
+/// * `None`, pool open → [`ClaimStatus::Claimed`] (a first claim; the caller records it).
+/// * `None`, pool **confirmed** → [`DedupError::ClaimAfterConfirm`]: a confirmed batch's claim
+///   set is immutable, so a brand-new first-claim under it is frozen (the caller rejects the
+///   whole batch before any mutation).
 /// * `Some(v)` with `v.ctx == ctx` → [`ClaimStatus::Idempotent`] (a replay; no state change),
-///   sealed or not — it adds nothing to the sealed pool, so a full replay of a sealed batch
+///   confirmed or not — it adds nothing to the pool, so a full replay of a confirmed batch
 ///   passes as harmless no-ops.
-/// * `Some(v)` otherwise → [`ClaimStatus::Duplicate`] reporting the **winning** cursor, sealed
-///   or not — the `F` is held by another batch; excluded, not frozen.
+/// * `Some(v)` otherwise → [`ClaimStatus::Duplicate`] reporting the **winning** cursor,
+///   confirmed or not — the `F` is held by another batch; excluded, not frozen.
 pub fn claim_decision(
     existing: Option<DedupValue>,
     ctx: LoaderContext,
-    ctx_sealed: bool,
+    ctx_confirmed: bool,
 ) -> Result<ClaimStatus, DedupError> {
     match existing {
-        None if ctx_sealed => Err(DedupError::ClaimAfterSeal { ctx }),
+        None if ctx_confirmed => Err(DedupError::ClaimAfterConfirm { ctx }),
         None => Ok(ClaimStatus::Claimed),
         Some(v) if v.ctx == ctx => Ok(ClaimStatus::Idempotent),
         Some(v) => Ok(ClaimStatus::Duplicate { winning_ctx: v.ctx }),
@@ -272,8 +274,8 @@ mod tests {
                 None,
                 7,
                 true,
-                Err(DedupError::ClaimAfterSeal { ctx: ctx(7) }),
-                "claim-after-seal: a brand-new F under a SEALED cursor is frozen",
+                Err(DedupError::ClaimAfterConfirm { ctx: ctx(7) }),
+                "claim-after-confirm: a brand-new F under a CONFIRMED cursor is frozen",
             ),
             (
                 held_by(7),

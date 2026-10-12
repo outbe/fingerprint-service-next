@@ -162,16 +162,17 @@ impl MemSeals {
 }
 
 impl crate::SealLookup for MemSeals {
-    fn seal_of(
+    fn attempt_of(
         &self,
         ctx: fp_state::dedup::LoaderContext,
         pool_epoch: u32,
+        seal_id: [u8; 32],
     ) -> futures::future::BoxFuture<'_, Option<fp_state::dedup::SealRecord>> {
         let found = self
             .seals
             .get(ctx.as_bytes())
             .copied()
-            .filter(|r| r.fs_epoch == pool_epoch);
+            .filter(|r| r.fs_epoch == pool_epoch && r.seal_id == seal_id);
         Box::pin(async move { found })
     }
 
@@ -192,6 +193,7 @@ fn test_seal_record(day: u64) -> fp_state::dedup::SealRecord {
         attester: [0xA7; 20],
         seal_id: [0x11; 32],
         certificate: None,
+        state: fp_state::dedup::SealState::Proposed,
     }
 }
 
@@ -935,7 +937,7 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_att() {
             record.worldwide_day,
         );
         let (sig, pk_att) = gateway
-            .sign_seal_handle(epoch, &ctx, record.fs_epoch, &msg)
+            .sign_seal_handle(epoch, &ctx, record.fs_epoch, &record.seal_id, &msg)
             .await
             .expect("seal-handle round");
 
@@ -986,7 +988,7 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_att() {
         );
         assert!(
             gateway
-                .sign_seal_handle(2, &ctx, record.fs_epoch, &msg)
+                .sign_seal_handle(2, &ctx, record.fs_epoch, &record.seal_id, &msg)
                 .await
                 .is_err(),
             "an unheld epoch cannot be signed"
@@ -1008,10 +1010,36 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_att() {
         );
         assert!(
             gateway
-                .sign_seal_handle(epoch, &unsealed, record.fs_epoch, &unsealed_msg)
+                .sign_seal_handle(
+                    epoch,
+                    &unsealed,
+                    record.fs_epoch,
+                    &record.seal_id,
+                    &unsealed_msg
+                )
                 .await
                 .is_err(),
             "an unsealed cursor must gather no shards at all"
+        );
+
+        // A sealed cursor but an attempt no host holds: the frame names the attempt, and a
+        // signer answers only for a record its own state keeps under that name.
+        let unknown_attempt = [0x77u8; 32];
+        let unknown_msg = fp_core::handle_message(
+            &record.attester,
+            &ctx,
+            &unknown_attempt,
+            record.count,
+            &record.f_fold,
+            epoch,
+            record.worldwide_day,
+        );
+        assert!(
+            gateway
+                .sign_seal_handle(epoch, &ctx, record.fs_epoch, &unknown_attempt, &unknown_msg)
+                .await
+                .is_err(),
+            "an attempt no host holds must gather no shards at all"
         );
     });
 }
@@ -1176,7 +1204,7 @@ fn a_record_certified_under_another_epoch_is_not_signed_again() {
         );
         assert!(
             gateway
-                .sign_seal_handle(epoch, &ctx, record.fs_epoch, &msg)
+                .sign_seal_handle(epoch, &ctx, record.fs_epoch, &record.seal_id, &msg)
                 .await
                 .is_err(),
             "a batch already certified under another epoch must not be re-certified under this one"

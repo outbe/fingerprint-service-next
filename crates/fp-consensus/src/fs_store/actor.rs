@@ -273,8 +273,8 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
                     FsStoreMessage::IsClaimed { fs_epoch, f, response } => {
                         self.applier.is_claimed(fs_epoch, f, response);
                     }
-                    FsStoreMessage::SealOf { ctx, fs_epoch, response } => {
-                        self.applier.seal_of(ctx, fs_epoch, response);
+                    FsStoreMessage::SealOf { ctx, fs_epoch, seal_id, response } => {
+                        self.applier.seal_of(ctx, fs_epoch, seal_id, response);
                     }
                 }
             },

@@ -102,7 +102,12 @@ where
 pub struct DirEntries(pub FsMailbox<PsoFpV1>);
 
 impl SealLookup for DirEntries {
-    fn seal_of(&self, _ctx: LoaderContext, _pool_epoch: u32) -> BoxFuture<'_, Option<SealRecord>> {
+    fn attempt_of(
+        &self,
+        _ctx: LoaderContext,
+        _pool_epoch: u32,
+        _seal_id: [u8; 32],
+    ) -> BoxFuture<'_, Option<SealRecord>> {
         Box::pin(async { None })
     }
 

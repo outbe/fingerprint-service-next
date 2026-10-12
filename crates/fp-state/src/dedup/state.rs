@@ -37,7 +37,7 @@ use super::decision::{
     claim_decision, seal_count_binding, seal_fold_binding, seal_sum_binding, BucketSums, PoolSum,
 };
 use super::error::DedupError;
-use super::value::{DedupValue, SealCertificate, SealRecord};
+use super::value::{DedupValue, SealCertificate, SealRecord, SealState};
 use super::window::{epoch_of_day, is_expired};
 
 /// The runtime context the store needs: storage + clock + metrics + a buffer pool
@@ -590,13 +590,24 @@ pub enum ApplyResult {
     },
 }
 
-/// The seal freezer key of one `(ctx, fs_epoch)` pool's seal: `SHA-256(ctx ‖ u32be(fs_epoch))`.
+/// The seal freezer key of one `(ctx, fs_epoch)` pool's **head** — the copy of its current
+/// attempt (the `Confirmed` one, else the latest proposal): `SHA-256(ctx ‖ u32be(fs_epoch))`.
 /// A cursor is sealed once per pool it holds (PL-408), so the cursor alone no longer names a
 /// record; hashing keeps the fixed 32-byte freezer key.
 fn seal_key(ctx: &LoaderContext, fs_epoch: u32) -> FixedBytes<32> {
     // 2026.9 dropped `Sha256::new()`; the one-shot multi-part hash is the same
     // concatenation, so the key bytes are unchanged.
     let digest = Sha256::hash(&[ctx.as_bytes(), &fs_epoch.to_be_bytes()]);
+    let mut key = [0u8; 32];
+    key.copy_from_slice(digest.as_ref());
+    FixedBytes::new(key)
+}
+
+/// The seal freezer key of one ATTEMPT's record: `SHA-256(ctx ‖ u32be(fs_epoch) ‖ seal_id)`.
+/// Attempts at a batch coexist (sealing protocol §8), each under its own key; the 68-byte
+/// preimage can never equal a [`seal_key`] one, so the two key spaces share the freezer.
+fn attempt_key(ctx: &LoaderContext, fs_epoch: u32, seal_id: &[u8; 32]) -> FixedBytes<32> {
+    let digest = Sha256::hash(&[ctx.as_bytes(), &fs_epoch.to_be_bytes(), seal_id]);
     let mut key = [0u8; 32];
     key.copy_from_slice(digest.as_ref());
     FixedBytes::new(key)
@@ -701,7 +712,7 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
     /// Re-open every bucket named in the durable checkpoint set. Run ONCE at startup,
     /// before the engine can dispatch a block: without it `is_claimed` answers `None`
     /// for every pre-restart fs-epoch, and an empty `seal_buckets` silently disables
-    /// the `ClaimAfterSeal` freeze, the idempotent-`Seal` arm and `SealConflict`.
+    /// the `ClaimAfterConfirm` freeze, the idempotent-`Seal` arm and `SealConflict`.
     ///
     /// `resume_height` is the first height the block source will deliver after this boot:
     /// marshal's durable processed cursor + 1, or `0` if it has never processed a block
@@ -1072,15 +1083,18 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         }
         try_apply!(self, self.open_claim_bucket(fs_epoch).await);
 
-        // ClaimAfterSeal freeze: a SEALED pool's claim set is immutable, so a NEW
-        // first-claim under a ctx sealed for THIS epoch is rejected (a seal is per
-        // `(ctx, fs_epoch)` pool, PL-408; the cursor's other pools are untouched). Done BEFORE the mutation loop
-        // so the rejection leaves state unchanged. Idempotent re-claims (the F is
-        // already claimed under this ctx) and Duplicates (the F is held by another
-        // cursor) are not new claims — they add nothing to the sealed pool — so a
-        // full replay of a sealed batch passes as harmless no-ops. Cost on the common
-        // unsealed path: one `seal_lookup` per DISTINCT ctx (usually one), and no
-        // freezer probe; the per-entry freezer probe runs only under a sealed ctx.
+        // ClaimAfterConfirm freeze: a CONFIRMED pool's claim set is immutable, so a NEW
+        // first-claim under a ctx confirmed for THIS epoch is rejected (a seal is per
+        // `(ctx, fs_epoch)` pool; the cursor's other pools are untouched). Only a pool
+        // whose head is `SealState::Confirmed` freezes: a `Seal` request cuts a `Proposed`
+        // attempt, and a proposed pool keeps accepting first-claims until settlement confirms
+        // one (the two-step seal). Done BEFORE the mutation loop so the rejection
+        // leaves state unchanged. Idempotent re-claims (the F is already claimed under this
+        // ctx) and Duplicates (the F is held by another cursor) are not new claims — they add
+        // nothing to the pool — so a full replay of a confirmed batch passes as harmless
+        // no-ops. Cost on the common open path: one `seal_lookup` per DISTINCT ctx (usually
+        // one), and no freezer probe; the per-entry freezer probe runs only under a confirmed
+        // ctx.
         //
         // Durability: the freeze holds as long as its seal record is live. For an
         // honestly-dated batch (`fs_epoch = ⌊settlement/604800⌋ ≤` the seal's apply
@@ -1092,23 +1106,25 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         // documented no-upper-bound-on-`fs_epoch` claim-path gap (see the `PL-255` note
         // in docs/sealing-implementation-plan.md), deterministic on every node, and
         // closed by the claim-epoch upper-bound check, not here.
-        let mut sealed_ctxs = BTreeSet::new();
+        let mut confirmed_ctxs = BTreeSet::new();
         {
             let mut checked = BTreeSet::new();
             for entry in &claims {
                 if !checked.insert(entry.ctx) {
                     continue;
                 }
-                if try_apply!(self, self.seal_lookup(&entry.ctx, fs_epoch).await).is_some() {
-                    sealed_ctxs.insert(entry.ctx);
+                if try_apply!(self, self.seal_lookup(&entry.ctx, fs_epoch).await)
+                    .is_some_and(|(_, record)| record.state.freezes())
+                {
+                    confirmed_ctxs.insert(entry.ctx);
                 }
             }
-            if !sealed_ctxs.is_empty() {
+            if !confirmed_ctxs.is_empty() {
                 let bucket = self.claim_buckets.get(&fs_epoch).expect("just opened");
                 for entry in &claims {
-                    if sealed_ctxs.contains(&entry.ctx) {
+                    if confirmed_ctxs.contains(&entry.ctx) {
                         let key = FixedBytes::new(entry.f);
-                        // A brand-new (would-be-`Claimed`) F under a sealed ctx is frozen —
+                        // A brand-new (would-be-`Claimed`) F under a confirmed ctx is frozen —
                         // the `claim_decision` freeze arm, evaluated pre-mutation.
                         let existing = match bucket.freezer.get(Identifier::Key(&key)).await {
                             Ok(v) => v,
@@ -1151,19 +1167,19 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
                         .map_err(store_fail)?
                 };
             // The freeze pre-scan above already rejected any would-be-`Claimed` entry under a
-            // sealed ctx, so this cannot reject mid-mutation (nothing is removed from a
-            // freezer within a block): under a sealed ctx `existing` is always `Some` here.
+            // confirmed ctx, so this cannot reject mid-mutation (nothing is removed from a
+            // freezer within a block): under a confirmed ctx `existing` is always `Some` here.
             // The bucket is held by value for the batch, so a rejection has to put it back
             // before handing the store over — otherwise the caller would get a store that
             // is silently missing this epoch.
-            let status = match claim_decision(existing, entry.ctx, sealed_ctxs.contains(&entry.ctx))
-            {
-                Ok(s) => s,
-                Err(d) => {
-                    self.claim_buckets.insert(fs_epoch, bucket);
-                    return Err(ApplyFailure::Rejected(self, d));
-                }
-            };
+            let status =
+                match claim_decision(existing, entry.ctx, confirmed_ctxs.contains(&entry.ctx)) {
+                    Ok(s) => s,
+                    Err(d) => {
+                        self.claim_buckets.insert(fs_epoch, bucket);
+                        return Err(ApplyFailure::Rejected(self, d));
+                    }
+                };
             if status == ClaimStatus::Claimed {
                 let (freezer, _) = bucket
                     .freezer
@@ -1191,34 +1207,48 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         Ok((self, ApplyResult::Claims(outcomes)))
     }
 
-    /// Apply a consensus-ordered `Seal` (`FsCommand::Seal`) at finalized `height`: finalize a
-    /// sealed batch under `ctx` with the BDP-attested aggregates. Idempotent for an identical
-    /// re-seal; a conflicting re-seal is the [`DedupError::SealConflict`] equivocation signal
-    /// (checked FIRST, so it is never masked as a benign count mismatch); a new seal must pass
-    /// BOTH bindings against the cursor's single live epoch pool: the [`seal_sum_binding`]
-    /// (Phase 7 — pool accumulator sound + consistent with the bucket's indexed claims; runs
-    /// first so the unsound-recovery refusal is never masked as a zero-pool count mismatch,
-    /// while its pool-shape arm rejects with the identical `SealCountMismatch`, keeping the
-    /// observable `PL-255` behavior) and the [`seal_count_binding`] (`PL-255` —
-    /// `declared == n_claims(ctx, fs_epoch)`).
+    /// Apply a consensus-ordered `Seal` (`FsCommand::Seal`) at finalized `height`: propose an
+    /// **attempt** at the batch under `ctx`, identified by its `seal_id` (sealing protocol §8,
+    /// Step 3). Every attempt at a batch shares the cursor's one `(ctx, fs_epoch)` claim pool, and
+    /// each finalizes as its own `Proposed` record next to its siblings; a proposal does not
+    /// freeze the pool, so a later attempt can claim more and propose again.
     ///
-    /// The cut record also carries the four facts the committee later **signs** into the seal
-    /// handle: `fs_epoch`, the pool the seal names and the sum binding just established the
-    /// batch against (a cursor is sealed once per pool it holds), `worldwide_day`, this block's
-    /// consensus day, and the `attester`/`seal_id` pair the front door established by
+    /// Check 2, in the design's terms, against the attempt's own record and the pool head:
+    ///
+    /// * the **identical** `(attester, seal_id, count, f_fold)` of a stored attempt is an
+    ///   idempotent replay returning that attempt's record (its certificate included);
+    /// * the same `seal_id` with other aggregates or another attester is a
+    ///   [`DedupError::SealConflict`] — an attempt is immutable once proposed;
+    /// * a fresh `seal_id` is a new attempt, unless the pool is already `Confirmed` (no attempt is
+    ///   proposed after settlement, and only the chosen attempt still replays) or its attester
+    ///   is not the one the pool's first proposal bound (the ctx → attester binding of check 1;
+    ///   claims carry no attester, so the first proposal makes it). Both are `SealConflict`.
+    ///
+    /// Conflicts are checked FIRST, so equivocation is never masked as a benign count mismatch.
+    /// A new attempt must then pass BOTH bindings against the cursor's single live epoch pool —
+    /// the whole pool, so attempt n's set is every earlier attempt's plus what it added: the
+    /// [`seal_sum_binding`] (Phase 7 — pool accumulator sound + consistent with the bucket's
+    /// indexed claims; runs first so the unsound-recovery refusal is never masked as a zero-pool
+    /// count mismatch, while its pool-shape arm rejects with the identical `SealCountMismatch`,
+    /// keeping the count binding's observable behavior), the [`seal_count_binding`] (check 3 —
+    /// `declared == n_claims(ctx, fs_epoch)`) and the fold binding (check 4).
+    ///
+    /// The cut record also carries the four facts the committee later **signs** into the
+    /// attempt's handle: `fs_epoch`, the pool the seal names and the sum binding just established
+    /// the batch against (a cursor is sealed once per pool it holds), `worldwide_day`, this
+    /// block's consensus day, and the `attester`/`seal_id` pair the front door established by
     /// recovering the request's signer and finding it in the attester registry (a request that
-    /// failed that check never becomes a command). All four are recorded rather than
-    /// recomputed at response time, so a replayed `Seal` returns the committee's ORIGINAL
-    /// statement — and so the certificate a later [`Self::apply_certify`] attaches is about
-    /// exactly those established facts, whichever node produced it and whichever node serves
-    /// it afterwards.
+    /// failed that check never becomes a command). All four are recorded rather than recomputed
+    /// at response time, so a replayed `Seal` returns the committee's ORIGINAL statement — and so
+    /// the certificate a later [`Self::apply_certify`] attaches is about exactly those
+    /// established facts, whichever node produced it and whichever node serves it afterwards.
     ///
-    /// **Equivocation now keys on the attester pair too.** A re-seal of the same cursor under a
-    /// different attester or a different `seal_id` is a `SealConflict`, not a second seal: the
-    /// cursor's handle would otherwise have two valid certificates naming different sealers.
-    /// The identical tuple stays idempotent, so an honest retry (the response was lost) is
-    /// still a no-op returning the original record.
-    // The command's five fields plus the apply context; a struct-of-fields would only rename them.
+    /// **Two records per attempt's write.** The attempt's own record, keyed by
+    /// `(ctx, fs_epoch, seal_id)`, and the pool **head**, keyed by `(ctx, fs_epoch)`: a copy of
+    /// the pool's current attempt — the `Confirmed` one once there is one, otherwise the latest
+    /// proposal. The head is what the claim freeze, the attester binding and a `GetSealedBatch`
+    /// that names no attempt read, so none of them needs to enumerate siblings.
+    // The command's six fields plus the apply context; a struct-of-fields would only rename them.
     #[allow(clippy::too_many_arguments)]
     pub async fn apply_seal(
         mut self,
@@ -1232,21 +1262,33 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         current_day: u64,
         block_secs: u64,
     ) -> Result<(Self, ApplyResult), ApplyFailure<Self>> {
-        let result = match try_apply!(self, self.seal_lookup(&ctx, fs_epoch).await) {
-            // Equivocation detection keys on what the FS ESTABLISHED — the fold, the count, and
-            // (since the seal-time attester check) the verified attester address and the attempt
-            // id it signed. Every one of the four is a value this node verified rather than
-            // relayed, so a re-seal that differs in any of them is equivocation and not a retry.
+        let head = try_apply!(self, self.seal_lookup(&ctx, fs_epoch).await);
+        let attempt = try_apply!(self, self.attempt_lookup(&ctx, fs_epoch, &seal_id).await);
+        // The pool's chosen attempt, once settlement has chosen one.
+        let chosen = head
+            .as_ref()
+            .filter(|(_, h)| h.state.freezes())
+            .map(|(_, h)| h.seal_id);
+        match attempt {
+            // Equivocation detection keys on what the FS ESTABLISHED — the fold, the count, the
+            // verified attester address and the attempt id it signed. Every one is a value this
+            // node verified rather than relayed, so only the identical tuple is a retry. Once the
+            // pool is confirmed, only the chosen attempt still replays: the design deletes its
+            // siblings at confirmation.
             Some((_, existing))
                 if existing.f_fold == f_fold
                     && existing.count == count
                     && existing.attester == attester
-                    && existing.seal_id == seal_id =>
+                    && chosen.is_none_or(|id| id == seal_id) =>
             {
-                ApplyResult::Sealed(SealHandle {
-                    ctx,
-                    record: existing,
-                })
+                self.advance_height(height);
+                return Ok((
+                    self,
+                    ApplyResult::Sealed(SealHandle {
+                        ctx,
+                        record: existing,
+                    }),
+                ));
             }
             Some(_) => {
                 return Err(ApplyFailure::Rejected(
@@ -1255,87 +1297,98 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
                 ))
             }
             None => {
-                // The two bindings — pure decisions in `super::decision` (see their rustdoc
-                // for the fail-closed rationale); these arms only feed them the cursor's live
-                // per-epoch pools. Checked only here — the idempotent-replay arm above answers
-                // first, so a re-delivered `Seal` stays a no-op even after its claim buckets
-                // evict. Sum binding first: an untrustworthily-recovered bucket must refuse
-                // as `SealPoolUnsound`, not be masked by the count binding reading the same
-                // unknowable pools as "zero".
-                // Both bindings run on the NAMED pool alone (PL-408): a cursor whose records
-                // settled in two epochs holds two pools and is sealed once per pool, so the
-                // seal names which one and the other pools are neither summed in nor
-                // substituted. The count binding's per-epoch lookup that PL-255 anticipated.
-                let sums: Vec<BucketSums> = self
-                    .bucket_sums_for(&ctx)
-                    .into_iter()
-                    .filter(|b| b.fs_epoch == fs_epoch)
-                    .collect();
-                // All three bindings are pre-mutation, so a rejection hands the store back
-                // untouched.
-                try_reject!(self, seal_sum_binding(ctx, count, sums.iter().copied()));
-                let pool_count = self
-                    .claim_buckets
-                    .get(&fs_epoch)
-                    .and_then(|b| b.pools.get(&ctx))
-                    .map(|p| p.count);
-                try_reject!(self, seal_count_binding(ctx, count, pool_count));
-                // Check 4. Last of the three: it needs the pool the sum binding established,
-                // and that binding has just confirmed the pool's decomposition re-folds to the
-                // committed truth — so the value compared here is vouched for rather than
-                // merely present.
-                let pool_fold = sums
-                    .iter()
-                    .find_map(|b| b.pool.map(|(_, fold)| fold))
-                    .expect("the sum binding returns Ok only with exactly one visible pool");
-                try_reject!(self, seal_fold_binding(ctx, f_fold, pool_fold));
-                let pool_epoch = fs_epoch;
-                let record = SealRecord {
-                    f_fold,
-                    count,
-                    applied_height: height,
-                    fs_epoch: pool_epoch,
-                    // The network day the batch is dated to on the wire: the `YYYYMMDD`
-                    // date of the applying block's consensus instant under the overlap
-                    // rule (`fp_canonical::worldwide_day`), not the genesis-relative
-                    // index that keys the buckets. Signed into the handle.
-                    worldwide_day: fp_canonical::worldwide_day(block_secs),
-                    attester,
-                    seal_id,
-                    // No certificate yet, and none is possible here: the committee signs a
-                    // message that binds this very record's count, fold and day, so the
-                    // signature can only be gathered after this apply. `Certify` attaches it.
-                    certificate: None,
-                };
-                let seal_epoch = epoch_of_day(current_day);
-                try_apply!(self, self.open_seal_bucket(seal_epoch).await);
-                let key = seal_key(&ctx, fs_epoch);
-                // `Freezer::put` consumes the freezer, so it is taken out of the map by
-                // value and the returned one put back.
-                let fz = self.seal_buckets.remove(&seal_epoch).expect("just opened");
-                let (fz, _) = fz.put(key, record).await.map_err(store_fail)?;
-                self.seal_buckets.insert(seal_epoch, fz);
-                ApplyResult::Sealed(SealHandle { ctx, record })
+                if let Some((_, h)) = &head {
+                    if h.state.freezes() || h.attester != attester {
+                        return Err(ApplyFailure::Rejected(
+                            self,
+                            DedupError::SealConflict { ctx },
+                        ));
+                    }
+                }
             }
+        }
+        // A new attempt. The two bindings — pure decisions in `super::decision` (see their
+        // rustdoc for the fail-closed rationale); this only feeds them the cursor's live
+        // per-epoch pools. Not reached by the idempotent-replay arm above, so a re-delivered
+        // `Seal` stays a no-op even after its claim buckets evict. Sum binding first: an
+        // untrustworthily-recovered bucket must refuse as `SealPoolUnsound`, not be masked by the
+        // count binding reading the same unknowable pools as "zero".
+        // Both bindings run on the NAMED pool alone: a cursor whose records settled in two
+        // epochs holds two pools and is sealed once per pool, so the seal names which one and
+        // the other pools are neither summed in nor substituted.
+        let sums: Vec<BucketSums> = self
+            .bucket_sums_for(&ctx)
+            .into_iter()
+            .filter(|b| b.fs_epoch == fs_epoch)
+            .collect();
+        // All three bindings are pre-mutation, so a rejection hands the store back untouched.
+        try_reject!(self, seal_sum_binding(ctx, count, sums.iter().copied()));
+        let pool_count = self
+            .claim_buckets
+            .get(&fs_epoch)
+            .and_then(|b| b.pools.get(&ctx))
+            .map(|p| p.count);
+        try_reject!(self, seal_count_binding(ctx, count, pool_count));
+        // Check 4. Last of the three: it needs the pool the sum binding established, and that
+        // binding has just confirmed the pool's decomposition re-folds to the committed truth —
+        // so the value compared here is vouched for rather than merely present.
+        let pool_fold = sums
+            .iter()
+            .find_map(|b| b.pool.map(|(_, fold)| fold))
+            .expect("the sum binding returns Ok only with exactly one visible pool");
+        try_reject!(self, seal_fold_binding(ctx, f_fold, pool_fold));
+        let record = SealRecord {
+            f_fold,
+            count,
+            // The attempt's `h_propose`: its snapshot of the pool is pinned at this height.
+            applied_height: height,
+            fs_epoch,
+            // The network day the batch is dated to on the wire: the `YYYYMMDD` date of the
+            // applying block's consensus instant under the overlap rule
+            // (`fp_canonical::worldwide_day`), not the genesis-relative index that keys the
+            // buckets. Signed into the handle.
+            worldwide_day: fp_canonical::worldwide_day(block_secs),
+            attester,
+            seal_id,
+            // No certificate yet, and none is possible here: the committee signs a message that
+            // binds this very record's count, fold and day, so the signature can only be
+            // gathered after this apply. `Certify` attaches it.
+            certificate: None,
+            // A request proposes; it does not freeze the pool. Only settlement (`ConfirmSeal`,
+            // not wired yet) moves an attempt to `Confirmed`.
+            state: SealState::Proposed,
         };
-        self.advance_height(height);
-        Ok((self, result))
+        let seal_epoch = epoch_of_day(current_day);
+        try_apply!(self, self.open_seal_bucket(seal_epoch).await);
+        let mut this = self
+            .put_seal(seal_epoch, attempt_key(&ctx, fs_epoch, &seal_id), record)
+            .await?;
+        // The head goes into the bucket that HOLDS the previous head: the lookup returns the
+        // first bucket with the key, so a copy in a newer bucket would never be read.
+        let head_epoch = head.map_or(seal_epoch, |(epoch, _)| epoch);
+        this = this
+            .put_seal(head_epoch, seal_key(&ctx, fs_epoch), record)
+            .await?;
+        this.advance_height(height);
+        Ok((this, ApplyResult::Sealed(SealHandle { ctx, record })))
     }
 
-    /// Attach a committee `certificate` to the sealed cursor `ctx` — the write half of
-    /// `FsCommand::Certify`, applied identically on every replica.
+    /// Attach a committee `certificate` to the attempt `seal_id` at the cursor's `pool_epoch`
+    /// pool — the write half of `FsCommand::Certify`, applied identically on every replica.
     ///
     /// **The certificate is validated by the caller, not here.** `FsState::apply` checks it
     /// against the epoch directory and the record before calling this, because the group key
     /// for an epoch lives in the management half; this method owns only the record I/O and the
     /// two rules that are about the record itself:
     ///
-    /// * the cursor must be sealed — [`DedupError::CertifyUnsealed`] otherwise, since there is
-    ///   no record to certify and no handle message to have signed;
+    /// * the attempt must be proposed — [`DedupError::CertifyUnsealed`] otherwise, since there
+    ///   is no record to certify and no handle message to have signed;
     /// * **first write wins** — a record already holding a certificate is left exactly as it
     ///   is, and this is an idempotent no-op rather than an error (two nodes may certify the
     ///   same seal concurrently, and a replayed `SealBatch` re-runs certification; neither is
-    ///   misbehaviour). A cursor therefore never trades one committee statement for another.
+    ///   misbehaviour). An attempt therefore never trades one committee statement for another.
+    ///
+    /// The pool head is a copy of one attempt; when it is this one, it is certified with it.
     ///
     /// Returns the record as it now stands — the freshly-certified one, or the existing one on
     /// the no-op arm — so a waiting `SealBatch` gets the certificate it will answer with.
@@ -1343,44 +1396,107 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         mut self,
         ctx: LoaderContext,
         pool_epoch: u32,
+        seal_id: [u8; 32],
         certificate: SealCertificate,
         height: u64,
     ) -> Result<(Self, ApplyResult), ApplyFailure<Self>> {
-        let Some((seal_epoch, record)) = try_apply!(self, self.seal_lookup(&ctx, pool_epoch).await)
+        let Some((seal_epoch, record)) =
+            try_apply!(self, self.attempt_lookup(&ctx, pool_epoch, &seal_id).await)
         else {
             return Err(ApplyFailure::Rejected(
                 self,
                 DedupError::CertifyUnsealed { ctx },
             ));
         };
-        if record.certificate.is_none() {
-            let certified = SealRecord {
-                certificate: Some(certificate),
-                ..record
-            };
-            // Into the bucket that HOLDS the record — the one the lookup found it in, not the
-            // bucket of the day this block applies on. A certification that crossed a bucket
-            // boundary would otherwise write a second copy into a newer bucket and leave the
-            // first behind.
-            let key = seal_key(&ctx, pool_epoch);
-            let Some(fz) = self.seal_buckets.remove(&seal_epoch) else {
-                return Err(ApplyFailure::Storage(StorageFault::Message(format!(
-                    "certify: seal bucket {seal_epoch} is not open"
-                ))));
-            };
-            let (fz, _) = fz.put(key, certified).await.map_err(store_fail)?;
-            self.seal_buckets.insert(seal_epoch, fz);
+        if record.certificate.is_some() {
             self.advance_height(height);
-            return Ok((
-                self,
-                ApplyResult::Sealed(SealHandle {
-                    ctx,
-                    record: certified,
-                }),
-            ));
+            return Ok((self, ApplyResult::Sealed(SealHandle { ctx, record })));
         }
-        self.advance_height(height);
-        Ok((self, ApplyResult::Sealed(SealHandle { ctx, record })))
+        let certified = SealRecord {
+            certificate: Some(certificate),
+            ..record
+        };
+        let head = try_apply!(self, self.seal_lookup(&ctx, pool_epoch).await);
+        // Into the buckets that HOLD the records — the ones the lookups found them in, not the
+        // bucket of the day this block applies on. A certification that crossed a bucket
+        // boundary would otherwise write a second copy into a newer bucket and leave the first
+        // behind.
+        let mut this = self
+            .put_seal(
+                seal_epoch,
+                attempt_key(&ctx, pool_epoch, &seal_id),
+                certified,
+            )
+            .await?;
+        if let Some((head_epoch, h)) = head {
+            if h.seal_id == seal_id {
+                this = this
+                    .put_seal(head_epoch, seal_key(&ctx, pool_epoch), certified)
+                    .await?;
+            }
+        }
+        this.advance_height(height);
+        Ok((
+            this,
+            ApplyResult::Sealed(SealHandle {
+                ctx,
+                record: certified,
+            }),
+        ))
+    }
+
+    /// Test stand-in for the not-yet-wired `ConfirmSeal`: move the attempt `seal_id` to
+    /// [`SealState::Confirmed`] and make it the pool head, which attaches the `ClaimAfterConfirm`
+    /// freeze. Siblings are left in place (deleting them is `ConfirmSeal`'s); the head is what
+    /// marks the pool confirmed. Lets the freeze's tests exercise a `Confirmed` record before
+    /// anything on a live network can produce one.
+    #[cfg(test)]
+    pub(crate) async fn confirm_for_test(
+        self,
+        ctx: LoaderContext,
+        fs_epoch: u32,
+        seal_id: [u8; 32],
+    ) -> Result<(Self, ApplyResult), ApplyFailure<Self>> {
+        let (seal_epoch, record) =
+            try_apply!(self, self.attempt_lookup(&ctx, fs_epoch, &seal_id).await)
+                .expect("only a proposed attempt can be confirmed");
+        let (head_epoch, _) = try_apply!(self, self.seal_lookup(&ctx, fs_epoch).await)
+            .expect("a proposed attempt has a pool head");
+        let sealed = SealRecord {
+            state: SealState::Confirmed,
+            ..record
+        };
+        let this = self
+            .put_seal(seal_epoch, attempt_key(&ctx, fs_epoch, &seal_id), sealed)
+            .await?
+            .put_seal(head_epoch, seal_key(&ctx, fs_epoch), sealed)
+            .await?;
+        Ok((
+            this,
+            ApplyResult::Sealed(SealHandle {
+                ctx,
+                record: sealed,
+            }),
+        ))
+    }
+
+    /// Write `record` under `key` into the seal bucket of `seal_epoch`, which must be open.
+    async fn put_seal(
+        mut self,
+        seal_epoch: u32,
+        key: FixedBytes<32>,
+        record: SealRecord,
+    ) -> Result<Self, ApplyFailure<Self>> {
+        // `Freezer::put` consumes the freezer, so it is taken out of the map by value and the
+        // returned one put back.
+        let Some(fz) = self.seal_buckets.remove(&seal_epoch) else {
+            return Err(ApplyFailure::Storage(StorageFault::Message(format!(
+                "seal: seal bucket {seal_epoch} is not open"
+            ))));
+        };
+        let (fz, _) = fz.put(key, record).await.map_err(store_fail)?;
+        self.seal_buckets.insert(seal_epoch, fz);
+        Ok(self)
     }
 
     /// Apply a consensus-ordered `Evict` (`FsCommand::Evict`) at finalized `height`: drop a
@@ -1463,16 +1579,34 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
             .collect()
     }
 
-    /// The cursor's seal record for the `fs_epoch` pool, and the fs-epoch of the seal bucket
+    /// The `fs_epoch` pool's head (its current attempt), and the fs-epoch of the seal bucket
     /// holding it.
     async fn seal_lookup(
         &self,
         ctx: &LoaderContext,
         fs_epoch: u32,
     ) -> Result<Option<(u32, SealRecord)>, ApplyError> {
-        let key = seal_key(ctx, fs_epoch);
+        self.seal_record_lookup(&seal_key(ctx, fs_epoch)).await
+    }
+
+    /// The attempt `seal_id`'s record at the `fs_epoch` pool, and the fs-epoch of the seal
+    /// bucket holding it.
+    async fn attempt_lookup(
+        &self,
+        ctx: &LoaderContext,
+        fs_epoch: u32,
+        seal_id: &[u8; 32],
+    ) -> Result<Option<(u32, SealRecord)>, ApplyError> {
+        self.seal_record_lookup(&attempt_key(ctx, fs_epoch, seal_id))
+            .await
+    }
+
+    async fn seal_record_lookup(
+        &self,
+        key: &FixedBytes<32>,
+    ) -> Result<Option<(u32, SealRecord)>, ApplyError> {
         for (epoch, fz) in &self.seal_buckets {
-            if let Some(r) = fz.get(Identifier::Key(&key)).await.map_err(store_err)? {
+            if let Some(r) = fz.get(Identifier::Key(key)).await.map_err(store_err)? {
                 return Ok(Some((*epoch, r)));
             }
         }
@@ -1547,7 +1681,21 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         }
     }
 
-    /// The sealed record for a batch cursor, if sealed (`FR-16` read).
+    /// The attempt `seal_id`'s record at the `(ctx, fs_epoch)` pool, if it was proposed.
+    pub async fn attempt_of(
+        &self,
+        ctx: &LoaderContext,
+        fs_epoch: u32,
+        seal_id: &[u8; 32],
+    ) -> Result<Option<SealRecord>, ApplyError> {
+        Ok(self
+            .attempt_lookup(ctx, fs_epoch, seal_id)
+            .await?
+            .map(|(_, record)| record))
+    }
+
+    /// The `(ctx, fs_epoch)` pool's current attempt, if any was proposed (`FR-16` read): the
+    /// `Confirmed` one once settlement has chosen it, otherwise the latest proposal.
     pub async fn seal_of(
         &self,
         ctx: &LoaderContext,
@@ -1832,6 +1980,21 @@ mod tests {
                     )
                     .await
             )
+        }
+
+        /// Confirm the fixtures' attempt (`SEAL_ID`) at the `(ctx, fs_epoch)` pool.
+        async fn confirm(&mut self, ctx: LoaderContext, fs_epoch: u32) -> ApplyResult {
+            self.confirm_attempt(ctx, fs_epoch, SEAL_ID).await
+        }
+
+        async fn confirm_attempt(
+            &mut self,
+            ctx: LoaderContext,
+            fs_epoch: u32,
+            seal_id: [u8; 32],
+        ) -> ApplyResult {
+            let store = self.take();
+            rebind!(self, store.confirm_for_test(ctx, fs_epoch, seal_id).await).unwrap()
         }
 
         async fn apply_evict(
@@ -2537,9 +2700,9 @@ mod tests {
         });
     }
 
-    // Seal state survives a restart: the record is readable, the ClaimAfterSeal freeze is
-    // still armed, and a conflicting re-seal is still caught. All three go silently inert
-    // if `recover()` leaves `seal_buckets` empty.
+    // Seal state survives a restart: the record is readable, a confirmed record's
+    // ClaimAfterConfirm freeze is still armed, and a conflicting re-seal is still caught. All
+    // three go silently inert if `recover()` leaves `seal_buckets` empty.
     #[test]
     fn restart_preserves_seal_records_and_their_guards() {
         deterministic::Runner::default().start(|context| async move {
@@ -2549,6 +2712,7 @@ mod tests {
                     .await
                     .unwrap();
                 seal_own_fold(&mut s, ctx(7), 1, 2).await.unwrap();
+                s.confirm(ctx(7), 0).await;
                 s.sync().await.unwrap();
             }
 
@@ -2559,13 +2723,17 @@ mod tests {
                 .unwrap()
                 .expect("the seal record survives");
             assert_eq!(rec.count, 1);
+            assert_eq!(rec.state, SealState::Confirmed, "and so does its state");
 
             let err = s
                 .apply_claim_batch(0, entries(&[(2, 7)]), 3, day_at(3))
                 .await
                 .unwrap_err();
             assert!(
-                matches!(err, ApplyError::Rejected(DedupError::ClaimAfterSeal { .. })),
+                matches!(
+                    err,
+                    ApplyError::Rejected(DedupError::ClaimAfterConfirm { .. })
+                ),
                 "the freeze must survive the restart, got {err:?}"
             );
 
@@ -3370,10 +3538,10 @@ mod tests {
     }
 
     // Equivocation on the ATTESTER PAIR: the same cursor, count and fold, but a different
-    // attester or a different attempt id, is a `SealConflict` — not a second seal and not a
-    // benign replay. Both values are established facts on the record and both go into the
-    // handle message, so allowing either to change would let one sealed cursor carry two valid
-    // certificates naming different sealers/attempts. The identical tuple stays idempotent.
+    // attester, is a `SealConflict` — the pool's first proposal bound its attester — and so is
+    // a different attempt id once the pool is `Confirmed`. (A different attempt id over an open
+    // pool is a new attempt; see `attempts_at_one_batch_coexist`.) The identical tuple stays
+    // idempotent.
     #[test]
     fn a_reseal_under_another_attester_or_seal_id_is_a_conflict() {
         deterministic::Runner::default().start(|context| async move {
@@ -3394,9 +3562,25 @@ mod tests {
                 .unwrap();
             assert_eq!(replay, first, "the identical tuple is idempotent");
 
-            // A different attempt id under the same attester.
+            // A different attester, under the same attempt id or a fresh one.
+            for (id, h) in [(SEAL_ID, 4), ([0x12; 32], 5)] {
+                let other_attester = s
+                    .apply_seal(ctx(7), 0, 1, fold, [0xB0; 20], id, h, day_at(h), h)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        other_attester,
+                        ApplyError::Rejected(DedupError::SealConflict { .. })
+                    ),
+                    "a seal by another attester must conflict, got {other_attester:?}"
+                );
+            }
+
+            // A different attempt id under the same attester, once the pool is confirmed.
+            s.confirm(ctx(7), 0).await;
             let other_id = s
-                .apply_seal(ctx(7), 0, 1, fold, ATTESTER, [0x11; 32], 4, day_at(4), 4)
+                .apply_seal(ctx(7), 0, 1, fold, ATTESTER, [0x11; 32], 6, day_at(6), 6)
                 .await
                 .unwrap_err();
             assert!(
@@ -3404,20 +3588,7 @@ mod tests {
                     other_id,
                     ApplyError::Rejected(DedupError::SealConflict { .. })
                 ),
-                "a re-seal with another seal_id must conflict, got {other_id:?}"
-            );
-
-            // A different attester under the same attempt id.
-            let other_attester = s
-                .apply_seal(ctx(7), 0, 1, fold, [0xB0; 20], SEAL_ID, 5, day_at(5), 5)
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(
-                    other_attester,
-                    ApplyError::Rejected(DedupError::SealConflict { .. })
-                ),
-                "a re-seal by another attester must conflict, got {other_attester:?}"
+                "a new attempt at a confirmed pool must conflict, got {other_id:?}"
             );
 
             // ...and the original record survived every refusal untouched.
@@ -3613,10 +3784,11 @@ mod tests {
             assert_eq!(s.seal_of(&ctx(7), 0).await.unwrap().unwrap().count, 2);
             assert_eq!(s.seal_of(&ctx(7), 1).await.unwrap().unwrap().seal_id, [0x5E; 32]);
             assert!(s.seal_of(&ctx(7), 2).await.unwrap().is_none());
-            // The freeze is per pool: a new claim into the sealed e0 pool is refused, a claim into
-            // a fresh e2 pool under the same cursor is not.
+            // The freeze is per pool: once e0 is confirmed, a new claim into it is refused, a claim
+            // into a fresh e2 pool under the same cursor is not.
+            s.confirm(ctx(7), 0).await;
             let err = s.apply_claim_batch(0, entries(&[(9, 7)]), 6, day_at(6)).await.unwrap_err();
-            assert!(matches!(err, ApplyError::Rejected(DedupError::ClaimAfterSeal { .. })), "{err:?}");
+            assert!(matches!(err, ApplyError::Rejected(DedupError::ClaimAfterConfirm { .. })), "{err:?}");
             s.apply_claim_batch(2, entries(&[(9, 7)]), 7, day_at(7 * SECS_PER_DAY)).await.unwrap();
 
             // A DIFFERENT cursor in exactly one pool (pool(e0)=3) binds precisely: 3 seals, 5 fails.
@@ -3713,8 +3885,310 @@ mod tests {
         });
     }
 
-    // ClaimAfterSeal freeze: a NEW claim under a SEALED ctx is rejected, and the rejection
-    // leaves state unchanged (the new F is not recorded).
+    // The two-step seal: a `Seal` request only PROPOSES. The pool stays open, so a new
+    // first-claim under the cursor is `Claimed`, not `ClaimAfterConfirm`; the record is untouched
+    // by it, an identical retry is still answered from the record, and the same attempt with the
+    // grown pool's aggregates is equivocation. Only confirmation attaches the freeze.
+    #[test]
+    fn a_proposed_seal_does_not_freeze_the_pool() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context.child("a"), "cp").await;
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1))
+                .await
+                .unwrap();
+            let ApplyResult::Sealed(SealHandle { record, .. }) =
+                seal_own_fold(&mut s, ctx(7), 1, 2).await.unwrap()
+            else {
+                panic!("sealed")
+            };
+            assert_eq!(record.state, SealState::Proposed, "a request proposes");
+
+            let r = s
+                .apply_claim_batch(0, entries(&[(2, 7)]), 3, day_at(3))
+                .await
+                .unwrap();
+            assert_eq!(
+                r,
+                ApplyResult::Claims(vec![ClaimOutcome {
+                    f: [2; 32],
+                    status: ClaimStatus::Claimed
+                }]),
+                "a proposed pool still accepts a new first-claim"
+            );
+            assert_eq!(
+                s.seal_of(&ctx(7), 0).await.unwrap(),
+                Some(record),
+                "the claim does not touch the proposed record"
+            );
+
+            // The identical retry is answered from the record, though the pool has grown since.
+            let ApplyResult::Sealed(SealHandle { record: replay, .. }) = s
+                .apply_seal(
+                    ctx(7),
+                    0,
+                    1,
+                    record.f_fold,
+                    ATTESTER,
+                    SEAL_ID,
+                    4,
+                    day_at(4),
+                    4,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("sealed")
+            };
+            assert_eq!(replay, record, "an identical retry stays idempotent");
+            // The same attempt with the grown pool's aggregates: an attempt is immutable once
+            // proposed, so this is equivocation, not a new proposal.
+            let err = seal_own_fold(&mut s, ctx(7), 2, 5).await.unwrap_err();
+            assert!(
+                matches!(err, ApplyError::Rejected(DedupError::SealConflict { .. })),
+                "{err:?}"
+            );
+
+            // Confirmation is what freezes it.
+            let ApplyResult::Sealed(SealHandle { record: sealed, .. }) = s.confirm(ctx(7), 0).await
+            else {
+                panic!("sealed")
+            };
+            assert_eq!(
+                sealed,
+                SealRecord {
+                    state: SealState::Confirmed,
+                    ..record
+                }
+            );
+            let err = s
+                .apply_claim_batch(0, entries(&[(3, 7)]), 6, day_at(6))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ApplyError::Rejected(DedupError::ClaimAfterConfirm { .. })
+                ),
+                "{err:?}"
+            );
+        });
+    }
+
+    // Attempts at one batch coexist (sealing protocol §8): a sync re-run from the same cursor
+    // keeps `ctx` and proposes under a fresh `seal_id`, over the pool it has grown. Each attempt
+    // keeps its own record and replays idempotently; the pool head follows the latest proposal;
+    // a stale attempt fails the bindings. Once settlement chooses ANY attempt — here the earlier
+    // one — the pool freezes, the chosen attempt still replays, and every other is refused.
+    #[test]
+    fn attempts_at_one_batch_coexist() {
+        deterministic::Runner::default().start(|context| async move {
+            const RETRY_ID: [u8; 32] = [0x5E; 32];
+            let mut s = fresh(context.child("a"), "ca").await;
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1))
+                .await
+                .unwrap();
+            let fold_1 = fold_of(&[(1, 7)]);
+            let ApplyResult::Sealed(SealHandle { record: first, .. }) = s
+                .apply_seal(ctx(7), 0, 1, fold_1, ATTESTER, SEAL_ID, 2, day_at(2), 2)
+                .await
+                .unwrap()
+            else {
+                panic!("proposed")
+            };
+
+            // The re-run claims one more record and proposes the whole pool under a fresh id.
+            s.apply_claim_batch(0, entries(&[(2, 7)]), 3, day_at(3))
+                .await
+                .unwrap();
+            let fold_2 = fold_of(&[(1, 7), (2, 7)]);
+            let ApplyResult::Sealed(SealHandle { record: second, .. }) = s
+                .apply_seal(ctx(7), 0, 2, fold_2, ATTESTER, RETRY_ID, 4, day_at(4), 4)
+                .await
+                .unwrap()
+            else {
+                panic!("proposed")
+            };
+            assert_eq!(
+                second,
+                SealRecord {
+                    f_fold: fold_2,
+                    count: 2,
+                    applied_height: 4,
+                    seal_id: RETRY_ID,
+                    ..first
+                },
+                "the new attempt is cut at its own height"
+            );
+            assert_eq!(
+                s.attempt_of(&ctx(7), 0, &SEAL_ID).await.unwrap(),
+                Some(first),
+                "the first attempt is kept, not replaced"
+            );
+            assert_eq!(
+                s.attempt_of(&ctx(7), 0, &RETRY_ID).await.unwrap(),
+                Some(second)
+            );
+            assert_eq!(
+                s.seal_of(&ctx(7), 0).await.unwrap(),
+                Some(second),
+                "the pool head is the latest proposal"
+            );
+
+            // The first attempt replays idempotently though the pool has grown past it, and the
+            // replay does not move the head.
+            let replay = s
+                .apply_seal(ctx(7), 0, 1, fold_1, ATTESTER, SEAL_ID, 5, day_at(5), 5)
+                .await
+                .unwrap();
+            assert_eq!(
+                replay,
+                ApplyResult::Sealed(SealHandle {
+                    ctx: ctx(7),
+                    record: first
+                })
+            );
+            assert_eq!(s.seal_of(&ctx(7), 0).await.unwrap(), Some(second));
+
+            // A new attempt describing the pool as it was fails the count binding.
+            let stale = s
+                .apply_seal(ctx(7), 0, 1, fold_1, ATTESTER, [0x5F; 32], 6, day_at(6), 6)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    stale,
+                    ApplyError::Rejected(DedupError::SealCountMismatch { .. })
+                ),
+                "{stale:?}"
+            );
+            // The first attempt with the grown pool's aggregates mutates a proposed attempt.
+            let mutated = s
+                .apply_seal(ctx(7), 0, 2, fold_2, ATTESTER, SEAL_ID, 7, day_at(7), 7)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    mutated,
+                    ApplyError::Rejected(DedupError::SealConflict { .. })
+                ),
+                "{mutated:?}"
+            );
+
+            // Settlement chooses the FIRST attempt: the head becomes it, confirmed, and the pool
+            // freezes.
+            let ApplyResult::Sealed(SealHandle { record: chosen, .. }) =
+                s.confirm_attempt(ctx(7), 0, SEAL_ID).await
+            else {
+                panic!("sealed")
+            };
+            assert_eq!(
+                chosen,
+                SealRecord {
+                    state: SealState::Confirmed,
+                    ..first
+                }
+            );
+            assert_eq!(s.seal_of(&ctx(7), 0).await.unwrap(), Some(chosen));
+            let frozen = s
+                .apply_claim_batch(0, entries(&[(3, 7)]), 8, day_at(8))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    frozen,
+                    ApplyError::Rejected(DedupError::ClaimAfterConfirm { .. })
+                ),
+                "{frozen:?}"
+            );
+            // The chosen attempt still replays; its sibling no longer does.
+            let replay = s
+                .apply_seal(ctx(7), 0, 1, fold_1, ATTESTER, SEAL_ID, 9, day_at(9), 9)
+                .await
+                .unwrap();
+            assert_eq!(
+                replay,
+                ApplyResult::Sealed(SealHandle {
+                    ctx: ctx(7),
+                    record: chosen
+                })
+            );
+            let sibling = s
+                .apply_seal(ctx(7), 0, 2, fold_2, ATTESTER, RETRY_ID, 10, day_at(10), 10)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    sibling,
+                    ApplyError::Rejected(DedupError::SealConflict { .. })
+                ),
+                "{sibling:?}"
+            );
+        });
+    }
+
+    // A new attempt applied in a later seal bucket than the pool's head is written as its own
+    // record in the current bucket, and the head is rewritten in the bucket that HOLDS it: the
+    // lookup returns the first bucket with the key, so a head copy in the newer bucket would
+    // never be read. Survives a restart the same way.
+    #[test]
+    fn a_new_attempt_moves_the_head_in_the_bucket_that_holds_it() {
+        deterministic::Runner::default().start(|context| async move {
+            const RETRY_ID: [u8; 32] = [0x5E; 32];
+            let mut s = fresh(context.child("a"), "cb").await;
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1))
+                .await
+                .unwrap();
+            let ApplyResult::Sealed(SealHandle { record: first, .. }) =
+                seal_own_fold(&mut s, ctx(7), 1, 2).await.unwrap()
+            else {
+                panic!("proposed")
+            };
+
+            // Day 10 is seal epoch 1; the epoch-0 claim bucket is still live.
+            let later = 10 * SECS_PER_DAY;
+            s.apply_claim_batch(0, entries(&[(2, 7)]), later, day_at(later))
+                .await
+                .unwrap();
+            let ApplyResult::Sealed(SealHandle { record: second, .. }) = s
+                .apply_seal(
+                    ctx(7),
+                    0,
+                    2,
+                    fold_of(&[(1, 7), (2, 7)]),
+                    ATTESTER,
+                    RETRY_ID,
+                    later + 1,
+                    day_at(later + 1),
+                    later + 1,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("proposed")
+            };
+            assert_eq!(s.seal_of(&ctx(7), 0).await.unwrap(), Some(second));
+
+            s.sync().await.unwrap();
+            drop(s);
+            let s = reopen(context.child("b"), "cb").await;
+            assert_eq!(
+                s.seal_of(&ctx(7), 0).await.unwrap(),
+                Some(second),
+                "the latest attempt is the head a restarted node reads"
+            );
+            assert_eq!(
+                s.attempt_of(&ctx(7), 0, &SEAL_ID).await.unwrap(),
+                Some(first)
+            );
+            assert_eq!(
+                s.attempt_of(&ctx(7), 0, &RETRY_ID).await.unwrap(),
+                Some(second)
+            );
+        });
+    }
+
+    // ClaimAfterConfirm freeze: a NEW claim under a CONFIRMED ctx is rejected, and the
+    // rejection leaves state unchanged (the new F is not recorded).
     #[test]
     fn claim_after_seal_rejects_new_claim() {
         deterministic::Runner::default().start(|context| async move {
@@ -3723,6 +4197,7 @@ mod tests {
                 .await
                 .unwrap();
             seal_own_fold(&mut s, ctx(7), 1, 2).await.unwrap();
+            s.confirm(ctx(7), 0).await;
             let root_before = s.committed_root();
 
             let err = s
@@ -3731,7 +4206,7 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(
                 err,
-                ApplyError::Rejected(DedupError::ClaimAfterSeal { .. })
+                ApplyError::Rejected(DedupError::ClaimAfterConfirm { .. })
             ));
             assert_eq!(
                 s.committed_root(),
@@ -3745,7 +4220,7 @@ mod tests {
         });
     }
 
-    // An idempotent re-claim of the sealed batch's own record stays allowed (replay-safe).
+    // An idempotent re-claim of the confirmed batch's own record stays allowed (replay-safe).
     #[test]
     fn claim_after_seal_allows_idempotent_reclaim() {
         deterministic::Runner::default().start(|context| async move {
@@ -3754,6 +4229,7 @@ mod tests {
                 .await
                 .unwrap();
             seal_own_fold(&mut s, ctx(7), 1, 2).await.unwrap();
+            s.confirm(ctx(7), 0).await;
             let r = s
                 .apply_claim_batch(0, entries(&[(1, 7)]), 3, day_at(3))
                 .await
@@ -3764,12 +4240,12 @@ mod tests {
                     f: [1; 32],
                     status: ClaimStatus::Idempotent
                 }]),
-                "re-claim of the sealed set is a harmless Idempotent"
+                "re-claim of the confirmed set is a harmless Idempotent"
             );
         });
     }
 
-    // A full-batch replay of a sealed batch is a harmless no-op: every entry re-claims
+    // A full-batch replay of a confirmed batch is a harmless no-op: every entry re-claims
     // Idempotent, nothing is rejected, and the committed root is unchanged.
     #[test]
     fn full_batch_replay_after_seal_is_harmless() {
@@ -3779,6 +4255,7 @@ mod tests {
                 .await
                 .unwrap();
             seal_own_fold(&mut s, ctx(7), 2, 2).await.unwrap();
+            s.confirm(ctx(7), 0).await;
             let root_before = s.committed_root();
             let ApplyResult::Claims(o) = s
                 .apply_claim_batch(0, entries(&[(1, 7), (2, 7)]), 3, day_at(3))
@@ -3799,11 +4276,11 @@ mod tests {
         });
     }
 
-    // A Duplicate under a SEALED ctx (the F is held by ANOTHER cursor) is NOT frozen — it
+    // A Duplicate under a CONFIRMED ctx (the F is held by ANOTHER cursor) is NOT frozen — it
     // is excluded as a Duplicate, exactly like a foreign winner (it adds nothing to the
-    // sealed pool).
+    // confirmed pool).
     #[test]
-    fn duplicate_under_sealed_ctx_is_not_frozen() {
+    fn duplicate_under_confirmed_ctx_is_not_frozen() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "cd").await;
             s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1))
@@ -3813,7 +4290,8 @@ mod tests {
                 .await
                 .unwrap(); // ctx8 wins F2
             seal_own_fold(&mut s, ctx(8), 1, 3).await.unwrap();
-            // Claim F1 (held by ctx7) under the SEALED ctx8 → Duplicate, not ClaimAfterSeal.
+            s.confirm(ctx(8), 0).await;
+            // Claim F1 (held by ctx7) under the CONFIRMED ctx8 → Duplicate, not ClaimAfterConfirm.
             let r = s
                 .apply_claim_batch(0, entries(&[(1, 8)]), 4, day_at(4))
                 .await
@@ -3826,13 +4304,13 @@ mod tests {
                         winning_ctx: ctx(7)
                     },
                 }]),
-                "a duplicate under a sealed ctx is excluded as a duplicate, not frozen"
+                "a duplicate under a confirmed ctx is excluded as a duplicate, not frozen"
             );
         });
     }
 
     // The freeze is durable across the claim bucket's whole live window (honest dating):
-    // mid-window a new claim under the sealed ctx is frozen; once the bucket expires the
+    // mid-window a new claim under the confirmed ctx is frozen; once the bucket expires the
     // epoch guard (`ClaimEpochExpired`, checked before the freeze) covers the ctx. For an
     // honestly-dated batch the seal bucket co-expires with (never before) the claim bucket,
     // so the freeze never lifts while claims are still accepted.
@@ -3844,6 +4322,7 @@ mod tests {
                 .await
                 .unwrap();
             seal_own_fold(&mut s, ctx(7), 1, 2).await.unwrap();
+            s.confirm(ctx(7), 0).await;
 
             // Day 20: epoch-0 claim bucket still live (expires day 27) → freeze still active.
             let err = s
@@ -3856,7 +4335,10 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(err, ApplyError::Rejected(DedupError::ClaimAfterSeal { .. })),
+                matches!(
+                    err,
+                    ApplyError::Rejected(DedupError::ClaimAfterConfirm { .. })
+                ),
                 "mid-window the freeze must still reject a new claim, got {err:?}"
             );
 

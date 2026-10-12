@@ -178,7 +178,7 @@ impl From<ApplyError> for FsApplyError {
 /// A distinct type rather than a flag, so "opened but unrecovered" is unrepresentable in the
 /// applier: the only way to get an [`FsState`] out of here is to name a resume height. Applying
 /// a block to an unrecovered store would answer `None` for every pre-restart fs-epoch and
-/// silently disable the `ClaimAfterSeal` freeze, the idempotent-`Seal` arm and `SealConflict`.
+/// silently disable the `ClaimAfterConfirm` freeze, the idempotent-`Seal` arm and `SealConflict`.
 pub struct UnrecoveredFsState<S: FpSuite, E: StoreContext> {
     inner: FsState<S, E>,
 }
@@ -455,12 +455,15 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
             FsCommand::Certify {
                 ctx,
                 pool_epoch,
+                seal_id,
                 fs_epoch,
                 group_key,
                 signature,
             } => {
-                self.apply_certify(ctx, pool_epoch, fs_epoch, group_key, signature, height)
-                    .await
+                self.apply_certify(
+                    ctx, pool_epoch, seal_id, fs_epoch, group_key, signature, height,
+                )
+                .await
             }
             FsCommand::Evict { fs_epoch } => {
                 dedup_step!(self, self.dedup.apply_evict(fs_epoch, height, day).await)
@@ -537,16 +540,19 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     /// is the price of the certificate being replicated state rather than a serving node's
     /// private artefact — and it is what lets any replica serve it later, including after the
     /// signing epoch's shares are erased.
+    // The command's six fields plus the height; a struct-of-fields would only rename them.
+    #[allow(clippy::too_many_arguments)]
     async fn apply_certify(
         mut self,
         ctx: LoaderContext,
         pool_epoch: u32,
+        seal_id: [u8; 32],
         fs_epoch: u32,
         group_key: [u8; 96],
         signature: [u8; 48],
         height: u64,
     ) -> Result<(Self, FsOutcome), FsFailure<Self>> {
-        let record = match self.dedup.seal_of(&ctx, pool_epoch).await {
+        let record = match self.dedup.attempt_of(&ctx, pool_epoch, &seal_id).await {
             Ok(r) => r,
             Err(ApplyError::Rejected(d)) => {
                 return Err(FsFailure::Rejected(self, FsRejection::Dedup(d)))
@@ -569,6 +575,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                     .apply_certify(
                         ctx,
                         pool_epoch,
+                        seal_id,
                         SealCertificate {
                             fs_epoch,
                             group_key,
@@ -613,6 +620,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                 .apply_certify(
                     ctx,
                     pool_epoch,
+                    seal_id,
                     SealCertificate {
                         fs_epoch,
                         group_key,
@@ -739,7 +747,8 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
             .map_err(FsApplyError::from)
     }
 
-    /// The sealed record for a batch cursor, if sealed (`FR-16` read).
+    /// The `(ctx, fs_epoch)` pool's current attempt, if any was proposed (`FR-16` read): the
+    /// `Confirmed` one once settlement has chosen it, otherwise the latest proposal.
     pub async fn seal_of(
         &self,
         ctx: &LoaderContext,
@@ -747,6 +756,19 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     ) -> Result<Option<SealRecord>, FsApplyError> {
         self.dedup
             .seal_of(ctx, fs_epoch)
+            .await
+            .map_err(FsApplyError::from)
+    }
+
+    /// The attempt `seal_id`'s record at the `(ctx, fs_epoch)` pool, if it was proposed.
+    pub async fn attempt_of(
+        &self,
+        ctx: &LoaderContext,
+        fs_epoch: u32,
+        seal_id: &[u8; 32],
+    ) -> Result<Option<SealRecord>, FsApplyError> {
+        self.dedup
+            .attempt_of(ctx, fs_epoch, seal_id)
             .await
             .map_err(FsApplyError::from)
     }
@@ -1018,6 +1040,7 @@ mod tests {
             let cmd = FsCommand::Certify {
                 ctx: ctx(9),
                 pool_epoch: 0,
+                seal_id: SEAL_ID,
                 fs_epoch: 0,
                 group_key,
                 signature,
@@ -1056,6 +1079,93 @@ mod tests {
         });
     }
 
+    /// Each attempt carries its own certificate: a second attempt over the grown pool is
+    /// certified on its own record, the first attempt keeps the statement made about it, and the
+    /// pool head — a copy of the latest attempt — is certified with the attempt it copies. A
+    /// certificate over one attempt does not verify against another.
+    #[test]
+    fn each_attempt_is_certified_on_its_own_record() {
+        deterministic::Runner::default().start(|context| async move {
+            const RETRY_ID: [u8; 32] = [0x5E; 32];
+            let d = dealt(0xA4);
+            let mut s = open(context.child("c5"), "c5").await;
+            let first = sealed(&mut s, &d).await;
+            let certify = |seal_id, record: &SealRecord| {
+                let (group_key, signature) = certificate_for(&d, record, &ctx(9), 0);
+                FsCommand::Certify {
+                    ctx: ctx(9),
+                    pool_epoch: 0,
+                    seal_id,
+                    fs_epoch: 0,
+                    group_key,
+                    signature,
+                }
+            };
+            s.apply(certify(SEAL_ID, &first), 3, day_at(3))
+                .await
+                .unwrap();
+
+            s.apply(claim(2), 4, day_at(4)).await.unwrap();
+            let fold = s.pool_sum(&ctx(9), 0).expect("the claimed pool").sum;
+            let retry = FsCommand::Seal {
+                ctx: ctx(9),
+                fs_epoch: 0,
+                count: 2,
+                f_fold: fold,
+                attester: ATTESTER,
+                seal_id: RETRY_ID,
+            };
+            let second = match s.apply(retry, 5, day_at(5)).await {
+                Ok(FsOutcome::Dedup(ApplyResult::Sealed(h))) => h.record,
+                other => panic!("expected the new attempt, got {:?}", other.is_ok()),
+            };
+            assert!(
+                second.certificate.is_none(),
+                "a new attempt starts uncertified"
+            );
+
+            // The first attempt's statement does not certify the second.
+            let (group_key, first_sig) = certificate_for(&d, &first, &ctx(9), 0);
+            let crossed = FsCommand::Certify {
+                ctx: ctx(9),
+                pool_epoch: 0,
+                seal_id: RETRY_ID,
+                fs_epoch: 0,
+                group_key,
+                signature: first_sig,
+            };
+            assert!(
+                matches!(
+                    s.apply(crossed, 6, day_at(6)).await,
+                    Err(FsApplyError::Rejected(FsRejection::Dedup(
+                        DedupError::CertifyInvalidSignature { .. }
+                    )))
+                ),
+                "a statement about one attempt must not certify another"
+            );
+
+            s.apply(certify(RETRY_ID, &second), 7, day_at(7))
+                .await
+                .unwrap();
+            let (_, second_sig) = certificate_for(&d, &second, &ctx(9), 0);
+            let cert_of = |r: Option<SealRecord>| r.unwrap().certificate.unwrap().signature;
+            assert_eq!(
+                cert_of(s.attempt_of(&ctx(9), 0, &SEAL_ID).await.unwrap()),
+                first_sig,
+                "the first attempt keeps its own statement"
+            );
+            assert_eq!(
+                cert_of(s.attempt_of(&ctx(9), 0, &RETRY_ID).await.unwrap()),
+                second_sig
+            );
+            assert_eq!(
+                cert_of(s.seal_of(&ctx(9), 0).await.unwrap()),
+                second_sig,
+                "the head is certified with the attempt it copies"
+            );
+        });
+    }
+
     /// The three ways a `Certify` is refused, each a deterministic rejection value: an unsealed
     /// cursor, a signature that does not verify, and a `group_key` that is not the committee's
     /// for the declared epoch. The last is the load-bearing one — a signature verifies under
@@ -1072,6 +1182,7 @@ mod tests {
             let unsealed = FsCommand::Certify {
                 ctx: ctx(8),
                 pool_epoch: 0,
+                seal_id: SEAL_ID,
                 fs_epoch: 0,
                 group_key,
                 signature,
@@ -1097,6 +1208,7 @@ mod tests {
             let bad = FsCommand::Certify {
                 ctx: ctx(9),
                 pool_epoch: 0,
+                seal_id: SEAL_ID,
                 fs_epoch: 0,
                 group_key,
                 signature: wrong_contents,
@@ -1117,6 +1229,7 @@ mod tests {
             let usurper = FsCommand::Certify {
                 ctx: ctx(9),
                 pool_epoch: 0,
+                seal_id: SEAL_ID,
                 fs_epoch: 0,
                 group_key: foreign_key,
                 signature: foreign_sig,
@@ -1135,6 +1248,7 @@ mod tests {
             let unknown = FsCommand::Certify {
                 ctx: ctx(9),
                 pool_epoch: 0,
+                seal_id: SEAL_ID,
                 fs_epoch: 7,
                 group_key,
                 signature,
@@ -1186,6 +1300,7 @@ mod tests {
             let cmd = FsCommand::Certify {
                 ctx: ctx(9),
                 pool_epoch: 0,
+                seal_id: SEAL_ID,
                 fs_epoch: 1,
                 group_key,
                 signature,

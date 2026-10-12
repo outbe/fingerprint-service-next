@@ -141,7 +141,8 @@ impl FixedSize for ClaimEntry {
 /// ```text
 /// f_fold(32) ‖ count(8) ‖ applied_height(8) ‖ fs_epoch(4) ‖ worldwide_day(8)
 ///            ‖ attester(20) ‖ seal_id(32)
-///            ‖ certified(1) ‖ cert_fs_epoch(4) ‖ group_key(96) ‖ signature(48)   = 261 bytes
+///            ‖ certified(1) ‖ cert_fs_epoch(4) ‖ group_key(96) ‖ signature(48)
+///            ‖ state(1)                                                           = 262 bytes
 /// ```
 ///
 /// **The last four fields are what the committee signs.** `fs_epoch`/`worldwide_day` were
@@ -157,9 +158,10 @@ impl FixedSize for ClaimEntry {
 /// batch under which attempt id is an established fact**, not a caller's assertion. Recording
 /// them makes `GetSealedBatch` self-sufficient — the read rebuilds the same handle message and
 /// returns the same certificate `SealBatch` did, with no new request fields and nothing
-/// re-signed that was never verified — and it makes equivocation detectable on the pair: a
-/// re-seal of the same cursor under a different attester or a different attempt is a
-/// `SealConflict`, while the identical tuple stays idempotent.
+/// re-signed that was never verified — and it makes equivocation detectable on the pair: the
+/// same attempt id with other contents, or another attester for the pool, is a
+/// `SealConflict`, while the identical tuple stays idempotent. A record is one **attempt** at
+/// the batch: attempts coexist, each under its own `seal_id`.
 ///
 /// **The certificate is part of the record**, written by its own `Certify` command once the
 /// committee has signed the handle (see [`SealCertificate`]). It lives here rather than on the
@@ -179,6 +181,9 @@ impl FixedSize for ClaimEntry {
 /// would fail the freezer's checksum on read and halt the node loudly (`ApplyError::Storage`)
 /// rather than decode into different meanings — the failure mode a format byte would buy is
 /// already the one we get.
+///
+/// The trailing `state` byte (the two-step seal) is the same kind of change, made the
+/// same way: appended after the certificate slot so no earlier offset moves.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SealRecord {
     /// The batch's fold over its won records, as the FS recomputed it — `Σ Poseidon2(F ‖ ctx)`
@@ -213,6 +218,43 @@ pub struct SealRecord {
     /// an error: the batch is sealed either way, and a later certification round can still
     /// fill it. **First write wins**: a record never trades one certificate for another.
     pub certificate: Option<SealCertificate>,
+    /// Where the record is in the two-step seal (sealing protocol §11–§12). A `Seal` cuts a
+    /// [`SealState::Proposed`] record, which is fully verified and certifiable but does **not**
+    /// freeze the pool; only [`SealState::Confirmed`] does (`ClaimAfterConfirm`). Last in the
+    /// layout, so every offset before it — the ones `fp-grpc` and the handle message read — is
+    /// unchanged.
+    pub state: SealState,
+}
+
+/// The two-step seal's record state.
+///
+/// The sealing protocol's `PROPOSED → CONFIRMED` (§8, §12). A seal is proposed, then
+/// confirmed; "sealed" (`SealBatch`, `GetSealedBatch`, the `sealed` response field) means only
+/// that a seal record exists, in either state.
+///
+/// A `Seal` request **proposes** an attempt: the bindings run, the attempt's record is cut and
+/// certified, and the committee's handle goes back to the caller — but the pool stays open,
+/// because nothing has used the handle yet, so a later attempt (a fresh `seal_id`) can claim
+/// more and propose again beside it. The batch's extent is fixed only when L2 settles one
+/// attempt (`SUCreated`), which is what moves that attempt to `Confirmed` and attaches the
+/// `ClaimAfterConfirm` freeze. That transition (`ConfirmSeal`) is not wired yet, so every record a
+/// live network holds today is `Proposed`.
+///
+/// One byte on disk: `0` = `Proposed`, `1` = `Confirmed`; any other value is a corrupt record.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SealState {
+    /// Verified and certifiable; the pool still accepts new first-claims.
+    Proposed,
+    /// Chosen by settlement and confirmed (`ConfirmSeal`); the pool is frozen against new
+    /// first-claims.
+    Confirmed,
+}
+
+impl SealState {
+    /// Whether this state freezes the pool against new first-claims (`ClaimAfterConfirm`).
+    pub const fn freezes(self) -> bool {
+        matches!(self, Self::Confirmed)
+    }
 }
 
 /// The committee's threshold signature over a sealed batch's handle, as agreed through
@@ -294,6 +336,10 @@ impl Write for SealRecord {
                 [0u8; SealCertificate::SIZE].write(buf);
             }
         }
+        match self.state {
+            SealState::Proposed => 0u8.write(buf),
+            SealState::Confirmed => 1u8.write(buf),
+        }
     }
 }
 
@@ -321,6 +367,16 @@ impl Read for SealRecord {
                 ))
             }
         };
+        let state = match u8::read(buf)? {
+            0 => SealState::Proposed,
+            1 => SealState::Confirmed,
+            _ => {
+                return Err(CodecError::Invalid(
+                    "SealRecord",
+                    "seal state is not 0 or 1",
+                ))
+            }
+        };
         Ok(Self {
             f_fold,
             count,
@@ -330,12 +386,13 @@ impl Read for SealRecord {
             attester,
             seal_id,
             certificate,
+            state,
         })
     }
 }
 
 impl FixedSize for SealRecord {
-    const SIZE: usize = 32 + 8 + 8 + 4 + 8 + 20 + 32 + 1 + SealCertificate::SIZE;
+    const SIZE: usize = 32 + 8 + 8 + 4 + 8 + 20 + 32 + 1 + SealCertificate::SIZE + 1;
 }
 
 /// The per-entry result of a claim.
@@ -408,7 +465,7 @@ mod tests {
         assert_eq!(ClaimEntry::decode(bytes).unwrap(), e);
     }
 
-    /// The record's exact 261-byte layout — it is replicated state AND the source of every
+    /// The record's exact 262-byte layout — it is replicated state AND the source of every
     /// value the committee signs, so a field reorder must fail here rather than surface as
     /// certificates the BDP silently refuses. An UNcertified record is pinned here; the
     /// certified layout is pinned by the test below.
@@ -423,10 +480,11 @@ mod tests {
             attester: [0xA7; 20],
             seal_id: [0x5D; 32],
             certificate: None,
+            state: SealState::Proposed,
         };
         let bytes = r.encode();
         assert_eq!(bytes.len(), SealRecord::SIZE);
-        assert_eq!(SealRecord::SIZE, 261);
+        assert_eq!(SealRecord::SIZE, 262);
         assert_eq!(&bytes[..32], &[1u8; 32], "f_fold first");
         assert_eq!(&bytes[32..40], &9u64.to_be_bytes(), "count");
         assert_eq!(&bytes[40..48], &100u64.to_be_bytes(), "applied_height");
@@ -436,14 +494,15 @@ mod tests {
         assert_eq!(&bytes[80..112], &[0x5D; 32], "seal_id");
         assert_eq!(bytes[112], 0, "no certificate ⇒ flag byte 0");
         assert_eq!(
-            &bytes[113..],
+            &bytes[113..261],
             &[0u8; SealCertificate::SIZE],
             "and a zeroed slot"
         );
+        assert_eq!(bytes[261], 0, "a Seal proposes ⇒ state byte 0");
         assert_eq!(SealRecord::decode(bytes).unwrap(), r);
     }
 
-    /// The certified record: the same 261 bytes with the flag set and the certificate in the
+    /// The certified record: the same 262 bytes with the flag set and the certificate in the
     /// slot, at the offsets `fp-grpc` and the freezer both depend on. The certificate rides
     /// *inside* the record because a committee statement about finalized state has to be
     /// readable from any replica, long after the signing epoch's shares are gone.
@@ -463,6 +522,7 @@ mod tests {
             attester: [0xA7; 20],
             seal_id: [0x5D; 32],
             certificate: Some(certificate),
+            state: SealState::Proposed,
         };
         let bytes = r.encode();
         assert_eq!(
@@ -477,7 +537,7 @@ mod tests {
             "the certificate's signing epoch"
         );
         assert_eq!(&bytes[117..213], &[0x6B; 96], "group_key (compressed G2)");
-        assert_eq!(&bytes[213..], &[0x51; 48], "signature (compressed G1)");
+        assert_eq!(&bytes[213..261], &[0x51; 48], "signature (compressed G1)");
         assert_eq!(SealCertificate::SIZE, 148);
         assert_eq!(SealRecord::decode(bytes).unwrap(), r);
     }
@@ -495,9 +555,37 @@ mod tests {
             attester: [0xA7; 20],
             seal_id: [0x5D; 32],
             certificate: None,
+            state: SealState::Proposed,
         };
         let mut bytes = r.encode().to_vec();
         bytes[112] = 2;
         assert!(SealRecord::decode(bytes::Bytes::from(bytes)).is_err());
+    }
+
+    /// The state byte is the record's last byte: `Confirmed` round-trips as `1`, and any value but
+    /// `0`/`1` is a corrupt record refused loudly rather than read as `Proposed` — a misread
+    /// state would silently lift or impose the `ClaimAfterConfirm` freeze.
+    #[test]
+    fn the_seal_state_byte_round_trips_and_refuses_garbage() {
+        let r = SealRecord {
+            f_fold: [1; 32],
+            count: 9,
+            applied_height: 100,
+            fs_epoch: 2907,
+            worldwide_day: 20_354,
+            attester: [0xA7; 20],
+            seal_id: [0x5D; 32],
+            certificate: None,
+            state: SealState::Confirmed,
+        };
+        let bytes = r.encode();
+        assert_eq!(bytes[SealRecord::SIZE - 1], 1, "Confirmed ⇒ state byte 1");
+        assert_eq!(SealRecord::decode(bytes.clone()).unwrap(), r);
+        assert!(SealState::Confirmed.freezes());
+        assert!(!SealState::Proposed.freezes());
+
+        let mut bad = bytes.to_vec();
+        bad[SealRecord::SIZE - 1] = 2;
+        assert!(SealRecord::decode(bytes::Bytes::from(bad)).is_err());
     }
 }

@@ -66,8 +66,8 @@ where
     /// compressed G1, and the service's own `DST_SEAL`, delivered so the BDP hardcodes no
     /// committee constant.
     ///
-    /// `ctx` and `pool_epoch` are what go on the wire (each node rebuilds the message from its
-    /// own record of that pool);
+    /// `ctx`, `pool_epoch` and `seal_id` are what go on the wire (each node rebuilds the message
+    /// from its own record of that attempt);
     /// `message` is this host's rendering, used locally to derive the point the shards are
     /// verified against.
     async fn sign_seal_handle(
@@ -75,11 +75,12 @@ where
         fs_epoch: u32,
         ctx: [u8; 32],
         pool_epoch: u32,
+        seal_id: [u8; 32],
         message: Vec<u8>,
     ) -> Result<HandleCertificate, OprfBackendError> {
         let (signature, pk_att) = self
             .0
-            .sign_seal_handle(fs_epoch, &ctx, pool_epoch, &message)
+            .sign_seal_handle(fs_epoch, &ctx, pool_epoch, &seal_id, &message)
             .await
             .map_err(to_backend_error)?;
         Ok(HandleCertificate {

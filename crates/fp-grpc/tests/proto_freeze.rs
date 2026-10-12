@@ -135,9 +135,21 @@ const FROZEN: &[(&str, &str)] = &[
     //     `SealBatchResponse` (8) and `GetSealedBatchResponse` (14) — carrying the signing
     //     epoch's entry with every certified seal. Additive: no existing field, number,
     //     name or type moved.
+    //
+    // Re-pinned (7), 2026-10-10: the two-step seal's attempts. A product decision —
+    // the design's `GetSealedBatch` serves the attempt's state, and attempts at one batch
+    // coexist under their own `seal_id`.
+    //   * NEW `enum SealState` and `GetSealedBatchResponse.state` (15): `PROPOSED` until
+    //     settlement chooses an attempt, then `CONFIRMED` (the claim pool is frozen). `sealed`
+    //     keeps meaning "a record exists", so a client that ignores `state` reads as before.
+    //   * NEW optional `GetSealedBatchRequest.seal_id` (3): names the attempt to read; empty
+    //     reads the pool's current attempt (the chosen one, else the latest proposal).
+    //   * The retry semantics on `SealBatchRequest` / `GetSealedBatchRequest` and the
+    //     `seal_id` comment are rewritten: a new `seal_id` over an open pool is a new attempt,
+    //     not equivocation. Additive: no existing field, number, name or type moved.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "1751136b3d9f081d3117ae4aadc4ad52810ed4e48fb45214ca5f456834b41482",
+        "03ed160a2fe9114a669efbfe4149deeabf023689af418960bb29dd64e05c72d1",
     ),
 ];
 

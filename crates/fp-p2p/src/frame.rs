@@ -64,15 +64,19 @@ pub(crate) enum Frame {
     /// The reply is an ordinary `"S"` [`Frame::Shards`] carrying exactly one shard: it *is*
     /// a shard on the same polynomial, verified against the same `Y_{e,i}` on the same
     /// gather path, so a separate reply variant would only duplicate the collect loop. A node
-    /// with no record for `(ctx, pool_epoch)` (or one already certified under another epoch)
-    /// simply does not reply, exactly as a node without the share does not. `pool_epoch` names
-    /// which of the cursor's seals: a cursor is sealed once per claim pool (PL-408).
+    /// with no record for `(ctx, pool_epoch, seal_id)` (or one already certified under another
+    /// epoch) simply does not reply, exactly as a node without the share does not. `pool_epoch`
+    /// names which of the cursor's seals: a cursor is sealed once per claim pool. `seal_id`
+    /// names which attempt at it: attempts coexist, each with its own handle. Neither lets the
+    /// caller choose the message — the signer still rebuilds it from the record its own state
+    /// holds under those names.
     SignHandle {
         rid: u64,
         epoch: u32,
         generation: u32,
         ctx: [u8; 32],
         pool_epoch: u32,
+        seal_id: [u8; 32],
     },
     /// `"N"` caller → node: sign the canonical directory entry of epoch `target` with the
     /// `(epoch, generation)` share — the epoch `e−1` committee certifying epoch `e`.
@@ -131,6 +135,7 @@ impl Write for Frame {
                 generation,
                 ctx,
                 pool_epoch,
+                seal_id,
             } => {
                 TAG_SIGN_HANDLE.write(buf);
                 rid.write(buf);
@@ -138,6 +143,7 @@ impl Write for Frame {
                 generation.write(buf);
                 ctx.write(buf);
                 pool_epoch.write(buf);
+                seal_id.write(buf);
             }
             Frame::SignEntry {
                 rid,
@@ -202,12 +208,14 @@ impl EncodeSize for Frame {
                 generation,
                 ctx,
                 pool_epoch,
+                seal_id,
             } => {
                 rid.encode_size()
                     + epoch.encode_size()
                     + generation.encode_size()
                     + ctx.encode_size()
                     + pool_epoch.encode_size()
+                    + seal_id.encode_size()
             }
             Frame::SignEntry {
                 rid,
@@ -259,6 +267,7 @@ impl Read for Frame {
                 generation: u32::read(buf)?,
                 ctx: <[u8; 32]>::read(buf)?,
                 pool_epoch: u32::read(buf)?,
+                seal_id: <[u8; 32]>::read(buf)?,
             },
             TAG_SIGN_ENTRY => Frame::SignEntry {
                 rid,

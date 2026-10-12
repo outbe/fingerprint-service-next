@@ -51,8 +51,8 @@ pub enum FsCommand<S: FpSuite> {
         /// The page's claims `(F, loader_context)`.
         claims: Vec<ClaimEntry>,
     },
-    /// Finalize a sealed batch: bind its declared contents to the cursor's consensus-finalized
-    /// claim pool, then record it as SEALED.
+    /// Propose an attempt at a batch: bind its declared contents to the cursor's
+    /// consensus-finalized claim pool, then record the attempt as `Proposed`.
     ///
     /// Carries only what the FS can check. The pre-plan `cfold`/`total_c` are gone: they range
     /// over `C`, which the FS does not hold, so replicating them through consensus only to store
@@ -89,8 +89,8 @@ pub enum FsCommand<S: FpSuite> {
     /// and submits this; every replica then applies the same verified certificate, so a later
     /// `GetSealedBatch` on any node returns the identical bytes without signing anything.
     ///
-    /// The apply is deterministic and self-contained (see `FsState::apply`): the cursor must be
-    /// sealed, the record must not already carry a certificate (first write wins; a duplicate is
+    /// The apply is deterministic and self-contained (see `FsState::apply`): the attempt must be
+    /// proposed, its record must not already carry a certificate (first write wins; a duplicate is
     /// a no-op), `group_key` must be the key replicated state knows for `fs_epoch`, and the
     /// signature must verify over the handle message rebuilt from the record.
     Certify {
@@ -99,6 +99,9 @@ pub enum FsCommand<S: FpSuite> {
         /// The pool the sealed record lives in (`Seal::fs_epoch`): which of the cursor's seals
         /// this certificate is for.
         pool_epoch: u32,
+        /// The attempt being certified (`Seal::seal_id`): attempts at a batch coexist, and each
+        /// has its own handle.
+        seal_id: [u8; 32],
         /// The committee **signing** epoch — the epoch whose key made the signature, which is
         /// the one live at certification time (not necessarily the record's claim-pool epoch).
         fs_epoch: u32,
@@ -184,12 +187,14 @@ impl<S: FpSuite> Clone for FsCommand<S> {
             FsCommand::Certify {
                 ctx,
                 pool_epoch,
+                seal_id,
                 fs_epoch,
                 group_key,
                 signature,
             } => FsCommand::Certify {
                 ctx: *ctx,
                 pool_epoch: *pool_epoch,
+                seal_id: *seal_id,
                 fs_epoch: *fs_epoch,
                 group_key: *group_key,
                 signature: *signature,
@@ -257,6 +262,7 @@ impl<S: FpSuite> Write for FsCommand<S> {
             FsCommand::Certify {
                 ctx,
                 pool_epoch,
+                seal_id,
                 fs_epoch,
                 group_key,
                 signature,
@@ -264,6 +270,7 @@ impl<S: FpSuite> Write for FsCommand<S> {
                 TAG_CERTIFY.write(buf);
                 ctx.write(buf);
                 pool_epoch.write(buf);
+                seal_id.write(buf);
                 fs_epoch.write(buf);
                 group_key.write(buf);
                 signature.write(buf);
@@ -314,7 +321,7 @@ impl<S: FpSuite> EncodeSize for FsCommand<S> {
         1 + match self {
             FsCommand::ClaimBatch { claims, .. } => 4 + claims.encode_size(),
             FsCommand::Seal { .. } => LoaderContext::SIZE + 4 + 8 + 32 + 20 + 32,
-            FsCommand::Certify { .. } => LoaderContext::SIZE + 4 + 4 + 96 + 48,
+            FsCommand::Certify { .. } => LoaderContext::SIZE + 4 + 32 + 4 + 96 + 48,
             FsCommand::Evict { .. } => 4,
             FsCommand::Finalize {
                 epoch,
@@ -373,12 +380,14 @@ impl<S: FpSuite> Read for FsCommand<S> {
             TAG_CERTIFY => {
                 let ctx = LoaderContext::read(buf)?;
                 let pool_epoch = u32::read(buf)?;
+                let seal_id = <[u8; 32]>::read(buf)?;
                 let fs_epoch = u32::read(buf)?;
                 let group_key = <[u8; 96]>::read(buf)?;
                 let signature = <[u8; 48]>::read(buf)?;
                 Ok(FsCommand::Certify {
                     ctx,
                     pool_epoch,
+                    seal_id,
                     fs_epoch,
                     group_key,
                     signature,
@@ -511,6 +520,7 @@ mod tests {
         assert_roundtrip(&Cmd::Certify {
             ctx: ctx(3),
             pool_epoch: 5,
+            seal_id: [0x5D; 32],
             fs_epoch: 12,
             group_key: [0x6B; 96],
             signature: [0x51; 48],
@@ -605,6 +615,7 @@ mod tests {
                 Cmd::Certify {
                     ctx: ctx(1),
                     pool_epoch: 1,
+                    seal_id: [0; 32],
                     fs_epoch: 1,
                     group_key: [0; 96],
                     signature: [0; 48],
@@ -648,7 +659,8 @@ mod tests {
         let certify_vector = format!(
             "06\
              0303030303030303030303030303030303030303030303030303030303030303\
-             000000050000000c{}{}",
+             00000005{}0000000c{}{}",
+            "5d".repeat(32),
             "6b".repeat(96),
             "51".repeat(48)
         );
@@ -657,7 +669,10 @@ mod tests {
             (
                 Cmd::ClaimBatch {
                     fs_epoch: 42,
-                    claims: vec![ClaimEntry::new([1; 32], ctx(9)), ClaimEntry::new([2; 32], ctx(9))],
+                    claims: vec![
+                        ClaimEntry::new([1; 32], ctx(9)),
+                        ClaimEntry::new([2; 32], ctx(9)),
+                    ],
                 },
                 "000000002a02\
                  0101010101010101010101010101010101010101010101010101010101010101\
@@ -667,7 +682,10 @@ mod tests {
                 "ClaimBatch: tag 00, epoch 42 BE, varint len 2, two 64B entries",
             ),
             (
-                Cmd::ClaimBatch { fs_epoch: 0, claims: vec![] },
+                Cmd::ClaimBatch {
+                    fs_epoch: 0,
+                    claims: vec![],
+                },
                 "000000000000",
                 "empty ClaimBatch: tag 00, epoch 0, varint len 0",
             ),
@@ -692,20 +710,38 @@ mod tests {
                  seal binds travels with the command. Tag unchanged; fresh-genesis deployment, \
                  so no older frame can mis-decode",
             ),
-            (Cmd::Evict { fs_epoch: 99 }, "0200000063", "Evict: tag 02, epoch 99 BE u32"),
             (
-                Cmd::Certify { ctx: ctx(3), pool_epoch: 5, fs_epoch: 12, group_key: [0x6B; 96], signature: [0x51; 48] },
-                &certify_vector,
-                "Certify: tag 06, ctx, pool_epoch 5 BE u32, fs_epoch 12 BE u32, group_key (96B G2), \
-                 signature (48B G1) — RE-PINNED (+4 bytes) for seal-per-pool (PL-408)",
+                Cmd::Evict { fs_epoch: 99 },
+                "0200000063",
+                "Evict: tag 02, epoch 99 BE u32",
             ),
             (
-                Cmd::DestructionAck { epoch: 7, node_id: 3 },
+                Cmd::Certify {
+                    ctx: ctx(3),
+                    pool_epoch: 5,
+                    seal_id: [0x5D; 32],
+                    fs_epoch: 12,
+                    group_key: [0x6B; 96],
+                    signature: [0x51; 48],
+                },
+                &certify_vector,
+                "Certify: tag 06, ctx, pool_epoch 5 BE u32, seal_id(32), fs_epoch 12 BE u32, \
+                 group_key (96B G2), signature (48B G1) — RE-PINNED (+4 bytes) for seal-per-pool, \
+                 and again (+32 bytes) for per-attempt certificates",
+            ),
+            (
+                Cmd::DestructionAck {
+                    epoch: 7,
+                    node_id: 3,
+                },
                 "040000000700000003",
                 "DestructionAck: tag 04, epoch 7, node_id 3 (both BE u32)",
             ),
             (
-                Cmd::CertifyEpoch { epoch: 9, signature: [0x51; 48] },
+                Cmd::CertifyEpoch {
+                    epoch: 9,
+                    signature: [0x51; 48],
+                },
                 &certify_epoch_vector,
                 "CertifyEpoch: tag 07, epoch 9 BE u32, signature (48B G1)",
             ),

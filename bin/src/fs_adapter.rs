@@ -88,6 +88,7 @@ impl DedupBackend for FsBackendAdapter {
         &self,
         ctx: LoaderContext,
         pool_epoch: u32,
+        seal_id: [u8; 32],
         fs_epoch: u32,
         group_key: [u8; 96],
         signature: [u8; 48],
@@ -96,7 +97,7 @@ impl DedupBackend for FsBackendAdapter {
             return Err(DedupBackendError::NotConfigured);
         }
         self.handle
-            .certify(ctx, pool_epoch, fs_epoch, group_key, signature)
+            .certify(ctx, pool_epoch, seal_id, fs_epoch, group_key, signature)
             .await
             .map_err(to_backend_error)
     }
@@ -105,12 +106,16 @@ impl DedupBackend for FsBackendAdapter {
         &self,
         ctx: LoaderContext,
         fs_epoch: u32,
+        seal_id: Option<[u8; 32]>,
     ) -> Result<Option<SealRecord>, DedupBackendError> {
         if !self.enabled {
             return Err(DedupBackendError::NotConfigured);
         }
         // A pure read of finalized state via the FS handle — no consensus submission.
-        Ok(self.handle.seal_of(ctx, fs_epoch).await)
+        Ok(match seal_id {
+            Some(id) => self.handle.attempt_of(ctx, fs_epoch, id).await,
+            None => self.handle.seal_of(ctx, fs_epoch).await,
+        })
     }
 
     /// Deliberately NOT gated on `dedup.enabled`: the directory exists on every full node
@@ -148,8 +153,13 @@ impl SealReader {
 }
 
 impl fp_p2p::SealLookup for SealReader {
-    fn seal_of(&self, ctx: LoaderContext, pool_epoch: u32) -> BoxFuture<'_, Option<SealRecord>> {
-        Box::pin(self.0.seal_of(ctx, pool_epoch))
+    fn attempt_of(
+        &self,
+        ctx: LoaderContext,
+        pool_epoch: u32,
+        seal_id: [u8; 32],
+    ) -> BoxFuture<'_, Option<SealRecord>> {
+        Box::pin(self.0.attempt_of(ctx, pool_epoch, seal_id))
     }
 
     fn entry_digest(&self, epoch: u32) -> BoxFuture<'_, Option<[u8; 32]>> {

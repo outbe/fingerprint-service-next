@@ -36,9 +36,11 @@ into that document.
    the consensus clock trustworthy — `ClaimEpochFuture` from above (`PL-386`:
    `fs_epoch ≤ epoch_of(block day) + FUTURE_EPOCH_SLACK(1)`, in the claim-path epoch
    validation), so a future-dated claim can no longer outlive its seal bucket.
-2. **`ClaimAfterSeal` freeze:** ✅ **landed** (`PL-260`). The claim apply consults the seal
+2. **`ClaimAfterConfirm` freeze** (named `ClaimAfterSeal` before the two-step seal): ✅
+   **landed**; since the two-step seal it attaches only to a `Confirmed` record, and a `Seal`
+   request cuts a `Proposed` one (see the addendum below). The claim apply consults the seal
    store (`seal_lookup`) and deterministically rejects a **new** first-claim under a
-   `SEALED` ctx (`DedupError::ClaimAfterSeal`), checked **before** the mutation loop so the
+   `CONFIRMED` ctx (`DedupError::ClaimAfterConfirm`), checked **before** the mutation loop so the
    rejection leaves state unchanged. Idempotent re-claims (the `F` is already claimed under
    the ctx) and `Duplicate`s (the `F` is held by another cursor) are not new claims and
    pass, so a full replay of a sealed batch is a harmless no-op. Wire-invisible (the error
@@ -256,7 +258,8 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    (`FsCommand::Seal`) and are recorded on the `SealRecord`. That is what makes the read path
    self-sufficient (item 6 below) and what lets equivocation key on them: a re-seal of the
    same cursor under a different attester or a different `seal_id` is a `SealConflict`, while
-   the identical tuple stays idempotent (the honest retry).
+   the identical tuple stays idempotent (the honest retry). *Since the two-step seal a different
+   `seal_id` over an open pool is a new attempt instead (addendum below).*
 
    **Still open — page authentication.** `ComputeBatchFingerprintRequest.attester_sig` stays
    **carried and unverified**. It is a different statement about a different message, and its
@@ -329,7 +332,8 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
      block's consensus day). Both are FS-established facts, and a replayed `Seal` returns the
      original pair. Phase 2's verified `attester(20)` and `seal_id(32)` were appended next, and
      then the `certificate` slot: a flag byte plus a fixed `fs_epoch(4) ‖ group_key(96) ‖
-     signature(48)`, so the record stays fixed-width (48 → 60 → 112 → **261 bytes**).
+     signature(48)`, so the record stays fixed-width (48 → 60 → 112 → 261 bytes), and last
+     the two-step seal's `state(1)` byte (→ **262 bytes**).
      Deliberately unversioned throughout, as the `cfold`/`total_c` removal was: the network
      deploys from fresh genesis, and an older record fails the freezer checksum loudly rather
      than decoding into different meanings. Golden vectors re-pinned each time.
@@ -408,6 +412,11 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    different `seal_id`, attester, count or fold is **equivocation** → `DedupRejectedError`
    (seal conflict). For the proposer this means a retry whose contents changed cannot seal
    that cursor: it completes uncertified, and the next batch derives a new cursor.
+   *Superseded by the two-step seal (addendum below):* the premise does not hold — the BDP's commitment
+   sequence advances with every emitted commitment, before the seal, so a sync re-run from the
+   same cursor carries a new `seal_id`. That is a new attempt, which the design accepts while
+   the pool is open (§8, check 2); the conflict rule above stands for the same `seal_id`, for
+   another attester, and for everything once an attempt is `Confirmed`.
 
    **Why the key and the tag are delivered per seal.** The BDP configures no committee: no
    group key, no committee id, no tag, no pin. It is not a place a committee's key set can
@@ -444,7 +453,7 @@ Each phase gates on the standard suite + the multiprocess/throughput e2es; phase
 `SealCountMismatch` unit + live tests (seal-before-claims must fail;
 seal-after-all-claims must succeed; replay stays a no-op — all landed with `PL-255`,
 plus per-epoch-not-the-sum, pool-drops-with-its-bucket, only-first-claims-count, and
-conflict-beats-count-mismatch), `ClaimAfterSeal` tests (new-F-after-seal rejected;
+conflict-beats-count-mismatch), `ClaimAfterConfirm` tests (new-F-after-seal rejected;
 idempotent re-claim after seal allowed; full-batch replay end-to-end harmless), and a
 `GetSealedBatch` round-trip.
 
@@ -461,3 +470,55 @@ keyed by `SHA-256(ctx ‖ u32be(fs_epoch))`; `Certify` and `GetSealedBatch` name
 signer rebuilds the right record. The claim-after-seal freeze is per pool. The BDP learns
 each claim's pool from `ItemFingerprint.fs_epoch` and tallies per `(ctx, fs_epoch)`.
 
+## Addendum (2026-10-09): a seal request proposes an attempt, it does not freeze
+
+The seal now follows the design's two steps (sealing protocol §8 Step 3 and §12 Step 7), short
+of the L2 side. `SealRecord` carries a trailing `state` byte, `Proposed` (0) or `Confirmed` (1),
+and a record is one **attempt** at the batch.
+
+**Terminology.** As in the sealing protocol, a seal is **proposed**, then **confirmed**
+(`SEAL_STATE_PROPOSED`, `SEAL_STATE_CONFIRMED` on the wire); "sealed" (`SealBatch`,
+`GetSealedBatch`, the `sealed` response field) means only that a seal record exists, in either
+state. The freeze error is `ClaimAfterConfirm` accordingly.
+
+**Attempts coexist.** A sync re-run from the same cursor keeps `ctx` and proposes under a fresh
+`seal_id`, over the claim pool it has grown; all attempts share the one `(ctx, fs_epoch)` pool.
+Each attempt is its own `Proposed` record, keyed by `SHA-256(ctx ‖ u32be(fs_epoch) ‖ seal_id)`,
+with its own `applied_height` (the design's `h_propose`), aggregates and certificate. A proposal
+does not freeze the pool: a new first-claim under the cursor is `Claimed`.
+
+**Check 2**, against the attempt's record and the pool head:
+
+| `Seal` | Outcome |
+|---|---|
+| identical `(attester, seal_id, count, f_fold)` of a stored attempt | idempotent: that attempt's record and certificate, even after the pool grew past it |
+| same `seal_id`, other `count`/`f_fold` or attester | `SealConflict` (an attempt is immutable once proposed) |
+| fresh `seal_id`, same attester, pool open | a new attempt: checks 3/4 against the whole pool, so a stale attempt fails `SealCountMismatch` |
+| fresh `seal_id`, another attester | `SealConflict` — claims carry no attester, so the pool's first proposal binds it (the design binds at first claim) |
+| anything but the chosen attempt's identical tuple, once an attempt is `Confirmed` | `SealConflict` |
+
+**The pool head.** Beside the attempts, `SHA-256(ctx ‖ u32be(fs_epoch))` holds a copy of the
+pool's current attempt: the `Confirmed` one once there is one, otherwise the latest proposal. The
+claim freeze (`ClaimAfterConfirm` iff the head is `Confirmed`), the attester binding and a read that
+names no attempt use it, so nothing enumerates siblings. A new attempt rewrites the head in the
+seal bucket that holds it; `Certify` of the attempt the head copies certifies both.
+
+**Certificates are per attempt.** `FsCommand::Certify` and the `"H"` frame carry `seal_id`; a
+signer rebuilds the message from its own record of that attempt, and stays silent for an attempt
+it does not hold. A certificate over one attempt does not verify against another.
+
+**The read.** `GetSealedBatchRequest` gains an optional `seal_id` (3): set, that attempt or
+`sealed = false`; empty, the pool head. `GetSealedBatchResponse` gains `state` (15, `enum
+SealState`); `sealed` keeps meaning "a record exists", so a client that ignores `state` reads as
+before. Additive; the proto-freeze pin is updated with the reason.
+
+Nothing on the live path produces `Confirmed` yet. The transition belongs to a `ConfirmSeal` driven
+by L2's finalized `SUCreated` (sealing protocol §12), which is not wired. Until then:
+
+- The `ClaimAfterConfirm` freeze is dormant on a live network. Its tests reach `Confirmed` through a
+  test-only transition that seals one attempt and makes it the head.
+- Deleting the unchosen attempts and release-by-height are `ConfirmSeal`'s, and not implemented.
+- Every record reads `SEAL_STATE_PROPOSED`.
+
+The layout and frame changes are unversioned like the ones before them: the network deploys from
+fresh genesis, and an older 261-byte record fails the freezer checksum loudly.
