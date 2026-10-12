@@ -155,9 +155,9 @@ jobs:
           set -euo pipefail
           curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
             | tar -xzC "${RUNNER_TEMP}" actionlint
-          # The base-tooling step installs shellcheck, so actionlint also lints every `run:`
-          # block in the workflows. (Do not start this comment with the tool's name —
-          # shellcheck would parse the line as one of its own directives.)
+          # The base-tooling step installs shellcheck, so actionlint also lints every
+          # `run:` block in the workflows. (Do not start a comment line with the tool's
+          # name: shellcheck would parse the line as one of its own directives.)
           "${RUNNER_TEMP}/actionlint" -color
 
       # actionlint's shellcheck pass only reaches shell that lives INSIDE a workflow. The
@@ -772,7 +772,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          components: llvm-tools-preview
+          # rustfmt: fp-grpc's volo-build protobuf codegen runs it. The hosted image shipped
+          # it with the toolchain; this container installs only what is listed here.
+          components: llvm-tools-preview, rustfmt
           # Its built-in rust-cache would duplicate CARGO_HOME and the target dir, which
           # already live on /permanent-cache.
           cache: false
