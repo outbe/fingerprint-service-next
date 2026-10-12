@@ -96,27 +96,34 @@ jobs:
     if: >-
       github.event.action != 'closed' &&
       !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(version):'))
+    # Every self-hosted job runs in a container, as in psonet/pso-chain-next. The runner executes
+    # jobs as a user with no sudo, so inside the container the job is root and apt-gets the
+    # tooling the hosted image used to ship. The container's own network and PID namespace also
+    # keeps the cluster gates' fixed ports and node processes apart from other jobs on the host.
     runs-on: [self-hosted]
+    container:
+      image: ubuntu:24.04
+    # A container job runs steps with `sh` by default; bash keeps `pipefail` and the like working.
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 30
     steps:
+      # ubuntu:24.04 is bare: git must exist before checkout. cmake + clang are what aws-lc-sys's
+      # build script needs. The checkout belongs to the runner's host uid while git runs as root
+      # here, so mark it safe to avoid "dubious ownership".
+      - name: Install base tooling
+        run: |
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates xz-utils build-essential pkg-config \
+            cmake clang zlib1g-dev python3 shellcheck
+          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # cog reads the full history + tags
           persist-credentials: false
-
-      # The self-hosted runner has no shellcheck and no sudo to apt-get it, so fetch the
-      # pinned release binary, as actionlint is below. Its own step: the PATH entry only takes
-      # effect from the next step on, and actionlint must find it there.
-      - name: Install shellcheck
-        env:
-          SHELLCHECK_VERSION: "0.10.0"
-        run: |
-          set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/shellcheck-bin"
-          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
-            | tar -xJC "${RUNNER_TEMP}/shellcheck-bin" --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
-          echo "${RUNNER_TEMP}/shellcheck-bin" >> "$GITHUB_PATH"
-          "${RUNNER_TEMP}/shellcheck-bin/shellcheck" --version
 
       # Cheapest first: a malformed workflow or a broken `run:` block is caught in seconds,
       # before the job spends ten minutes on a Rust build to say the same thing.
@@ -127,7 +134,7 @@ jobs:
           set -euo pipefail
           curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
             | tar -xzC "${RUNNER_TEMP}" actionlint
-          # The step above puts shellcheck on PATH, so actionlint also lints every `run:`
+          # The base-tooling step installs shellcheck, so actionlint also lints every `run:`
           # block in the workflows. (Do not start this comment with the tool's name —
           # shellcheck would parse the line as one of its own directives.)
           "${RUNNER_TEMP}/actionlint" -color
@@ -210,8 +217,21 @@ jobs:
     needs: [check]
     if: github.event.action != 'closed'
     runs-on: [self-hosted]
+    container:
+      image: ubuntu:24.04
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 30
     steps:
+      - name: Install base tooling
+        run: |
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates xz-utils build-essential pkg-config \
+            cmake clang zlib1g-dev python3
+          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
@@ -267,8 +287,21 @@ jobs:
     needs: [test]
     if: github.event.action != 'closed'
     runs-on: [self-hosted]
+    container:
+      image: ubuntu:24.04
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 45
     steps:
+      - name: Install base tooling
+        run: |
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates xz-utils build-essential pkg-config \
+            cmake clang zlib1g-dev python3
+          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
@@ -312,8 +345,21 @@ jobs:
     needs: [test]
     if: github.event.action != 'closed'
     runs-on: [self-hosted]
+    container:
+      image: ubuntu:24.04
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 45
     steps:
+      - name: Install base tooling
+        run: |
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates xz-utils build-essential pkg-config \
+            cmake clang zlib1g-dev python3
+          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
@@ -354,8 +400,21 @@ jobs:
     needs: [test]
     if: github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted]
+    container:
+      image: ubuntu:24.04
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 45
     steps:
+      - name: Install base tooling
+        run: |
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates xz-utils build-essential pkg-config \
+            cmake clang zlib1g-dev python3
+          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
@@ -386,10 +445,23 @@ jobs:
     needs: [test]
     if: github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted]
+    container:
+      image: ubuntu:24.04
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 45
     env:
       FP_TP_CONCURRENCY: "16"
     steps:
+      - name: Install base tooling
+        run: |
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates xz-utils build-essential pkg-config \
+            cmake clang zlib1g-dev python3
+          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
         with:
@@ -430,6 +502,11 @@ jobs:
     needs: [e2e-gate, mesh-gate]
     if: github.event.action != 'closed'
     runs-on: [self-hosted]
+    container:
+      image: ubuntu:24.04
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 60
     env:
       # Identical to release.yml's `release-binaries`: aws-lc-sys and blst both compile C/asm
@@ -439,6 +516,14 @@ jobs:
       CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64-v3"
       CXXFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64-v3"
     steps:
+      - name: Install base tooling
+        run: |
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates xz-utils build-essential pkg-config \
+            cmake clang zlib1g-dev python3
+          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -558,12 +643,25 @@ jobs:
   coverage:
     name: coverage
     runs-on: [self-hosted]
+    container:
+      image: ubuntu:24.04
+    defaults:
+      run:
+        shell: bash
     # Scoped to this job rather than the workflow: the sticky comment is the
     # only thing here that writes to the pull request.
     permissions:
       contents: read
       pull-requests: write
     steps:
+      - name: Install base tooling
+        run: |
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates xz-utils build-essential pkg-config \
+            cmake clang zlib1g-dev python3
+          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
