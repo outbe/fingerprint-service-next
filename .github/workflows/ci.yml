@@ -96,7 +96,7 @@ jobs:
     if: >-
       github.event.action != 'closed' &&
       !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(version):'))
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -195,7 +195,7 @@ jobs:
     name: standard suite
     needs: [check]
     if: github.event.action != 'closed'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -252,7 +252,7 @@ jobs:
     name: I0 e2e gate (multi-node claim -> seal -> replay + TP compute)
     needs: [test]
     if: github.event.action != 'closed'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -297,7 +297,7 @@ jobs:
     name: mesh gates (declared committee, IP + DNS)
     needs: [test]
     if: github.event.action != 'closed'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -339,7 +339,7 @@ jobs:
     name: production handshake profile (manual)
     needs: [test]
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -371,7 +371,7 @@ jobs:
     name: throughput (manual)
     needs: [test]
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted]
     timeout-minutes: 45
     env:
       FP_TP_CONCURRENCY: "16"
@@ -415,7 +415,7 @@ jobs:
     name: release build (linux x86-64-v3)
     needs: [e2e-gate, mesh-gate]
     if: github.event.action != 'closed'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted]
     timeout-minutes: 60
     env:
       # Identical to release.yml's `release-binaries`: aws-lc-sys and blst both compile C/asm
@@ -543,7 +543,7 @@ jobs:
   # a slow or failed coverage run cannot hold up a merge.
   coverage:
     name: coverage
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted]
     # Scoped to this job rather than the workflow: the sticky comment is the
     # only thing here that writes to the pull request.
     permissions:
