@@ -18,6 +18,9 @@ set -euo pipefail
 
 # GitHub sets RUNNER_TEMP; locally fall back so the smoke assertions work off-runner too.
 tmp="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+# ci.yml's `build` keeps its target dir on the self-hosted runner's persistent cache; release.yml
+# and a local run leave it unset and use ./target.
+release="${CARGO_TARGET_DIR:-target}/release"
 
 echo "::group::cargo build --release"
 cargo build --release --locked -p fp-bin --bin node-full --bin node-light --bin cli
@@ -32,12 +35,12 @@ echo "::group::smoke test (exec + dynamic linkage)"
 # Redirect to a file rather than piping into grep: under `pipefail` a `grep -q` that exits on
 # the first match can SIGPIPE the writer and fail the step.
 for bin in node-full node-light; do
-  "target/release/${bin}" --print-default-config > "${tmp}/${bin}.conf"
+  "${release}/${bin}" --print-default-config > "${tmp}/${bin}.conf"
   grep -q '^node {' "${tmp}/${bin}.conf" \
     || { echo "::error::${bin} --print-default-config did not print the reference config"; exit 1; }
 done
 rc=0
-out="$(target/release/cli 2>&1)" || rc=$?
+out="$("${release}/cli" 2>&1)" || rc=$?
 [ "$rc" -eq 2 ] || { echo "::error::cli with no subcommand: expected exit 2, got ${rc}"; exit 1; }
 case "$out" in
   usage:*) ;;

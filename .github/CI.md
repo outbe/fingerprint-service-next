@@ -38,21 +38,20 @@ on a PR about to be approved, are the scarce resource. The one parallelism kept 
 
 ## Build caching
 
-The repo has one 10GB Actions cache budget shared by every ref, evicted repo-wide LRU. Three
-rules keep PR runs warm without that coming out of main's entries:
+The self-hosted jobs run in `ubuntu:24.04` containers, and the runner mounts a persistent cache
+into each one as `/permanent-cache`. They keep their build state there, not in the Actions cache
+service:
 
-- Jobs whose artifacts are interchangeable share one entry (`shared-key`): the three
-  `[profile.ci]` gates all run `cargo test --profile ci`, so they share `ci-profile` instead of
-  storing the same dependency build once per job. `check` and `test` keep separate entries on
-  purpose — they walk the same graph, but clippy stores dependencies as check-mode `.rmeta` while
-  a test build needs their `.rlib`, so a shared key leaves whichever job finishes first defining
-  an entry the other cannot use.
-- The `release`-profile entries are restore-only off `main`. `build` shares `release-binaries`
-  with `release.yml`'s `release-binaries` job (same profile, same `x86-64-v3` RUSTFLAGS) but
-  saves only from `main`; `throughput` keeps `release-profile` on the same terms. A PR storing
-  ~1GB of `release` artifacts is exactly the budget pressure this policy removes.
-- The `cleanup` job deletes a PR's entries when it closes, so a merged PR's cache stops
-  competing with main's instead of waiting to be evicted.
+- `CARGO_HOME` and mise's data dir (toolchains) are shared by every job.
+- An sccache store is shared by every job except `coverage`, whose instrumented objects never
+  match anything another job compiled. It lets one job reuse dependencies another already built.
+- Each job has its own `CARGO_TARGET_DIR` (`/permanent-cache/target/<job>`). The jobs build
+  different shapes (clippy's check-mode `.rmeta`, the test build's `.rlib`, the `ci` and
+  `release` profiles, the instrumented coverage build), so one shared dir would rebuild
+  constantly. The concurrent gates would also queue on cargo's build lock.
+
+No `ci.yml` job writes the Actions cache any more. The `cleanup` job stays, to delete entries a
+PR's older runs stored.
 
 ## Making the gate required (the "required on merges" step)
 
