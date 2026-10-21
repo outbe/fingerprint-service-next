@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-# The seam this crate implements (`AttesterRegistry`) — the trait stays at the call site
+# The seam this crate implements (`EnclaveRegistry`) — the trait stays at the call site
 # in fp-grpc; only the SOURCE behind it lives here.
 fp-grpc = { path = "../fp-grpc" }
 # The JSON-RPC transport. `reqwest` is already in the binary's dependency graph
@@ -19,12 +19,9 @@ reqwest = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 url = { workspace = true }
-# The snapshot cell: one writer (the poller), many readers (every seal). `arc-swap` is a
-# lock-free `Arc` swap, so `is_active` never blocks behind a poll.
-arc-swap = { workspace = true }
-# `sleep` (the poll cadence) + `Notify` (the boot wait). The engine runs on commonware's
-# tokio runtime, which is what reqwest needs anyway.
-tokio = { version = "1", features = ["time", "sync"] }
+# `sleep` (the boot probe's retry). The engine runs on commonware's tokio runtime, which is
+# what reqwest needs anyway.
+tokio = { version = "1", features = ["time"] }
 tracing = "0.1"
 thiserror.workspace = true
 hex.workspace = true
@@ -33,14 +30,16 @@ hex.workspace = true
 # The fake JSON-RPC responder the tests drive the poller with: a raw tokio TCP listener
 # speaking just enough HTTP/1.1, so no test-only HTTP server dependency is added.
 tokio = { version = "1", features = ["full"] }
-# `tests/seal_admission.rs` drives the REAL v2 service with this registry behind it, so it
-# needs the seal request's signature (fp-core), the seam's vocabulary types (fp-types,
-# ark-bn254) and the transport's Request/Status (volo-grpc, pilota).
+# `tests/admission.rs` drives the REAL v2 service with this registry behind it, so it needs
+# the enclave signatures (fp-core), the seam's vocabulary types (fp-types, ark-bn254) and the
+# transport's Request/Status (volo-grpc, pilota).
 fp-core = { path = "../fp-core" }
 fp-types = { path = "../fp-types" }
 ark-bn254.workspace = true
 volo-grpc = "0.12"
 pilota = "0.13"
+# The ABI selectors are checked against the Keccak-256 of their signatures (`abi.rs`).
+sha3.workspace = true
 
 # Inherit [workspace.lints]. Without this the table at the workspace root
 # applies to nothing.

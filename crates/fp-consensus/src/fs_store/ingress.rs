@@ -230,9 +230,9 @@ impl<S: FpSuite> FsMailbox<S> {
     /// Synchronously seal a batch: submit and await the finalized sealed handle. Errors are
     /// typed ([`FsSubmitError`]).
     ///
-    /// `attester` is the address the FRONT DOOR recovered from the request's `attester_sig` and
-    /// found active in the attester registry, and `seal_id` the attempt id that signature
-    /// covered. Neither is verified down here — a request that failed the check never reaches
+    /// `attester` is the address the FRONT DOOR established — the request's enclave signature
+    /// verified and L2 holds that enclave as an active deployment of this attester — and
+    /// `seal_id` the attempt id that signature covered. Neither is verified down here — a request that failed the check never reaches
     /// this call — and both are replicated so the seal record can carry them (they are the
     /// remaining inputs to the handle message the committee signs).
     pub async fn seal(

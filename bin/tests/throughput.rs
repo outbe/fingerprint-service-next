@@ -72,8 +72,8 @@ const OPTS: ClusterOpts = ClusterOpts {
     log_to_files: true, // node logs land in the temp dir for post-mortems
     rust_log: None,
     client_name: "fp-tp",
-    // The statically provisioned attester list (`attesters.addresses`) — this gate is not
-    // about where the set comes from. The L2 read is exercised by `multiprocess.rs`.
+    // Authentication off (`enclaves { authenticate = false }`) — this gate is not about who
+    // may claim or seal. The L2-authenticated path is exercised by `multiprocess.rs`.
     l2_rpc_port: None,
     metrics_base: None,
 };
@@ -113,8 +113,8 @@ fn batch_req(base: u64, settle: u64, ctx: [u8; 32]) -> pbv2::ComputeBatchFingerp
         transaction_batch,
         loader_context: Bytes::copy_from_slice(&ctx),
         page_sig: Bytes::new(),
-        attester_sig: Bytes::new(),
         attester: Bytes::new(),
+        enclave_pk: Bytes::new(),
         _unknown_fields: Default::default(),
     }
 }
@@ -161,8 +161,8 @@ fn batch_req_one(units: u64, settle: u64, ctx: [u8; 32]) -> pbv2::ComputeBatchFi
         }],
         loader_context: Bytes::copy_from_slice(&ctx),
         page_sig: Bytes::new(),
-        attester_sig: Bytes::new(),
         attester: Bytes::new(),
+        enclave_pk: Bytes::new(),
         _unknown_fields: Default::default(),
     }
 }

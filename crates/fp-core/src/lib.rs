@@ -6,8 +6,8 @@
 //! the fault model, and the `H2` finalizer, and supplies the OPRF formulas as
 //! overridable defaults.
 //!
-//! - [`attester`] — the attester identity: the organisation's secp256k1 wallet key,
-//!   named by its Ethereum address, recovered from a seal request's signature.
+//! - [`enclave`] — the enclave identity: the BDP enclave's Ed25519 key that signs claim
+//!   pages and seal requests, and the exact bytes it signs for each.
 //! - [`epoch_entry`] — the canonical epoch directory entry (its bytes, its keccak digest, the
 //!   EIP-2537 point layouts) that the previous epoch's committee signs.
 //! - [`primitive`] — the swappable field-hash trait + instance (the BLS variant
@@ -30,7 +30,7 @@
 //! only ever evaluates caller-supplied points; `s_e` only ever signs server-hashed
 //! statements — seal handles and epoch directory entries, under [`FpSuite::DST_SEAL`].
 
-pub mod attester;
+pub mod enclave;
 pub mod epoch;
 pub mod epoch_entry;
 pub mod error;
@@ -40,13 +40,16 @@ pub mod rng;
 pub mod seal;
 pub mod suite;
 
-pub use attester::{recover_attester, AttesterSigError, ATTESTER_ADDRESS_LEN, ATTESTER_SIG_LEN};
+pub use enclave::{
+    claim_page_message, seal_request_message, verify_enclave_sig, EnclaveSigError, PageItem,
+    ATTESTER_ADDRESS_LEN, ENCLAVE_PK_LEN, ENCLAVE_SIG_LEN,
+};
 pub use epoch::EpochStatus;
 pub use epoch_entry::EpochEntry;
 pub use error::Error;
 pub use field::{fr_from_be32, fr_to_be32};
 pub use rng::{csprng, try_csprng, ChaCha20Rng, CryptoRng};
-pub use seal::{handle_message, seal_request_message, HANDLE_DOMAIN, SEAL_REQUEST_DOMAIN};
+pub use seal::{handle_message, HANDLE_DOMAIN};
 pub use suite::{FpSuite, GroupKey, IdentityPublic, Point};
 
 // Re-export the commonware spine types that appear in the public OPRF surface,

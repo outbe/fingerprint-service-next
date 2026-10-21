@@ -32,8 +32,8 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintS
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
-use common::{ClusterOpts, E2E_ATTESTER_SK};
-use fp_core::attester::{attester_address, sign_as_attester};
+use common::{ClusterOpts, E2E_ATTESTER, E2E_ENCLAVE_SEED};
+use fp_core::enclave::{enclave_public_key, sign_as_enclave};
 use fp_core::{handle_message, seal_request_message, FpSuite, PsoFpV1};
 use fp_state::dedup::{BucketAccumulator, LoaderContext, SumAccumulator};
 use fp_types::Suite;
@@ -42,9 +42,9 @@ const N: usize = 4;
 const SEED: u64 = 7;
 const BASE_PORT: u16 = 29_000; // ONE identity per host: node i → +i (light slot i would be +N+i)
 const GRPC_BASE: u16 = 53_000; // node i's gRPC → +i
-/// The port this gate's stand-in L2 attester registry binds — every node of THIS cluster
-/// takes its attester set from it (`l2 { rpc_url = "http://127.0.0.1:47546" }`), so the
-/// seal assertions below run through the production L2 read rather than a config list.
+/// The port this gate's stand-in L2 node binds — every node of THIS cluster authenticates
+/// claims and seals against its `EnclaveRegistry` (`l2 { rpc_url = "http://127.0.0.1:47546" }`),
+/// so the assertions below run through the production L2 read.
 const L2_RPC_PORT: u16 = 47_546;
 const METRICS_BASE: u16 = 57_000; // node i's `/metrics` → +i
 
@@ -67,10 +67,10 @@ const OPTS: ClusterOpts = ClusterOpts {
     log_to_files: false,
     rust_log: None,
     client_name: "fp-mp",
-    // THIS gate takes the attester set from L2: every node polls the stub registry on
-    // `L2_RPC_PORT`, so the seal path below is authenticated exactly as a production sealing
-    // node authenticates it. The rollover gate below (and every other e2e) keeps the static
-    // list, so both sources stay covered.
+    // THIS gate authenticates against L2: every node looks the e2e enclave up in the stub
+    // registry on `L2_RPC_PORT`, so the claim and seal paths below are authenticated exactly as
+    // a production node authenticates them. The rollover gate below (and every other e2e)
+    // runs with authentication off — they are not about it.
     l2_rpc_port: Some(L2_RPC_PORT),
     metrics_base: Some(METRICS_BASE),
 };
@@ -107,17 +107,17 @@ async fn try_claim(
     settle: u64,
     ctx: [u8; 32],
 ) -> Option<(Vec<u8>, pbv2::DedupStatus, Vec<u8>, u32)> {
-    let req = pbv2::ComputeBatchFingerprintRequest {
-        transaction_batch: vec![pbv2::compute_batch_fingerprint_request::Item {
+    // Signed by the e2e enclave: required by the L2-authenticated cluster, ignored by the
+    // unauthenticated one.
+    let req = common::signed_page(
+        &E2E_ENCLAVE_SEED,
+        E2E_ATTESTER,
+        ctx,
+        vec![pbv2::compute_batch_fingerprint_request::Item {
             item_id: FastStr::new("x"),
             transaction_data: Some(fp_data_v2(units, settle)),
         }],
-        loader_context: Bytes::copy_from_slice(&ctx),
-        page_sig: Bytes::new(),
-        attester_sig: Bytes::new(),
-        attester: Bytes::new(),
-        _unknown_fields: Default::default(),
-    };
+    );
     let resp = tokio::time::timeout(
         Duration::from_secs(25),
         client.compute_batch_fingerprint(req),
@@ -151,42 +151,43 @@ async fn claim_until(
 }
 
 /// The per-attempt seal id this gate proposes with. Together with the attester it is an input
-/// to the handle message the committee signs — and, since the seal became authenticated, part
-/// of what the attester's own signature covers.
+/// to the handle message the committee signs — and part of what the enclave's own signature
+/// covers.
 const E2E_SEAL_ID: [u8; 32] = [0x5D; 32];
 
-/// The attester address the spawned cluster was configured with (`common::E2E_ATTESTER_SK`) —
-/// derived, so the harness and the nodes cannot disagree about the derivation.
+/// The attester the stub registry records the e2e enclave under.
 fn e2e_attester() -> [u8; 20] {
-    attester_address(&E2E_ATTESTER_SK)
+    E2E_ATTESTER
 }
 
-/// A `SealBatch` request signed by `sk` over exactly the values it carries — the producer's
-/// half of the wire contract, exercised end-to-end against a real node.
+/// A `SealBatch` request signed by `seed`'s enclave for the e2e attester, over exactly the
+/// values it carries — the producer's half of the wire contract, exercised end-to-end against
+/// a real node.
 fn signed_seal_req(
-    sk: &[u8; 32],
+    seed: &[u8; 32],
     ctx: [u8; 32],
     fs_epoch: u32,
     count: u64,
     f_fold: [u8; 32],
 ) -> pbv2::SealBatchRequest {
-    let message = seal_request_message(&ctx, &E2E_SEAL_ID, count, &f_fold, fs_epoch);
+    let message = seal_request_message(&E2E_ATTESTER, &ctx, &E2E_SEAL_ID, count, &f_fold, fs_epoch);
     pbv2::SealBatchRequest {
         loader_context: Bytes::copy_from_slice(&ctx),
         fs_epoch,
         count,
         f_fold: Bytes::copy_from_slice(&f_fold),
         attestation: Bytes::new(),
-        attester_sig: Bytes::copy_from_slice(&sign_as_attester(sk, &message)),
-        attester: Bytes::copy_from_slice(&attester_address(sk)),
+        attester: Bytes::copy_from_slice(&E2E_ATTESTER),
         seal_id: Bytes::copy_from_slice(&E2E_SEAL_ID),
+        enclave_pk: Bytes::copy_from_slice(&enclave_public_key(seed)),
+        enclave_sig: Bytes::copy_from_slice(&sign_as_enclave(seed, &message)),
         _unknown_fields: Default::default(),
     }
 }
 
-/// Seal a batch (v2) as the cluster's configured attester.
+/// Seal a batch (v2) as the e2e enclave.
 fn seal_req(ctx: [u8; 32], fs_epoch: u32, count: u64, f_fold: [u8; 32]) -> pbv2::SealBatchRequest {
-    signed_seal_req(&E2E_ATTESTER_SK, ctx, fs_epoch, count, f_fold)
+    signed_seal_req(&E2E_ENCLAVE_SEED, ctx, fs_epoch, count, f_fold)
 }
 
 /// One `SealBatch` attempt: `Some(sealed)` if the call completed, `None` if it never answered.
@@ -204,7 +205,7 @@ async fn seal_once(
 }
 
 /// [`seal_once`] over an arbitrary (possibly deliberately unauthorised) request — the
-/// attester-check cases build their own.
+/// enclave-check cases build their own.
 async fn seal_once_with(
     client: &FingerprintServiceClientV2,
     req: pbv2::SealBatchRequest,
@@ -218,8 +219,9 @@ async fn seal_once_with(
 
 /// Retry `SealBatch` until it is REFUSED, and return the refusal's status.
 ///
-/// The refusal this gate waits for is an L2 revocation, which every node sees at its own
-/// next poll (`poll_secs = 1`), so the first attempt after the flip may still be admitted.
+/// The refusal this gate waits for is an L2 revocation, which every node sees once its cached
+/// answer ages out (`cache_secs = 1`), so the first attempt after the flip may still be
+/// admitted.
 /// A seal that keeps succeeding for the whole budget fails the test.
 async fn seal_refused_until(
     client: &FingerprintServiceClientV2,
@@ -315,9 +317,9 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         genesis_secs: genesis,
         ..OPTS
     };
-    // The stand-in L2 attester registry, up BEFORE the nodes: each node's phase 8 waits for
-    // its first `attesters_snapshot` and refuses to start without one, so a cluster spawned
-    // against a dead port would never serve at all.
+    // The stand-in L2 node, up BEFORE the nodes: each node's phase 8 probes its enclave
+    // registry and refuses to start without an answer, so a cluster spawned against a dead
+    // port would never serve at all.
     let l2 = common::StubL2Registry::spawn(L2_RPC_PORT).await;
     let _cluster = common::spawn_cluster(&dir, &opts);
 
@@ -458,25 +460,25 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "a declared fold covering a record the cursor never won must be refused"
     );
 
-    // ATTESTER AUTHENTICATION, over real processes and a real config. A seal signed by a key
-    // the cluster's `attesters { addresses = [...] }` does not list is refused — and it must be
-    // ANSWERED (`Some(false)`), so a node that never replied fails the test rather than
-    // satisfying it. This runs BEFORE the honest seal, so the cursor is still unsealed
-    // afterwards: proof the refusal left nothing in replicated state.
+    // ENCLAVE AUTHENTICATION, over real processes and a real L2 read. A seal signed by an
+    // enclave the registry holds no deployment for is refused — and it must be ANSWERED
+    // (`Some(false)`), so a node that never replied fails the test rather than satisfying it.
+    // This runs BEFORE the honest seal, so the cursor is still unsealed afterwards: proof the
+    // refusal left nothing in replicated state.
     let stranger = [0x7C; 32];
     assert_ne!(
-        attester_address(&stranger),
-        e2e_attester(),
-        "the stranger really is another party"
+        enclave_public_key(&stranger),
+        common::e2e_enclave_pk(),
+        "the stranger really is another enclave"
     );
     assert_eq!(
         seal_once_with(&c0v2, signed_seal_req(&stranger, ctx_a, epoch_a, 1, f_fold)).await,
         Some(false),
-        "a seal signed by an unregistered attester must be refused"
+        "a seal signed by an unregistered enclave must be refused"
     );
-    // ...and the same for a seal whose fold was altered after signing: the signature covers
-    // the cursor, the attempt, the count and the fold, so a tampered request recovers a
-    // different address and no longer authenticates.
+    // ...and the same for a seal whose count was altered after signing: the signature covers
+    // the attester, the cursor, the attempt, the count, the fold and the pool, so a tampered
+    // request no longer verifies.
     let mut tampered = seal_req(ctx_a, epoch_a, 1, f_fold);
     tampered.count += 1;
     assert_eq!(
@@ -492,7 +494,7 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "a refused seal must leave the cursor unsealed"
     );
 
-    // The honest fold, signed by the cluster's configured attester, binds.
+    // The honest fold, signed by the registered enclave, binds.
     let sealed = seal_until(&c0v2, ctx_a, epoch_a, 1, f_fold, "seal@node0").await;
     assert!(sealed.sealed, "the honest fold must seal");
 
@@ -637,41 +639,56 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "an unsealed cursor reads back sealed=false"
     );
 
-    // THE L2 REVOCATION, over real processes. Everything above was authenticated against the
-    // stub registry's finalized snapshot; flip the harness attester to `active: false` and
-    // the SAME request that sealed a moment ago comes back PERMISSION_DENIED with the typed
-    // `AttesterRejectedError`. Nothing moved but the registry — not the bytes, not the
-    // signature, not the cursor — which is what the L2 source buys over a config list.
+    // THE L2 DEACTIVATION, over real processes. Everything above was authenticated against the
+    // stub registry's finalized state; flip the e2e enclave's deployment to inactive and the
+    // SAME request that sealed a moment ago comes back PERMISSION_DENIED with the typed
+    // `EnclaveRejectedError`. Nothing moved but the registry — not the bytes, not the
+    // signature, not the cursor.
     l2.set_active(false);
     let status = seal_refused_until(&c0v2, ctx_a, epoch_a, 1, f_fold, "revoked@node0").await;
     assert_eq!(
         status.code(),
         Code::PermissionDenied,
-        "a revoked attester may not seal"
+        "an inactive deployment may not seal"
     );
     assert!(
-        status.message().contains("not an active attester"),
+        status.message().contains("not active"),
         "the refusal must name the registry verdict, got: {}",
         status.message()
     );
     assert!(
-        String::from_utf8_lossy(status.details()).contains("AttesterRejectedError"),
+        String::from_utf8_lossy(status.details()).contains("EnclaveRejectedError"),
         "the typed detail must survive the wire"
     );
-    // Every node polls for itself, so the revocation is not one process's opinion.
+    // Every node reads L2 for itself, so the verdict is not one process's opinion.
     let status = seal_refused_until(&c1v2, ctx_a, epoch_a, 1, f_fold, "revoked@node1").await;
     assert_eq!(
         status.code(),
         Code::PermissionDenied,
         "and on a different node too"
     );
-    // The READ is not gated on the attester registry — a sealed batch stays recoverable.
+    // A claim page by the same enclave is refused too: both writes ride the same check.
+    let page = common::signed_page(
+        &E2E_ENCLAVE_SEED,
+        E2E_ATTESTER,
+        [0xC1; 32],
+        vec![pbv2::compute_batch_fingerprint_request::Item {
+            item_id: FastStr::new("x"),
+            transaction_data: Some(fp_data_v2(7_777, genesis)),
+        }],
+    );
+    let status = c0v2
+        .compute_batch_fingerprint(page)
+        .await
+        .expect_err("an inactive deployment may not claim");
+    assert_eq!(status.code(), Code::PermissionDenied);
+    // The READ is not gated on the enclave registry — a sealed batch stays recoverable.
     assert!(
         get_sealed_once(&c1v2, ctx_a, epoch_a)
             .await
             .expect("read")
             .sealed,
-        "a revocation must not unseal what was sealed while the attester was active"
+        "a deactivation must not unseal what was sealed while the deployment was active"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -712,9 +729,8 @@ const RO_OPTS: ClusterOpts = ClusterOpts {
     log_to_files: false,
     rust_log: None,
     client_name: "fp-ro",
-    // The statically provisioned attester list — this gate is about epoch rollover, not
-    // about where the attester set comes from (`multiprocess_dkg_and_cross_node_dedup`
-    // covers the L2 read).
+    // Authentication off — this gate is about epoch rollover, not about who may claim
+    // (`multiprocess_dkg_and_cross_node_dedup` covers the L2-authenticated path).
     l2_rpc_port: None,
     metrics_base: None,
 };

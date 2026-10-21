@@ -64,8 +64,8 @@ pub fn claim_decision(
 ///
 /// The `counted` carried by the rejection is the cursor's total first-claims across every
 /// live pool — a **diagnostic**, never the compared value. Phase 3's `ProposeSeal` names the
-/// epoch (`worldwide_day` under `attester_sig`) and supersedes this with the exact per-epoch
-/// lookup.
+/// epoch (`worldwide_day` under the request signature) and supersedes this with the exact
+/// per-epoch lookup.
 pub fn seal_count_binding(
     ctx: LoaderContext,
     declared: u64,

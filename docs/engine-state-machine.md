@@ -89,7 +89,7 @@ enum BootError {
     PlaneClosed(..),        // FS actor closed mid-boot (cascade)
     InvariantViolated(..),  // boot epoch passed the gate but no directory record
     DirectoryUnavailable(..), // light: fetch budget exhausted
-    RegistryUnavailable(..),  // `l2 { }`: no attester snapshot within boot_wait_secs
+    RegistryUnavailable(..),  // `l2 { }`: the enclave-registry probe got no answer within boot_wait_secs
 }
 ```
 

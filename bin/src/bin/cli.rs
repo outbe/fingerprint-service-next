@@ -87,6 +87,10 @@ async fn compute(addr: SocketAddr, units: u64) -> anyhow::Result<()> {
 /// `batch <grpc-addr> <units> [ctx-hex]`: a one-item call. With a 32-byte `ctx-hex`
 /// cursor it records/deduplicates F via v2 (printing dedup status + winning cursor);
 /// without it, a v1 compute-only batch.
+///
+/// The v2 page is sent **unsigned**: a claim must carry a BDP enclave's signature, and this
+/// tool is no enclave, so the v2 path only works against a node running
+/// `enclaves { authenticate = false }` (an authenticating node answers `INVALID_ARGUMENT`).
 async fn batch(addr: SocketAddr, units: u64, ctx_hex: Option<&str>) -> anyhow::Result<()> {
     match ctx_hex {
         // Dedup path → v2.
@@ -105,9 +109,10 @@ async fn batch(addr: SocketAddr, units: u64, ctx_hex: Option<&str>) -> anyhow::R
                     transaction_data: Some(tx_data_v2(units)),
                 }],
                 loader_context: bytes.into(),
+                // No enclave identity: see the function docs.
                 page_sig: Default::default(),
-                attester_sig: Default::default(),
                 attester: Default::default(),
+                enclave_pk: Default::default(),
                 _unknown_fields: Default::default(),
             };
             let resp = client

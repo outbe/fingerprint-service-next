@@ -23,37 +23,79 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::{
     FingerprintServiceClient, FingerprintServiceClientBuilder,
 };
+use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::{
     FingerprintServiceClient as FingerprintServiceClientV2,
     FingerprintServiceClientBuilder as FingerprintServiceClientBuilderV2,
 };
 
-/// The e2e attester's secp256k1 wallet key — the ONE attester every spawned cluster accepts
-/// seals from (its address goes into each full node's `attesters { addresses = [...] }`).
+/// The e2e enclave's Ed25519 seed — the ONE enclave a cluster on the L2 source accepts claims
+/// and seals from (the stub registry below answers it as a deployment of [`E2E_ATTESTER`]).
 ///
-/// A seal is authenticated by recovering the signer of `attester_sig`, so a gate that wants a
-/// real seal must sign with THIS key; anything else is `PERMISSION_DENIED`, which is itself
-/// worth testing (`multiprocess.rs`). The address is derived, never written down, so the
-/// harness and the node cannot disagree about the derivation.
-pub const E2E_ATTESTER_SK: [u8; 32] = [0x5A; 32];
+/// A write is authenticated by verifying its signature under the request's `enclave_pk` and
+/// asking L2 about that key, so a gate that wants a real claim or seal must sign with THIS
+/// key; anything else is `PERMISSION_DENIED`, which is itself worth testing
+/// (`multiprocess.rs`). The public key is derived, never written down, so the harness and the
+/// node cannot disagree about the derivation.
+pub const E2E_ENCLAVE_SEED: [u8; 32] = [0x5A; 32];
 
-/// The 20-byte Ethereum address of [`E2E_ATTESTER_SK`].
-pub fn e2e_attester_address() -> [u8; 20] {
-    fp_core::attester::attester_address(&E2E_ATTESTER_SK)
+/// The attester the stub registry records the e2e enclave under.
+pub const E2E_ATTESTER: [u8; 20] = [0xA7; 20];
+
+/// The Ed25519 public key of [`E2E_ENCLAVE_SEED`].
+pub fn e2e_enclave_pk() -> [u8; 32] {
+    fp_core::enclave::enclave_public_key(&E2E_ENCLAVE_SEED)
 }
 
-/// A stand-in for the co-located L2 node's attester JSON-RPC port: answers
-/// `attesters_snapshot` with the harness attester, active or suspended, and can be flipped
-/// mid-test.
+/// A v2 claim page over `items` under `ctx`, signed by `seed`'s enclave for `attester` — the
+/// producer's side of the page contract, built from the items' own wire values.
+pub fn signed_page(
+    seed: &[u8; 32],
+    attester: [u8; 20],
+    ctx: [u8; 32],
+    items: Vec<pbv2::compute_batch_fingerprint_request::Item>,
+) -> pbv2::ComputeBatchFingerprintRequest {
+    let page = items.iter().map(|item| {
+        let data = item
+            .transaction_data
+            .as_ref()
+            .expect("e2e items carry data");
+        let amount = data.amount.as_ref().expect("e2e items carry an amount");
+        fp_core::PageItem {
+            item_id: item.item_id.as_ref(),
+            bank_identifier: data.bank_identifier.as_ref(),
+            currency: amount.currency.inner() as u32,
+            units: amount.units,
+            atto: amount.atto,
+            settlement_date: data.settlement_date,
+            direction: data.direction.inner() as u8,
+        }
+    });
+    let message = fp_core::claim_page_message(&attester, &ctx, page);
+    pbv2::ComputeBatchFingerprintRequest {
+        transaction_batch: items,
+        loader_context: pilota::Bytes::copy_from_slice(&ctx),
+        page_sig: pilota::Bytes::copy_from_slice(&fp_core::enclave::sign_as_enclave(
+            seed, &message,
+        )),
+        attester: pilota::Bytes::copy_from_slice(&attester),
+        enclave_pk: pilota::Bytes::copy_from_slice(&fp_core::enclave::enclave_public_key(seed)),
+        _unknown_fields: Default::default(),
+    }
+}
+
+/// A stand-in for the co-located L2 node's JSON-RPC port: answers
+/// `eth_getBlockByNumber("finalized")` and `eth_call` of `EnclaveRegistry`'s three views, with
+/// the e2e enclave registered to [`E2E_ATTESTER`], active or not, flippable mid-test.
 ///
-/// A raw tokio listener speaking just enough HTTP/1.1, for the same reason the crate-level
-/// tests use one: the whole point is to control the answer, which is a string — not a
-/// server. The nodes reach it over real loopback TCP, so what the e2e exercises is the
-/// production path (`fp_l2::L2AttesterRegistry` polling a socket), not a test seam.
+/// A raw tokio listener speaking just enough HTTP/1.1 and JSON-RPC, for the same reason the
+/// crate-level tests use one: the whole point is to control the answer — not to run a chain.
+/// The nodes reach it over real loopback TCP, so what the e2e exercises is the production
+/// path (`fp_l2::L2EnclaveRegistry` reading a socket), not a test seam.
 pub struct StubL2Registry {
-    /// Whether the harness attester is answered as `active`. Read on every request.
+    /// Whether `isActive` answers `true` for the e2e enclave. Read on every request.
     active: Arc<AtomicBool>,
-    /// The finalized height served, bumped on every flip so the nodes see the snapshot move.
+    /// The finalized height served, bumped on every flip so the nodes see the chain move.
     height: Arc<AtomicU64>,
 }
 
@@ -77,16 +119,56 @@ impl StubL2Registry {
         stub
     }
 
-    /// Flip what the next snapshot says about the harness attester, and move the height so
-    /// the change is visible as a new finalized read.
+    /// Flip what `isActive` says about the e2e enclave, and move the finalized height so the
+    /// change is a new finalized read.
     pub fn set_active(&self, active: bool) {
         self.height.fetch_add(1, Ordering::Relaxed);
         self.active.store(active, Ordering::Relaxed);
     }
 }
 
+/// A big-endian ABI word holding `value`.
+fn abi_word(value: u64) -> Vec<u8> {
+    let mut w = vec![0u8; 32];
+    w[24..].copy_from_slice(&value.to_be_bytes());
+    w
+}
+
+/// The stub's answer to one `eth_call`: `getDeployment` (the dynamic `Deployment` tuple — the
+/// e2e enclave's record, or all-zero for any other key), `isActive`, or `enclaveCount`.
+fn eth_call_result(data: &[u8], active: bool) -> Vec<u8> {
+    let (selector, argument) = data.split_at(4.min(data.len()));
+    let registered = argument == e2e_enclave_pk();
+    match selector {
+        [0x8f, 0xc7, 0xbd, 0xc6] => {
+            let (attester, status) = if registered {
+                (E2E_ATTESTER, if active { 1 } else { 2 })
+            } else {
+                ([0u8; 20], 0)
+            };
+            let mut out = abi_word(0x20);
+            out.extend_from_slice(&[0u8; 12]);
+            out.extend_from_slice(&attester);
+            for _ in 0..5 {
+                out.extend_from_slice(&abi_word(0));
+            }
+            out.extend_from_slice(&abi_word(status));
+            out.extend_from_slice(&abi_word(0)); // tcb
+            out.extend_from_slice(&abi_word(0)); // product
+            out.extend_from_slice(&abi_word(11 * 32)); // measurements offset
+            out.extend_from_slice(&abi_word(12 * 32)); // chipIds offset
+            out.extend_from_slice(&abi_word(0)); // measurements = []
+            out.extend_from_slice(&abi_word(0)); // chipIds = []
+            out
+        }
+        [0x5c, 0x36, 0x90, 0x1c] => abi_word(u64::from(registered && active)),
+        [0x33, 0x2b, 0xff, 0x42] => abi_word(1),
+        _ => Vec::new(),
+    }
+}
+
 /// One connection: read requests (headers + `Content-Length` body) until the peer closes,
-/// answering each with the current snapshot. The client keeps the connection alive, so this
+/// answering each from the current state. The client keeps the connection alive, so this
 /// loops rather than answering once.
 async fn serve_l2_connection(
     mut stream: tokio::net::TcpStream,
@@ -118,13 +200,23 @@ async fn serve_l2_connection(
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
             }
         }
+        let request: serde_json::Value =
+            serde_json::from_slice(&buf[head_end..head_end + length]).unwrap_or_default();
         buf.drain(..head_end + length);
-        let body = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"result":{{"finalizedHeight":{},"attesters":[{{"address":"0x{}","active":{},"permissionMask":15,"registeredAt":1,"rotationCandidate":false}}]}}}}"#,
-            height.load(Ordering::Relaxed),
-            hex_address(&e2e_attester_address()),
-            active.load(Ordering::Relaxed),
-        );
+        let result = match request["method"].as_str() {
+            Some("eth_getBlockByNumber") => serde_json::json!({
+                "number": format!("{:#x}", height.load(Ordering::Relaxed))
+            }),
+            Some("eth_call") => {
+                let data = request["params"][0]["data"].as_str().unwrap_or("0x");
+                let data = hex::decode(data.trim_start_matches("0x")).unwrap_or_default();
+                let ret = eth_call_result(&data, active.load(Ordering::Relaxed));
+                serde_json::json!(format!("0x{}", hex::encode(ret)))
+            }
+            _ => serde_json::Value::Null,
+        };
+        let body = serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })
+            .to_string();
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
@@ -297,12 +389,10 @@ pub struct ClusterOpts {
     /// volo caller name for [`ClusterOpts::client`].
     pub client_name: &'static str,
     /// `Some(port)` ⇒ every FULL node is configured with `l2 { rpc_url =
-    /// "http://127.0.0.1:{port}" }` and **no** `attesters.addresses`, i.e. it takes its
-    /// attester set from the L2 read against a [`StubL2Registry`] bound on that port. `None`
-    /// (the default shape) keeps the statically provisioned list.
-    ///
-    /// The two are mutually exclusive by config, so this is a choice, not an addition — and
-    /// both paths stay covered across the e2e gates.
+    /// "http://127.0.0.1:{port}" }`, i.e. it authenticates every claim and seal against the
+    /// L2 read of a [`StubL2Registry`] bound on that port. `None` (the default shape) runs
+    /// `enclaves { authenticate = false }`: the gate is not about authentication, and its
+    /// unsigned claims and seals are accepted as-is.
     pub l2_rpc_port: Option<u16>,
     /// `Some(base)` ⇒ every process serves `metrics { }` on the gRPC port layout re-based at
     /// `base` (node `i` → `+i`, light slot `i` → `+n+i`). `None` writes no `metrics` block.
@@ -321,6 +411,22 @@ impl ClusterOpts {
                 )
             })
             .unwrap_or_default()
+    }
+
+    /// The line that decides whether a FULL node authenticates claims and seals: the L2 read
+    /// against the gate's stub registry when [`Self::l2_rpc_port`] is set, authentication off
+    /// otherwise. Light nodes get neither: they serve neither.
+    fn enclave_block(&self) -> String {
+        match self.l2_rpc_port {
+            // `cache_secs = 1` so a revocation is visible to the assertion a second later;
+            // `boot_wait_secs` is generous because the probe happens at the very end of a slow
+            // multi-process boot and a stub that is up answers it immediately.
+            Some(port) => format!(
+                "l2 {{ rpc_url = \"http://127.0.0.1:{port}\", cache_secs = 1, \
+                 max_stale_secs = 30, boot_wait_secs = 60 }}\n"
+            ),
+            None => "enclaves { authenticate = false }\n".to_string(),
+        }
     }
 
     /// v1 (compute-only) gRPC client for node `i`.
@@ -431,11 +537,6 @@ pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
 /// Spawn `opts.n` `node-full` processes (indices `0..n`) plus `opts.light_nodes` `node-light`
 /// processes (light slots `0..light_nodes`), one config each — with `storage` (if given)
 /// exported to every child as `FP_STORAGE_DIR`, the durable root the share-persistence tests
-/// Lowercase hex of an address, for the generated config files.
-fn hex_address(address: &[u8; 20]) -> String {
-    address.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// `GET /metrics` on a local node; `None` while nothing listens yet.
 pub async fn scrape(port: u16) -> Option<String> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -486,22 +587,7 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
             dedup.push_str(&format!(", rollover_lead_days = {lead}"));
         }
         let cfg_path = dir.join(format!("node{i}.conf"));
-        // Where each full node's attester set comes from. Either way it is the harness's own
-        // attester (see `E2E_ATTESTER_SK`) — a seal is authenticated against it, so a cluster
-        // that named neither source could not seal at all. Light nodes get neither: they
-        // never serve `SealBatch`.
-        let attester = hex_address(&e2e_attester_address());
-        let attester_source = match opts.l2_rpc_port {
-            // The L2 read, against the gate's own stub registry. `poll_secs = 1` so a
-            // revocation is visible to the assertion a second later; `boot_wait_secs` is
-            // generous because the wait happens at the very end of a slow multi-process boot
-            // and a stub that is up answers it immediately.
-            Some(port) => format!(
-                "l2 {{ rpc_url = \"http://127.0.0.1:{port}\", poll_secs = 1, \
-                 max_stale_secs = 30, boot_wait_secs = 60 }}\n"
-            ),
-            None => format!("attesters {{ addresses = [\"0x{attester}\"] }}\n"),
-        };
+        let enclave_source = opts.enclave_block();
         let metrics = opts.metrics_block(i);
         std::fs::write(
             &cfg_path,
@@ -509,7 +595,7 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
                 "node {{ seed = {}, size = {}, index = {i}, base_port = {}{light_key} }}\n\
                  committee {{ combine_timeout_ms = {} }}\n\
                  dedup {{ {dedup} }}\n\
-                 {attester_source}\
+                 {enclave_source}\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
                  {metrics}\
                  log {{ level = \"{}\" }}\n",
@@ -732,6 +818,7 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
             dedup.push_str(&format!(", rollover_lead_days = {lead}"));
         }
         let cfg_path = dir.join(format!("node{i}.conf"));
+        let enclave_source = opts.enclave_block();
         let metrics = opts.metrics_block(i);
         std::fs::write(
             &cfg_path,
@@ -744,6 +831,7 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
                  committee {{ combine_timeout_ms = {} }}\n\
                  dedup {{ {dedup} }}\n\
                  fingerprint {{ financial_institution_id_schemes = [\"dbc\", \"aba\"] }}\n\
+                 {enclave_source}\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
                  {metrics}\
                  log {{ level = \"{}\" }}\n",

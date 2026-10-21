@@ -52,9 +52,6 @@ rand.workspace = true
 futures = "0.3"
 tokio = { version = "1", features = ["full"] }
 sha2.workspace = true # proto-freeze check (tests/proto_freeze.rs)
-# The attester-check tests build a MALLEABLE (high-s) twin of an accepted signature, which
-# needs the curve arithmetic directly; producing valid signatures goes through fp-core.
-k256.workspace = true
 
 [build-dependencies]
 volo-build = "0.12"

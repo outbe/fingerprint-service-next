@@ -1237,8 +1237,8 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
     /// attempt's handle: `fs_epoch`, the pool the seal names and the sum binding just established
     /// the batch against (a cursor is sealed once per pool it holds), `worldwide_day`, this
     /// block's consensus day, and the `attester`/`seal_id` pair the front door established by
-    /// recovering the request's signer and finding it in the attester registry (a request that
-    /// failed that check never becomes a command). All four are recorded rather than recomputed
+    /// verifying the request's enclave signature and finding the enclave an active deployment
+    /// of that attester (a request that failed that check never becomes a command). All four are recorded rather than recomputed
     /// at response time, so a replayed `Seal` returns the committee's ORIGINAL statement — and so
     /// the certificate a later [`Self::apply_certify`] attaches is about exactly those
     /// established facts, whichever node produced it and whichever node serves it afterwards.

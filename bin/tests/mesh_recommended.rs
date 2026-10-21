@@ -131,8 +131,8 @@ const OPTS: ClusterOpts = ClusterOpts {
     log_to_files: true,
     rust_log: Some("warn,commonware_p2p=debug"),
     client_name: "fp-mesh-recommended",
-    // The statically provisioned attester list (`attesters.addresses`) — this gate is not
-    // about where the set comes from. The L2 read is exercised by `multiprocess.rs`.
+    // Authentication off (`enclaves { authenticate = false }`) — this gate is not about who
+    // may claim or seal. The L2-authenticated path is exercised by `multiprocess.rs`.
     l2_rpc_port: None,
     metrics_base: None,
 };
@@ -196,8 +196,8 @@ async fn try_claim(
         }],
         loader_context: Bytes::copy_from_slice(&ctx),
         page_sig: Bytes::new(),
-        attester_sig: Bytes::new(),
         attester: Bytes::new(),
+        enclave_pk: Bytes::new(),
         _unknown_fields: Default::default(),
     };
     let resp = tokio::time::timeout(

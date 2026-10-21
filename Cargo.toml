@@ -61,19 +61,21 @@ rand_core = "0.10"   # the CryptoRng / Rng traits every RNG bound is written aga
 rand_chacha = "0.10" # ChaCha20Rng — the CSPRNG behind fp_core::csprng() (same crate commonware uses)
 hex = "0.4"
 sha2 = "0.11"
-# The attester identity: an organisation's secp256k1 wallet key, named by its Ethereum
-# address. `k256` recovers the signer from a 65-byte recoverable ECDSA signature and `sha3`
-# supplies the legacy Keccak-256 the address derivation and the signed prehash use (NOT
+# The enclave identity: the BDP enclave signs claim pages and seal requests with its Ed25519
+# key, and the front door verifies them under `ed25519-dalek`'s strict rules — the same library
+# the producer signs with, so both halves of the contract run one verification rule.
+# (commonware's own ed25519 frames every message with a namespace, which is not this wire
+# format.) `sha3` supplies the legacy Keccak-256 the epoch directory digest uses (NOT
 # SHA3-256 — a different padding byte, a different digest).
-k256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 sha3 = { version = "0.12", default-features = false }
 # The EIP-2537 point layout the epoch directory entry carries (`fp-core::epoch_entry`) needs
 # the affine coordinates of BLS12-381 points, which commonware's group types do not expose;
 # `blst` is what commonware wraps, so this names the crate already in the graph.
 blst = "0.3.17"
 thiserror = "2.0"
-# The L2 attester-registry read (`fp-l2`): a JSON-RPC 2.0 POST at the co-located PSO L2
-# node's attester port. `reqwest` is NOT a new HTTP stack here — it is already compiled
+# The L2 enclave-registry read (`fp-l2`): JSON-RPC 2.0 POSTs at the co-located PSO L2
+# node's SRA port. `reqwest` is NOT a new HTTP stack here — it is already compiled
 # into the binaries through commonware-runtime's telemetry (opentelemetry-otlp →
 # opentelemetry-http → reqwest); this only names it directly. `default-features = false`
 # drops the charset / http2 / system-proxy defaults (a JSON-RPC POST needs none of them),
@@ -82,7 +84,6 @@ thiserror = "2.0"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde_json = "1"
 url = "2"
-arc-swap = "1"
 
 [profile.release]
 opt-level = 3

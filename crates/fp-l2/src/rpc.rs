@@ -1,70 +1,40 @@
-//! The JSON-RPC 2.0 client for the L2 node's attester port — one method, one request
-//! type, one response type.
+//! The JSON-RPC 2.0 client for the L2 node — two standard Ethereum methods, nothing else.
 //!
-//! Deliberately not a chain SDK: the only thing this service asks L2 is "who may seal
-//! here right now", the node answers it with a single finalized-state read
-//! (`attesters_snapshot`), and an ABI/codec/provider stack would be a large dependency
-//! surface carrying exactly one call.
+//! Deliberately not a chain SDK: the only things this service asks L2 are "which block is
+//! finalized" (`eth_getBlockByNumber("finalized", false)`) and "what do these views of
+//! `EnclaveRegistry` return at that block" (`eth_call`). A provider/codec stack would be a
+//! large dependency surface carrying exactly that.
 //!
-//! ## The contract (frozen with the node repo)
+//! ## Why every read is pinned to one finalized block
 //!
-//! ```json
-//! --> {"jsonrpc":"2.0","id":1,"method":"attesters_snapshot","params":[]}
-//! <-- {"jsonrpc":"2.0","id":1,"result":{
-//!       "finalizedHeight": 12345,
-//!       "attesters": [{ "address": "0x7e5f…bdf", "active": true, "permissionMask": 15,
-//!                       "registeredAt": 100, "rotationCandidate": true }]}}
-//! ```
+//! A lookup is two calls (`getDeployment` and `isActive`). Both are made at the **same**
+//! finalized block number, so the attester and the activity they report are one consistent
+//! read of finalized state — never the attester of one block and the status of the next, and
+//! never a block that could still be reorganised away. The node's private SRA port serves both
+//! methods; `eth_call` there is restricted to the PSO system contracts, `EnclaveRegistry`
+//! among them.
 //!
-//! `address` is lowercase `0x`-hex over 20 bytes, the list is sorted ascending, and the
-//! integers are JSON numbers. While the node's index is not built yet the call answers a
-//! JSON-RPC **error** (`-32000`, message containing "not ready") — which this client
-//! reports like any other error, because every error means the same thing to the caller:
-//! *no snapshot from this poll*.
-//!
-//! ## What is decoded, and what is ignored
-//!
-//! Only `address` and `active`. `permissionMask`, `registeredAt` and `rotationCandidate`
-//! are read by other consumers of the same method; the seal check is a membership test, so
-//! decoding them here would be state this crate has to keep correct without ever using it.
-//! Unknown fields are **ignored** rather than refused, so the node repo can add one without
-//! taking every FS node's registry offline.
+//! Every failure — transport, HTTP status, JSON-RPC error (including a revert), malformed
+//! body — is an `Err`, because the caller does the same thing with all of them: no fresh
+//! answer from this read.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::{json, Value};
 use url::Url;
 
 use crate::L2Error;
 
-/// The JSON-RPC method this crate calls. (`attesters_isActive` exists on the same port and
-/// is deliberately unused: a per-seal round trip would put the front door's error surface
-/// behind the L2 node's availability — see [`crate::L2AttesterRegistry`].)
-const METHOD: &str = "attesters_snapshot";
-
-/// The largest response body this client will read (1 MiB — roughly 8 000 attesters at the
-/// contract's ~120 bytes an entry, against a registry that holds one per SRA
-/// infrastructure). A body that keeps coming is a broken or hostile endpoint, and reading
-/// it into memory unbounded is how one takes the node down.
+/// The largest response body this client will read (1 MiB — two orders of magnitude above a
+/// `Deployment` with full measurement and chip lists, or a block header). A body that keeps
+/// coming is a broken or hostile endpoint, and reading it into memory unbounded is how one
+/// takes the node down.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// A decoded snapshot: the finalized height it was read at, and the ACTIVE address set.
-///
-/// Inactive entries are dropped here rather than carried with their flag: the registry
-/// answers one question, and a set that contains addresses which must be refused is a set
-/// somebody eventually queries without the flag.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AttesterSnapshot {
-    /// The L2 height this snapshot is a read of finalized state at.
-    pub(crate) finalized_height: u64,
-    /// The addresses whose entry says `active: true`.
-    pub(crate) active: HashSet<[u8; 20]>,
-    /// How many entries the response listed, active or not — for the log line, so an
-    /// operator can tell "nobody is registered" from "everybody is suspended".
-    pub(crate) listed: usize,
-}
+const GET_BLOCK: &str = "eth_getBlockByNumber";
+const ETH_CALL: &str = "eth_call";
 
 /// A JSON-RPC 2.0 client bound to one endpoint.
 #[derive(Debug)]
@@ -75,8 +45,8 @@ pub(crate) struct JsonRpcClient {
     /// `user:password@` in it is a credential, and a credential does not belong in a log
     /// line or in the error text a boot failure prints.
     display_url: String,
-    /// The request id. Monotonic per process — a JSON-RPC id has no meaning beyond
-    /// matching a response to its request, and this client has exactly one in flight.
+    /// The request id. Monotonic per process — a JSON-RPC id has no meaning beyond matching
+    /// a response to its request, and every request here has its own connection turn.
     next_id: AtomicU64,
 }
 
@@ -102,22 +72,40 @@ impl JsonRpcClient {
         &self.display_url
     }
 
-    /// One `attesters_snapshot` call.
-    ///
-    /// Every failure — transport, HTTP status, JSON-RPC error (including the node's
-    /// "not ready"), malformed body — is an `Err`, because the caller does the same thing
-    /// with all of them: keep the snapshot it already has, and let it age.
-    pub(crate) async fn attesters_snapshot(&self) -> Result<AttesterSnapshot, L2Error> {
+    /// The number of the latest finalized block.
+    pub(crate) async fn finalized_height(&self) -> Result<u64, L2Error> {
+        let result = self.call(GET_BLOCK, json!(["finalized", false])).await?;
+        decode_block_number(&result)
+    }
+
+    /// `eth_call` of `data` against `to` at block `height`; the return data.
+    pub(crate) async fn eth_call(
+        &self,
+        to: &[u8; 20],
+        data: &[u8],
+        height: u64,
+    ) -> Result<Vec<u8>, L2Error> {
+        let params = json!([
+            { "to": format!("0x{}", hex::encode(to)), "data": format!("0x{}", hex::encode(data)) },
+            format!("{height:#x}"),
+        ]);
+        let result = self.call(ETH_CALL, params).await?;
+        decode_hex_data(&result)
+    }
+
+    /// One JSON-RPC request; the `result` member of the answer (possibly `null`).
+    async fn call(&self, method: &'static str, params: Value) -> Result<Value, L2Error> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = serde_json::to_vec(&JsonRpcRequest {
             jsonrpc: "2.0",
             id,
-            method: METHOD,
-            // The method takes no params; the key is still sent, because a strict JSON-RPC
-            // server may reject a request that omits it.
-            params: [],
+            method,
+            params,
         })
-        .map_err(|e| L2Error::Decode(format!("encoding the request: {e}")))?;
+        .map_err(|e| L2Error::Decode {
+            method,
+            reason: format!("encoding the request: {e}"),
+        })?;
         let response = self
             .http
             .post(self.url.clone())
@@ -137,7 +125,7 @@ impl JsonRpcClient {
             });
         }
         let bytes = read_bounded(response, &self.display_url).await?;
-        decode_snapshot(&bytes)
+        decode_envelope(&bytes, method)
     }
 }
 
@@ -208,187 +196,143 @@ fn redacted(url: &Url) -> String {
     clean.to_string()
 }
 
-/// Decode one response body into a snapshot.
+/// The `result` of a JSON-RPC 2.0 answer, or its `error` as an [`L2Error::Rpc`].
 ///
-/// A malformed entry fails the WHOLE snapshot rather than being skipped: an address this
-/// client cannot read means the contract moved, and a registry silently short one attester
-/// refuses that organisation's seals with nothing in the log to explain it. The previous
-/// snapshot stays installed and ages out, which is the loud failure.
-fn decode_snapshot(bytes: &[u8]) -> Result<AttesterSnapshot, L2Error> {
-    let response: JsonRpcResponse = serde_json::from_slice(bytes)
-        .map_err(|e| L2Error::Decode(format!("response is not a JSON-RPC 2.0 answer: {e}")))?;
-    if let Some(error) = response.error {
+/// Read as a raw [`Value`] rather than a typed struct because `result: null` is a meaningful
+/// answer (no finalized block yet) and must not be confused with an absent member.
+fn decode_envelope(bytes: &[u8], method: &'static str) -> Result<Value, L2Error> {
+    let mut envelope: Value = serde_json::from_slice(bytes).map_err(|e| L2Error::Decode {
+        method,
+        reason: format!("response is not JSON: {e}"),
+    })?;
+    if let Some(error) = envelope.get("error").filter(|e| !e.is_null()) {
         return Err(L2Error::Rpc {
-            code: error.code,
-            message: error.message,
+            method,
+            code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("(no message)")
+                .to_string(),
         });
     }
-    let result = response
-        .result
-        .ok_or_else(|| L2Error::Decode("response carries neither `result` nor `error`".into()))?;
-    let listed = result.attesters.len();
-    let mut active = HashSet::with_capacity(listed);
-    for entry in result.attesters {
-        let address = parse_address(&entry.address)?;
-        if entry.active {
-            active.insert(address);
-        }
+    envelope
+        .get_mut("result")
+        .map(Value::take)
+        .ok_or_else(|| L2Error::Decode {
+            method,
+            reason: "response carries neither `result` nor `error`".into(),
+        })
+}
+
+/// A block object's `number` (`0x`-hex quantity).
+fn decode_block_number(result: &Value) -> Result<u64, L2Error> {
+    if result.is_null() {
+        return Err(L2Error::Decode {
+            method: GET_BLOCK,
+            reason: "the node has no finalized block yet".into(),
+        });
     }
-    Ok(AttesterSnapshot {
-        finalized_height: result.finalized_height,
-        active,
-        listed,
+    let number = result
+        .get("number")
+        .and_then(Value::as_str)
+        .ok_or_else(|| L2Error::Decode {
+            method: GET_BLOCK,
+            reason: "the block carries no `number`".into(),
+        })?;
+    let digits = number.strip_prefix("0x").ok_or_else(|| L2Error::Decode {
+        method: GET_BLOCK,
+        reason: format!("block number `{number}` is not 0x-hex"),
+    })?;
+    u64::from_str_radix(digits, 16).map_err(|e| L2Error::Decode {
+        method: GET_BLOCK,
+        reason: format!("block number `{number}`: {e}"),
     })
 }
 
-/// A 20-byte address from the wire's hex.
-///
-/// The contract says lowercase with `0x`; this accepts either case and an absent prefix,
-/// the same latitude the config list takes (addresses are compared as bytes — EIP-55
-/// checksums are neither required nor verified).
-fn parse_address(value: &str) -> Result<[u8; 20], L2Error> {
-    let hex = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-        .unwrap_or(value);
-    let bytes = hex::decode(hex)
-        .map_err(|e| L2Error::Decode(format!("attester address `{value}` is not hex ({e})")))?;
-    bytes
-        .try_into()
-        .map_err(|_| L2Error::Decode(format!("attester address `{value}` is not 20 bytes")))
+/// `eth_call`'s `0x`-hex return data.
+fn decode_hex_data(result: &Value) -> Result<Vec<u8>, L2Error> {
+    let text = result.as_str().ok_or_else(|| L2Error::Decode {
+        method: ETH_CALL,
+        reason: "the result is not a hex string".into(),
+    })?;
+    let digits = text.strip_prefix("0x").ok_or_else(|| L2Error::Decode {
+        method: ETH_CALL,
+        reason: "the result is not 0x-hex".into(),
+    })?;
+    hex::decode(digits).map_err(|e| L2Error::Decode {
+        method: ETH_CALL,
+        reason: format!("the result is not hex: {e}"),
+    })
 }
 
-/// The request. `params` is an empty array — [`METHOD`] takes none.
+/// The request.
 #[derive(Serialize)]
 struct JsonRpcRequest<'a> {
     jsonrpc: &'a str,
     id: u64,
     method: &'a str,
-    params: [u8; 0],
-}
-
-/// The response envelope. Exactly one of `result` / `error` is present.
-#[derive(Deserialize)]
-struct JsonRpcResponse {
-    #[serde(default)]
-    result: Option<SnapshotResult>,
-    #[serde(default)]
-    error: Option<JsonRpcErrorObject>,
-}
-
-/// The JSON-RPC error object (`-32000` + "not ready" while the node's index is building).
-#[derive(Deserialize)]
-struct JsonRpcErrorObject {
-    code: i64,
-    message: String,
-}
-
-/// `result`: the finalized height and the registry rows.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SnapshotResult {
-    finalized_height: u64,
-    attesters: Vec<AttesterEntry>,
-}
-
-/// One registry row. The three fields this crate does not use (`permissionMask`,
-/// `registeredAt`, `rotationCandidate`) are ignored, not refused — see the module docs.
-#[derive(Deserialize)]
-struct AttesterEntry {
-    address: String,
-    active: bool,
+    params: Value,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const A: &str = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
-    const B: &str = "0x2b5ad5c4795c026514f8317c7a215e218dccd6cf";
-
-    fn addr(hex: &str) -> [u8; 20] {
-        parse_address(hex).expect("test address")
-    }
-
-    /// The frozen contract decodes: the height, the active set, and the ignored fields
-    /// (`permissionMask`/`registeredAt`/`rotationCandidate`) passing through untouched.
     #[test]
-    fn the_contracted_response_decodes() {
-        let body = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"result":{{"finalizedHeight":12345,"attesters":[
-                 {{"address":"{A}","active":true,"permissionMask":15,"registeredAt":100,"rotationCandidate":true}}]}}}}"#
-        );
-        let snapshot = decode_snapshot(body.as_bytes()).expect("decodes");
-        assert_eq!(snapshot.finalized_height, 12_345);
-        assert_eq!(snapshot.listed, 1);
-        assert_eq!(snapshot.active, HashSet::from([addr(A)]));
-    }
-
-    /// Uppercase hex and a missing `0x` decode to the same bytes — addresses are compared
-    /// as bytes, never as strings.
-    #[test]
-    fn address_hex_is_case_and_prefix_insensitive() {
-        let upper = A.to_uppercase().replace("0X", "0x");
-        let body = format!(
-            r#"{{"result":{{"finalizedHeight":1,"attesters":[
-                 {{"address":"{upper}","active":true}},
-                 {{"address":"{}","active":true}}]}}}}"#,
-            B.trim_start_matches("0x")
-        );
-        let snapshot = decode_snapshot(body.as_bytes()).expect("decodes");
-        assert_eq!(snapshot.active, HashSet::from([addr(A), addr(B)]));
-    }
-
-    /// `active: false` is listed but NOT in the active set — a suspended attester may not
-    /// seal, which is the state the config list could not express at all.
-    #[test]
-    fn inactive_entries_are_excluded_from_the_active_set() {
-        let body = format!(
-            r#"{{"result":{{"finalizedHeight":9,"attesters":[
-                 {{"address":"{A}","active":false,"permissionMask":0}},
-                 {{"address":"{B}","active":true}}]}}}}"#
-        );
-        let snapshot = decode_snapshot(body.as_bytes()).expect("decodes");
-        assert_eq!(snapshot.listed, 2, "both rows are listed");
-        assert_eq!(
-            snapshot.active,
-            HashSet::from([addr(B)]),
-            "only the active one may seal"
-        );
-    }
-
-    /// A JSON-RPC error — including the node's boot-time `not ready` — is an error, and it
-    /// carries the code and message into the log.
-    #[test]
-    fn a_jsonrpc_error_is_an_error() {
-        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"attester index not ready"}}"#;
-        let err = decode_snapshot(body.as_bytes()).expect_err("must fail");
+    fn a_result_and_an_error_decode() {
+        let ok = decode_envelope(br#"{"jsonrpc":"2.0","id":1,"result":"0x01"}"#, "m").expect("ok");
+        assert_eq!(ok, json!("0x01"));
+        let null = decode_envelope(br#"{"jsonrpc":"2.0","id":1,"result":null}"#, "m").expect("ok");
         assert!(
-            matches!(err, L2Error::Rpc { code: -32000, .. }),
-            "got {err}"
+            null.is_null(),
+            "a null result is an answer, not a missing one"
         );
-        assert!(err.to_string().contains("not ready"), "got {err}");
+        let err = decode_envelope(
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted"}}"#,
+            "eth_call",
+        )
+        .expect_err("an error");
+        assert!(matches!(err, L2Error::Rpc { code: 3, .. }), "got {err}");
+        assert!(err.to_string().contains("reverted"), "got {err}");
     }
 
-    /// A malformed address fails the whole snapshot rather than silently shortening the
-    /// active set.
+    /// An envelope with neither half is a decode failure — "unknown key" must never be
+    /// inferred from a response nobody understood.
     #[test]
-    fn a_malformed_address_fails_the_snapshot() {
-        for bad in ["0xzz5f4552091a69125d5dfcb7b8c2659029395bdf", "0x7e5f45", ""] {
-            let body = format!(
-                r#"{{"result":{{"finalizedHeight":1,"attesters":[{{"address":"{bad}","active":true}}]}}}}"#
-            );
-            let err = decode_snapshot(body.as_bytes()).expect_err("must fail");
-            assert!(matches!(err, L2Error::Decode(_)), "got {err}");
-        }
+    fn an_empty_envelope_is_an_error() {
+        let err = decode_envelope(br#"{"jsonrpc":"2.0","id":1}"#, "m").expect_err("must fail");
+        assert!(matches!(err, L2Error::Decode { .. }), "got {err}");
+        let err = decode_envelope(b"not json", "m").expect_err("must fail");
+        assert!(matches!(err, L2Error::Decode { .. }), "got {err}");
     }
 
-    /// An envelope with neither half is a decode failure, not an empty registry — "nobody
-    /// may seal" must never be inferred from a response nobody understood.
     #[test]
-    fn an_empty_envelope_is_not_an_empty_registry() {
-        let err = decode_snapshot(br#"{"jsonrpc":"2.0","id":1}"#).expect_err("must fail");
-        assert!(matches!(err, L2Error::Decode(_)), "got {err}");
+    fn block_numbers_decode() {
+        assert_eq!(
+            decode_block_number(&json!({"number":"0x3039"})).expect("n"),
+            12_345
+        );
+        assert!(
+            decode_block_number(&Value::Null).is_err(),
+            "no finalized block yet"
+        );
+        assert!(
+            decode_block_number(&json!({"number":"12345"})).is_err(),
+            "not 0x-hex"
+        );
+        assert!(decode_block_number(&json!({})).is_err(), "no number");
+    }
+
+    #[test]
+    fn return_data_decodes() {
+        assert_eq!(decode_hex_data(&json!("0x0102")).expect("hex"), vec![1, 2]);
+        assert_eq!(
+            decode_hex_data(&json!("0x")).expect("hex"),
+            Vec::<u8>::new()
+        );
+        assert!(decode_hex_data(&json!("0102")).is_err());
+        assert!(decode_hex_data(&json!(1)).is_err());
     }
 
     /// The URL check accepts http(s) with a host and names what it refused otherwise.

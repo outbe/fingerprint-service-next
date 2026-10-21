@@ -15,7 +15,8 @@ package net.pso.transaction_fingerprinting.common.v1;
 //   DedupNotConfiguredError    FAILED_PRECONDITION
 //   DedupOverloadedError       RESOURCE_EXHAUSTED
 //   DedupRejectedError         ABORTED
-//   AttesterRejectedError      PERMISSION_DENIED
+//   EnclaveRejectedError       PERMISSION_DENIED
+//   EnclaveRegistryUnavailableError UNAVAILABLE
 //   InternalError              INTERNAL
 
 // Malformed / unfingerprintable request input.
@@ -55,16 +56,24 @@ message DedupRejectedError {
   string message = 1;
 }
 
-// The request was not authenticated as a trusted attester: its `attester_sig` did not
-// recover a signer (malformed, high-s, bad recovery byte), recovered an address other
-// than the one the request declared in `attester`, or recovered an address the service
-// does not hold as an active attester.
+// The request was not authenticated as an active enclave of the attester it declares: its
+// enclave signature did not verify under `enclave_pk`, L2 holds no deployment for that
+// key, the deployment is not active, or the deployment's attester differs from the one the
+// request declared in `attester`.
 //
-// `reason` names WHICH of those it was, in service terms, and carries no key material and
-// no secret: the address is public (L2 lists it) and the signature travelled on the wire.
-// It is deliberately specific — an operator debugging a rejected seal otherwise cannot
-// tell a wrong key from an unregistered organisation from an encoder bug.
-message AttesterRejectedError {
+// `reason` names WHICH of those it was, in service terms, and carries no secret: the key
+// and the address are public (L2 lists them) and the signature travelled on the wire. It is
+// deliberately specific — an operator debugging a rejected request otherwise cannot tell an
+// unregistered deployment from a retired one from an encoder bug.
+message EnclaveRejectedError {
+  string reason = 1;
+}
+
+// The service could not check the request's enclave against L2: it has no current view of
+// the `EnclaveRegistry` (the L2 node is unreachable, or its last answer is older than the
+// configured staleness bound). Not a verdict on the request — the same request may succeed
+// once L2 is reachable again, so a client retries it.
+message EnclaveRegistryUnavailableError {
   string reason = 1;
 }
 

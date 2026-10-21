@@ -153,9 +153,10 @@ impl FixedSize for ClaimEntry {
 /// the certificate is stable across retries.
 ///
 /// `attester`/`seal_id` were appended with the seal-time attester check (phase 2), and they
-/// belong here for exactly the reason the other fields do: once the front door has recovered
-/// the signer from `attester_sig` and found it in the attester registry, **who sealed this
-/// batch under which attempt id is an established fact**, not a caller's assertion. Recording
+/// belong here for exactly the reason the other fields do: once the front door has verified
+/// the enclave's signature and found the enclave an active deployment of the attester, **who
+/// sealed this batch under which attempt id is an established fact**, not a caller's
+/// assertion. Recording
 /// them makes `GetSealedBatch` self-sufficient — the read rebuilds the same handle message and
 /// returns the same certificate `SealBatch` did, with no new request fields and nothing
 /// re-signed that was never verified — and it makes equivocation detectable on the pair: the
@@ -204,12 +205,12 @@ pub struct SealRecord {
     /// Not the genesis-relative day index that keys the buckets. Signed into the handle, so
     /// the enclave certifies a day the **committee** stated.
     pub worldwide_day: u64,
-    /// The 20-byte L2 address of the attester that sealed this batch — **recovered** from the
-    /// request's `attester_sig` and found active in the attester registry before the seal was
-    /// submitted, never merely copied off the wire. It is the first field of the handle
+    /// The 20-byte L2 address of the attester that sealed this batch — **established** before
+    /// the seal was submitted (the enclave's signature verified, and L2 holds that enclave as an
+    /// active deployment of this attester), never merely copied off the wire. It is the first field of the handle
     /// message the committee signs.
     pub attester: [u8; 20],
-    /// The BDP-supplied 32-byte per-batch seal id the attester signed over. Opaque to the
+    /// The BDP-supplied 32-byte per-batch seal id the enclave signed over. Opaque to the
     /// FS (it derives nothing from it) and, like `attester`, established by the front door's
     /// signature check before the command reached consensus.
     pub seal_id: [u8; 32],

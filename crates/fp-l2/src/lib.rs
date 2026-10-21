@@ -1,17 +1,19 @@
-//! **The L2 read**: the attester set behind [`fp_grpc::AttesterRegistry`], taken from the
-//! co-located PSO L2 node's finalized `AttesterRegistry` over JSON-RPC.
+//! **The L2 read**: the enclave deployments behind [`fp_grpc::EnclaveRegistry`], looked up in
+//! the co-located PSO L2 node's finalized `EnclaveRegistry` contract over JSON-RPC.
 //!
-//! The sealing plan's "config-provisioned first; the L2 registry read replaces the
-//! *source* later, **not the check**" — this crate is that source.
-//! [`ConfigAttesterRegistry`](fp_grpc::ConfigAttesterRegistry) stays for compute-only and
-//! dev deployments; a sealing node reads L2, which is the only source that carries
-//! suspension state at all.
+//! Every claim page and seal names the enclave key that signed it. This crate answers "is that
+//! key an active deployment, and of which attester?" by reading L2 — the only place the answer
+//! exists, because L2 is what verified the enclave's SEV-SNP report when the deployment was
+//! registered, and what keeps the deployment's status, its attester's standing, the
+//! measurement allowlist, the TCB floor and revoked chips current afterwards.
 //!
 //! ```text
-//!   L2 node (co-located)                 this crate                    fp-grpc
-//!   ────────────────────                 ──────────                    ───────
-//!   attesters_snapshot  ──poll_secs──▶  Snapshot { height,     ──▶  AttesterRegistry
-//!   (JSON-RPC, :8546)                     fetched_at, active }        ::is_active
+//!   L2 node (co-located)                       this crate                       fp-grpc
+//!   ────────────────────                       ──────────                       ───────
+//!   eth_getBlockByNumber("finalized")  ──┐
+//!   eth_call EnclaveRegistry             ├──▶  per-key cache       ──▶  EnclaveRegistry
+//!     .getDeployment(pk) / .isActive(pk) ┘     (cache_secs, bounded        ::lookup
+//!   (JSON-RPC, the node's SRA port)             by max_stale_secs)
 //! ```
 //!
 //! # Why this is its own crate and not a module of `fp-grpc`
@@ -22,47 +24,63 @@
 //! and p2p subtrees out of this crate's normal cone". An HTTP client (and, with an
 //! `https://` endpoint, a TLS stack) is exactly that kind of subtree, and `fp-grpc` is also
 //! what [`fp-client`](https://docs.rs/fp-client) — the thin consumer-side client — is built
-//! on: putting a polling HTTP client behind the trait would hand every client build a TLS
-//! stack it never calls.
+//! on: putting an HTTP client behind the trait would hand every client build a TLS stack it
+//! never calls.
 //!
-//! So the **seam** stays where the call site is (`fp_grpc::AttesterRegistry`, an
-//! object-safe synchronous predicate) and the **source** lives here, one crate that the
-//! binary wires in. Nothing on the wire, in the handler, or in the error surface changes:
-//! [`L2AttesterRegistry`] is another `impl AttesterRegistry`.
+//! So the **seam** stays where the call site is (`fp_grpc::EnclaveRegistry`) and the
+//! **source** lives here, one crate that the binary wires in.
+//!
+//! # Why a lookup per key, and not a mirrored registry
+//!
+//! Enclave keys are many and change with every enclave upgrade, and the registry's
+//! enumeration (`allEnclaves`) keeps every registration ever made, so mirroring it would cost
+//! a read per registration per refresh, forever growing. A key is instead looked up when a
+//! request first names it and kept for `cache_secs`: the keys a node holds are the keys that
+//! actually call it.
 //!
 //! # The staleness rule, in one line
 //!
-//! No snapshot, or one older than `max_stale_secs` ⇒ **nobody may seal**. See
-//! [`L2AttesterRegistry`] for why that is stated as a refusal rather than an error, and why
-//! two nodes briefly disagreeing about one address is acceptable here.
+//! A cached answer is served for `cache_secs`; past that it is re-read, and if L2 cannot be
+//! read it is served until it is `max_stale_secs` old — after which the answer is
+//! **unavailable**, never a guess. An unknown key is never cached, so a fresh registration
+//! is visible on the next request.
 
 use std::time::Duration;
 
+mod abi;
 mod registry;
 mod rpc;
 
-pub use registry::{L2AttesterRegistry, L2Poller};
+pub use registry::{L2EnclaveRegistry, Probe};
 
-/// What [`L2AttesterRegistry::start`] needs: the endpoint and the two durations.
+/// The `EnclaveRegistry` predeploy address on PSO L2 — the default for `l2.enclave_registry`.
+pub const DEFAULT_ENCLAVE_REGISTRY: [u8; 20] = [
+    0x52, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x02,
+];
+
+/// What [`L2EnclaveRegistry::new`] needs: the endpoint, the contract, and the two durations.
 ///
 /// Built by the binary from the `l2 { }` config section (`fp_config::L2Config`), which is
 /// also where an operator's mistake is caught — this struct is already-validated values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L2Options {
-    /// The L2 node's attester JSON-RPC endpoint (`l2.rpc_url`, e.g.
-    /// `http://127.0.0.1:8546`).
+    /// The L2 node's JSON-RPC endpoint (`l2.rpc_url`, e.g. `http://127.0.0.1:8546`).
     pub rpc_url: String,
-    /// How often to call `attesters_snapshot` (`l2.poll_secs`).
-    pub poll: Duration,
-    /// How old an installed snapshot may be and still admit anyone (`l2.max_stale_secs`).
+    /// The `EnclaveRegistry` contract address (`l2.enclave_registry`).
+    pub enclave_registry: [u8; 20],
+    /// How long an answer is served before it is re-read (`l2.cache_secs`).
+    pub cache_ttl: Duration,
+    /// How old an answer may be and still be served while L2 cannot be read
+    /// (`l2.max_stale_secs`).
     pub max_stale: Duration,
 }
 
 /// Why the L2 registry could not be built or read.
 ///
-/// Only the two construction variants ever reach an operator directly (as a boot failure);
-/// the rest are what one poll failed with, and every one of them means the same thing to
-/// the registry — *no snapshot from this poll*, keep the installed one and let it age.
+/// Only the construction variants and a failed boot probe ever reach an operator directly;
+/// the rest are what one read failed with, and every one of them means the same thing to the
+/// registry — *no fresh answer from this read*.
 #[derive(Debug, thiserror::Error)]
 pub enum L2Error {
     /// `l2.rpc_url` is not a usable http(s) URL.
@@ -85,17 +103,24 @@ pub enum L2Error {
         /// The transport-level reason.
         reason: String,
     },
-    /// The node answered a JSON-RPC error object — including `-32000 … not ready` while its
-    /// attester index is still building, which is the expected answer during an L2 restart.
-    #[error("attesters_snapshot: JSON-RPC error {code}: {message}")]
+    /// The node answered a JSON-RPC error object — including a reverted call, and a node
+    /// that is still starting.
+    #[error("{method}: JSON-RPC error {code}: {message}")]
     Rpc {
+        /// The method that failed.
+        method: &'static str,
         /// The JSON-RPC error code.
         code: i64,
         /// The node's message.
         message: String,
     },
-    /// The body was not the contracted answer (bad JSON, a missing field, an address that
-    /// is not 20 bytes of hex).
-    #[error("attesters_snapshot: {0}")]
-    Decode(String),
+    /// The body was not the contracted answer (bad JSON, a missing result, return data that
+    /// is not the contract's ABI — e.g. the configured address holds no contract).
+    #[error("{method}: {reason}")]
+    Decode {
+        /// The method whose answer could not be read.
+        method: &'static str,
+        /// What was wrong with it.
+        reason: String,
+    },
 }

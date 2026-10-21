@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 pub use fp_config::{
-    AttestersConfig, DedupConfig, FingerprintConfig, GrpcConfig, L2Config, LogConfig, MetricsConfig,
+    DedupConfig, EnclavesConfig, FingerprintConfig, GrpcConfig, L2Config, LogConfig, MetricsConfig,
 };
 
 /// One validator process's config.
@@ -54,14 +54,13 @@ pub struct Config {
     /// financial-institution identifier schemes.
     #[serde(default)]
     pub fingerprint: FingerprintConfig,
-    /// A statically provisioned attester set (`attesters { … }`) — compute-only and dev
-    /// deployments. Omitted ⇒ none, so a node that does not name its attesters refuses every
-    /// seal (`PERMISSION_DENIED`). Mutually exclusive with `l2 { }`.
+    /// Whether claims and seals are authenticated (`enclaves { authenticate }`, default on).
+    /// Authenticated with no `l2 { }` ⇒ no claim or seal is accepted (`PERMISSION_DENIED`).
     #[serde(default)]
-    pub attesters: AttestersConfig,
-    /// The L2 attester-registry read (`l2 { … }`). **Its presence selects the L2 source**:
-    /// the node polls the co-located L2 node's `attesters_snapshot` and answers the seal
-    /// path's membership test from that snapshot. See [`Config::attester_source`].
+    pub enclaves: EnclavesConfig,
+    /// The L2 enclave-registry read (`l2 { … }`). **Its presence selects the L2 source**:
+    /// the node looks every enclave key a claim or seal names up in the co-located L2 node's
+    /// `EnclaveRegistry`. See [`Config::enclave_source`].
     #[serde(default)]
     pub l2: Option<L2Config>,
     /// The gRPC front door (`grpc { … }`).
@@ -276,25 +275,21 @@ pub enum IdentityMode<'a> {
     Mesh(&'a MeshConfig),
 }
 
-/// Where the attester set comes from — chosen by the PRESENCE of `l2 { }`, by whether
-/// `attesters.addresses` is non-empty, and by `attesters.authenticate`, and nothing else.
-/// Built by [`Config::attester_source`], which rejects a config that names more than one.
+/// Where the enclave check gets its answers — chosen by the PRESENCE of `l2 { }` and by
+/// `enclaves.authenticate`, and nothing else. Built by [`Config::enclave_source`], which
+/// rejects a config that switches the check off next to a source.
 ///
-/// The first three arms are the three registries behind `fp_grpc::AttesterRegistry`:
-/// `fp_l2::L2AttesterRegistry`, `fp_grpc::ConfigAttesterRegistry`, `fp_grpc::NoAttesters`.
-/// The fourth is no registry at all.
+/// The first two arms are the registries behind `fp_grpc::EnclaveRegistry`:
+/// `fp_l2::L2EnclaveRegistry`, `fp_grpc::NoEnclaves`. The third is no registry at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AttesterSource<'a> {
-    /// `l2 { }` present: poll the L2 node's finalized registry (the source of record).
+pub enum EnclaveSource<'a> {
+    /// `l2 { }` present: look keys up in the L2 node's finalized `EnclaveRegistry`.
     L2(&'a L2Config),
-    /// `attesters.addresses` non-empty: the statically provisioned set, already parsed to
-    /// 20-byte addresses.
-    List(Vec<[u8; 20]>),
-    /// Neither: **no seals are accepted**. Correct for a compute-only deployment, and a
-    /// misconfiguration a sealing node must see in its startup log.
+    /// No `l2 { }`: **no claims or seals are accepted**. A misconfiguration an
+    /// authenticating node must see in its startup log.
     None,
-    /// `attesters.authenticate = false`: **every seal is accepted unauthenticated** — no
-    /// signature check, no registry. Dev only.
+    /// `enclaves.authenticate = false`: **every claim and seal is accepted unauthenticated** —
+    /// no signature check, no registry. Dev only.
     Unauthenticated,
 }
 
@@ -406,48 +401,33 @@ impl Config {
         // Reject an invalid calendar (epoch_len_secs not a positive multiple of 7) at load,
         // so the engine's `calendar()` reads can never fail on a booted node.
         cfg.dedup.calendar().map_err(|e| anyhow::anyhow!(e))?;
-        // Reject a malformed attester address, an unusable `l2 { }` section, or a config that
-        // names TWO attester sources: an operator's typo must be a boot failure, not a
-        // production seal refused for a reason invisible from the config file.
-        cfg.attester_source()?;
+        // Reject an unusable `l2 { }` section, or authentication switched off next to it: an
+        // operator's typo must be a boot failure, not a production request refused for a reason
+        // invisible from the config file.
+        cfg.enclave_source()?;
         Ok(cfg)
     }
 
-    /// Where this node's attester set comes from, rejecting the half-configured state.
+    /// Where this node's enclave check gets its answers, rejecting the contradictory state.
     ///
-    /// Serde cannot express this either (a document carrying both `l2 { }` and a non-empty
-    /// `attesters.addresses` parses cleanly), so the mutual exclusion lives here and it
-    /// **rejects** rather than picking a winner: which of the two a node silently preferred
-    /// is exactly the question an operator cannot answer from the config file, and getting
-    /// it wrong means either honouring a revoked attester or refusing a live one.
+    /// Serde cannot express this (a document carrying both `l2 { }` and
+    /// `enclaves.authenticate = false` parses cleanly), so the exclusion lives here and it
+    /// **rejects** rather than picking a winner: a config that names a source and switches the
+    /// check off is one an operator cannot read the node's behaviour from.
     ///
-    /// Cheap and side-effect-free (it re-parses the address list), so both `Config::load`
-    /// and the engine's phase 8 call it.
-    pub fn attester_source(&self) -> anyhow::Result<AttesterSource<'_>> {
-        let addresses = self.attesters.addresses()?;
-        if !self.attesters.authenticate {
-            if self.l2.is_some() || !addresses.is_empty() {
-                anyhow::bail!(
-                    "`attesters.authenticate = false` next to `l2 {{ }}` or `attesters.addresses` \
-                     names attesters and then ignores them. Delete the flag, or delete the source."
-                );
-            }
-            return Ok(AttesterSource::Unauthenticated);
-        }
-        match (&self.l2, addresses.is_empty()) {
+    /// Cheap and side-effect-free, so both `Config::load` and the engine's phase 8 call it.
+    pub fn enclave_source(&self) -> anyhow::Result<EnclaveSource<'_>> {
+        match (&self.l2, self.enclaves.authenticate) {
             (Some(_), false) => anyhow::bail!(
-                "`l2 {{ }}` and `attesters.addresses` both name an attester source, and one node \
-                 cannot have two answers to who may seal here. Keep `l2 {{ }}` (a sealing node \
-                 reads the registry from L2, which is the only source that carries suspension) \
-                 and delete `attesters.addresses`, or keep the list for a compute-only / dev \
-                 deployment and delete `l2 {{ }}`."
+                "`enclaves.authenticate = false` next to `l2 {{ }}` names an enclave source and \
+                 then ignores it. Delete the flag, or delete `l2 {{ }}`."
             ),
+            (None, false) => Ok(EnclaveSource::Unauthenticated),
             (Some(l2), true) => {
                 l2.validate()?;
-                Ok(AttesterSource::L2(l2))
+                Ok(EnclaveSource::L2(l2))
             }
-            (None, false) => Ok(AttesterSource::List(addresses)),
-            (None, true) => Ok(AttesterSource::None),
+            (None, true) => Ok(EnclaveSource::None),
         }
     }
 
@@ -948,86 +928,81 @@ mod tests {
     const REQUIRED: &str = "node { seed = 7, size = 4, index = 0, base_port = 29000 }\n\
                             grpc { listen = \"127.0.0.1:53000\" }\n";
 
-    /// The three attester sources, selected exactly as documented: `l2 { }` present, a
-    /// non-empty list, or neither.
+    /// The three enclave sources, selected exactly as documented: `l2 { }` present, neither,
+    /// or the check switched off.
     #[test]
-    fn the_attester_source_is_selected_by_the_config() {
+    fn the_enclave_source_is_selected_by_the_config() {
         let l2: Config = fp_config::load_str(&format!(
             "{REQUIRED}l2 {{ rpc_url = \"http://127.0.0.1:8546\" }}\n"
         ))
         .unwrap();
-        match l2.attester_source().expect("valid") {
-            AttesterSource::L2(cfg) => assert_eq!(cfg.rpc_url, "http://127.0.0.1:8546"),
+        match l2.enclave_source().expect("valid") {
+            EnclaveSource::L2(cfg) => assert_eq!(cfg.rpc_url, "http://127.0.0.1:8546"),
             other => panic!("expected the L2 source, got {other:?}"),
         }
 
-        let list: Config = fp_config::load_str(&format!(
-            "{REQUIRED}attesters {{ addresses = [\"0x7e5f4552091a69125d5dfcb7b8c2659029395bdf\"] }}\n"
-        ))
-        .unwrap();
-        match list.attester_source().expect("valid") {
-            AttesterSource::List(addresses) => assert_eq!(addresses.len(), 1),
-            other => panic!("expected the configured list, got {other:?}"),
-        }
-
         let none: Config = fp_config::load_str(REQUIRED).unwrap();
-        assert_eq!(none.attester_source().expect("valid"), AttesterSource::None);
+        assert_eq!(none.enclave_source().expect("valid"), EnclaveSource::None);
 
         let off: Config =
-            fp_config::load_str(&format!("{REQUIRED}attesters {{ authenticate = false }}\n"))
+            fp_config::load_str(&format!("{REQUIRED}enclaves {{ authenticate = false }}\n"))
                 .unwrap();
         assert_eq!(
-            off.attester_source().expect("valid"),
-            AttesterSource::Unauthenticated
+            off.enclave_source().expect("valid"),
+            EnclaveSource::Unauthenticated
         );
     }
 
     /// `authenticate = false` next to a source is a REJECTION — never a silent bypass.
     #[test]
     fn authentication_off_next_to_a_source_is_rejected() {
-        for source in [
-            "attesters { addresses = [\"0x7e5f4552091a69125d5dfcb7b8c2659029395bdf\"], authenticate = false }",
-            "attesters { authenticate = false }\nl2 { rpc_url = \"http://127.0.0.1:8546\" }",
-        ] {
-            let cfg: Config = fp_config::load_str(&format!("{REQUIRED}{source}\n")).unwrap();
-            let err = cfg.attester_source().expect_err("must reject").to_string();
-            assert!(err.contains("attesters.authenticate"), "the error names the flag: {err}");
-        }
-    }
-
-    /// Both sources at once is a REJECTION naming both keys — never a silent preference.
-    #[test]
-    fn two_attester_sources_are_rejected_by_name() {
-        let src = format!(
-            "{REQUIRED}attesters {{ addresses = [\"0x7e5f4552091a69125d5dfcb7b8c2659029395bdf\"] }}\n\
-             l2 {{ rpc_url = \"http://127.0.0.1:8546\" }}\n"
-        );
-        let cfg: Config = fp_config::load_str(&src).unwrap();
-        let err = cfg.attester_source().expect_err("must reject").to_string();
-        assert!(err.contains("l2 {"), "the error names `l2 {{ }}`: {err}");
+        let cfg: Config = fp_config::load_str(&format!(
+            "{REQUIRED}enclaves {{ authenticate = false }}\nl2 {{ rpc_url = \"http://127.0.0.1:8546\" }}\n"
+        ))
+        .unwrap();
+        let err = cfg.enclave_source().expect_err("must reject").to_string();
         assert!(
-            err.contains("attesters.addresses"),
-            "the error names the list: {err}"
+            err.contains("enclaves.authenticate"),
+            "the error names the flag: {err}"
         );
     }
 
-    /// An unusable `l2 { }` fails the LOAD, not the first poll — and the message names the
+    /// The retired attester list is a LOAD error, not a silently ignored section: a node
+    /// upgraded with its old config must not come up believing it still names who may seal.
+    #[test]
+    fn the_retired_attesters_section_fails_the_load() {
+        let err = fp_config::load_str::<Config>(&format!(
+            "{REQUIRED}attesters {{ addresses = [\"0x7e5f4552091a69125d5dfcb7b8c2659029395bdf\"] }}\n"
+        ))
+        .expect_err("must reject")
+        .to_string();
+        assert!(
+            err.contains("attesters"),
+            "the error names the section: {err}"
+        );
+    }
+
+    /// An unusable `l2 { }` fails the LOAD, not the first request — and the message names the
     /// key an operator has to fix.
     #[test]
     fn an_unusable_l2_section_fails_the_load() {
         for (body, expected) in [
             (r#"rpc_url = "ws://127.0.0.1:8546""#, "l2.rpc_url"),
             (
-                r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 0"#,
-                "l2.poll_secs",
+                r#"rpc_url = "http://127.0.0.1:8546", cache_secs = 0"#,
+                "l2.cache_secs",
             ),
             (
-                r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 30, max_stale_secs = 30"#,
+                r#"rpc_url = "http://127.0.0.1:8546", cache_secs = 30, max_stale_secs = 30"#,
                 "l2.max_stale_secs",
+            ),
+            (
+                r#"rpc_url = "http://127.0.0.1:8546", enclave_registry = "0x5200""#,
+                "l2.enclave_registry",
             ),
         ] {
             let cfg: Config = fp_config::load_str(&format!("{REQUIRED}l2 {{ {body} }}\n")).unwrap();
-            let err = cfg.attester_source().expect_err("must reject").to_string();
+            let err = cfg.enclave_source().expect_err("must reject").to_string();
             assert!(err.contains(expected), "expected `{expected}`, got: {err}");
         }
     }
@@ -1049,7 +1024,7 @@ mod tests {
 
         // Mode-selecting shapes must survive the layer untouched: no active `mesh { }`
         // (presence would flip every config to mesh mode), no active `l2 { }` (presence
-        // would put every config on the L2 attester source, boot gate and all), and no
+        // would put every config on the L2 enclave source, boot gate and all), and no
         // active seed scalar (each is rejected by name beside an operator's `mesh { }`
         // block).
         assert!(
@@ -1141,13 +1116,14 @@ mod tests {
             "reshare_interval_blocks",
             "rollover_lead_days",
             "active_generations",
-            // fingerprint / attesters / grpc / log
+            // fingerprint / enclaves / grpc / log
             "financial_institution_id_schemes",
-            "addresses",
+            "authenticate",
             "level",
             // l2 { … } — documentation-only, commented out (presence selects the source)
             "rpc_url",
-            "poll_secs",
+            "enclave_registry",
+            "cache_secs",
             "max_stale_secs",
             "boot_wait_secs",
         ];
