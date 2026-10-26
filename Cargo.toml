@@ -84,6 +84,15 @@ serde_json = "1"
 url = "2"
 arc-swap = "1"
 
+# Dev builds are sized for disk, not debugger comfort: no incremental cache
+# (set CARGO_INCREMENTAL=1 to opt back in) and line-table debuginfo only.
+[profile.dev]
+incremental = false
+debug = "line-tables-only"
+# Build scripts and proc-macros keep their own cache unless told otherwise.
+[profile.dev.build-override]
+incremental = false
+
 [profile.release]
 opt-level = 3
 lto = true
