@@ -12,7 +12,7 @@ Implementation of the privacy-preserving threshold-OPRF fingerprint service
 `~/Documents/dev/psonet/pso-transaction-fingerprinting-research` — a Cargo
 workspace at **v0.4.2**, with CI + tagged releases
 (`.github/workflows/{ci,release,version}.yml`; container image
-`ghcr.io/psonet/fingerprint-service-next`). Rust 1.95 (mise-pinned), commonware
+`ghcr.io/psonet/fingerprint-service-next`). Rust 1.99 (mise-pinned), commonware
 `2026.7.0` (crates.io), `pso-poseidon` via git tag.
 
 ```

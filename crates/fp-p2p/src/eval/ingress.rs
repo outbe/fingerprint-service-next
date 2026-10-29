@@ -203,6 +203,7 @@ impl EvalMailbox {
     /// [`EvalActor::start`](crate::EvalActor::start)) — `Err` means only that the actor is
     /// gone (the reshare round must then fail loudly).
     /// `async` is kept so the caller's await point is preserved if the mailbox is ever bounded.
+    #[allow(clippy::result_unit_err)] // Err carries nothing by design: it only means the actor is gone
     pub async fn install_generation(
         &self,
         epoch: u32,
