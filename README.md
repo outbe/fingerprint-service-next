@@ -25,6 +25,23 @@ Heavy end-to-end tests spawn real OS processes and are `#[ignore]`d; run them
 with `cargo test -p fp-bin --test multiprocess -- --ignored` on a thermally cool
 host.
 
+### Build cache
+
+Every distinct package selection (`-p`), feature set, `RUSTFLAGS` value and
+toolchain is a separate build variant under `target/`, and cargo never prunes
+the ones no longer in use. Prefer `--workspace` invocations and keep lint
+flags on the tool (`cargo clippy -- -D warnings`) rather than in `RUSTFLAGS`,
+which rebuilds every dependency into a new variant.
+
+Dev builds keep no incremental cache and only line-table debuginfo (see
+`[profile.dev]` in `Cargo.toml`); `CARGO_INCREMENTAL=1` re-enables the cache
+for a session. To reclaim space without recompiling dependencies:
+
+```bash
+# Drop every variant of the workspace crates; dependencies stay cached
+cargo clean --workspace
+```
+
 ## How to run
 
 A committee is `n` identical `node-full` processes (`n >= 3f+1`, so 4 is the
