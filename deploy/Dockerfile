@@ -3,11 +3,11 @@
 # Phase-0 FS deployment image: builds node-full / node-light / cli. Self-contained — the
 # cross-repo `pso-poseidon` dep is a git dependency (pinned in Cargo.lock), so `cargo
 # build` fetches it; no clone step needed. Base images match the org convention
-# (rust:1.99-bookworm builder -> debian:bookworm-slim runtime, cf. pso-chain-next).
+# (rust:1.99.1-bookworm builder -> debian:bookworm-slim runtime, cf. pso-chain-next).
 #
 # Build context is the REPO ROOT (compose points `context: ..`, `dockerfile: deploy/Dockerfile`).
 
-FROM rust:1.99-bookworm AS builder
+FROM rust:1.99.1-bookworm AS builder
 # aws-lc-sys (via commonware-cryptography → aws-lc-rs) drives a CMake native build; the
 # minimal rust image lacks cmake (unlike ubuntu-latest CI runners), so install it here.
 # clang is cheap insurance for aws-lc-sys's bindgen fallback.
