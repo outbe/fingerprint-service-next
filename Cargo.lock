@@ -2314,9 +2314,9 @@ dependencies = [
 
 [[package]]
 name = "hocon-parser"
-version = "1.13.0"
+version = "1.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2553e44ac15ca5ec0e77331b869901b144b29dc3448bb39efb5cb049232f2b2c"
+checksum = "c31decd317cf31b637b8971d97aa188ea51e5b13a44bf4e0d4de5652fc7c7442"
 dependencies = [
  "indexmap",
  "serde",
