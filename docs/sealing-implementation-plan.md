@@ -167,6 +167,14 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
 
 **Phase 2 — attester ownership + the registry seam** (FR-2/FR-3):
 
+> **Superseded 2026-10-20 by item 4b (enclave-key authentication).** Item 4 below is kept as
+> the record of what landed first. Its identity model — requests signed by the organisation's
+> secp256k1 attester key, recovered and checked against `AttesterRegistry` — is retired:
+> anyone holding the attester key could seal any batch, and claim pages were not
+> authenticated at all. What item 4 says about *where the check runs*, *what it establishes*
+> and *why per-node skew is acceptable* still holds; the key, the bytes and the source
+> changed.
+
 4. **The seal-side check: ✅ landed.** `SealBatch` is authenticated. `attester` (20 bytes),
    `seal_id` (32) and `attester_sig` (65) are REQUIRED, and the signature is verified in the
    gRPC handler **before the seal is submitted to consensus** — a request that fails is
@@ -276,6 +284,68 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    Dedup semantics stay global — ownership gates writes, never the `Duplicate` verdict. The
    full measurement→vendor-CA chain (the enclave's `attestation` quote) remains later work
    and is a statement about the enclave, never the authenticator of a request.
+
+4b. **Enclave-key authentication of claims and seals: ✅ landed (2026-10-20).** Both writes
+   are signed by the **BDP enclave's Ed25519 key** — the key its SEV-SNP report binds and L2's
+   `EnclaveRegistry` records a deployment under — and the FS checks each one before anything
+   reaches consensus:
+
+   1. the signature verifies (`ed25519-dalek`, strict) under the request's `enclave_pk`, over
+      bytes rebuilt from the request's own fields;
+   2. `EnclaveRegistry` knows `enclave_pk` as an **active** deployment (`isActive`: status,
+      the attester active with `SubmitSpendingUnit`, provider, TCB floor, measurement
+      allowlist, revoked chips);
+   3. that deployment's attester **equals** the request's `attester`.
+
+   A failure is `PERMISSION_DENIED` (`EnclaveRejectedError { reason }`); a registry that cannot
+   be read is `UNAVAILABLE` (`EnclaveRegistryUnavailableError`), never a denial — the BDP
+   treats a denial as final, and an FS node's own L2 outage is no verdict on the batch.
+
+   **The bytes (frozen, cross-repo, `fp_core::enclave`).** The BDP's enclave signing domain,
+   one tag per statement, little-endian integers, `lp(x) = u32le(len(x)) ‖ x`:
+
+   ```text
+   claim page (page_sig)    "bdp-enclave-v1" ‖ 0x16 ‖ attester(20) ‖ loader_context(32) ‖ u32le(n)
+                              ‖ ∀ item: lp(item_id) ‖ lp(bank_identifier) ‖ u32le(currency)
+                                        ‖ u64le(units) ‖ u64le(atto) ‖ u64le(settlement_date)
+                                        ‖ u8(direction)
+   seal (enclave_sig)       "bdp-enclave-v1" ‖ 0x17 ‖ attester(20) ‖ loader_context(32)
+                              ‖ seal_id(32) ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch)
+   ```
+
+   The page signs the **raw** request values — no bank-identifier normalisation, no scheme
+   policy — so the producer never reproduces this service's canonicalisation. `attester` is
+   inside both because Ed25519 names no organisation: an enclave may only ever speak for the
+   attester it is registered to.
+
+   **What did not change.** The attester **address** stays the recorded identity — in
+   `FsCommand::Seal`, on the `SealRecord`, as the first field of the `v3` handle, and as the
+   pool's `ctx → attester` binding — now established from the deployment record instead of
+   recovered from a signature. So an enclave key rotating (every BDP upgrade registers a new
+   one) while a pool is open is not a `SealConflict`, and nothing in replicated state or the
+   handle contract moved.
+
+   **The source (`fp-l2`, `L2EnclaveRegistry`).** Per key, at the latest finalized block:
+   `eth_getBlockByNumber("finalized")`, then `eth_call` `getDeployment(pk)` and `isActive(pk)`
+   pinned to that block number, on the L2 node's SRA port (its `eth_call` is restricted to the
+   PSO system contracts, `EnclaveRegistry` among them). Answers for registered keys are cached
+   for `l2.cache_secs`; an unknown key is never cached, so a new registration is admitted on
+   the next request. When L2 cannot be read a cached answer is served until it is
+   `l2.max_stale_secs` old, then the request is `UNAVAILABLE`. At boot the node probes L2
+   (`enclaveCount()` at the finalized block, which also proves the configured address holds the
+   contract) for up to `l2.boot_wait_secs` and refuses to start without an answer. A per-key
+   lookup rather than a mirrored snapshot because the registry's enumeration keeps every
+   registration ever made; the cost of the seam becoming async and fallible is what the
+   `UNAVAILABLE` arm exists for.
+
+   **Config.** `attesters { addresses }` and the config-listed source are gone (a key in a
+   config file would skip every check L2 makes); `enclaves { authenticate = false }` is the
+   dev switch; `l2 { rpc_url, enclave_registry, cache_secs, max_stale_secs, boot_wait_secs }`
+   is the source. Authenticated with no `l2 { }` accepts nothing.
+
+   **Page authentication** — item 4's "still open" — is done with it: every v2
+   `ComputeBatchFingerprint` claims, so every one is authenticated. v1 stays compute-only and
+   unauthenticated; it writes nothing.
 
 **Phase 3 — `f_fold` + the two-step seal** (blocked on §3 sign-off):
 

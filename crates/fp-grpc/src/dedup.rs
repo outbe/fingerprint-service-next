@@ -69,9 +69,9 @@ pub trait DedupBackend: Send + Sync + 'static {
     /// one, so `Σ C_j` stays in the BDP enclave and reaches L2 through its per-batch quote.
     ///
     /// `attester` and `seal_id` are ESTABLISHED FACTS by the time they cross this seam: the
-    /// handler recovered the attester address from the request's signature and found it active
-    /// in the [`AttesterRegistry`](crate::AttesterRegistry) before calling, and a request that
-    /// failed either check never gets here. They are replicated with the seal so the record can
+    /// handler verified the enclave's signature over them and found the enclave an active
+    /// deployment of that attester in the [`EnclaveRegistry`](crate::EnclaveRegistry) before
+    /// calling, and a request that failed either check never gets here. They are replicated with the seal so the record can
     /// carry them — they are the remaining inputs to the handle message the committee signs,
     /// and holding them is what lets `get_sealed_batch` return a certificate too.
     fn seal(

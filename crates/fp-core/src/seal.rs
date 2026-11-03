@@ -38,11 +38,10 @@
 //! repo-internal big-endian commonware codec convention, and it is written the way the
 //! consumer reads it.
 //!
-//! The module also holds the OTHER seal-side byte layout, [`seal_request_message`] — what the
-//! **attester** signs when it asks for a seal. The two are different statements and must not
-//! be confused: the handle is what the *committee* says about a finalized batch, the request
-//! message is what the *proposer* says it is asking for, and only the second is an input to
-//! the front door's `PERMISSION_DENIED`.
+//! What the **enclave** signs when it asks for a seal is a different statement by a different
+//! party — [`crate::enclave::seal_request_message`] — and the two cannot be confused: the
+//! handle is what the *committee* says about a finalized batch, the request message is what
+//! the *proposer* says it is asking for, and they live in different signing domains.
 
 /// Domain tag of the seal-handle message — the `v3` handle (RFC-0015): the committee's own
 /// epoch and day are signed (so the enclave certifies a day the **committee** stated rather
@@ -54,10 +53,10 @@ pub const HANDLE_DOMAIN: &[u8] = b"bdp-fs-handle-v3";
 /// and why it is byte-frozen).
 ///
 /// Every argument is a value the FS **established** and recorded, never one it relayed:
-/// `attester` is the 20-byte L2 address the front door recovered from the seal request's
-/// signature, `ctx` the batch cursor, `seal_id` the BDP-supplied per-batch id that signature
-/// covered (32 bytes as the front door requires, but length-prefixed here because the
-/// consumer's format is generic), `count` and `f_fold` the finalized record's contents
+/// `attester` is the 20-byte L2 address whose active deployment the front door verified the
+/// sealing enclave to be, `ctx` the batch cursor, `seal_id` the BDP-supplied per-attempt id the
+/// enclave's signature covered (32 bytes as the front door requires, but length-prefixed here
+/// because the consumer's format is generic), `count` and `f_fold` the finalized record's contents
 /// binding, and `worldwide_day` the `YYYYMMDD` network day the record is dated to
 /// (`fp_canonical::worldwide_day` of the applying block's instant). `fs_epoch` is the one value
 /// that is not the record's: it is the **committee signing epoch** — the epoch whose key
@@ -91,55 +90,6 @@ pub fn handle_message(
     out.extend_from_slice(f_fold);
     out.extend_from_slice(&fs_epoch.to_le_bytes());
     out.extend_from_slice(&worldwide_day.to_le_bytes());
-    out
-}
-
-/// Domain tag of the **seal-request** message — the bytes an attester signs to ask for a seal.
-///
-/// A distinct tag from [`HANDLE_DOMAIN`] so the two seal-side messages can never be confused
-/// for one another: a committee handle signature and an attester's request authorisation are
-/// different statements by different parties, and neither may be replayed as the other.
-pub const SEAL_REQUEST_DOMAIN: &[u8] = b"pso-fp-seal-request-v2";
-
-/// Build the canonical bytes an attester signs on a `SealBatch` request.
-///
-/// ```text
-/// seal_request_message = "pso-fp-seal-request-v2" ‖ loader_context(32) ‖ seal_id(32)
-///                        ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch)
-/// ```
-///
-/// `fs_epoch` (v2) names the claim pool the seal is for: a cursor whose records settled in
-/// two epochs holds two pools and is sealed once per pool, so the attester binds which one.
-///
-/// **This is a cross-repo wire contract** (the producer is the BDP): the FS recomputes these
-/// bytes from the request's own fields, Keccak-256-hashes them, recovers the signer's Ethereum
-/// address ([`fp_core::attester::recover_attester`](crate::attester::recover_attester)) and
-/// refuses the seal unless that address is a trusted, request-declared attester. A byte of
-/// drift here refuses every seal, by design: an attester must sign exactly the batch it is
-/// sealing, so all five values that decide what the seal *is* — the cursor, the attempt, the
-/// count, the fold and the pool epoch — are inside the signature. Tampering with any one of them on the wire
-/// recovers a different address and the request is rejected.
-///
-/// Little-endian `count`, like the handle message and for the same reason: this is the
-/// consumer's format, not the repo-internal big-endian codec convention.
-///
-/// `seal_id` is fixed 32 bytes here (unlike the handle, which length-prefixes it) because the
-/// front door requires exactly 32 before anything is verified — there is no ambiguity to
-/// resolve when every field has a fixed width.
-pub fn seal_request_message(
-    loader_context: &[u8; 32],
-    seal_id: &[u8; 32],
-    count: u64,
-    f_fold: &[u8; 32],
-    fs_epoch: u32,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(SEAL_REQUEST_DOMAIN.len() + 32 + 32 + 8 + 32 + 4);
-    out.extend_from_slice(SEAL_REQUEST_DOMAIN);
-    out.extend_from_slice(loader_context);
-    out.extend_from_slice(seal_id);
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(f_fold);
-    out.extend_from_slice(&fs_epoch.to_le_bytes());
     out
 }
 
@@ -255,73 +205,6 @@ mod tests {
             handle_message(&ATTESTER, &CTX, &id, COUNT, &F_FOLD, 9, 20_332),
             "worldwide_day"
         );
-    }
-
-    /// **Byte-pin of the seal-REQUEST layout**, field by field. This is what the attester's
-    /// `attester_sig` covers, so a change here refuses every seal the BDP proposes (and, worse,
-    /// would silently accept one signed over different values if the change were a widening).
-    #[test]
-    fn seal_request_message_layout_is_pinned() {
-        let msg = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32], 7);
-        assert_eq!(msg.len(), 22 + 32 + 32 + 8 + 32 + 4);
-        assert_eq!(&msg[..22], b"pso-fp-seal-request-v2");
-        assert_eq!(&msg[22..54], &CTX, "loader_context");
-        assert_eq!(&msg[54..86], &seal_id(), "seal_id");
-        assert_eq!(&msg[86..94], &42u64.to_le_bytes(), "u64le count");
-        assert_eq!(&msg[94..126], &[0xF0; 32], "f_fold");
-        assert_eq!(&msg[126..], &7u32.to_le_bytes(), "u32le fs_epoch");
-        assert_eq!(
-            hex::encode(&msg),
-            "70736f2d66702d7365616c2d726571756573742d7632\
-             c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7\
-             10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b\
-             2a00000000000000\
-             f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0\
-             07000000"
-                .replace(['\n', ' '], "")
-        );
-    }
-
-    /// Every field of the request message is load-bearing: a seal cannot be re-pointed at
-    /// another cursor, attempt, count or fold under one signature.
-    #[test]
-    fn every_seal_request_field_is_bound() {
-        let base = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32], 7);
-        assert_ne!(
-            base,
-            seal_request_message(&[0xC8; 32], &seal_id(), 42, &[0xF0; 32], 7),
-            "ctx"
-        );
-        assert_ne!(
-            base,
-            seal_request_message(&CTX, &[0u8; 32], 42, &[0xF0; 32], 7),
-            "seal_id"
-        );
-        assert_ne!(
-            base,
-            seal_request_message(&CTX, &seal_id(), 43, &[0xF0; 32], 7),
-            "count"
-        );
-        assert_ne!(
-            base,
-            seal_request_message(&CTX, &seal_id(), 42, &[0xF1; 32], 7),
-            "f_fold"
-        );
-        assert_ne!(
-            base,
-            seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32], 8),
-            "fs_epoch"
-        );
-    }
-
-    /// The two seal-side messages are separated by their domain tags, so neither can be
-    /// replayed as the other even where their remaining fields would line up.
-    #[test]
-    fn the_request_message_is_domain_separated_from_the_handle() {
-        let request = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32], 7);
-        let handle = handle_message(&ATTESTER, &CTX, &seal_id(), COUNT, &F_FOLD, 9, 20_331);
-        assert_ne!(&request[..16], &handle[..16]);
-        assert_ne!(request, handle);
     }
 
     /// The length prefix is what makes a variable-length `seal_id` unambiguous: without it a

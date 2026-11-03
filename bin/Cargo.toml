@@ -27,7 +27,7 @@ fp-core = { path = "../crates/fp-core" }
 fp-node = { path = "../crates/fp-node" }
 fp-p2p = { path = "../crates/fp-p2p" }
 fp-grpc = { path = "../crates/fp-grpc" }
-fp-l2 = { path = "../crates/fp-l2" } # the L2 attester-registry read behind fp-grpc's seam
+fp-l2 = { path = "../crates/fp-l2" } # the L2 enclave-registry read behind fp-grpc's seam
 fp-client = { path = "../crates/fp-client" }
 fp-consensus = { path = "../crates/fp-consensus" }
 fp-state = { path = "../crates/fp-state" } # all state machines: management + dedup + fs
@@ -63,6 +63,8 @@ pilota = "0.13"
 # deterministic runtime + simulated p2p network, and call the gRPC service directly.
 commonware-runtime = { version = "2026.9.0", features = ["test-utils"] }
 volo-grpc = "0.12"
+# The e2e stand-in for the L2 node reads and answers JSON-RPC (`tests/common`).
+serde_json.workspace = true
 
 # Inherit [workspace.lints]. Without this the table at the workspace root
 # applies to nothing.

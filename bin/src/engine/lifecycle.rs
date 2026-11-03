@@ -39,7 +39,7 @@ use fp_consensus::keyring::{BootParams, KeyringDriver, KeyringParams};
 use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
 use fp_core::ed25519::{PrivateKey, PublicKey};
 use fp_core::{FpSuite, Sharing};
-use fp_grpc::{AttesterRegistry, ComputeService, FingerprintService};
+use fp_grpc::{ComputeService, EnclaveRegistry, FingerprintService};
 use fp_node::FpNode;
 use fp_p2p::{DirectGateway, DirectoryClient, EvalActor, EvalConfig, EvalMailbox, FetchedEpoch};
 use fp_state::dedup::DedupConfig as DedupStoreConfig;
@@ -49,7 +49,7 @@ use fp_state::management::{canonical_window, EpochDirectory};
 use fp_types::{Suite, FS_NAMESPACE, MAX_MSG, P2P_NAMESPACE};
 
 use crate::boot::{Artifacts, BootDecision};
-use crate::config::{AttesterSource, Config};
+use crate::config::{Config, EnclaveSource};
 
 /// This host's p2p peer-set cap, as the transport wants it. `Config::load` has already
 /// rejected zero and any value below the declared peer count, so the conversion cannot fail
@@ -145,9 +145,9 @@ pub enum BootError {
     /// Light node: the initial directory-fetch budget was exhausted — is the committee up?
     #[error(transparent)]
     DirectoryUnavailable(anyhow::Error),
-    /// `l2 { }` is configured and the L2 node produced no attester snapshot within
+    /// `l2 { }` is configured and the L2 node did not answer the enclave-registry probe within
     /// `l2.boot_wait_secs` — refusing to start beats coming up healthy and answering
-    /// `PERMISSION_DENIED` to every seal.
+    /// `UNAVAILABLE` to every claim and seal.
     #[error(transparent)]
     RegistryUnavailable(anyhow::Error),
 }
@@ -1361,101 +1361,96 @@ impl BootComplete {
     }
 }
 
-/// Phase 8's first act: build the registry the seal path asks "may this address seal here",
-/// from whichever source the config names, and say which one in the log.
+/// Phase 8's first act: build the registry the claim and seal paths ask "is this enclave key
+/// an active deployment, and of which attester", from whichever source the config names, and
+/// say which one in the log.
 ///
-/// Three sources, one seam (`fp_grpc::AttesterRegistry`):
+/// One seam (`fp_grpc::EnclaveRegistry`), three outcomes:
 ///
-/// * `l2 { }` — [`fp_l2::L2AttesterRegistry`]: poll the co-located L2 node's finalized
-///   `AttesterRegistry` and answer from the snapshot. **Fail fast**: the poller is started
-///   here and the boot waits up to `l2.boot_wait_secs` for the FIRST snapshot, because a
-///   sealing node that comes up without one is a node that passes its health check and
-///   answers `PERMISSION_DENIED` to every seal — a failure that looks like an authorisation
-///   bug to whoever is holding the batch.
-/// * `attesters.addresses` — the statically provisioned set (compute-only / dev).
-/// * neither — `NoAttesters`: no seals at all, which is correct for a compute-only node and
-///   a misconfiguration a sealing node has to be able to see, hence the warning.
-/// * `attesters.authenticate = false` — `None`: no registry, because the seal path checks
-///   nothing. Dev only, and said so in the log.
+/// * `l2 { }` — [`fp_l2::L2EnclaveRegistry`]: look keys up in the co-located L2 node's
+///   finalized `EnclaveRegistry`. **Fail fast**: the boot probes L2 (a finalized block, and the
+///   contract at the configured address) and waits up to `l2.boot_wait_secs` for it to answer,
+///   because a node that comes up without a working source passes its health check and answers
+///   `UNAVAILABLE` to every claim and seal.
+/// * no source — `NoEnclaves`: no claims or seals at all, a misconfiguration an
+///   authenticating node has to be able to see, hence the warning.
+/// * `enclaves.authenticate = false` — `None`: no registry, because nothing is checked. Dev
+///   only, and said so in the log.
 ///
 /// The source is re-derived here rather than threaded down from `Config::load` so the phase
-/// that installs it is the phase that names it; `Config::attester_source` is side-effect
-/// free and already validated once, so the only error this can add is the L2 client build.
-async fn install_attester_registry(
+/// that installs it is the phase that names it; `Config::enclave_source` is side-effect free
+/// and already validated once, so the only errors this can add are the L2 client build and
+/// the probe.
+async fn install_enclave_registry(
     core: &Core,
-) -> Result<Option<Arc<dyn AttesterRegistry>>, BootError> {
+) -> Result<Option<Arc<dyn EnclaveRegistry>>, BootError> {
     let source = core
         .cfg
-        .attester_source()
+        .enclave_source()
         .map_err(BootError::ConfigRejected)?;
     match source {
-        AttesterSource::Unauthenticated => {
+        EnclaveSource::Unauthenticated => {
             tracing::warn!(
                 source = "unauthenticated",
                 boot_ms = core.boot_ms(),
-                "attester authentication is OFF (`attesters.authenticate = false`) — every \
-                 SealBatch is accepted with its declared attester, unsigned. Dev only."
+                "enclave authentication is OFF (`enclaves.authenticate = false`) — every claim \
+                 page and SealBatch is accepted unsigned, a seal with its declared attester. \
+                 Dev only."
             );
             Ok(None)
         }
-        AttesterSource::L2(l2) => {
-            let (registry, poller) = fp_l2::L2AttesterRegistry::start(&fp_l2::L2Options {
+        EnclaveSource::L2(l2) => {
+            let registry = fp_l2::L2EnclaveRegistry::new(&fp_l2::L2Options {
                 rpc_url: l2.rpc_url.clone(),
-                poll: l2.poll(),
+                enclave_registry: l2
+                    .enclave_registry_address()
+                    .map_err(BootError::ConfigRejected)?,
+                cache_ttl: l2.cache_ttl(),
                 max_stale: l2.max_stale(),
             })
             .map_err(|e| BootError::ConfigRejected(anyhow::anyhow!(e)))?;
-            // The poller outlives this call and is never awaited: it has no failure to
-            // report that the snapshot going stale does not already express.
-            core.ctx.child("l2_attesters").spawn(move |_| poller.run());
-            let Some(finalized_height) = registry.wait_for_snapshot(l2.boot_wait()).await else {
-                return Err(BootError::RegistryUnavailable(anyhow::anyhow!(
-                    "no attester snapshot from the L2 node at {} within l2.boot_wait_secs = {}s \
-                     — refusing to start rather than serving PERMISSION_DENIED to every seal. \
-                     Is the node up, is its attester JSON-RPC port reachable, and has its \
-                     attester index finished building (it answers `not ready` until it has)?",
-                    registry.rpc_url(),
-                    l2.boot_wait_secs,
-                )));
-            };
+            let probe = registry
+                .wait_until_reachable(l2.boot_wait())
+                .await
+                .map_err(|e| {
+                    BootError::RegistryUnavailable(anyhow::anyhow!(
+                        "the L2 enclave registry at {} did not answer within \
+                         l2.boot_wait_secs = {}s ({e}) — refusing to start rather than \
+                         serving UNAVAILABLE to every claim and seal. Is the node up and its \
+                         JSON-RPC port reachable, does it have a finalized block, and does \
+                         l2.enclave_registry = {} name the EnclaveRegistry contract?",
+                        registry.rpc_url(),
+                        l2.boot_wait_secs,
+                        l2.enclave_registry,
+                    ))
+                })?;
             tracing::info!(
                 source = "l2",
                 rpc_url = %registry.rpc_url(),
-                finalized_height,
-                active = registry.active_count().unwrap_or(0),
-                poll_secs = l2.poll_secs,
+                enclave_registry = %l2.enclave_registry,
+                finalized_height = probe.finalized_height,
+                registrations = probe.enclave_count,
+                cache_secs = l2.cache_secs,
                 max_stale_secs = l2.max_stale_secs,
                 boot_ms = core.boot_ms(),
-                "attester registry installed — seals are authenticated against L2"
+                "enclave registry installed — claims and seals are authenticated against L2"
             );
             Ok(Some(registry))
         }
-        AttesterSource::List(addresses) => {
-            tracing::info!(
-                source = "config list",
-                attesters = addresses.len(),
-                boot_ms = core.boot_ms(),
-                "attester registry installed — the configured `attesters.addresses` set, which \
-                 carries no suspension state; a sealing deployment reads L2 (`l2 {{ }}`)"
-            );
-            Ok(Some(Arc::new(fp_grpc::ConfigAttesterRegistry::new(
-                addresses,
-            ))))
-        }
-        AttesterSource::None => {
+        EnclaveSource::None => {
             if core.cfg.dedup.enabled {
                 tracing::warn!(
-                    "dedup is enabled but no attester source is configured — every SealBatch \
-                     will be refused PERMISSION_DENIED until this node is told where its \
-                     attesters come from (`l2 {{ }}`, or `attesters.addresses` off-chain)"
+                    "dedup is enabled but no enclave source is configured — every claim page \
+                     and SealBatch will be refused PERMISSION_DENIED until this node is told \
+                     where its enclaves come from (`l2 {{ }}`)"
                 );
             }
             tracing::info!(
                 source = "none",
                 boot_ms = core.boot_ms(),
-                "attester registry installed — none, so no seals are accepted"
+                "enclave registry installed — none, so no claims or seals are accepted"
             );
-            Ok(Some(Arc::new(fp_grpc::NoAttesters)))
+            Ok(Some(Arc::new(fp_grpc::NoEnclaves)))
         }
     }
 }
@@ -1537,11 +1532,11 @@ impl Serving {
             ))
             .into());
         };
-        // The attester set this node accepts seals from, and where it comes from. With
-        // `l2 { }` configured this is also a BOOT GATE: no first snapshot inside
+        // The enclaves this node accepts claims and seals from, and where it learns them. With
+        // `l2 { }` configured this is also a BOOT GATE: no answer to the probe inside
         // `l2.boot_wait_secs` and the node refuses to start.
-        let attesters = match install_attester_registry(&core).await {
-            Ok(attesters) => attesters,
+        let enclaves = match install_enclave_registry(&core).await {
+            Ok(enclaves) => enclaves,
             Err(e) => {
                 ordered_teardown(fs_engine_handles, net_handles);
                 return Err(e.into());
@@ -1557,9 +1552,9 @@ impl Serving {
         )
         .with_scheme_policy(schemes)
         .with_calendar(core.calendar());
-        let fingerprint = match attesters {
-            Some(registry) => fingerprint.with_attester_registry(registry),
-            None => fingerprint.without_attester_authentication(),
+        let fingerprint = match enclaves {
+            Some(registry) => fingerprint.with_enclave_registry(registry),
+            None => fingerprint.without_enclave_authentication(),
         };
         // Day-1 health (§4, resolved decision 3): SERVING on entering `Serving` — flipped
         // before the listener binds, so the first Check a probe can land already answers

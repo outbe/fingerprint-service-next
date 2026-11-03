@@ -72,12 +72,13 @@ pub enum FsCommand<S: FpSuite> {
         /// wire contract on `SealBatchRequest.f_fold`.
         f_fold: [u8; 32],
         /// The 20-byte L2 address of the attester that asked for this seal, as the front door
-        /// **recovered it from `attester_sig`** and found it active in the attester registry.
+        /// **established it**: the enclave's signature verified, and L2 holds that enclave as an
+        /// active deployment of this attester.
         /// A seal that failed that check never becomes a command, so this address is an
         /// established fact by the time it is replicated — which is what lets the seal record
         /// carry it and `GetSealedBatch` certify from it.
         attester: [u8; 20],
-        /// The BDP-supplied 32-byte per-attempt seal id the attester signed over, carried into
+        /// The BDP-supplied 32-byte per-attempt seal id the enclave signed over, carried into
         /// state for the same reason: it is an input to the handle message the committee signs.
         seal_id: [u8; 32],
     },

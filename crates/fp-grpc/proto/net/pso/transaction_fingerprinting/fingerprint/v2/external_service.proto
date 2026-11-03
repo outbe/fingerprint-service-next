@@ -6,29 +6,32 @@ import "net/pso/transaction_fingerprinting/common/v1/money.proto";
 import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
 
 // v2 — the **trust surface** on top of v1's compute-only fingerprinting: in-context
-// dedup storage (`loader_context`), the two-step seal (`SealBatch`), and the attester
-// signature + enclave attestation fields the later "identity on the wire" milestone
-// will verify.
+// dedup storage (`loader_context`), the two-step seal (`SealBatch`), and the enclave
+// signatures that authenticate both.
 //
 // The compute half is identical to v1 (blind → threshold OPRF → F); v2 adds the
 // consensus-backed dedup claim on every batch and the sealed-batch finalization.
 //
-// **`SealBatch` is authenticated.** Its `attester`, `seal_id` and `attester_sig` are
-// REQUIRED and VERIFIED before anything is submitted to consensus; a request that fails
-// is `PERMISSION_DENIED` (`AttesterRejectedError`) and is never sealed. The claim path's
-// `attester_sig`/`page_sig`/`attestation` are still carried and NOT verified — page
-// authentication is a separate item, pending its own canonicalisation. Empty ⇒ absent.
+// **Both writes are authenticated.** A claim page (`ComputeBatchFingerprint`) and a seal
+// (`SealBatch`) each carry `attester`, `enclave_pk` and an Ed25519 signature that are
+// REQUIRED and VERIFIED before anything is submitted to consensus; a request that fails is
+// `PERMISSION_DENIED` (`EnclaveRejectedError`) and changes nothing. A request the service
+// cannot check because its view of L2 is unavailable or stale is `UNAVAILABLE`
+// (`EnclaveRegistryUnavailableError`) — retryable, never a verdict. Empty ⇒ absent.
 //
-// **Who signs a request.** Requests are authenticated by the *organisation's attester
-// key*, never by a per-enclave key: one attester per infrastructure. That key is a
-// **secp256k1 wallet key** and the attester is named by its **Ethereum address**
-// (`keccak256(uncompressed pubkey without 0x04)[12..32]`), which is what L2's
-// `AttesterRegistry` lists. The service holds no public keys: it RECOVERS the signer's
-// address from the signature and requires that address to be an active attester AND to
-// equal the `attester` the request declares. The enclave's identity reaches the FS only
-// through `attestation` (its quote) and is not what authenticates the request. This is
-// the cross-repo contract agreed with the BDP (`bank-data-provider`,
-// `docs/rfc/0015-batch-seal.md`).
+// **Who signs a request.** The **BDP enclave**, with its Ed25519 identity key — the key
+// its SEV-SNP report binds and L2's `EnclaveRegistry` records. The service verifies the
+// signature under the request's `enclave_pk`, then requires that key to be an ACTIVE
+// deployment (`EnclaveRegistry.isActive`: deployment status, its attester active with
+// `SubmitSpendingUnit`, provider, TCB floor, measurement allowlist, revoked chips) whose
+// recorded attester EQUALS the `attester` the request declares. The organisation's
+// secp256k1 attester key signs nothing here: it registers the enclave on L2, and that
+// registration is what the service relies on.
+//
+// Both signatures share the BDP's enclave signing domain — `"bdp-enclave-v1" ‖ tag ‖
+// body`, tag `0x16` for a claim page and `0x17` for a seal — so neither can be mistaken
+// for any other statement the enclave key makes. This is the cross-repo contract agreed
+// with the BDP (`bank-data-provider`, `docs/rfc/0015-batch-seal.md`).
 //
 // **What the seal returns.** The BDP configures no committee — no group key, no
 // hash-to-curve tag, no pin — so every sealed response carries the committee key the
@@ -86,48 +89,48 @@ message ComputeBatchFingerprintRequest {
   // consensus and the response carries the first/duplicate outcome.
   bytes loader_context = 20;
 
-  // Field 30 held this request's signature under an earlier name that said "the caller's
-  // own process signed this". That is not what the check is: a claim page is authenticated
-  // by the organisation's *attester* key against the L2 `AttesterRegistry`, never by
-  // whatever key the calling process holds — so the field is `attester_sig` (32) and the
-  // old number is reserved, so it cannot come back meaning something else. A producer still
+  // Field 30 held an early request signature whose name said "the caller's own process
+  // signed this". Reserved so it cannot come back meaning something else. A producer still
   // sending 30 is unaffected — v2 is generated with `keep_unknown_fields`, so the bytes land
   // in the unknown-field set instead of erroring.
   reserved 30;
 
-  // OPTIONAL per-page signature (identity milestone — carried now, NOT verified yet).
-  // Empty ⇒ absent.
+  // REQUIRED. The enclave's 64-byte Ed25519 signature over this page — what authorises the
+  // claim. Wrong length ⇒ `INVALID_ARGUMENT`. (Plain `bytes`, not proto3 `optional`, which
+  // the pilota codegen drops; empty-means-absent matches `loader_context` above.)
+  //
+  // **Signed bytes (frozen — the producer must match bit-exactly):**
+  //
+  //     "bdp-enclave-v1" ‖ 0x16 ‖ attester(20) ‖ loader_context(32) ‖ u32le(n)
+  //       ‖ for each item, in request order:
+  //           lp(item_id) ‖ lp(bank_identifier) ‖ u32le(currency) ‖ u64le(units)
+  //           ‖ u64le(atto) ‖ u64le(settlement_date) ‖ u8(direction)
+  //
+  // where `lp(x) = u32le(len(x)) ‖ x`, `currency` and `direction` are the proto enum
+  // numbers, and an absent `transaction_data` or `amount` contributes its proto3 defaults
+  // (empty string, zero). The values are the request's own, exactly as sent — no
+  // bank-identifier normalisation and no scheme policy — so the producer never has to
+  // reproduce the service's canonicalisation to sign a page.
+  //
+  // **Verified before the page is claimed.** The signature must verify under `enclave_pk`,
+  // and `enclave_pk` must be an active L2 deployment of `attester` (see the file header). A
+  // failure is `PERMISSION_DENIED` with an `EnclaveRejectedError` detail and nothing is
+  // claimed.
   bytes page_sig = 31;
 
-  // OPTIONAL 65-byte recoverable secp256k1 signature by the **organisation's attester
-  // key** over the page's canonical bytes. Empty ⇒ absent. (Plain `bytes`, not proto3
-  // `optional`, which the pilota codegen drops; empty-means-absent matches
-  // `loader_context` above.)
-  //
-  // **Carried, NOT verified — page authentication is a separate item.** The seal path's
-  // signature is verified as of the seal-time attester check; this one is not, because
-  // the canonical bytes below are still a proposal: the per-item canonicalisation is not
-  // frozen, and freezing it is the work that item covers. Sending it today changes
-  // nothing about how a claim is answered.
-  //
-  // When it lands the rule will be the seal path's, unchanged: `r(32) ‖ s(32) ‖ v(1)`
-  // over `keccak256(canonical bytes)` with no EIP-191 prefix, low-s, from which the
-  // service recovers the signer's Ethereum address and requires it to be an active
-  // attester equal to `attester` below.
-  //
-  // Proposed canonical bytes (NOT frozen):
-  //
-  //     "pso-fp-claim-page-v1" ‖ loader_context ‖ [ item_id ‖ … ]
-  //
-  // i.e. the domain tag, the batch cursor, then the page's items in request order. The
-  // exact per-item canonicalisation (which fields, what framing) is deliberately not
-  // frozen here; it is pinned together with the page verifier.
-  bytes attester_sig = 32;
+  // Field 32 was `attester_sig`, a secp256k1 signature by the organisation's attester key
+  // that was carried and never verified. Pages are signed by the enclave (`page_sig`).
+  reserved 32;
+  reserved "attester_sig";
 
-  // OPTIONAL 20-byte Ethereum address of the attester that produced `attester_sig` —
-  // the identity the L2 `AttesterRegistry` lists. Empty ⇒ absent. Carried now,
-  // NOT verified yet (see `attester_sig` above).
+  // REQUIRED. The 20-byte Ethereum address of the attester the request claims to be —
+  // the identity L2's `AttesterRegistry` lists. Empty or not-20-bytes ⇒ `INVALID_ARGUMENT`.
+  // It must equal the attester L2's `EnclaveRegistry` records for `enclave_pk`.
   bytes attester = 33;
+
+  // REQUIRED. The 32-byte Ed25519 public key of the enclave that signed `page_sig` — the
+  // key L2's `EnclaveRegistry` is keyed by. Empty or not-32-bytes ⇒ `INVALID_ARGUMENT`.
+  bytes enclave_pk = 34;
 }
 
 message ComputeBatchFingerprintResponse {
@@ -149,7 +152,7 @@ message ComputeBatchFingerprintResponse {
   repeated ItemFingerprint results = 1;
 }
 
-// Finalize a sealed batch (the BDP-attested aggregates). The attester's signature is
+// Finalize a sealed batch (the BDP-attested aggregates). The enclave's signature is
 // verified FIRST — an unauthenticated request is `PERMISSION_DENIED` and never sealed —
 // and the batch is then recorded as sealed in the replicated store once finalized through
 // consensus.
@@ -158,7 +161,7 @@ message SealBatchRequest {
   // REQUIRED. The claim pool being sealed: the `fs_epoch` the sealed records' claims were
   // made under (`ComputeBatchFingerprintResponse.ItemFingerprint.fs_epoch`). A cursor whose
   // records settled in two epochs holds two pools and is sealed once per pool; `count` and
-  // `f_fold` range over that pool alone, and the value is inside `attester_sig`.
+  // `f_fold` range over that pool alone, and the value is inside `enclave_sig`.
   uint32 fs_epoch = 15;
   uint64 count = 4;          // BDP-attested record count, over the `fs_epoch` pool
 
@@ -199,44 +202,23 @@ message SealBatchRequest {
   // ComputeBatchFingerprintRequest on why not proto3 `optional`.)
   bytes attestation = 10;
 
-  // Field 11 held this request's signature under the same misleading earlier name — see
-  // `ComputeBatchFingerprintRequest` for why it was wrong. The field is `attester_sig` (12)
-  // and 11 is reserved, so it cannot come back meaning something else; a producer still
-  // sending 11 is unaffected (`keep_unknown_fields`).
+  // Field 11 held an early request signature under a misleading name. Reserved so it cannot
+  // come back meaning something else; a producer still sending 11 is unaffected
+  // (`keep_unknown_fields`).
   reserved 11;
 
-  // REQUIRED. The attester's signature over this request — what authorises the seal.
-  //
-  // A 65-byte **recoverable ECDSA** signature by the organisation's secp256k1 attester
-  // key: `r(32) ‖ s(32) ‖ v(1)`, `v ∈ {27, 28}` (raw `0`/`1` also accepted), low-s only,
-  // over `keccak256(canonical bytes)` with **no EIP-191 prefix** (these are protocol
-  // bytes, not a wallet-UI message). Wrong length ⇒ `INVALID_ARGUMENT`.
-  //
-  // **Canonical bytes (frozen — the producer must match bit-exactly):**
-  //
-  //     "pso-fp-seal-request-v2" ‖ loader_context(32) ‖ seal_id(32)
-  //                              ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch)
-  //
-  // All four values that decide what the seal IS are inside the signature, so a request
-  // whose cursor, attempt, count or fold was altered in flight recovers a different
-  // address and is refused.
-  //
-  // **Verified before the seal is submitted.** The service recovers the signer's Ethereum
-  // address and requires it to (a) equal `attester` below and (b) be an active attester
-  // in its registry — the L2 `AttesterRegistry` is the source of truth for that set. A
-  // failure is `PERMISSION_DENIED` with an `AttesterRejectedError` detail and the batch is
-  // NOT sealed; nothing reaches consensus. Never checked against an enclave key:
-  // `attestation` (field 10) is where the enclave's identity travels, and a quote
-  // authenticates the enclave's *statement*, not this request.
-  bytes attester_sig = 12;
+  // Field 12 was `attester_sig`, a recoverable secp256k1 signature by the organisation's
+  // attester key. Anyone holding that key could seal any batch; seals are now signed by the
+  // enclave (`enclave_sig`).
+  reserved 12;
+  reserved "attester_sig";
 
-  // REQUIRED. The 20-byte Ethereum address of the attester that produced `attester_sig` —
+  // REQUIRED. The 20-byte Ethereum address of the attester the request claims to be —
   // `keccak256(uncompressed secp256k1 pubkey without 0x04)[12..32]`, the identity L2's
   // `AttesterRegistry` lists. Empty or not-20-bytes ⇒ `INVALID_ARGUMENT`.
   //
-  // The service does not look a key up by it — it recovers the signer and compares — so
-  // this field states WHICH attester the request claims to be, and a mismatch is
-  // `PERMISSION_DENIED`. It is also the first field of the handle message the committee
+  // It must equal the attester L2's `EnclaveRegistry` records for `enclave_pk`; a mismatch
+  // is `PERMISSION_DENIED`. It is also the first field of the handle message the committee
   // signs, and the BDP echo-checks the value it sent.
   bytes attester = 13;
 
@@ -249,10 +231,32 @@ message SealBatchRequest {
   // attempt claims more and proposes the whole pool, and every attempt keeps its own record
   // and certificate until settlement chooses one. See the retry semantics below.
   //
-  // The id binds nothing on its own; what binds it is the attester's signature over it
-  // (above) and the committee's (`handle_sig`). The FS needs it because it is in the handle
+  // The id binds nothing on its own; what binds it is the enclave's signature over it
+  // (below) and the committee's (`handle_sig`). The FS needs it because it is in the handle
   // message, and because it names the attempt.
   bytes seal_id = 14;
+
+  // REQUIRED. The 32-byte Ed25519 public key of the enclave that signed `enclave_sig` — the
+  // key L2's `EnclaveRegistry` is keyed by. Empty or not-32-bytes ⇒ `INVALID_ARGUMENT`.
+  bytes enclave_pk = 16;
+
+  // REQUIRED. The enclave's 64-byte Ed25519 signature over this request — what authorises
+  // the seal. Wrong length ⇒ `INVALID_ARGUMENT`.
+  //
+  // **Signed bytes (frozen — the producer must match bit-exactly):**
+  //
+  //     "bdp-enclave-v1" ‖ 0x17 ‖ attester(20) ‖ loader_context(32) ‖ seal_id(32)
+  //       ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch)
+  //
+  // Every value that decides what the seal IS — who, the cursor, the attempt, the count,
+  // the fold and the pool epoch — is inside the signature, so a request altered in flight
+  // does not verify.
+  //
+  // **Verified before the seal is submitted.** The signature must verify under
+  // `enclave_pk`, and `enclave_pk` must be an active L2 deployment of `attester` (see the
+  // file header). A failure is `PERMISSION_DENIED` with an `EnclaveRejectedError` detail
+  // and the batch is NOT sealed; nothing reaches consensus.
+  bytes enclave_sig = 17;
 
   // **Retry semantics.** A `SealBatch` whose response was lost is re-sent with the
   // *identical* tuple `(loader_context, attester, seal_id, count, f_fold)` and the FS
@@ -316,10 +320,10 @@ message SealBatchResponse {
   // The BDP additionally echo-checks `{attester, loader_context, seal_id}` against
   // what it sent, so a valid signature over a different tuple unlocks nothing.
   //
-  // `attester_sig` on the request is a DIFFERENT statement — who asked for this seal,
-  // versus what the committee established about it — and is verified separately, before
-  // the seal is submitted. A certificate therefore only ever exists over a batch whose
-  // proposer was authenticated.
+  // `enclave_sig` on the request is a DIFFERENT statement — which enclave asked for this
+  // seal, versus what the committee established about it — and is verified separately,
+  // before the seal is submitted. A certificate therefore only ever exists over a batch
+  // whose proposer was authenticated.
   // ---------------------------------------------------------------------------
 
   // The committee signing epoch that produced `handle_sig` — the epoch whose key the
@@ -516,9 +520,8 @@ message GetSealedBatchResponse {
   bytes handle_sig = 11;
 
   // The 20-byte attester address and the 32-byte seal id the seal was recorded under —
-  // the FS-established facts (the signer recovered from `attester_sig` and found active in
-  // the attester registry, and the id that signature covered), not values echoed off a
-  // request.
+  // the FS-established facts (the attester L2 records for the enclave whose `enclave_sig`
+  // verified, and the id that signature covered), not values echoed off a request.
   //
   // They are here so a reader can **rebuild the handle message from this response alone**:
   // `attester`, `loader_context`, `seal_id`, `count`, `f_fold`, `fs_epoch` and
@@ -543,19 +546,23 @@ message GetSealedBatchResponse {
  * v2 trust-surface fingerprint service: compute + in-context dedup + two-step seal.
  *
  * INVALID_ARGUMENT - when the input data is wrong
- * PERMISSION_DENIED - when a seal's attester signature does not authenticate
+ * PERMISSION_DENIED - when a claim page's or seal's enclave signature does not authenticate
+ * UNAVAILABLE - when the service cannot currently check an enclave against L2
  * ABORTED - when the computation, dedup, or seal could not complete
  */
 service FingerprintService {
   // Compute a batch of fingerprints AND record/deduplicate each F in the batch's
-  // loader_context via consensus, returning the first/duplicate outcome per item.
+  // loader_context via consensus, returning the first/duplicate outcome per item, after
+  // authenticating the enclave that signed the page.
+  //
+  // PERMISSION_DENIED - the page signature does not authenticate an active enclave of `attester`
   rpc ComputeBatchFingerprint(ComputeBatchFingerprintRequest) returns (ComputeBatchFingerprintResponse);
 
   // Finalize a sealed batch (BDP-attested aggregates) in the replicated store, after
-  // authenticating the attester that asked for it. Returns the committee's seal
+  // authenticating the enclave that asked for it. Returns the committee's seal
   // certificate.
   //
-  // PERMISSION_DENIED - the attester signature does not authenticate a trusted attester
+  // PERMISSION_DENIED - the enclave signature does not authenticate an active enclave of `attester`
   rpc SealBatch(SealBatchRequest) returns (SealBatchResponse);
 
   // Read a sealed batch's finalized record by cursor — recovers a lost SealBatch response

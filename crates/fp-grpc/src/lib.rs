@@ -9,12 +9,12 @@
 //!   service's package/messages. The TP's I0 path: fingerprint a pulled batch, no
 //!   dedup, no sealing.
 //! - **v2** [`FingerprintService`] — the trust surface: `ComputeBatchFingerprint`
-//!   with an in-context dedup `loader_context`, and `SealBatch`. A seal is
-//!   **authenticated**: its attester signature is verified against this deployment's
-//!   [`AttesterRegistry`] before anything is submitted, and the sealed batch comes back
-//!   with the committee's certificate (as does `GetSealedBatch`) plus the signing epoch's
-//!   self-certifying directory entry, which `GetEpoch` serves for any epoch. The claim
-//!   path's TEE/attester fields are still carried and unverified.
+//!   with an in-context dedup `loader_context`, and `SealBatch`. Both writes are
+//!   **authenticated**: each carries a BDP enclave's Ed25519 signature, verified and then
+//!   checked against this deployment's [`EnclaveRegistry`] before anything is submitted, and
+//!   the sealed batch comes back with the committee's certificate (as does `GetSealedBatch`)
+//!   plus the signing epoch's self-certifying directory entry, which `GetEpoch` serves for
+//!   any epoch.
 //!
 //! Beside them, the same socket serves the gRPC-standard **`grpc.health.v1.Health`**
 //! (Check + Watch) fed by the engine lifecycle through a [`HealthReporter`] — see
@@ -39,10 +39,10 @@ mod generator {
 
 pub use generator::proto_gen::*;
 
-pub mod attester;
 mod compute;
 mod convert;
 pub mod dedup;
+pub mod enclave;
 pub mod error;
 pub mod health;
 #[cfg(test)]
@@ -51,9 +51,9 @@ pub mod oprf_backend;
 mod server;
 mod service;
 
-pub use attester::{AttesterRegistry, ConfigAttesterRegistry, NoAttesters};
 pub use compute::ComputeService;
 pub use dedup::{DedupBackend, DedupBackendError, NoDedup, SignedEpochEntry};
+pub use enclave::{EnclaveRegistry, EnclaveStatus, LookupFuture, NoEnclaves, RegistryUnavailable};
 pub use error::{fp_error_to_status, FpError};
 pub use health::HealthReporter;
 pub use oprf_backend::{HandleCertificate, OprfBackend, OprfBackendError};

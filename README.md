@@ -58,6 +58,7 @@ node        { seed = 7, size = 4, index = $i, base_port = 18100 }
 committee   { combine_timeout_ms = 8000 }
 dedup       { enabled = true, genesis_secs = 1758628800, block_interval_secs = 1 }
 fingerprint { financial_institution_id_schemes = ["dbc", "aba"] }
+enclaves    { authenticate = false }
 grpc        { listen = "127.0.0.1:1800$i" }
 log         { level = "info" }
 EOF
@@ -90,7 +91,10 @@ gRPC front door with the bundled client:
 
 `compute` returns `F` and nothing else. `batch` additionally records `F` under a
 32-byte `loader_context` through consensus, so a second call with the same
-amount under a *different* context reports `DUPLICATE`.
+amount under a *different* context reports `DUPLICATE`. A claim is normally
+signed by a bank-data-provider enclave and checked against L2 (see *Who may
+claim and seal* below); the bundled client is no enclave, which is why this
+devnet runs with `enclaves { authenticate = false }`.
 
 The configs above are **seed mode**: one box, every identity and address derived
 from the shared `seed`. To run a committee **across hosts**, mint one key per
@@ -122,8 +126,8 @@ is a startup error, never a silently defaulted one.
 | `committee` | `combine_timeout_ms`, DKG/reshare phase and agreement deadlines (no mesh-warmup knob: gen-0 boot DKGs are height-anchored, fail-safe keyring-driver rounds) |
 | `dedup` | `enabled`, `genesis_secs`, `block_interval_secs`, `blocks_per_epoch`, `reshare_interval_blocks` (`0` disables proactive resharing), `rollover_lead_days` (days of DKG lead before each new week opens; default `2`, `0` = **kill switch** back to single-epoch behavior), `active_generations` |
 | `fingerprint` | `financial_institution_id_schemes` — the accepted `{scheme}:{value}` identifier schemes, default `["dbc", "aba"]` |
-| `attesters` | `addresses` — a statically provisioned attester set, for compute-only and dev deployments; empty (the default) accepts no seals. `authenticate` (true) — `false` switches the seal check off entirely, dev only, and is rejected next to any source |
-| `l2` | `rpc_url` (required when present), `poll_secs` (5), `max_stale_secs` (600), `boot_wait_secs` (30) — the attester set read from the co-located L2 node. **Presence selects it**, and it is mutually exclusive with a non-empty `attesters.addresses` |
+| `enclaves` | `authenticate` (true) — `false` switches the claim and seal check off entirely, dev only, and is rejected next to `l2 { }` |
+| `l2` | `rpc_url` (required when present), `enclave_registry` (the PSO L2 predeploy), `cache_secs` (5), `max_stale_secs` (600), `boot_wait_secs` (30) — the enclave check's read of the co-located L2 node. **Presence selects it**; without it an authenticating node accepts no claim or seal |
 | `grpc` | `listen` |
 | `log` | `level` (`RUST_LOG` overrides) |
 
@@ -142,26 +146,30 @@ so a mismatch splits one institution across dedup buckets instead of failing
 loudly), plus — in mesh mode — a byte-identical `committee_peers` block, whose
 text each host stringifies into the generation-0 directory.
 
-**Who may seal, and where that set comes from.** A `SealBatch` is authenticated by
-recovering the signer of its `attester_sig` and requiring that address to be an
-active attester — the check never changes; only the source does. A **sealing
-node** configures `l2 { rpc_url = "http://127.0.0.1:8546" }` and reads the
-finalized `AttesterRegistry` from the co-located PSO L2 node
-(`attesters_snapshot`, polled every `poll_secs`), which is the only source that
-carries suspension: a revocation on L2 is refused here one poll later, with no
-file edit and no restart. A **compute-only or dev** deployment writes the set
-down in `attesters.addresses` instead. Configuring both is a startup error
-naming both keys, and configuring neither accepts no seals at all.
+**Who may claim and seal.** Both writes on the v2 surface — a claim page and a
+seal — are signed by a bank-data-provider enclave with its Ed25519 key. The node
+verifies the signature under the request's `enclave_pk`, then requires L2's
+`EnclaveRegistry` to know that key as an **active** deployment of the attester the
+request declares. L2 is what verified the enclave's SEV-SNP report when the
+deployment was registered, and what keeps its status, its attester's standing,
+the measurement allowlist, the TCB floor and revoked chips current; the node
+asks it rather than re-checking TEE evidence itself. An authenticating node
+configures `l2 { rpc_url = "http://127.0.0.1:8546" }` (the L2 node's SRA port,
+which serves `eth_getBlockByNumber` and `eth_call` against the PSO system
+contracts); without it, it accepts no claim or seal at all. A dev deployment
+whose client is no enclave sets `enclaves { authenticate = false }`.
 
-The L2 read **fails closed, twice**: with no snapshot, or one older than
-`max_stale_secs`, the node admits nobody — including addresses the last snapshot
-listed — and says so in a rate-limited warning naming the stuck height and age.
-At boot it waits up to `boot_wait_secs` for its first snapshot and **refuses to
-start** without one, rather than coming up healthy and answering
-`PERMISSION_DENIED` to every seal. Nodes poll independently and may briefly
-disagree about one address; that is fine, because this is *admission*, not
-consensus — each node decides alone about the request in its hands, and the seal
-consensus replicates carries the attester the admitting node verified.
+The L2 read looks each key up at the latest **finalized** block (`getDeployment`
+and `isActive`) and caches the answer for `cache_secs`, so a revocation on L2 is
+refused here within that window. An unknown key is never cached, so a new
+registration is admitted on the next request. When L2 cannot be read, a cached
+answer is served until it is `max_stale_secs` old and the request is answered
+`UNAVAILABLE` after that — retryable, never a `PERMISSION_DENIED` a producer would
+treat as final. At boot the node probes L2 for up to `boot_wait_secs` and
+**refuses to start** without an answer. Nodes read independently and may briefly
+disagree about one key; that is fine, because this is *admission*, not consensus
+— each node decides alone about the request in its hands, and what consensus
+replicates carries the attester the admitting node established.
 
 `node-light` is a storage-less front-end: it joins the mesh, fetches the epoch
 directory from a full node, and combines against the committee, serving the
@@ -184,7 +192,7 @@ an authenticated link forms only if both sides carry the other's entry.
 | `fp-consensus` | The always-on unified log: Simplex plus marshal, the DKG-agreement seam, and the proactive-reshare driver |
 | `fp-p2p` | Authenticated transport, one p2p identity per host: the merged Evaluate actor (answers peers' shard requests, routes replies, serves a remote combine, and gathers its own rounds — contributing its own shard in-process), DKG and reshare, and epoch-directory serve/fetch |
 | `fp-grpc` / `fp-client` | The client-facing service (v1 compute-only, v2 dedup and seal) and a typed client for it |
-| `fp-l2` | The L2 read behind the service's attester seam: a JSON-RPC poll of the co-located node's finalized `AttesterRegistry`, answered from a fail-closed snapshot |
+| `fp-l2` | The L2 read behind the service's enclave seam: per-key `eth_call` lookups in the co-located node's finalized `EnclaveRegistry`, cached and fail-closed |
 | `fp-config` / `fp-types` | HOCON config types; shared p2p namespaces, channel IDs, and suite aliases |
 | `bin/` | The `node-full`, `node-light`, and `cli` binaries plus their boot wiring |
 | `deploy/` | The node container image — build and publishing, config supplied at run time |
@@ -263,16 +271,17 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   outlives the shares that made it. A node asked for its part of a signature is
   handed a cursor, not a message: it signs the handle **its own state**
   establishes, or it does not answer.
-- **Authenticated sealing.** Only a registered attester can seal a batch. An
-  attester is one per infrastructure — the organisation's secp256k1 wallet key,
-  named by its Ethereum address, the identity L2's attester registry lists — and
-  a seal request carries a recoverable signature over its own cursor, attempt
-  id, count and fold. The service stores no public keys: it recovers the signer
-  and requires that address to be an active attester and the one the request
-  declares, before anything reaches consensus. The verified identity is recorded
-  with the seal, so who sealed a batch under which attempt is an established
-  fact, a re-seal under a different one is refused as equivocation, and the
-  certificate the committee signs names it.
+- **Authenticated claims and seals.** Only an active, attested enclave
+  deployment can claim fingerprints or seal a batch, and only in its own
+  attester's name. Each claim page and seal request carries an Ed25519
+  signature by the enclave over its own contents — the page's items, or the
+  seal's cursor, attempt id, count, fold and pool — and the service checks the
+  key against L2's enclave registry before anything reaches consensus. Holding
+  the organisation's wallet key is not enough: it registers enclaves, it does not
+  sign requests. The attester the enclave is registered to is recorded with the
+  seal, so who sealed a batch under which attempt is an established fact, a
+  re-seal under a different one is refused as equivocation, and the certificate
+  the committee signs names it.
 - **Proactive resharing.** Committee shares refresh on a schedule while the
   group public key and every fingerprint stay unchanged, with several
   generations live across the crossover so there is no outage.

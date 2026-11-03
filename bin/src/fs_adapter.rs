@@ -76,8 +76,9 @@ impl DedupBackend for FsBackendAdapter {
         if !self.enabled {
             return Err(DedupBackendError::NotConfigured);
         }
-        // `attester`/`seal_id` were verified at the front door (the signature recovered that
-        // address and the registry holds it); this adapter only forwards them into the log.
+        // `attester`/`seal_id` were verified at the front door (the enclave signed them and L2
+        // holds the enclave as an active deployment of that attester); this adapter only
+        // forwards them into the log.
         self.handle
             .seal(ctx, fs_epoch, count, f_fold, attester, seal_id)
             .await

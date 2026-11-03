@@ -2,31 +2,35 @@
 //! two-step seal. Per `ComputeBatchFingerprint` it builds the spec-0001
 //! `canonical(tx)`, drives the OPRF to `F`, and records/deduplicates each `F` in the
 //! batch's `loader_context` through consensus (returning the first/duplicate
-//! outcome); `SealBatch` **authenticates the attester that asked for the seal**, then
-//! finalizes the batch, binding its declared `count` and `f_fold` to the cursor's finalized
-//! claim pool. Error handling mirrors the BDP pattern via `crate::error`.
+//! outcome); `SealBatch` finalizes the batch, binding its declared `count` and `f_fold` to the
+//! cursor's finalized claim pool. **Both are authenticated** as an active BDP enclave of the
+//! attester they declare. Error handling mirrors the BDP pattern via `crate::error`.
 //!
-//! ## Who may seal
+//! ## Who may claim and seal
 //!
-//! `SealBatch` requires `attester`, `seal_id` and `attester_sig`, and verifies the signature
-//! **before anything is submitted to consensus**: it rebuilds the canonical request bytes
-//! ([`fp_core::seal_request_message`]), recovers the signer's Ethereum address from the
-//! 65-byte recoverable secp256k1 signature ([`fp_core::recover_attester`]), and requires that
-//! address to equal the request's `attester` AND to be active in this deployment's
-//! [`AttesterRegistry`](crate::AttesterRegistry). A failure is `PERMISSION_DENIED` with an
-//! `AttesterRejectedError` detail and the batch is **not sealed** — the check is an
-//! authorisation gate, not an annotation. The registry's source of truth is L2's
-//! `AttesterRegistry`; this deployment provisions the address set from config until that read
-//! exists, which changes where the set comes from and nothing about the check.
+//! Each write carries `attester`, `enclave_pk` and an Ed25519 signature (`page_sig` on a claim
+//! page, `enclave_sig` on a seal), and each is checked **before anything is submitted to
+//! consensus** (`FingerprintService::authenticate`):
 //!
-//! `ComputeBatchFingerprint`'s `attester_sig`/`page_sig`/`attestation` stay carried and
-//! unverified: page authentication is a separate item whose canonical bytes are not frozen.
+//! 1. the signature verifies under `enclave_pk` over the bytes rebuilt from the request's own
+//!    fields ([`fp_core::claim_page_message`] / [`fp_core::seal_request_message`]);
+//! 2. the [`EnclaveRegistry`](crate::EnclaveRegistry) — L2's `EnclaveRegistry`, in production
+//!    — knows `enclave_pk` as an **active** deployment;
+//! 3. that deployment's attester **equals** the request's `attester`.
+//!
+//! A failure is `PERMISSION_DENIED` with an `EnclaveRejectedError` detail and nothing is
+//! claimed or sealed — the check is an authorisation gate, not an annotation. A registry that
+//! cannot answer is `UNAVAILABLE` (`EnclaveRegistryUnavailableError`), never a denial: the
+//! producer gives up on a denial, and this node's view of L2 being down is no verdict on the
+//! request.
 //!
 //! **Every committee signing round on this surface sits behind that check.** Certification runs
-//! only on the seal path, after `authenticate_seal` has passed — including on an idempotent
+//! only on the seal path, after the seal has authenticated — including on an idempotent
 //! replay, which re-enters through the same gate — so no unauthenticated request can make this
-//! node gather, hash to the curve, or sign. `GetSealedBatch` needs no attester precisely
-//! because it does none of those things: it is a local read of finalized state.
+//! node gather, hash to the curve, or sign; and no unauthenticated request can make it claim,
+//! so the OPRF work of a claim page is spent only on a page a registered enclave signed.
+//! `GetSealedBatch` needs no enclave precisely because it does none of those things: it is a
+//! local read of finalized state.
 //!
 //! ## The certificate, made once and stored
 //!
@@ -49,7 +53,7 @@
 //!
 //! Every input to the signed message is a fact the FS established: the count and fold it bound
 //! to the cursor's claim pool, the consensus day the seal applied on, and the attester address
-//! and attempt id the front door verified. Only `fs_epoch` is not the record's — it is the
+//! and attempt id the front door authenticated. Only `fs_epoch` is not the record's — it is the
 //! epoch the committee signed under.
 //!
 //! That is what makes `GetSealedBatch` trivial and honest: it returns the stored certificate
@@ -85,15 +89,16 @@ use volo_grpc::{Request, Response, Status};
 use fp_canonical::{Calendar, SchemePolicy};
 use fp_core::epoch_entry::g1_to_eip2537;
 use fp_core::{
-    fr_to_be32, handle_message, recover_attester, seal_request_message, FpSuite, PsoFpV1,
+    claim_page_message, fr_to_be32, handle_message, seal_request_message, verify_enclave_sig,
+    FpSuite, PageItem, PsoFpV1,
 };
 use fp_types::dedup::{
     ClaimEntry, ClaimStatus, LoaderContext, SealCertificate, SealRecord, SealState,
 };
 
-use crate::attester::{AttesterRegistry, NoAttesters};
 use crate::convert::{fingerprint_parts, fixed, fixed32, preimage_from, require_loader_context};
 use crate::dedup::{DedupBackend, SignedEpochEntry};
+use crate::enclave::{EnclaveRegistry, EnclaveStatus, NoEnclaves};
 use crate::error::{fp_error_to_status, invalid_argument, FpError};
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2 as pb;
 use crate::oprf_backend::OprfBackend;
@@ -108,12 +113,13 @@ pub struct FingerprintService<B, D> {
     /// The deployment calendar (`dedup.genesis_secs` + `dedup.epoch_len_secs`) — the
     /// settlement-timestamp → key-epoch mapping.
     calendar: Calendar,
-    /// Who may seal here. Defaults to [`NoAttesters`] — a service that was never told its
-    /// attesters cannot authenticate one, and failing closed is the only safe reading of a
-    /// missing allowlist.
-    attesters: Arc<dyn AttesterRegistry>,
-    /// Whether `SealBatch` checks the attester at all. `false` (dev only) skips the signature
-    /// recovery and the registry: the declared `attester` is taken at its word.
+    /// Which enclaves may claim and seal here. Defaults to [`NoEnclaves`] — a service that was
+    /// never told where its enclaves come from cannot authenticate one, and failing closed is
+    /// the only safe reading of a missing source.
+    enclaves: Arc<dyn EnclaveRegistry>,
+    /// Whether claims and seals are authenticated at all. `false` (dev only) skips the
+    /// signature and the registry: a seal's declared `attester` is taken at its word, and a
+    /// claim page's identity fields are ignored.
     authenticate: bool,
 }
 
@@ -124,7 +130,7 @@ impl<B, D> Clone for FingerprintService<B, D> {
             dedup: self.dedup.clone(),
             schemes: self.schemes.clone(),
             calendar: self.calendar,
-            attesters: self.attesters.clone(),
+            enclaves: self.enclaves.clone(),
             authenticate: self.authenticate,
         }
     }
@@ -146,26 +152,26 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
             dedup: Arc::new(dedup),
             schemes: Arc::new(SchemePolicy::default()),
             calendar: Calendar::production(0),
-            attesters: Arc::new(NoAttesters),
+            enclaves: Arc::new(NoEnclaves),
             authenticate: true,
         }
     }
 
-    /// Accept seals from the attesters this registry holds, instead of from nobody.
+    /// Accept claims and seals from the enclaves this registry knows as active, instead of
+    /// from nobody.
     ///
-    /// Production wiring passes the configured (`attesters { addresses = [...] }`) set; the L2
-    /// `AttesterRegistry` read replaces the *source* here later, not the check. Without this
-    /// call every `SealBatch` is refused `PERMISSION_DENIED`, which is the correct behavior for
-    /// a compute-only deployment and a loud one for a misconfigured sealing node.
-    pub fn with_attester_registry(mut self, attesters: impl AttesterRegistry) -> Self {
-        self.attesters = Arc::new(attesters);
+    /// Production wiring passes the L2 source (`fp_l2::L2EnclaveRegistry`). Without this call
+    /// every claim and seal is refused `PERMISSION_DENIED`, which is a loud failure for a
+    /// misconfigured node rather than a silently open one.
+    pub fn with_enclave_registry(mut self, enclaves: impl EnclaveRegistry) -> Self {
+        self.enclaves = Arc::new(enclaves);
         self
     }
 
-    /// Accept every `SealBatch` **without** authenticating its attester: `attester_sig` is
-    /// ignored and the declared `attester` is recorded as-is. The wiring for
-    /// `attesters { authenticate = false }` — a dev deployment whose client cannot sign.
-    pub fn without_attester_authentication(mut self) -> Self {
+    /// Accept every claim and seal **without** authenticating it: the signatures and
+    /// `enclave_pk` are ignored, and a seal's declared `attester` is recorded as-is. The wiring
+    /// for `enclaves { authenticate = false }` — a dev deployment whose client is no enclave.
+    pub fn without_enclave_authentication(mut self) -> Self {
         self.authenticate = false;
         self
     }
@@ -334,49 +340,116 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
         }
     }
 
-    /// Authenticate a `SealBatch` request: recover the signer of `attester_sig` over the
-    /// canonical request bytes and require it to be the declared attester AND an active one.
+    /// Authenticate a claim page or a seal as an active enclave of `attester`: verify
+    /// `signature` under `enclave_pk` over `message` (the bytes rebuilt from the request), then
+    /// require the registry to know `enclave_pk` as an **active** deployment of **that**
+    /// attester.
     ///
-    /// Runs BEFORE the seal is submitted — a refused request must leave no trace in replicated
-    /// state — and returns the typed [`FpError::AttesterRejected`] (→ `PERMISSION_DENIED` +
-    /// `AttesterRejectedError`) for every way it can fail. The three failures are kept distinct
-    /// in the `reason` because they call for different fixes: an unrecoverable signature is an
-    /// encoder bug, a mismatch is the wrong key for the declared identity, and an unknown
-    /// address is an organisation this deployment has not been told about.
-    // The request's six signed fields plus the signature; a struct would only rename them.
-    #[allow(clippy::too_many_arguments)]
-    fn authenticate_seal(
+    /// Runs BEFORE anything is submitted — a refused request must leave no trace in replicated
+    /// state. Every way the request itself fails is [`FpError::EnclaveRejected`] (→
+    /// `PERMISSION_DENIED` + `EnclaveRejectedError`), with the reasons kept distinct because
+    /// they call for different fixes: a bad signature is an encoder bug or the wrong key, an
+    /// unknown key is an enclave nobody registered (or one revoked), an inactive one is a
+    /// deployment L2 no longer trusts, and a mismatch is a request speaking for an
+    /// organisation its enclave does not belong to. A registry that cannot answer is
+    /// [`FpError::EnclaveRegistryUnavailable`] (→ `UNAVAILABLE`), because that is a fact about
+    /// this node, not about the request.
+    ///
+    /// The signature is checked first so an unsigned or forged request costs this node no L2
+    /// read at all.
+    async fn authenticate(
+        &self,
+        rpc: &'static str,
+        attester: &[u8; 20],
+        enclave_pk: &[u8; 32],
+        message: &[u8],
+        signature: &[u8; 64],
+    ) -> Result<(), FpError> {
+        verify_enclave_sig(enclave_pk, message, signature).map_err(|e| {
+            warn!(rpc, attester = %hex(attester), enclave_pk = %hex(enclave_pk), error = %e, "request refused: unusable enclave signature");
+            FpError::EnclaveRejected(format!("{e}"))
+        })?;
+        let status = self.enclaves.lookup(enclave_pk).await.map_err(|e| {
+            warn!(rpc, enclave_pk = %hex(enclave_pk), error = %e, "request not checked: the enclave registry is unavailable");
+            FpError::EnclaveRegistryUnavailable(e.0)
+        })?;
+        match status {
+            EnclaveStatus::Active { attester: owner } if &owner == attester => Ok(()),
+            EnclaveStatus::Active { attester: owner } => {
+                warn!(
+                    rpc, attester = %hex(attester), enclave_pk = %hex(enclave_pk), owner = %hex(&owner),
+                    "request refused: the enclave is registered to a different attester than the request declares"
+                );
+                Err(FpError::EnclaveRejected(
+                    "enclave_pk is registered to a different attester than the request's attester"
+                        .into(),
+                ))
+            }
+            EnclaveStatus::Inactive { attester: owner } => {
+                warn!(rpc, enclave_pk = %hex(enclave_pk), owner = %hex(&owner), "request refused: the enclave deployment is not active");
+                Err(FpError::EnclaveRejected(
+                    "enclave_pk is a registered deployment that is not active".into(),
+                ))
+            }
+            EnclaveStatus::Unknown => {
+                warn!(rpc, attester = %hex(attester), enclave_pk = %hex(enclave_pk), "request refused: no deployment is registered for this enclave key");
+                Err(FpError::EnclaveRejected(
+                    "no deployment is registered for enclave_pk on this network".into(),
+                ))
+            }
+        }
+    }
+
+    /// Authenticate a claim page (`ComputeBatchFingerprint`): the identity fields' shape, then
+    /// [`Self::authenticate`] over the page bytes rebuilt from the request **as decoded** —
+    /// before any normalisation, so the producer never has to reproduce it.
+    ///
+    /// Only the two enum numbers are checked for range here, and only because they enter the
+    /// signed bytes at fixed width: `direction` is one byte there, so an out-of-range value
+    /// would otherwise alias an in-range one under the same signature.
+    async fn authenticate_page(
         &self,
         ctx: LoaderContext,
-        fs_epoch: u32,
-        count: u64,
-        f_fold: &[u8; 32],
-        attester: &[u8; 20],
-        seal_id: &[u8; 32],
-        signature: &[u8; 65],
+        request: &pb::ComputeBatchFingerprintRequest,
     ) -> Result<(), FpError> {
-        let message = seal_request_message(ctx.as_bytes(), seal_id, count, f_fold, fs_epoch);
-        let recovered = recover_attester(&message, signature).map_err(|e| {
-            warn!(attester = %hex(attester), error = %e, "SealBatch refused: unusable attester signature");
-            FpError::AttesterRejected(format!("attester_sig does not recover a signer: {e}"))
-        })?;
-        if &recovered != attester {
-            warn!(
-                attester = %hex(attester), recovered = %hex(&recovered),
-                "SealBatch refused: the signature recovers a different attester than the request declares"
-            );
-            return Err(FpError::AttesterRejected(
-                "attester_sig recovers a different address than the request's attester".into(),
-            ));
-        }
-        if !self.attesters.is_active(&recovered) {
-            warn!(attester = %hex(&recovered), "SealBatch refused: not an active attester here");
-            return Err(FpError::AttesterRejected(
-                "the signing address is not an active attester of this network".into(),
-            ));
-        }
-        Ok(())
+        let attester = fixed::<20>(request.attester.as_ref(), "attester")?;
+        let enclave_pk = fixed::<32>(request.enclave_pk.as_ref(), "enclave_pk")?;
+        let signature = fixed::<64>(request.page_sig.as_ref(), "page_sig")?;
+        let items = request
+            .transaction_batch
+            .iter()
+            .map(page_item)
+            .collect::<Result<Vec<_>, _>>()?;
+        let message = claim_page_message(&attester, ctx.as_bytes(), items.into_iter());
+        self.authenticate(
+            "ComputeBatchFingerprint",
+            &attester,
+            &enclave_pk,
+            &message,
+            &signature,
+        )
+        .await
     }
+}
+
+/// One request item as the claim-page signature covers it: the raw values, proto3 defaults for
+/// an absent `transaction_data` or `amount` (the item is refused later, as unfingerprintable).
+fn page_item(item: &pb::compute_batch_fingerprint_request::Item) -> Result<PageItem<'_>, FpError> {
+    let data = item.transaction_data.as_ref();
+    let amount = data.and_then(|d| d.amount.as_ref());
+    let currency = amount.map_or(0, |a| a.currency.inner());
+    let direction = data.map_or(0, |d| d.direction.inner());
+    Ok(PageItem {
+        item_id: item.item_id.as_ref(),
+        bank_identifier: data.map_or("", |d| d.bank_identifier.as_ref()),
+        currency: u32::try_from(currency)
+            .map_err(|_| FpError::InvalidArgument("currency out of range".into()))?,
+        units: amount.map_or(0, |a| a.units),
+        atto: amount.map_or(0, |a| a.atto),
+        settlement_date: data.map_or(0, |d| d.settlement_date),
+        direction: u8::try_from(direction)
+            .map_err(|_| FpError::InvalidArgument("direction out of range".into()))?,
+    })
 }
 
 /// The wire form of a stored certificate: `(fs_epoch, group_key, dst, handle_sig)`, or four
@@ -422,9 +495,9 @@ fn epoch_entry(signed: SignedEpochEntry) -> pb::EpochEntry {
     }
 }
 
-/// An address as lowercase hex, for log lines. Attester addresses are public identities (L2
-/// lists them) — no key material and no user data, so logging one is safe and is what makes a
-/// refusal diagnosable at all.
+/// An address or key as lowercase hex, for log lines. Attester addresses and enclave public
+/// keys are public identities (L2 lists them) — no secret and no user data, so logging one is
+/// safe and is what makes a refusal diagnosable at all.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -447,10 +520,17 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         req: Request<pb::ComputeBatchFingerprintRequest>,
     ) -> Result<Response<pb::ComputeBatchFingerprintResponse>, Status> {
         let inner = req.into_inner();
-        let batch = inner.transaction_batch;
         // v2 always dedups: the batch cursor is required.
         let ctx =
             require_loader_context(inner.loader_context.as_ref()).map_err(fp_error_to_status)?;
+        // Every page claims, so every page is authenticated — before a single preimage is built
+        // or a committee round spent on it.
+        if self.authenticate {
+            self.authenticate_page(ctx, &inner)
+                .await
+                .map_err(fp_error_to_status)?;
+        }
+        let batch = inner.transaction_batch;
         debug!(items = batch.len(), "gRPC v2 ComputeBatchFingerprint");
 
         // Build every preimage, grouping by key epoch so each epoch is one committee
@@ -525,7 +605,7 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         }))
     }
 
-    /// `SealBatch`: authenticate the attester, submit the batch's declared contents, await the
+    /// `SealBatch`: authenticate the enclave, submit the batch's declared contents, await the
     /// finalized handle, and return the committee's certificate over it.
     ///
     /// The seal declares only what the FS can check — `count` and `f_fold`. The pre-plan
@@ -533,12 +613,12 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
     /// only relay them. The batch's amount aggregate is computed in the BDP enclave and reaches L2
     /// through the enclave's per-batch quote, not through here.
     ///
-    /// **The attester check runs in this handler, first.** `attester`, `seal_id` and
-    /// `attester_sig` are required; the signature is verified over the canonical request bytes
-    /// and the recovered address must be the declared, active attester (see
-    /// [`Self::authenticate_seal`]). A failure is `PERMISSION_DENIED` and **nothing is
-    /// submitted** — an unauthorised seal must not exist in replicated state, so this cannot be
-    /// deferred into the apply, which has no signature to check by then anyway.
+    /// **The enclave check runs in this handler, first.** `attester`, `seal_id`, `enclave_pk`
+    /// and `enclave_sig` are required; the signature is verified over the request bytes and the
+    /// key must be an active deployment of the declared attester (see `Self::authenticate`).
+    /// A failure is `PERMISSION_DENIED` and **nothing is submitted** — an unauthorised seal must
+    /// not exist in replicated state, so this cannot be deferred into the apply, which has no
+    /// signature to check by then anyway.
     ///
     /// Content validation, by contrast, happens INSIDE the consensus apply: the seal's
     /// `(ctx, fs_epoch)` pool must pass all three bindings — the count binding (`PL-255`), the
@@ -558,22 +638,31 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         // REQUIRED: the fold binding always runs, so an omitted `f_fold` could only fail as a
         // mismatch against zeros. Rejecting it here names the actual problem instead.
         let f_fold = fixed32(r.f_fold.as_ref(), "f_fold").map_err(fp_error_to_status)?;
-        // The seal's identity inputs. All three are required and all three are checked for
-        // shape BEFORE anything is verified or submitted: they enter the bytes the attester
-        // signed and the bytes the committee will sign, so a mis-sized one is named as the
-        // producer bug it is rather than surfacing as a signature that mysteriously fails.
+        // The seal's identity inputs. All are required and all are checked for shape BEFORE
+        // anything is verified or submitted: they enter the bytes the enclave signed and the
+        // bytes the committee will sign, so a mis-sized one is named as the producer bug it is
+        // rather than surfacing as a signature that mysteriously fails.
         let attester = fixed::<20>(r.attester.as_ref(), "attester").map_err(fp_error_to_status)?;
         let seal_id = fixed::<32>(r.seal_id.as_ref(), "seal_id").map_err(fp_error_to_status)?;
         // The pool being sealed: a cursor whose records settled in two epochs holds two pools
-        // and is sealed once per pool (PL-408). Inside the attester's signature.
+        // and is sealed once per pool (PL-408). Inside the enclave's signature.
         let fs_epoch = r.fs_epoch;
         if self.authenticate {
+            let enclave_pk =
+                fixed::<32>(r.enclave_pk.as_ref(), "enclave_pk").map_err(fp_error_to_status)?;
             let signature =
-                fixed::<65>(r.attester_sig.as_ref(), "attester_sig").map_err(fp_error_to_status)?;
-            self.authenticate_seal(
-                ctx, fs_epoch, r.count, &f_fold, &attester, &seal_id, &signature,
-            )
-            .map_err(fp_error_to_status)?;
+                fixed::<64>(r.enclave_sig.as_ref(), "enclave_sig").map_err(fp_error_to_status)?;
+            let message = seal_request_message(
+                &attester,
+                ctx.as_bytes(),
+                &seal_id,
+                r.count,
+                &f_fold,
+                fs_epoch,
+            );
+            self.authenticate("SealBatch", &attester, &enclave_pk, &message, &signature)
+                .await
+                .map_err(fp_error_to_status)?;
         }
         info!(count = r.count, fs_epoch, attester = %hex(&attester), "gRPC v2 SealBatch");
         let handle = self
@@ -715,18 +804,19 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
 mod tests {
     use super::*;
     use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     use rand::{rngs::StdRng, SeedableRng};
     use volo_grpc::Code;
 
-    use fp_core::attester::{attester_address, sign_as_attester};
+    use fp_core::enclave::{enclave_public_key, sign_as_enclave};
     use fp_core::{GroupKey, Point, PsoFpV1, Variant};
     use fp_state::management::dkg::LocalCommittee;
     use fp_types::dedup::{ClaimOutcome, SealHandle};
 
-    use crate::attester::ConfigAttesterRegistry;
     use crate::dedup::{DedupBackend, DedupBackendError, NoDedup, SignedEpochEntry};
+    use crate::enclave::{LookupFuture, RegistryUnavailable};
     use crate::net::pso::transaction_fingerprinting::common::v1 as common;
     use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintService as _;
     use crate::oprf::InProcessOprf;
@@ -740,55 +830,151 @@ mod tests {
     const SEAL_ID: [u8; 32] = [0x5D; 32];
     const CTX: [u8; 32] = [0x33; 32];
 
-    /// The test attester's secp256k1 wallet key. Its address is DERIVED, never written down:
-    /// a test that hardcoded both could pass while the derivation was wrong.
-    const ATTESTER_SK: [u8; 32] = [0x5A; 32];
-    /// A second key, so "signed by someone else" is a real signature by a real other party
+    /// The test enclave's Ed25519 seed. Its public key is DERIVED, never written down: a test
+    /// that hardcoded both could pass while the derivation was wrong.
+    const ENCLAVE_SEED: [u8; 32] = [0x5A; 32];
+    /// A second enclave, so "signed by someone else" is a real signature by a real other key
     /// rather than corrupted bytes.
-    const OTHER_SK: [u8; 32] = [0x7C; 32];
+    const OTHER_SEED: [u8; 32] = [0x7C; 32];
+    /// The attester the test enclave is registered to.
+    const ATTESTER: [u8; 20] = [0xA7; 20];
+    /// Another attester, registered on the same network.
+    const OTHER_ATTESTER: [u8; 20] = [0xB0; 20];
 
-    /// The attester address the registry below holds.
+    /// The attester address the registry below records for the test enclave.
     fn attester() -> [u8; 20] {
-        attester_address(&ATTESTER_SK)
+        ATTESTER
     }
 
-    /// The configured registry every sealing test wires in — the address set a production node
-    /// gets from `attesters { addresses = [...] }` (and, later, from the L2 registry).
-    fn registry() -> ConfigAttesterRegistry {
-        ConfigAttesterRegistry::new([attester()])
+    /// L2's answers, written down: what a production node gets from `EnclaveRegistry`. Counts
+    /// its lookups, so a test can assert that a request refused on its signature cost no L2
+    /// read, and can play an L2 that is down.
+    #[derive(Default)]
+    struct StaticRegistry {
+        known: HashMap<[u8; 32], EnclaveStatus>,
+        down: bool,
+        lookups: Arc<AtomicUsize>,
+    }
+    impl StaticRegistry {
+        /// The registry plus `seed`'s enclave answered as `status`.
+        fn with(mut self, seed: &[u8; 32], status: EnclaveStatus) -> Self {
+            self.known.insert(enclave_public_key(seed), status);
+            self
+        }
+        /// A registry that cannot answer at all.
+        fn down() -> Self {
+            Self {
+                down: true,
+                ..Self::default()
+            }
+        }
+    }
+    impl EnclaveRegistry for StaticRegistry {
+        fn lookup<'a>(&'a self, enclave_pk: &'a [u8; 32]) -> LookupFuture<'a> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            let answer = if self.down {
+                Err(RegistryUnavailable("L2 is down".into()))
+            } else {
+                Ok(self
+                    .known
+                    .get(enclave_pk)
+                    .copied()
+                    .unwrap_or(EnclaveStatus::Unknown))
+            };
+            Box::pin(std::future::ready(answer))
+        }
     }
 
-    /// A `SealBatchRequest` signed by `sk` over the values it actually carries — the producer's
-    /// side of the wire contract, exercised rather than restated.
+    /// The registry every authenticated test wires in: the test enclave, active for
+    /// [`ATTESTER`].
+    fn registry() -> StaticRegistry {
+        StaticRegistry::default().with(&ENCLAVE_SEED, EnclaveStatus::Active { attester: ATTESTER })
+    }
+
+    /// A `SealBatchRequest` signed by `seed`'s enclave, declaring `attester`, over the values
+    /// it actually carries — the producer's side of the wire contract, exercised rather than
+    /// restated.
     fn signed_seal(
-        sk: &[u8; 32],
+        seed: &[u8; 32],
+        attester: [u8; 20],
         ctx: [u8; 32],
         count: u64,
         f_fold: [u8; 32],
     ) -> pb::SealBatchRequest {
-        let message = fp_core::seal_request_message(&ctx, &SEAL_ID, count, &f_fold, EPOCH_V1);
+        let message =
+            fp_core::seal_request_message(&attester, &ctx, &SEAL_ID, count, &f_fold, EPOCH_V1);
         pb::SealBatchRequest {
             loader_context: Bytes::copy_from_slice(&ctx),
             fs_epoch: EPOCH_V1,
             count,
             f_fold: Bytes::copy_from_slice(&f_fold),
             attestation: Bytes::new(),
-            attester_sig: Bytes::copy_from_slice(&sign_as_attester(sk, &message)),
-            attester: Bytes::copy_from_slice(&attester_address(sk)),
+            attester: Bytes::copy_from_slice(&attester),
             seal_id: Bytes::copy_from_slice(&SEAL_ID),
+            enclave_pk: Bytes::copy_from_slice(&enclave_public_key(seed)),
+            enclave_sig: Bytes::copy_from_slice(&sign_as_enclave(seed, &message)),
             _unknown_fields: Default::default(),
         }
     }
 
-    /// The honest request the registry accepts: signed by the configured attester over
+    /// The honest request the registry accepts: the test enclave, for its own attester, over
     /// `(CTX, SEAL_ID, 5, [3; 32])`.
     fn honest_seal() -> pb::SealBatchRequest {
-        signed_seal(&ATTESTER_SK, CTX, 5, [3; 32])
+        signed_seal(&ENCLAVE_SEED, ATTESTER, CTX, 5, [3; 32])
     }
 
-    /// A service whose registry holds the test attester (so a correctly signed seal passes).
+    /// A service whose registry knows the test enclave (so a correctly signed seal passes).
     fn sealing_service(dedup: MockDedup) -> FingerprintService<InProcessOprf, MockDedup> {
-        FingerprintService::new(oprf(), dedup).with_attester_registry(registry())
+        FingerprintService::new(oprf(), dedup).with_enclave_registry(registry())
+    }
+
+    /// The claim-page item exactly as the producer signs it — restated here from the wire
+    /// fields, NOT taken from the handler's own mapping, so the handler's mapping is tested.
+    fn signed_item(item: &pb::compute_batch_fingerprint_request::Item) -> PageItem<'_> {
+        let data = item
+            .transaction_data
+            .as_ref()
+            .expect("test items carry data");
+        let amount = data.amount.as_ref().expect("test items carry an amount");
+        PageItem {
+            item_id: item.item_id.as_ref(),
+            bank_identifier: data.bank_identifier.as_ref(),
+            currency: amount.currency.inner() as u32,
+            units: amount.units,
+            atto: amount.atto,
+            settlement_date: data.settlement_date,
+            direction: data.direction.inner() as u8,
+        }
+    }
+
+    /// A claim page signed by `seed`'s enclave, declaring `attester`, over its own items.
+    fn signed_page(
+        seed: &[u8; 32],
+        attester: [u8; 20],
+        ctx: [u8; 32],
+        items: Vec<pb::compute_batch_fingerprint_request::Item>,
+    ) -> pb::ComputeBatchFingerprintRequest {
+        let message = claim_page_message(&attester, &ctx, items.iter().map(signed_item));
+        pb::ComputeBatchFingerprintRequest {
+            transaction_batch: items,
+            loader_context: Bytes::copy_from_slice(&ctx),
+            page_sig: Bytes::copy_from_slice(&sign_as_enclave(seed, &message)),
+            attester: Bytes::copy_from_slice(&attester),
+            enclave_pk: Bytes::copy_from_slice(&enclave_public_key(seed)),
+            _unknown_fields: Default::default(),
+        }
+    }
+
+    /// The honest page: the test enclave, for its own attester, under `CTX`.
+    fn honest_page(
+        items: Vec<pb::compute_batch_fingerprint_request::Item>,
+    ) -> pb::ComputeBatchFingerprintRequest {
+        signed_page(&ENCLAVE_SEED, ATTESTER, CTX, items)
+    }
+
+    /// A service whose registry knows the test enclave (so a correctly signed page claims).
+    fn claiming_service(dedup: MockDedup) -> FingerprintService<InProcessOprf, MockDedup> {
+        FingerprintService::new(oprf(), dedup).with_enclave_registry(registry())
     }
 
     /// **The BDP's verification rule, written out over the response's own bytes** — the
@@ -1212,24 +1398,14 @@ mod tests {
     async fn v2_batch_maps_dedup_outcomes() {
         let winner = LoaderContext::new([0x77; 32]);
         // Distinct units ⇒ distinct F, so each item maps to its own scripted status.
-        let svc = FingerprintService::new(
-            oprf(),
-            MockDedup::new([
-                ClaimStatus::Claimed,
-                ClaimStatus::Duplicate {
-                    winning_ctx: winner,
-                },
-                ClaimStatus::Idempotent,
-            ]),
-        );
-        let req = pb::ComputeBatchFingerprintRequest {
-            transaction_batch: vec![item("a", 11), item("b", 22), item("c", 33)],
-            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
-            page_sig: Bytes::new(),
-            attester_sig: Bytes::new(),
-            attester: Bytes::new(),
-            _unknown_fields: Default::default(),
-        };
+        let svc = claiming_service(MockDedup::new([
+            ClaimStatus::Claimed,
+            ClaimStatus::Duplicate {
+                winning_ctx: winner,
+            },
+            ClaimStatus::Idempotent,
+        ]));
+        let req = honest_page(vec![item("a", 11), item("b", 22), item("c", 33)]);
         let resp = svc
             .compute_batch_fingerprint(Request::new(req))
             .await
@@ -1266,18 +1442,11 @@ mod tests {
     // last verdict; this pins the positional mapping.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_batch_same_fingerprint_items_do_not_collapse() {
-        let svc = FingerprintService::new(
-            oprf(),
-            MockDedup::new([ClaimStatus::Claimed, ClaimStatus::Idempotent]),
-        );
-        let req = pb::ComputeBatchFingerprintRequest {
-            transaction_batch: vec![item("a", 11), item("b", 11)], // same units ⇒ same F
-            loader_context: Bytes::copy_from_slice(&[0x33; 32]),
-            page_sig: Bytes::new(),
-            attester_sig: Bytes::new(),
-            attester: Bytes::new(),
-            _unknown_fields: Default::default(),
-        };
+        let svc = claiming_service(MockDedup::new([
+            ClaimStatus::Claimed,
+            ClaimStatus::Idempotent,
+        ]));
+        let req = honest_page(vec![item("a", 11), item("b", 11)]); // same units ⇒ same F
         let resp = svc
             .compute_batch_fingerprint(Request::new(req))
             .await
@@ -1303,20 +1472,204 @@ mod tests {
     // v2 requires a loader_context (it always dedups) — empty is rejected.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_batch_requires_loader_context() {
-        let svc = FingerprintService::new(oprf(), MockDedup::new([]));
+        let svc = claiming_service(MockDedup::new([]));
         let req = pb::ComputeBatchFingerprintRequest {
-            transaction_batch: vec![item("a", 11)],
             loader_context: Bytes::new(),
-            page_sig: Bytes::new(),
-            attester_sig: Bytes::new(),
-            attester: Bytes::new(),
-            _unknown_fields: Default::default(),
+            ..honest_page(vec![item("a", 11)])
         };
         let status = svc
             .compute_batch_fingerprint(Request::new(req))
             .await
             .expect_err("must reject");
         assert_eq!(status.code(), Code::InvalidArgument);
+    }
+
+    // The page's identity fields are REQUIRED and fixed-width. A missing or mis-sized one is
+    // INVALID_ARGUMENT (a shape problem, named) — and nothing is claimed: `MockDedup::new([])`
+    // has no scripted outcome, so a claim reaching it would panic the test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_requires_well_formed_identity_fields() {
+        type Mutate = fn(&mut pb::ComputeBatchFingerprintRequest);
+        let cases: [(&str, Mutate); 6] = [
+            ("missing attester", |r| r.attester = Bytes::new()),
+            ("missing enclave_pk", |r| r.enclave_pk = Bytes::new()),
+            ("missing page_sig", |r| r.page_sig = Bytes::new()),
+            ("short attester", |r| {
+                r.attester = Bytes::copy_from_slice(&[0xA7; 19])
+            }),
+            ("short enclave_pk", |r| {
+                r.enclave_pk = Bytes::copy_from_slice(&[1; 31])
+            }),
+            ("long page_sig", |r| {
+                r.page_sig = Bytes::copy_from_slice(&[0; 65])
+            }),
+        ];
+        for (case, mutate) in cases {
+            let registry = registry();
+            let lookups = registry.lookups.clone();
+            let svc =
+                FingerprintService::new(oprf(), MockDedup::new([])).with_enclave_registry(registry);
+            let mut req = honest_page(vec![item("a", 11)]);
+            mutate(&mut req);
+            let status = svc
+                .compute_batch_fingerprint(Request::new(req))
+                .await
+                .expect_err("must reject");
+            assert_eq!(status.code(), Code::InvalidArgument, "{case}");
+            assert_eq!(lookups.load(Ordering::SeqCst), 0, "{case}: no L2 read");
+        }
+    }
+
+    // A page whose items were altered after signing — a field, the order, the number — does
+    // not verify, and is refused before the registry is even asked: a forged page costs this
+    // node neither an L2 read nor a committee round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_refuses_a_tampered_page() {
+        type Mutate = fn(&mut pb::ComputeBatchFingerprintRequest);
+        let cases: [(&str, Mutate); 7] = [
+            ("units", |r| {
+                r.transaction_batch[0]
+                    .transaction_data
+                    .as_mut()
+                    .unwrap()
+                    .amount
+                    .as_mut()
+                    .unwrap()
+                    .units += 1
+            }),
+            ("bank_identifier", |r| {
+                r.transaction_batch[0]
+                    .transaction_data
+                    .as_mut()
+                    .unwrap()
+                    .bank_identifier = FastStr::new("dbc:GB:BARC")
+            }),
+            ("item_id", |r| {
+                r.transaction_batch[0].item_id = FastStr::new("z")
+            }),
+            ("order", |r| r.transaction_batch.swap(0, 1)),
+            ("dropped item", |r| {
+                r.transaction_batch.pop();
+            }),
+            ("loader_context", |r| {
+                r.loader_context = Bytes::copy_from_slice(&[0x44; 32])
+            }),
+            ("attester", |r| {
+                r.attester = Bytes::copy_from_slice(&OTHER_ATTESTER)
+            }),
+        ];
+        for (field, mutate) in cases {
+            let registry = registry();
+            let lookups = registry.lookups.clone();
+            let svc =
+                FingerprintService::new(oprf(), MockDedup::new([])).with_enclave_registry(registry);
+            let mut req = honest_page(vec![item("a", 11), item("b", 22)]);
+            mutate(&mut req);
+            let status = svc
+                .compute_batch_fingerprint(Request::new(req))
+                .await
+                .expect_err("must refuse");
+            assert_eq!(status.code(), Code::PermissionDenied, "tampered {field}");
+            assert_eq!(lookups.load(Ordering::SeqCst), 0, "{field}: no L2 read");
+        }
+    }
+
+    // A correctly signed page is still refused unless the registry vouches for its key, AS an
+    // active deployment, OF the attester the page declares. Each refusal is the whole point of
+    // one of the three checks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_refuses_an_enclave_the_registry_does_not_vouch_for() {
+        let registry =
+            || registry().with(&OTHER_SEED, EnclaveStatus::Inactive { attester: ATTESTER });
+        let cases = [
+            (
+                "unregistered key",
+                StaticRegistry::default(),
+                honest_page(vec![item("a", 11)]),
+            ),
+            (
+                "inactive deployment",
+                registry(),
+                signed_page(&OTHER_SEED, ATTESTER, CTX, vec![item("a", 11)]),
+            ),
+            (
+                // Self-consistently signed for OTHER_ATTESTER by an enclave of ATTESTER: an
+                // enclave may only ever speak for its own organisation.
+                "another attester's name",
+                registry(),
+                signed_page(&ENCLAVE_SEED, OTHER_ATTESTER, CTX, vec![item("a", 11)]),
+            ),
+        ];
+        for (case, registry, req) in cases {
+            let svc =
+                FingerprintService::new(oprf(), MockDedup::new([])).with_enclave_registry(registry);
+            let status = svc
+                .compute_batch_fingerprint(Request::new(req))
+                .await
+                .expect_err("must refuse");
+            assert_eq!(status.code(), Code::PermissionDenied, "{case}");
+        }
+        // ...and with NO registry at all (the `NoEnclaves` default) the honest page is refused
+        // too: a node that was never told where its enclaves come from fails closed.
+        let bare = FingerprintService::new(oprf(), MockDedup::new([]));
+        let status = bare
+            .compute_batch_fingerprint(Request::new(honest_page(vec![item("a", 11)])))
+            .await
+            .expect_err("must refuse");
+        assert_eq!(status.code(), Code::PermissionDenied, "no registry");
+    }
+
+    // A registry that cannot answer is UNAVAILABLE — retryable — never PERMISSION_DENIED: the
+    // producer gives up on a denial, and this node's view of L2 being down says nothing about
+    // the page. Nothing is claimed either way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_is_unavailable_while_the_registry_is() {
+        let svc = FingerprintService::new(oprf(), MockDedup::new([]))
+            .with_enclave_registry(StaticRegistry::down());
+        let status = svc
+            .compute_batch_fingerprint(Request::new(honest_page(vec![item("a", 11)])))
+            .await
+            .expect_err("must not claim");
+        assert_eq!(status.code(), Code::Unavailable);
+    }
+
+    // Only the enum numbers are range-checked before the signature, and only because they
+    // enter the signed bytes at fixed width: a `direction` past one byte would otherwise alias
+    // an in-range one under the same signature.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_refuses_an_enum_number_the_signed_bytes_cannot_hold() {
+        let svc = claiming_service(MockDedup::new([]));
+        let mut req = honest_page(vec![item("a", 11)]);
+        req.transaction_batch[0]
+            .transaction_data
+            .as_mut()
+            .unwrap()
+            .direction = pb::Direction::from(257);
+        let status = svc
+            .compute_batch_fingerprint(Request::new(req))
+            .await
+            .expect_err("must reject");
+        assert_eq!(status.code(), Code::InvalidArgument);
+    }
+
+    // `enclaves { authenticate = false }`: an UNSIGNED page with no identity at all claims.
+    // The registry is not consulted (the service still holds the `NoEnclaves` default).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_skips_the_enclave_check_when_authentication_is_off() {
+        let svc = FingerprintService::new(oprf(), MockDedup::new([ClaimStatus::Claimed]))
+            .without_enclave_authentication();
+        let req = pb::ComputeBatchFingerprintRequest {
+            page_sig: Bytes::new(),
+            attester: Bytes::new(),
+            enclave_pk: Bytes::new(),
+            ..honest_page(vec![item("a", 11)])
+        };
+        let resp = svc
+            .compute_batch_fingerprint(Request::new(req))
+            .await
+            .expect("unsigned page claimed")
+            .into_inner();
+        assert_eq!(resp.results.len(), 1);
     }
 
     // v2 seal_batch echoes the finalized handle AND extracts the wire fields correctly
@@ -1342,11 +1695,7 @@ mod tests {
         assert_eq!(f_fold, [3; 32], "f_fold forwarded");
         // The attester reaches the state machine only after being VERIFIED here, which is what
         // makes it an established fact on the record rather than a relayed claim.
-        assert_eq!(
-            attester,
-            attester_address(&ATTESTER_SK),
-            "the verified attester forwarded"
-        );
+        assert_eq!(attester, ATTESTER, "the verified attester forwarded");
         assert_eq!(seal_id, SEAL_ID, "seal_id forwarded");
     }
 
@@ -1604,23 +1953,19 @@ mod tests {
         );
     }
 
-    // The three identity fields are REQUIRED. An omitted one is INVALID_ARGUMENT (a shape
+    // The four identity fields are REQUIRED. An omitted one is INVALID_ARGUMENT (a shape
     // problem, named), not PERMISSION_DENIED (an authorisation verdict) — and in every case
     // NOTHING reaches consensus: an unauthenticated seal must leave no trace in replicated state.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_seal_batch_requires_attester_seal_id_and_signature() {
-        for (name, mutate) in [
-            (
-                "attester",
-                (|r: &mut pb::SealBatchRequest| r.attester = Bytes::new()) as fn(&mut _),
-            ),
-            ("seal_id", |r: &mut pb::SealBatchRequest| {
-                r.seal_id = Bytes::new()
-            }),
-            ("attester_sig", |r: &mut pb::SealBatchRequest| {
-                r.attester_sig = Bytes::new()
-            }),
-        ] {
+    async fn v2_seal_batch_requires_its_identity_fields() {
+        type Mutate = fn(&mut pb::SealBatchRequest);
+        let cases: [(&str, Mutate); 4] = [
+            ("attester", |r| r.attester = Bytes::new()),
+            ("seal_id", |r| r.seal_id = Bytes::new()),
+            ("enclave_pk", |r| r.enclave_pk = Bytes::new()),
+            ("enclave_sig", |r| r.enclave_sig = Bytes::new()),
+        ];
+        for (name, mutate) in cases {
             let (mock, seals) = MockDedup::with_seal_capture();
             let svc = sealing_service(mock);
             let mut req = honest_seal();
@@ -1642,19 +1987,22 @@ mod tests {
     // reason. Checked BEFORE anything is submitted.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_rejects_malformed_identity_fields() {
-        for (name, mutate) in [
-            (
-                "attester",
-                (|r: &mut pb::SealBatchRequest| r.attester = Bytes::copy_from_slice(&[0xA7; 19]))
-                    as fn(&mut _),
-            ),
-            ("seal_id", |r: &mut pb::SealBatchRequest| {
+        type Mutate = fn(&mut pb::SealBatchRequest);
+        let cases: [(&str, Mutate); 4] = [
+            ("attester", |r| {
+                r.attester = Bytes::copy_from_slice(&[0xA7; 19])
+            }),
+            ("seal_id", |r| {
                 r.seal_id = Bytes::copy_from_slice(&[0x5D; 16])
             }),
-            ("attester_sig", |r: &mut pb::SealBatchRequest| {
-                r.attester_sig = Bytes::copy_from_slice(&[0u8; 64])
+            ("enclave_pk", |r| {
+                r.enclave_pk = Bytes::copy_from_slice(&[1; 33])
             }),
-        ] {
+            ("enclave_sig", |r| {
+                r.enclave_sig = Bytes::copy_from_slice(&[0u8; 65])
+            }),
+        ];
+        for (name, mutate) in cases {
             let (mock, seals) = MockDedup::with_seal_capture();
             let svc = sealing_service(mock);
             let mut req = honest_seal();
@@ -1671,16 +2019,16 @@ mod tests {
         }
     }
 
-    // An attester nobody registered cannot seal, however valid its signature: the signature
+    // An enclave nobody registered cannot seal, however valid its signature: the signature
     // proves who signed, the REGISTRY decides who may. This is the whole ownership check.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_seal_batch_refuses_an_unknown_attester() {
+    async fn v2_seal_batch_refuses_an_unregistered_enclave() {
         let mock = MockDedup::new([]);
         let seals = mock.seals.clone();
         let certifies = mock.certifies.clone();
         let svc = sealing_service(mock);
-        // Correctly signed, self-consistent — and by a party this deployment never heard of.
-        let req = signed_seal(&OTHER_SK, CTX, 5, [3; 32]);
+        // Correctly signed, self-consistent — and by a key this network never registered.
+        let req = signed_seal(&OTHER_SEED, ATTESTER, CTX, 5, [3; 32]);
         let status = svc
             .seal_batch(Request::new(req))
             .await
@@ -1688,19 +2036,19 @@ mod tests {
         assert_eq!(status.code(), Code::PermissionDenied);
         assert!(
             seals.lock().unwrap().is_empty(),
-            "an unknown attester must not reach consensus"
+            "an unregistered enclave must not reach consensus"
         );
         // ...and no committee round ran either. The certification path is reachable ONLY
         // through an authenticated seal, so an unauthenticated caller cannot make this node
         // gather, hash-to-curve or sign anything — there is no signing lever in front of the
-        // attester check.
+        // enclave check.
         assert!(
             certifies.lock().unwrap().is_empty(),
             "a refused seal must not certify anything"
         );
 
-        // ...and with NO registry at all (the `NoAttesters` default) even the honest attester
-        // is refused: a node that was never told its attesters fails closed.
+        // ...and with NO registry at all (the `NoEnclaves` default) even the honest enclave is
+        // refused: a node that was never told where its enclaves come from fails closed.
         let bare = FingerprintService::new(oprf(), MockDedup::new([]));
         let status = bare
             .seal_batch(Request::new(honest_seal()))
@@ -1713,16 +2061,43 @@ mod tests {
         );
     }
 
-    // `attesters { authenticate = false }`: an UNSIGNED seal by an address nobody registered
-    // is accepted, and the declared attester is what reaches consensus. The registry is not
-    // consulted (the service still holds the `NoAttesters` default). A declared attester of
-    // the wrong shape is still an InvalidArgument — it enters the record.
+    // A registered deployment L2 no longer trusts — retiring past its grace, a suspended
+    // attester, a measurement taken off the allowlist — may not seal.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_seal_batch_skips_the_attester_check_when_authentication_is_off() {
+    async fn v2_seal_batch_refuses_an_inactive_deployment() {
         let (mock, seals) = MockDedup::with_seal_capture();
-        let svc = FingerprintService::new(oprf(), mock).without_attester_authentication();
-        let mut req = signed_seal(&OTHER_SK, CTX, 5, [3; 32]);
-        req.attester_sig = Bytes::new();
+        let svc = FingerprintService::new(oprf(), mock).with_enclave_registry(
+            StaticRegistry::default().with(
+                &ENCLAVE_SEED,
+                EnclaveStatus::Inactive { attester: ATTESTER },
+            ),
+        );
+        let status = svc
+            .seal_batch(Request::new(honest_seal()))
+            .await
+            .expect_err("must refuse");
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert!(
+            status.message().contains("not active"),
+            "{}",
+            status.message()
+        );
+        assert!(seals.lock().unwrap().is_empty());
+    }
+
+    // `enclaves { authenticate = false }`: an UNSIGNED seal by an attester nobody registered is
+    // accepted, and the declared attester is what reaches consensus. The registry is not
+    // consulted (the service still holds the `NoEnclaves` default). A declared attester of the
+    // wrong shape is still an InvalidArgument — it enters the record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_seal_batch_skips_the_enclave_check_when_authentication_is_off() {
+        let (mock, seals) = MockDedup::with_seal_capture();
+        let svc = FingerprintService::new(oprf(), mock).without_enclave_authentication();
+        let req = pb::SealBatchRequest {
+            enclave_pk: Bytes::new(),
+            enclave_sig: Bytes::new(),
+            ..signed_seal(&OTHER_SEED, OTHER_ATTESTER, CTX, 5, [3; 32])
+        };
         let resp = svc
             .seal_batch(Request::new(req))
             .await
@@ -1733,8 +2108,7 @@ mod tests {
             let captured = seals.lock().unwrap();
             assert_eq!(captured.len(), 1);
             assert_eq!(
-                captured[0].4,
-                attester_address(&OTHER_SK),
+                captured[0].4, OTHER_ATTESTER,
                 "the declared attester forwarded as-is"
             );
         }
@@ -1752,48 +2126,61 @@ mod tests {
         );
     }
 
-    // The request declares one attester and the signature recovers another: refused. Without
-    // this comparison a valid signature by ANY registered attester would seal under any name.
+    // An enclave of one attester, self-consistently signing a seal in ANOTHER attester's name:
+    // refused. Without this comparison any registered enclave could seal under any
+    // organisation's name — and the handle the committee signs names the attester.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_seal_batch_refuses_an_address_mismatch() {
+    async fn v2_seal_batch_refuses_another_attesters_name() {
         let (mock, seals) = MockDedup::with_seal_capture();
-        let svc = sealing_service(mock);
-        // Signed by the OTHER key, but claiming to be the registered attester.
-        let mut req = signed_seal(&OTHER_SK, CTX, 5, [3; 32]);
-        req.attester = Bytes::copy_from_slice(&attester());
+        let svc = FingerprintService::new(oprf(), mock).with_enclave_registry(registry().with(
+            &OTHER_SEED,
+            EnclaveStatus::Active {
+                attester: OTHER_ATTESTER,
+            },
+        ));
+        let req = signed_seal(&ENCLAVE_SEED, OTHER_ATTESTER, CTX, 5, [3; 32]);
         let status = svc
             .seal_batch(Request::new(req))
             .await
             .expect_err("must refuse");
         assert_eq!(status.code(), Code::PermissionDenied);
         assert!(
+            status.message().contains("different attester"),
+            "{}",
+            status.message()
+        );
+        assert!(
             seals.lock().unwrap().is_empty(),
             "a mismatch must not reach consensus"
         );
     }
 
-    // Every signed field is bound: tampering with the cursor, the attempt id, the count or the
-    // fold after signing recovers a DIFFERENT address, so the seal is refused. This is what
-    // makes the signature an authorisation of one specific batch rather than of the sealer.
+    // Every signed field is bound: tampering with the attester, the cursor, the attempt id, the
+    // count, the fold or the pool after signing breaks the signature, so the seal is refused —
+    // before the registry is even asked. This is what makes the signature an authorisation of
+    // one specific batch rather than of the sealer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_refuses_a_tampered_request() {
-        for (field, mutate) in [
-            (
-                "loader_context",
-                (|r: &mut pb::SealBatchRequest| {
-                    r.loader_context = Bytes::copy_from_slice(&[0x44; 32])
-                }) as fn(&mut _),
-            ),
-            ("seal_id", |r: &mut pb::SealBatchRequest| {
+        type Mutate = fn(&mut pb::SealBatchRequest);
+        let cases: [(&str, Mutate); 6] = [
+            ("attester", |r| {
+                r.attester = Bytes::copy_from_slice(&OTHER_ATTESTER)
+            }),
+            ("loader_context", |r| {
+                r.loader_context = Bytes::copy_from_slice(&[0x44; 32])
+            }),
+            ("seal_id", |r| {
                 r.seal_id = Bytes::copy_from_slice(&[0x11; 32])
             }),
-            ("count", |r: &mut pb::SealBatchRequest| r.count += 1),
-            ("f_fold", |r: &mut pb::SealBatchRequest| {
-                r.f_fold = Bytes::copy_from_slice(&[4; 32])
-            }),
-        ] {
+            ("count", |r| r.count += 1),
+            ("f_fold", |r| r.f_fold = Bytes::copy_from_slice(&[4; 32])),
+            ("fs_epoch", |r| r.fs_epoch += 1),
+        ];
+        for (field, mutate) in cases {
             let (mock, seals) = MockDedup::with_seal_capture();
-            let svc = sealing_service(mock);
+            let registry = registry();
+            let lookups = registry.lookups.clone();
+            let svc = FingerprintService::new(oprf(), mock).with_enclave_registry(registry);
             let mut req = honest_seal();
             mutate(&mut req);
             let status = svc
@@ -1805,18 +2192,19 @@ mod tests {
                 seals.lock().unwrap().is_empty(),
                 "tampered {field} must not reach consensus"
             );
+            assert_eq!(lookups.load(Ordering::SeqCst), 0, "{field}: no L2 read");
         }
     }
 
-    // The same attacks stated from the other side: a signature the attester really made, but
+    // The same attacks stated from the other side: a signature the enclave really made, but
     // over ANOTHER cursor or ANOTHER attempt, does not authorise this one. (A replay of an old
     // authorisation onto a new batch is exactly the case this refuses.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_refuses_a_signature_over_another_batch() {
         // Signed over a different cursor, transplanted onto this request.
-        let elsewhere = signed_seal(&ATTESTER_SK, [0x99; 32], 5, [3; 32]);
+        let elsewhere = signed_seal(&ENCLAVE_SEED, ATTESTER, [0x99; 32], 5, [3; 32]);
         let mut req = honest_seal();
-        req.attester_sig = elsewhere.attester_sig;
+        req.enclave_sig = elsewhere.enclave_sig;
         let svc = sealing_service(MockDedup::new([]));
         assert_eq!(
             svc.seal_batch(Request::new(req))
@@ -1828,9 +2216,10 @@ mod tests {
         );
 
         // Signed over a different attempt id, same everything else.
-        let other_attempt = fp_core::seal_request_message(&CTX, &[0x11; 32], 5, &[3; 32], EPOCH_V1);
+        let other_attempt =
+            fp_core::seal_request_message(&ATTESTER, &CTX, &[0x11; 32], 5, &[3; 32], EPOCH_V1);
         let mut req = honest_seal();
-        req.attester_sig = Bytes::copy_from_slice(&sign_as_attester(&ATTESTER_SK, &other_attempt));
+        req.enclave_sig = Bytes::copy_from_slice(&sign_as_enclave(&ENCLAVE_SEED, &other_attempt));
         let svc = sealing_service(MockDedup::new([]));
         assert_eq!(
             svc.seal_batch(Request::new(req))
@@ -1840,36 +2229,35 @@ mod tests {
             Code::PermissionDenied,
             "a signature over another seal_id authorises nothing here"
         );
+
+        // A claim-page signature is never a seal authorisation: the tags differ.
+        let page = honest_page(vec![item("a", 11)]);
+        let mut req = honest_seal();
+        req.enclave_sig = page.page_sig;
+        let svc = sealing_service(MockDedup::new([]));
+        assert_eq!(
+            svc.seal_batch(Request::new(req))
+                .await
+                .expect_err("must refuse")
+                .code(),
+            Code::PermissionDenied,
+            "a page signature authorises no seal"
+        );
     }
 
-    // The malleable twin of an accepted signature (`s' = n - s`, `v` flipped) recovers the SAME
-    // attester and is refused anyway: one authorisation, one byte string.
+    // A registry that cannot answer is UNAVAILABLE, never PERMISSION_DENIED — the BDP treats a
+    // denial as final and would deliver the pool unsealed over this node's own outage.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_seal_batch_refuses_a_high_s_signature() {
-        use k256::ecdsa::Signature;
-        use k256::elliptic_curve::PrimeField;
-
-        let honest = honest_seal();
-        let mut sig: [u8; 65] = honest.attester_sig.as_ref().try_into().expect("65 bytes");
-        let parsed = Signature::from_slice(&sig[..64]).expect("the produced signature parses");
-        sig[32..64].copy_from_slice(&(-*parsed.s()).to_repr());
-        sig[64] = if sig[64] == 27 { 28 } else { 27 };
-
+    async fn v2_seal_batch_is_unavailable_while_the_registry_is() {
         let (mock, seals) = MockDedup::with_seal_capture();
-        let svc = sealing_service(mock);
-        let req = pb::SealBatchRequest {
-            attester_sig: Bytes::copy_from_slice(&sig),
-            ..honest
-        };
+        let svc =
+            FingerprintService::new(oprf(), mock).with_enclave_registry(StaticRegistry::down());
         let status = svc
-            .seal_batch(Request::new(req))
+            .seal_batch(Request::new(honest_seal()))
             .await
-            .expect_err("must refuse");
-        assert_eq!(status.code(), Code::PermissionDenied);
-        assert!(
-            seals.lock().unwrap().is_empty(),
-            "a malleable signature must not reach consensus"
-        );
+            .expect_err("must not seal");
+        assert_eq!(status.code(), Code::Unavailable);
+        assert!(seals.lock().unwrap().is_empty());
     }
 
     // seal_batch rejects malformed input: an empty cursor, and a present-but-wrong-length f_fold.
@@ -2089,7 +2477,7 @@ mod tests {
             state: SealState::Proposed,
         };
         let svc = FingerprintService::new(ErasedCommittee, MockDedup::with_stored_seal(record))
-            .with_attester_registry(registry());
+            .with_enclave_registry(registry());
         let resp = svc
             .get_sealed_batch(Request::new(pb::GetSealedBatchRequest {
                 fs_epoch: EPOCH_V1,

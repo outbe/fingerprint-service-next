@@ -71,8 +71,9 @@ pub(crate) fn fingerprint_parts(be: [u8; 32]) -> (Bytes, FastStr) {
 /// A REQUIRED fixed-width wire field: absent (empty) or any length but `N` is an
 /// `INVALID_ARGUMENT` naming the field.
 ///
-/// The seal's identity inputs (`attester`, `seal_id`, `attester_sig`) go through here: every
-/// one of them enters bytes that are **signed** — by the attester, then by the committee — so a
+/// The identity inputs (`attester`, `enclave_pk`, the signatures, `seal_id`) go through here:
+/// every one of them enters bytes that are **signed** — by the enclave, then by the committee for
+/// a seal — or verifies them, so a
 /// missing or mis-sized value must be named at the front door rather than truncated into a
 /// signature over something nobody meant, or hashed into a message that then fails to
 /// authenticate for no visible reason.

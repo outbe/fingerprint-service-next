@@ -24,12 +24,16 @@ const FROZEN: &[(&str, &str)] = &[
         "net/pso/transaction_fingerprinting/common/v1/currency.proto",
         "93c06983130a673b0f0921a246226d928cb32bba0e92c6b42bdc0afd60ec348d",
     ),
-    // Re-pinned for the seal-time attester check: a new `AttesterRejectedError { reason }`
-    // detail, carried on the `PERMISSION_DENIED` a seal gets when its `attester_sig` does not
-    // authenticate a trusted attester. Additive — no existing message, field or number moved.
+    // Re-pinned (2), 2026-10-20, for enclave-key authentication: `AttesterRejectedError`
+    // becomes `EnclaveRejectedError { reason }` (`PERMISSION_DENIED` — the signature does not
+    // verify, or the key is not an active deployment of the declared attester), and NEW
+    // `EnclaveRegistryUnavailableError { reason }` (`UNAVAILABLE` — this node has no current
+    // view of L2's `EnclaveRegistry`; retryable, never a verdict). A renamed message changes the
+    // detail's type URL: a hard cutover, FS and BDP upgraded together.
+    // (1): the seal-time attester check's `AttesterRejectedError`, now gone.
     (
         "net/pso/transaction_fingerprinting/common/v1/errors.proto",
-        "0fc8e39172a00fd426a68f39c583d547a9d7b50508dfc82f9c09c41b5f8161f3",
+        "fe3afc14382d4a56c986f85889b7c6e49bdbf1cfd3e0c0696f6e2b82eb0b036a",
     ),
     (
         "net/pso/transaction_fingerprinting/common/v1/money.proto",
@@ -147,9 +151,25 @@ const FROZEN: &[(&str, &str)] = &[
     //   * The retry semantics on `SealBatchRequest` / `GetSealedBatchRequest` and the
     //     `seal_id` comment are rewritten: a new `seal_id` over an open pool is a new attempt,
     //     not equivocation. Additive: no existing field, number, name or type moved.
+    //
+    // Re-pinned (8), 2026-10-20: both writes are authenticated by the BDP ENCLAVE key, not
+    // the organisation's attester key — anyone holding the attester key could seal any batch,
+    // and claim pages were not authenticated at all. A hard cutover (FS and BDP together).
+    //   * `SealBatchRequest`: `attester_sig` (12) REMOVED and reserved (number and name); NEW
+    //     `enclave_pk` (16, 32-byte Ed25519 key) and `enclave_sig` (17, 64-byte Ed25519 over
+    //     `"bdp-enclave-v1" ‖ 0x17 ‖ attester ‖ loader_context ‖ seal_id ‖ u64le(count) ‖
+    //     f_fold ‖ u32le(fs_epoch)`), both REQUIRED. `attester` (13) stays REQUIRED and must be
+    //     the attester L2's `EnclaveRegistry` records for `enclave_pk`.
+    //   * `ComputeBatchFingerprintRequest`: `page_sig` (31) is now the REQUIRED 64-byte Ed25519
+    //     signature over `"bdp-enclave-v1" ‖ 0x16 ‖ attester ‖ loader_context ‖ u32le(n) ‖
+    //     items…` (raw request values, frozen); `attester_sig` (32) REMOVED and reserved;
+    //     `attester` (33) REQUIRED; NEW `enclave_pk` (34) REQUIRED.
+    //   * The header, the response comments and the service docs say who signs and what an
+    //     `UNAVAILABLE` from the registry means. `GetSealedBatchResponse.attester` is now the
+    //     attester L2 records for the enclave that signed, not a recovered address.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "03ed160a2fe9114a669efbfe4149deeabf023689af418960bb29dd64e05c72d1",
+        "72c4f4e860fd71cf574ebbc2f30faab3766b21bb8bef8b2c41b6dbf20b6714ba",
     ),
 ];
 

@@ -4,7 +4,7 @@
 //! top-level `Config` (`node { }` identity, `committee { }` timing, plus the sections
 //! defined here: `dedup { }`, `fingerprint { }`, `grpc { }`, `log { }`). Everything
 //! reusable (the dedup / FS-consensus knobs, the accepted financial-institution identifier schemes, the
-//! attester source — `attesters { }` or `l2 { }` — the gRPC listener, the log level) lives in this
+//! enclave check — `enclaves { }` and `l2 { }` — the gRPC listener, the log level) lives in this
 //! crate, and both binaries load via [`load`] (HOCON, not TOML).
 
 use std::net::SocketAddr;
@@ -144,138 +144,108 @@ impl FingerprintConfig {
     }
 }
 
-/// A statically provisioned attester set (`attesters { addresses = [...] }`) — for
-/// **compute-only and dev deployments**; a sealing node reads L2 ([`L2Config`]).
+/// Whether claim pages and seals are authenticated (`enclaves { authenticate = … }`).
 ///
-/// An attester is one per SRA infrastructure: the organisation's secp256k1 wallet key, named
-/// by its **Ethereum address**. The set of record is L2's `AttesterRegistry`, and a node that
-/// configures `l2 { }` reads it there; this list is the same set written down by hand, which
-/// changes only where it comes from — never the check the front door performs (recover the
-/// signer of a seal request, require the recovered address to be listed and to equal the one
-/// the request declares). What it cannot express is **suspension**: a list has no way to say
-/// "registered, but not right now", so a revocation here is an edit plus a restart.
+/// Both writes on the v2 surface are signed by a BDP enclave, and a node checks each one
+/// against L2's `EnclaveRegistry` (`l2 { }`): the signature must verify under the request's
+/// `enclave_pk`, and that key must be an active deployment of the attester the request
+/// declares. There is no config-listed set of enclaves — a key written into a config file would
+/// skip every check L2 makes (the SEV-SNP report, the measurement allowlist, the TCB floor,
+/// revoked chips) and could only be revoked by editing every node.
 ///
-/// **Mutually exclusive with `l2 { }`** — one node cannot have two answers to who may seal.
+/// **Authenticated (the default) and no `l2 { }` means no claim or seal is accepted at all.**
+/// A node that was never told where its enclaves come from cannot authenticate one, and
+/// failing open on a missing section would silently turn an authenticated surface into an
+/// unauthenticated one.
 ///
-/// **Empty (the default) means no seals are accepted at all.** A node that was never told its
-/// attesters cannot authenticate one, and failing open on a missing section would silently turn
-/// an authenticated surface into an unauthenticated one. A compute-only deployment wants
-/// exactly this; a sealing node configures `l2 { }` (or, off-chain, lists its attesters here).
-///
-/// **`authenticate = false` switches the check off** — for a dev deployment whose client cannot
-/// sign. It must be the explicit, lone setting: it is rejected next to `l2 { }` or a non-empty
-/// list, so a config cannot both name attesters and ignore them.
+/// **`authenticate = false` switches the check off** — for a dev deployment whose client is no
+/// enclave. It is rejected next to `l2 { }`, so a config cannot both name a source and ignore
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AttestersConfig {
-    /// The accepted attester addresses, as 20-byte hex — with or without the `0x` prefix, in
-    /// any case (they are compared as bytes; EIP-55 checksums are neither required nor
-    /// verified). Every node of a network should carry the same list.
-    #[serde(default)]
-    pub addresses: Vec<String>,
-    /// Whether `SealBatch` authenticates its attester at all (default `true`). `false` skips
-    /// the signature recovery AND the registry check: the request's declared `attester` is
-    /// recorded as-is and `attester_sig` is ignored. **Dev only** — every seal is anonymous.
-    #[serde(default = "AttestersConfig::default_authenticate")]
+pub struct EnclavesConfig {
+    /// Whether claims and seals are authenticated at all (default `true`). `false` skips the
+    /// signatures AND the registry: a seal's declared `attester` is recorded as-is and a claim
+    /// page's identity fields are ignored. **Dev only** — every write is anonymous.
+    #[serde(default = "EnclavesConfig::default_authenticate")]
     pub authenticate: bool,
 }
 
-impl Default for AttestersConfig {
+impl Default for EnclavesConfig {
     fn default() -> Self {
-        Self {
-            addresses: Vec::new(),
-            authenticate: true,
-        }
+        Self { authenticate: true }
     }
 }
 
-impl AttestersConfig {
+impl EnclavesConfig {
     fn default_authenticate() -> bool {
         true
     }
-
-    /// The parsed 20-byte addresses, or an error naming the offending entry.
-    ///
-    /// Validated at startup so a mistyped address is a boot failure rather than a seal that is
-    /// refused in production for a reason nobody can see. Duplicates are refused too: a list
-    /// that names one attester twice is a config someone edited without reading, and silently
-    /// deduplicating it would hide that.
-    pub fn addresses(&self) -> anyhow::Result<Vec<[u8; 20]>> {
-        let mut out = Vec::with_capacity(self.addresses.len());
-        for entry in &self.addresses {
-            let hex = entry
-                .strip_prefix("0x")
-                .or_else(|| entry.strip_prefix("0X"))
-                .unwrap_or(entry);
-            let bytes = hex::decode(hex)
-                .map_err(|e| anyhow::anyhow!("attesters.addresses: `{entry}` is not hex ({e})"))?;
-            let address: [u8; 20] = bytes.try_into().map_err(|_| {
-                anyhow::anyhow!("attesters.addresses: `{entry}` is not a 20-byte address")
-            })?;
-            if out.contains(&address) {
-                anyhow::bail!("attesters.addresses: `{entry}` is listed twice");
-            }
-            out.push(address);
-        }
-        Ok(out)
-    }
 }
 
-/// The L2 attester-registry read (`l2 { rpc_url = "…", … }`) — **the** source of the
-/// attester set for a sealing node.
+/// The L2 enclave-registry read (`l2 { rpc_url = "…", … }`) — **the** source of the enclave
+/// check for an authenticating node.
 ///
-/// The co-located PSO L2 node exposes its finalized `AttesterRegistry` over JSON-RPC on its
-/// attester port (`attesters_snapshot`); this node polls it, keeps a snapshot, and answers
-/// the seal path's membership test from that (`fp_l2::L2AttesterRegistry`).
-///
-/// **The presence of this section selects the L2 source**, and it is mutually exclusive with
-/// a non-empty [`AttestersConfig::addresses`] — one node cannot have two answers to "who may
-/// seal here". The binary rejects a config carrying both, naming both keys.
+/// The co-located PSO L2 node serves its finalized state over JSON-RPC; this node looks each
+/// enclave key a request names up in the `EnclaveRegistry` contract (`getDeployment` +
+/// `isActive`, both at the latest finalized block) and caches the answer per key
+/// (`fp_l2::L2EnclaveRegistry`).
 ///
 /// Every value is validated at load ([`Self::validate`]), so a typo is a boot failure and
-/// never a production seal refused for a reason invisible from the config file.
+/// never a production request refused for a reason invisible from the config file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct L2Config {
-    /// REQUIRED. The L2 node's attester JSON-RPC endpoint — `http://127.0.0.1:8546` for the
-    /// co-located node. Must be an `http`/`https` URL with a host.
+    /// REQUIRED. The L2 node's JSON-RPC endpoint — its private SRA port,
+    /// `http://127.0.0.1:8546` for the co-located node, which serves `eth_getBlockByNumber`
+    /// and `eth_call` against the PSO system contracts. Must be an `http`/`https` URL with a
+    /// host.
     pub rpc_url: String,
-    /// How often to call `attesters_snapshot`, in seconds (default 5, minimum 1). This is
-    /// the worst-case lag between an L2 revocation and this node refusing that attester.
-    #[serde(default = "L2Config::default_poll_secs")]
-    pub poll_secs: u64,
-    /// How old the installed snapshot may be and still admit anyone, in seconds (default
-    /// 600). Past it the node **admits nobody** — a registry that keeps honouring an
-    /// attester L2 revoked ten minutes ago is worse than one that refuses everyone, because
-    /// the revocation is the urgent half of the set. Must be greater than `poll_secs`, so a
-    /// single slow poll cannot age the snapshot out.
+    /// The `EnclaveRegistry` contract address, 20-byte hex with or without `0x` (default
+    /// `0x5200000000000000000000000000000000000002`, the PSO L2 predeploy).
+    #[serde(default = "L2Config::default_enclave_registry")]
+    pub enclave_registry: String,
+    /// How long one key's answer is served before it is re-read, in seconds (default 5,
+    /// minimum 1). This is the worst-case lag between an L2 revocation and this node refusing
+    /// that enclave. An unknown key is never cached, so a new registration is seen at once.
+    #[serde(default = "L2Config::default_cache_secs")]
+    pub cache_secs: u64,
+    /// How old a cached answer may be and still be served while L2 cannot be read, in seconds
+    /// (default 600). Past it the answer is **unavailable** (`UNAVAILABLE`, retryable) rather
+    /// than a guess — a node that keeps honouring a deployment L2 revoked ten minutes ago is
+    /// worse than one that asks its callers to retry. Must be greater than `cache_secs`.
     #[serde(default = "L2Config::default_max_stale_secs")]
     pub max_stale_secs: u64,
-    /// How long the boot waits for the FIRST snapshot, in seconds (default 30). None in that
-    /// window ⇒ the node refuses to start, rather than coming up healthy and answering
-    /// `PERMISSION_DENIED` to every seal. `0` means "do not wait at all", which only makes
-    /// sense against an L2 node that is already serving.
+    /// How long the boot waits for L2 to answer a probe (a finalized block, and the registry
+    /// contract at the configured address), in seconds (default 30). No answer in that window
+    /// ⇒ the node refuses to start, rather than coming up healthy and answering `UNAVAILABLE`
+    /// to every claim and seal. `0` means "probe once", which only makes sense against an L2
+    /// node that is already serving.
     #[serde(default = "L2Config::default_boot_wait_secs")]
     pub boot_wait_secs: u64,
 }
 
 impl L2Config {
-    /// Poll cadence in seconds (default `5`).
-    fn default_poll_secs() -> u64 {
+    /// The PSO L2 `EnclaveRegistry` predeploy.
+    fn default_enclave_registry() -> String {
+        "0x5200000000000000000000000000000000000002".to_string()
+    }
+    /// Cache lifetime in seconds (default `5`).
+    fn default_cache_secs() -> u64 {
         5
     }
     /// Staleness horizon in seconds (default `600`).
     fn default_max_stale_secs() -> u64 {
         600
     }
-    /// Boot wait for the first snapshot in seconds (default `30`).
+    /// Boot wait for the first successful probe in seconds (default `30`).
     fn default_boot_wait_secs() -> u64 {
         30
     }
 
-    /// Reject an unusable section at load — an `rpc_url` that is not an http(s) URL, a poll
-    /// cadence of zero (a hot loop against the L2 node), or a staleness horizon at or below
-    /// the cadence (one slow poll would then age the snapshot out and stop every seal).
+    /// Reject an unusable section at load — an `rpc_url` that is not an http(s) URL, a
+    /// registry address that is not 20 bytes of hex, a cache lifetime of zero (a read of L2
+    /// on every request), or a staleness horizon at or below the cache lifetime.
     pub fn validate(&self) -> anyhow::Result<()> {
         let url = url::Url::parse(&self.rpc_url)
             .map_err(|e| anyhow::anyhow!("l2.rpc_url: `{}` is not a URL ({e})", self.rpc_url))?;
@@ -289,23 +259,39 @@ impl L2Config {
         if url.host().is_none() {
             anyhow::bail!("l2.rpc_url: `{}` has no host", self.rpc_url);
         }
-        if self.poll_secs < 1 {
-            anyhow::bail!("l2.poll_secs must be at least 1 (got {})", self.poll_secs);
+        self.enclave_registry_address()?;
+        if self.cache_secs < 1 {
+            anyhow::bail!("l2.cache_secs must be at least 1 (got {})", self.cache_secs);
         }
-        if self.max_stale_secs <= self.poll_secs {
+        if self.max_stale_secs <= self.cache_secs {
             anyhow::bail!(
-                "l2.max_stale_secs ({}) must be greater than l2.poll_secs ({}) — otherwise one \
-                 slow poll ages the snapshot out and every seal is refused",
+                "l2.max_stale_secs ({}) must be greater than l2.cache_secs ({}) — otherwise an \
+                 L2 outage makes every cached answer unusable the moment it is due for a re-read",
                 self.max_stale_secs,
-                self.poll_secs
+                self.cache_secs
             );
         }
         Ok(())
     }
 
-    /// The poll cadence.
-    pub fn poll(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.poll_secs)
+    /// The parsed `enclave_registry` address. Compared as bytes; an EIP-55 checksum is neither
+    /// required nor verified.
+    pub fn enclave_registry_address(&self) -> anyhow::Result<[u8; 20]> {
+        let entry = &self.enclave_registry;
+        let digits = entry
+            .strip_prefix("0x")
+            .or_else(|| entry.strip_prefix("0X"))
+            .unwrap_or(entry);
+        let bytes = hex::decode(digits)
+            .map_err(|e| anyhow::anyhow!("l2.enclave_registry: `{entry}` is not hex ({e})"))?;
+        bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("l2.enclave_registry: `{entry}` is not a 20-byte address"))
+    }
+
+    /// The cache lifetime.
+    pub fn cache_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.cache_secs)
     }
 
     /// The staleness horizon.
@@ -313,7 +299,7 @@ impl L2Config {
         std::time::Duration::from_secs(self.max_stale_secs)
     }
 
-    /// The boot wait for the first snapshot.
+    /// The boot wait for the first successful probe.
     pub fn boot_wait(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.boot_wait_secs)
     }
@@ -433,7 +419,7 @@ mod tests {
         #[serde(default)]
         fingerprint: FingerprintConfig,
         #[serde(default)]
-        attesters: AttestersConfig,
+        enclaves: EnclavesConfig,
         #[serde(default)]
         l2: Option<L2Config>,
         grpc: GrpcConfig,
@@ -495,85 +481,29 @@ mod tests {
         );
     }
 
-    /// `attesters { addresses = [...] }` parses hex with or without `0x`, in any case, and an
-    /// omitted section means NO attesters — a node that cannot name its attesters accepts no
-    /// seals rather than accepting everyone.
+    /// `enclaves { }` holds one switch, on unless written off; the retired attester list is a
+    /// load error rather than a silently ignored key.
     #[test]
-    fn hocon_attester_addresses() {
-        let src = r#"
-            grpc { listen = "0.0.0.0:1" }
-            attesters { addresses = [
-              "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf",
-              "2B5AD5C4795C026514F8317C7A215E218DCCD6CF",
-            ] }
-        "#;
-        let s: Sample = load_str(src).unwrap();
-        let parsed = s.attesters.addresses().expect("valid addresses");
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(
-            hex::encode(parsed[0]),
-            "7e5f4552091a69125d5dfcb7b8c2659029395bdf",
-            "0x stripped"
-        );
-        assert_eq!(
-            hex::encode(parsed[1]),
-            "2b5ad5c4795c026514f8317c7a215e218dccd6cf",
-            "case-insensitive"
-        );
-
+    fn hocon_enclaves_section() {
         let none: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap();
         assert!(
-            none.attesters.addresses.is_empty(),
-            "no section ⇒ no attesters"
+            none.enclaves.authenticate,
+            "authenticated unless switched off"
         );
-        assert!(none.attesters.addresses().unwrap().is_empty());
-    }
-
-    /// A malformed or repeated address is a config error naming the offending entry — at
-    /// startup, not at the first refused seal.
-    #[test]
-    fn bad_attester_addresses_are_errors() {
-        let cases = [
-            (
-                r#"["0xzz5f4552091a69125d5dfcb7b8c2659029395bdf"]"#,
-                "not hex",
-            ),
-            (
-                r#"["0x7e5f4552091a69125d5dfcb7b8c2659029395b"]"#,
-                "not a 20-byte address",
-            ),
-            (
-                r#"["0x7e5f4552091a69125d5dfcb7b8c2659029395bdfaa"]"#,
-                "not a 20-byte address",
-            ),
-            (
-                r#"["0x7e5f4552091a69125d5dfcb7b8c2659029395bdf", "7E5F4552091A69125D5DFCB7B8C2659029395BDF"]"#,
-                "listed twice",
-            ),
-        ];
-        for (addresses, expected) in cases {
-            let src = format!(
-                r#"grpc {{ listen = "0.0.0.0:1" }}, attesters {{ addresses = {addresses} }}"#
-            );
-            let s: Sample = load_str(&src).unwrap();
-            let err = s
-                .attesters
-                .addresses()
-                .expect_err("must reject")
-                .to_string();
-            assert!(
-                err.contains("attesters.addresses"),
-                "error should name the key, got: {err}"
-            );
-            assert!(
-                err.contains(expected),
-                "error should say `{expected}`, got: {err}"
-            );
-        }
+        let off: Sample =
+            load_str(r#"grpc { listen = "0.0.0.0:1" }, enclaves { authenticate = false }"#)
+                .unwrap();
+        assert!(!off.enclaves.authenticate);
+        let err = load_str::<Sample>(
+            r#"grpc { listen = "0.0.0.0:1" }, enclaves { addresses = ["0x7e5f4552091a69125d5dfcb7b8c2659029395bdf"] }"#,
+        )
+        .expect_err("there is no config-listed source")
+        .to_string();
+        assert!(err.contains("addresses"), "names the key: {err}");
     }
 
     /// `l2 { }` parses, defaults every knob but `rpc_url`, and is ABSENT unless written —
-    /// its presence is what selects the L2 attester source.
+    /// its presence is what selects the L2 enclave source.
     #[test]
     fn hocon_l2_section() {
         let s: Sample =
@@ -581,24 +511,29 @@ mod tests {
                 .unwrap();
         let l2 = s.l2.expect("the section is present");
         assert_eq!(l2.rpc_url, "http://127.0.0.1:8546");
-        assert_eq!(l2.poll_secs, 5);
+        assert_eq!(
+            l2.enclave_registry_address().expect("default address"),
+            [0x52, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02]
+        );
+        assert_eq!(l2.cache_secs, 5);
         assert_eq!(l2.max_stale_secs, 600);
         assert_eq!(l2.boot_wait_secs, 30);
-        assert_eq!(l2.poll(), std::time::Duration::from_secs(5));
+        assert_eq!(l2.cache_ttl(), std::time::Duration::from_secs(5));
         assert_eq!(l2.max_stale(), std::time::Duration::from_secs(600));
         assert_eq!(l2.boot_wait(), std::time::Duration::from_secs(30));
         l2.validate().expect("the default shape is valid");
 
         let overridden: Sample = load_str(
             r#"grpc { listen = "0.0.0.0:1" }
-               l2 { rpc_url = "https://l2.example.net/rpc", poll_secs = 2, max_stale_secs = 60, boot_wait_secs = 5 }"#,
+               l2 { rpc_url = "https://l2.example.net/rpc", enclave_registry = "0xA7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7", cache_secs = 2, max_stale_secs = 60, boot_wait_secs = 5 }"#,
         )
         .unwrap();
         let l2 = overridden.l2.expect("present");
         assert_eq!(
-            (l2.poll_secs, l2.max_stale_secs, l2.boot_wait_secs),
+            (l2.cache_secs, l2.max_stale_secs, l2.boot_wait_secs),
             (2, 60, 5)
         );
+        assert_eq!(l2.enclave_registry_address().expect("valid"), [0xA7; 20]);
         l2.validate().expect("valid");
 
         let none: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap();
@@ -606,7 +541,7 @@ mod tests {
     }
 
     /// Every rejected `l2 { }` shape names the key it rejected — at load, not at the first
-    /// poll.
+    /// request.
     #[test]
     fn bad_l2_settings_are_errors() {
         let cases = [
@@ -614,16 +549,24 @@ mod tests {
             (r#"rpc_url = "127.0.0.1:8546""#, "l2.rpc_url"),
             (r#"rpc_url = "http://""#, "l2.rpc_url"),
             (
-                r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 0"#,
-                "l2.poll_secs",
+                r#"rpc_url = "http://127.0.0.1:8546", cache_secs = 0"#,
+                "l2.cache_secs",
             ),
             (
-                r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 60, max_stale_secs = 60"#,
+                r#"rpc_url = "http://127.0.0.1:8546", cache_secs = 60, max_stale_secs = 60"#,
                 "l2.max_stale_secs",
             ),
             (
-                r#"rpc_url = "http://127.0.0.1:8546", poll_secs = 60, max_stale_secs = 30"#,
+                r#"rpc_url = "http://127.0.0.1:8546", cache_secs = 60, max_stale_secs = 30"#,
                 "l2.max_stale_secs",
+            ),
+            (
+                r#"rpc_url = "http://127.0.0.1:8546", enclave_registry = "0x52""#,
+                "l2.enclave_registry",
+            ),
+            (
+                r#"rpc_url = "http://127.0.0.1:8546", enclave_registry = "nothex""#,
+                "l2.enclave_registry",
             ),
         ];
         for (body, expected) in cases {
@@ -642,16 +585,17 @@ mod tests {
     }
 
     /// An unknown key inside `l2 { }` is refused (`deny_unknown_fields`) — a mistyped knob
-    /// must not silently keep its default.
+    /// must not silently keep its default, and the retired `poll_secs` (the attester-snapshot
+    /// cadence) must not be read as if it still meant something.
     #[test]
     fn an_unknown_l2_key_is_refused() {
         let err = load_str::<Sample>(
-            r#"grpc { listen = "0.0.0.0:1" }, l2 { rpc_url = "http://127.0.0.1:8546", pol_secs = 2 }"#,
+            r#"grpc { listen = "0.0.0.0:1" }, l2 { rpc_url = "http://127.0.0.1:8546", poll_secs = 2 }"#,
         )
         .expect_err("must reject")
         .to_string();
         assert!(
-            err.contains("pol_secs"),
+            err.contains("poll_secs"),
             "the error names the offending key, got: {err}"
         );
     }
@@ -673,12 +617,8 @@ mod tests {
             ["dbc", "aba"]
         );
         assert!(
-            AttestersConfig::default().addresses.is_empty(),
-            "no attesters unless configured"
-        );
-        assert!(
-            AttestersConfig::default().authenticate,
-            "seals are authenticated unless switched off"
+            EnclavesConfig::default().authenticate,
+            "claims and seals are authenticated unless switched off"
         );
         assert_eq!(LogConfig::default().level, "info");
     }

@@ -58,12 +58,19 @@ pub enum FpError {
     /// A claim/seal was rejected or could not be finalized by consensus.
     #[error("dedup rejected: {0}")]
     DedupRejected(String),
-    /// The request did not authenticate as a trusted attester: its signature recovered no
-    /// signer, recovered an address other than the one it declared, or recovered an address
-    /// this deployment does not hold as active. An authorisation failure, not a bad argument —
-    /// the request is well-formed, it simply is not allowed to seal.
-    #[error("attester rejected: {0}")]
-    AttesterRejected(String),
+    /// The request did not authenticate as an active enclave of the attester it declares: its
+    /// signature does not verify under `enclave_pk`, L2 holds no deployment for that key, the
+    /// deployment is not active, or it belongs to another attester. An authorisation failure,
+    /// not a bad argument — the request is well-formed, it simply is not allowed to claim or
+    /// seal.
+    #[error("enclave rejected: {0}")]
+    EnclaveRejected(String),
+    /// The request's enclave could not be checked: this node has no current view of L2's
+    /// `EnclaveRegistry`. Retryable, and deliberately NOT a permission failure — a producer
+    /// treats `PERMISSION_DENIED` as final, and this node's own outage is no verdict on the
+    /// request.
+    #[error("enclave registry unavailable: {0}")]
+    EnclaveRegistryUnavailable(String),
     /// An unexpected internal failure.
     #[error("internal error: {0}")]
     Internal(String),
@@ -176,11 +183,20 @@ pub fn fp_error_to_status(err: FpError) -> Status {
                 _unknown_fields: Default::default(),
             },
         ),
-        FpError::AttesterRejected(_) => build_status(
+        FpError::EnclaveRejected(_) => build_status(
             Code::PermissionDenied,
             &msg,
-            "AttesterRejectedError",
-            &errpb::AttesterRejectedError {
+            "EnclaveRejectedError",
+            &errpb::EnclaveRejectedError {
+                reason: m(),
+                _unknown_fields: Default::default(),
+            },
+        ),
+        FpError::EnclaveRegistryUnavailable(_) => build_status(
+            Code::Unavailable,
+            &msg,
+            "EnclaveRegistryUnavailableError",
+            &errpb::EnclaveRegistryUnavailableError {
                 reason: m(),
                 _unknown_fields: Default::default(),
             },
@@ -223,9 +239,10 @@ mod tests {
             (FpError::DedupNotConfigured, Code::FailedPrecondition),
             (FpError::DedupOverloaded, Code::ResourceExhausted),
             (FpError::DedupRejected("x".into()), Code::Aborted),
+            (FpError::EnclaveRejected("x".into()), Code::PermissionDenied),
             (
-                FpError::AttesterRejected("x".into()),
-                Code::PermissionDenied,
+                FpError::EnclaveRegistryUnavailable("x".into()),
+                Code::Unavailable,
             ),
             (FpError::Internal("x".into()), Code::Internal),
         ];
