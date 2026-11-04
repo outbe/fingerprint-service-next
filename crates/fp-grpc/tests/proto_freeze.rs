@@ -24,6 +24,10 @@ const FROZEN: &[(&str, &str)] = &[
         "net/pso/transaction_fingerprinting/common/v1/currency.proto",
         "93c06983130a673b0f0921a246226d928cb32bba0e92c6b42bdc0afd60ec348d",
     ),
+    // Re-pinned (3), 2026-11-04, for the settlement day (RFC-0019): NEW
+    // `ConsensusClockUnavailableError { message }` (`UNAVAILABLE` — the node has applied no
+    // block since it started, so it cannot yet judge a claim's key epoch; retryable, never a
+    // verdict). Additive.
     // Re-pinned (2), 2026-10-20, for enclave-key authentication: `AttesterRejectedError`
     // becomes `EnclaveRejectedError { reason }` (`PERMISSION_DENIED` — the signature does not
     // verify, or the key is not an active deployment of the declared attester), and NEW
@@ -33,7 +37,7 @@ const FROZEN: &[(&str, &str)] = &[
     // (1): the seal-time attester check's `AttesterRejectedError`, now gone.
     (
         "net/pso/transaction_fingerprinting/common/v1/errors.proto",
-        "fe3afc14382d4a56c986f85889b7c6e49bdbf1cfd3e0c0696f6e2b82eb0b036a",
+        "99f7461f043ea109eb205419b8798571e686b2aa03d8c3a206361d7c04ae1325",
     ),
     (
         "net/pso/transaction_fingerprinting/common/v1/money.proto",
@@ -167,9 +171,27 @@ const FROZEN: &[(&str, &str)] = &[
     //   * The header, the response comments and the service docs say who signs and what an
     //     `UNAVAILABLE` from the registry means. `GetSealedBatchResponse.attester` is now the
     //     attester L2 records for the enclave that signed, not a recovered address.
+    //
+    // Re-pinned (9), 2026-11-04: the settlement day (RFC-0019) — the service states
+    // transaction facts only. A hard cutover with the BDP, L2 and the attester library.
+    //   * `SealBatchResponse.worldwide_day` (4) and `GetSealedBatchResponse.worldwide_day` (8)
+    //     REMOVED and reserved (number and name): the day derived from when the seal applied.
+    //   * `handle_sig` is over the `"bdp-fs-handle-v4"` message — the `v3` fields without the
+    //     day, the epoch last — and is made with the POOL epoch's attestation key, and
+    //     `epoch_entry` is that epoch's entry. A new seal into a pool past its retention is
+    //     refused (`ABORTED`), as the `SealBatch` doc now says.
+    //   * `SealBatchResponse.fs_epoch` (3) and `GetSealedBatchResponse.fs_epoch` (7) REMOVED
+    //     and reserved (number and name): with the signing epoch always the requested pool,
+    //     they only echoed the request. The certificate carries no epoch of its own.
+    //   * NEW `ComputeBatchFingerprintResponse.ItemFingerprint.ClaimRefusal` enum and `refusal`
+    //     (23): an epoch the claim rule refuses (past retention, or ahead of the clock)
+    //     refuses its own items, each without a fingerprint, and the page's other epochs are
+    //     claimed — instead of the whole page failing.
+    //   * `ComputeBatchFingerprint` documents `UNAVAILABLE` (`ConsensusClockUnavailableError`)
+    //     for a node that has applied no block since it started.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "72c4f4e860fd71cf574ebbc2f30faab3766b21bb8bef8b2c41b6dbf20b6714ba",
+        "48e53f0213e727481cbdaf616615cf7f1f651a67c8f51d3e01dcb15e322df5b6",
     ),
 ];
 

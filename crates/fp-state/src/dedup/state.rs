@@ -512,6 +512,38 @@ impl FixedSize for BucketMeta {
 /// outlives its seal bucket.
 pub const FUTURE_EPOCH_SLACK: u32 = 1;
 
+/// Whether the claim rule refuses a claim into `fs_epoch` on `current_day` (the applying block's
+/// genesis-relative day), and why — the two epoch bounds [`DedupState::apply_claim_batch`]
+/// enforces, as a pure function so a read can answer the same question the apply does:
+///
+/// * [`ClaimRefusal::EpochExpired`] — past retention (`current_day > 7e + 27`);
+/// * [`ClaimRefusal::EpochAhead`] — beyond `epoch_of(current_day) + FUTURE_EPOCH_SLACK`.
+///
+/// `None` is "claimable on this day". The rule is per epoch, never per record: a page's other
+/// epochs are judged on their own.
+pub fn claim_refusal(fs_epoch: u32, current_day: u64) -> Option<ClaimRefusal> {
+    if is_expired(fs_epoch, current_day) {
+        Some(ClaimRefusal::EpochExpired)
+    } else if fs_epoch > epoch_of_day(current_day).saturating_add(FUTURE_EPOCH_SLACK) {
+        Some(ClaimRefusal::EpochAhead)
+    } else {
+        None
+    }
+}
+
+/// The claim read's answer for `fs_epoch` given the day of the last block a node applied
+/// (`None` until its first block applies after boot): [`claim_refusal`] on that day, or
+/// [`ClaimCheck::NoAppliedDay`] when there is no day to judge on. Kept beside the rule so the
+/// read cannot drift into reporting "claimable" for a node that has not judged anything yet.
+pub fn claim_check(fs_epoch: u32, applied_day: Option<u64>) -> ClaimCheck {
+    match applied_day {
+        None => ClaimCheck::NoAppliedDay,
+        Some(day) => {
+            claim_refusal(fs_epoch, day).map_or(ClaimCheck::Claimable, ClaimCheck::Refused)
+        }
+    }
+}
+
 /// Freezer tuning + the partition-name prefix. Defaults are production-reasonable.
 #[derive(Clone, Debug)]
 pub struct DedupConfig {
@@ -566,11 +598,11 @@ impl DedupConfig {
 // The per-entry claim verdict, the per-fingerprint outcome, and the sealed-batch handle
 // are caller-facing vocabulary; they moved to `fp_types::dedup` (Phase 6) and are
 // re-exported at their pre-move paths here.
-pub use fp_types::dedup::{ClaimOutcome, ClaimStatus, SealHandle};
+pub use fp_types::dedup::{ClaimCheck, ClaimOutcome, ClaimRefusal, ClaimStatus, SealHandle};
 
 /// What a successfully-applied command produced.
 ///
-/// `Sealed` is the big variant (a `SealRecord` is fixed-width and now carries the 148-byte
+/// `Sealed` is the big variant (a `SealRecord` is fixed-width and now carries the 144-byte
 /// certificate slot), which `clippy::large_enum_variant` notices. Boxing it is refused
 /// deliberately: this value is produced once per applied command and moved a couple of times
 /// into a waiter's oneshot, so the box would buy a smaller discriminant at the cost of an
@@ -1056,30 +1088,33 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         height: u64,
         current_day: u64,
     ) -> Result<(Self, ApplyResult), ApplyFailure<Self>> {
-        if is_expired(fs_epoch, current_day) {
-            return Err(ApplyFailure::Rejected(
-                self,
-                DedupError::ClaimEpochExpired {
-                    fs_epoch,
-                    current_day,
-                },
-            ));
-        }
-        // The future bound (`docs/consensus-time.md` §7): a batch is fingerprinted after it
-        // settles, so an honest `fs_epoch` never exceeds the applying block's epoch + the
-        // one-epoch slack (a settlement landing just past a boundary a hair before the
-        // chain's clock crosses it). Unbounded, a future-dated claim would open a bucket
-        // whose retention outlives its seal bucket.
-        let max_epoch = epoch_of_day(current_day).saturating_add(FUTURE_EPOCH_SLACK);
-        if fs_epoch > max_epoch {
-            return Err(ApplyFailure::Rejected(
-                self,
-                DedupError::ClaimEpochFuture {
-                    fs_epoch,
-                    max_epoch,
-                    current_day,
-                },
-            ));
+        // The two epoch bounds ([`claim_refusal`]). The future bound
+        // (`docs/consensus-time.md` §7): a batch is fingerprinted after it settles, so an
+        // honest `fs_epoch` never exceeds the applying block's epoch + the one-epoch slack (a
+        // settlement landing just past a boundary a hair before the chain's clock crosses it).
+        // Unbounded, a future-dated claim would open a bucket whose retention outlives its
+        // seal bucket.
+        match claim_refusal(fs_epoch, current_day) {
+            None => {}
+            Some(ClaimRefusal::EpochExpired) => {
+                return Err(ApplyFailure::Rejected(
+                    self,
+                    DedupError::ClaimEpochExpired {
+                        fs_epoch,
+                        current_day,
+                    },
+                ))
+            }
+            Some(ClaimRefusal::EpochAhead) => {
+                return Err(ApplyFailure::Rejected(
+                    self,
+                    DedupError::ClaimEpochFuture {
+                        fs_epoch,
+                        max_epoch: epoch_of_day(current_day).saturating_add(FUTURE_EPOCH_SLACK),
+                        current_day,
+                    },
+                ))
+            }
         }
         try_apply!(self, self.open_claim_bucket(fs_epoch).await);
 
@@ -1233,15 +1268,21 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
     /// keeping the count binding's observable behavior), the [`seal_count_binding`] (check 3 —
     /// `declared == n_claims(ctx, fs_epoch)`) and the fold binding (check 4).
     ///
-    /// The cut record also carries the four facts the committee later **signs** into the
-    /// attempt's handle: `fs_epoch`, the pool the seal names and the sum binding just established
-    /// the batch against (a cursor is sealed once per pool it holds), `worldwide_day`, this
-    /// block's consensus day, and the `attester`/`seal_id` pair the front door established by
-    /// verifying the request's enclave signature and finding the enclave an active deployment
-    /// of that attester (a request that failed that check never becomes a command). All four are recorded rather than recomputed
-    /// at response time, so a replayed `Seal` returns the committee's ORIGINAL statement — and so
-    /// the certificate a later [`Self::apply_certify`] attaches is about exactly those
-    /// established facts, whichever node produced it and whichever node serves it afterwards.
+    /// A new attempt at a pool whose epoch is past its retention on this block's day is refused
+    /// first ([`DedupError::SealEpochExpired`]): the pool is certified under its own epoch's
+    /// attestation key, which is erased with the epoch, so a pool the service can no longer claim
+    /// into cannot be sealed either.
+    ///
+    /// The cut record also carries the facts the committee later **signs** into the
+    /// attempt's handle besides its count and fold: `fs_epoch`, the pool the seal names and the
+    /// sum binding just established the batch against (a cursor is sealed once per pool it
+    /// holds, and the pool's epoch key certifies it), and the `attester`/`seal_id` pair the
+    /// front door established by verifying the request's enclave signature and finding the
+    /// enclave an active deployment of that attester (a request that failed that check never
+    /// becomes a command). All three are recorded rather than recomputed at response time, so a
+    /// replayed `Seal` returns the committee's ORIGINAL statement — and so the certificate a
+    /// later [`Self::apply_certify`] attaches is about exactly those established facts,
+    /// whichever node produced it and whichever node serves it afterwards.
     ///
     /// **Two records per attempt's write.** The attempt's own record, keyed by
     /// `(ctx, fs_epoch, seal_id)`, and the pool **head**, keyed by `(ctx, fs_epoch)`: a copy of
@@ -1260,7 +1301,6 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         seal_id: [u8; 32],
         height: u64,
         current_day: u64,
-        block_secs: u64,
     ) -> Result<(Self, ApplyResult), ApplyFailure<Self>> {
         let head = try_apply!(self, self.seal_lookup(&ctx, fs_epoch).await);
         let attempt = try_apply!(self, self.attempt_lookup(&ctx, fs_epoch, &seal_id).await);
@@ -1307,7 +1347,18 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
                 }
             }
         }
-        // A new attempt. The two bindings — pure decisions in `super::decision` (see their
+        // A new attempt, at a pool whose key still exists: past retention the pool's
+        // attestation key is erased, so no certificate could ever be made for it.
+        if is_expired(fs_epoch, current_day) {
+            return Err(ApplyFailure::Rejected(
+                self,
+                DedupError::SealEpochExpired {
+                    fs_epoch,
+                    current_day,
+                },
+            ));
+        }
+        // The two bindings — pure decisions in `super::decision` (see their
         // rustdoc for the fail-closed rationale); this only feeds them the cursor's live
         // per-epoch pools. Not reached by the idempotent-replay arm above, so a re-delivered
         // `Seal` stays a no-op even after its claim buckets evict. Sum binding first: an
@@ -1343,15 +1394,10 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
             // The attempt's `h_propose`: its snapshot of the pool is pinned at this height.
             applied_height: height,
             fs_epoch,
-            // The network day the batch is dated to on the wire: the `YYYYMMDD` date of the
-            // applying block's consensus instant under the overlap rule
-            // (`fp_canonical::worldwide_day`), not the genesis-relative index that keys the
-            // buckets. Signed into the handle.
-            worldwide_day: fp_canonical::worldwide_day(block_secs),
             attester,
             seal_id,
             // No certificate yet, and none is possible here: the committee signs a message that
-            // binds this very record's count, fold and day, so the signature can only be
+            // binds this very record's count, fold and pool epoch, so the signature can only be
             // gathered after this apply. `Certify` attaches it.
             certificate: None,
             // A request proposes; it does not freeze the pool. Only settlement (`ConfirmSeal`,
@@ -1961,7 +2007,6 @@ mod tests {
             seal_id: [u8; 32],
             height: u64,
             current_day: u64,
-            block_secs: u64,
         ) -> Result<ApplyResult, ApplyError> {
             let store = self.take();
             rebind!(
@@ -1975,8 +2020,7 @@ mod tests {
                         attester,
                         seal_id,
                         height,
-                        current_day,
-                        block_secs
+                        current_day
                     )
                     .await
             )
@@ -2097,7 +2141,6 @@ mod tests {
             SEAL_ID,
             height,
             day_at(height),
-            height,
         )
         .await
     }
@@ -2217,7 +2260,7 @@ mod tests {
             ] {
                 assert!(
                     matches!(
-                        s.apply_seal(ctx(7), 0, 2, declared, ATTESTER, SEAL_ID, 2, day_at(2), 2)
+                        s.apply_seal(ctx(7), 0, 2, declared, ATTESTER, SEAL_ID, 2, day_at(2))
                             .await,
                         Err(ApplyError::Rejected(DedupError::SealFoldMismatch { .. }))
                     ),
@@ -2235,8 +2278,7 @@ mod tests {
                         ATTESTER,
                         SEAL_ID,
                         2,
-                        day_at(2),
-                        2
+                        day_at(2)
                     )
                     .await,
                     Ok(ApplyResult::Sealed(_))
@@ -2282,8 +2324,7 @@ mod tests {
                         ATTESTER,
                         SEAL_ID,
                         3,
-                        day_at(3),
-                        3
+                        day_at(3)
                     )
                     .await,
                     Ok(ApplyResult::Sealed(_))
@@ -2319,8 +2360,7 @@ mod tests {
                         ATTESTER,
                         SEAL_ID,
                         2,
-                        day_at(2),
-                        2
+                        day_at(2)
                     )
                     .await,
                     Err(ApplyError::Rejected(DedupError::SealFoldMismatch { .. }))
@@ -2668,6 +2708,95 @@ mod tests {
         });
     }
 
+    /// The pure rule the claim apply enforces, as a read answers it: on day `d` an epoch is
+    /// claimable from the last one still retained (`7e + 27 ≥ d`) through
+    /// `epoch_of(d) + FUTURE_EPOCH_SLACK`, expired below that range and ahead above it — and
+    /// the apply refuses exactly the epochs the function names, with the matching rejection.
+    /// The read's [`claim_check`] answers with the same rule, and with no day as an answer of
+    /// its own.
+    #[test]
+    fn claim_refusal_is_the_rule_the_apply_enforces() {
+        // Day 28 is epoch 4: epoch 0 expired at the end of day 27, epoch 5 is the slack edge.
+        assert_eq!(claim_refusal(0, 27), None, "the last retained day");
+        assert_eq!(claim_refusal(0, 28), Some(ClaimRefusal::EpochExpired));
+        assert_eq!(claim_refusal(1, 28), None);
+        assert_eq!(claim_refusal(4, 28), None, "the applying block's own epoch");
+        assert_eq!(claim_refusal(5, 28), None, "one epoch of slack");
+        assert_eq!(claim_refusal(6, 28), Some(ClaimRefusal::EpochAhead));
+        assert_eq!(claim_refusal(u32::MAX, 28), Some(ClaimRefusal::EpochAhead));
+        assert_eq!(
+            claim_check(0, None),
+            ClaimCheck::NoAppliedDay,
+            "no applied day is not \"claimable\""
+        );
+        assert_eq!(claim_check(0, Some(27)), ClaimCheck::Claimable);
+        assert_eq!(
+            claim_check(0, Some(28)),
+            ClaimCheck::Refused(ClaimRefusal::EpochExpired)
+        );
+        assert_eq!(
+            claim_check(6, Some(28)),
+            ClaimCheck::Refused(ClaimRefusal::EpochAhead)
+        );
+
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context, "crf").await;
+            for (fs_epoch, f) in [(0u32, 1u8), (1, 2), (5, 3), (6, 4)] {
+                let got = s
+                    .apply_claim_batch(fs_epoch, entries(&[(f, 7)]), f as u64, 28)
+                    .await;
+                let refused = match &got {
+                    Err(ApplyError::Rejected(d)) => d.claim_refusal().map(|(e, r)| {
+                        assert_eq!(e, fs_epoch, "the rejection names the refused epoch");
+                        r
+                    }),
+                    _ => None,
+                };
+                assert_eq!(
+                    refused,
+                    claim_refusal(fs_epoch, 28),
+                    "epoch {fs_epoch}: the apply and the read agree ({got:?})"
+                );
+            }
+        });
+    }
+
+    // A NEW seal at a pool past retention is refused before any binding runs, even though the
+    // pool's claims are still sitting in an un-evicted bucket: the pool's attestation key is
+    // erased with its epoch, so no certificate could ever be made for the attempt. A replay of
+    // an attempt proposed while the pool was live stays an idempotent no-op.
+    #[test]
+    fn seal_into_an_expired_pool_is_refused() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut s = fresh(context, "sxp").await;
+            s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1))
+                .await
+                .unwrap();
+            let fold = fold_of(&[(1, 7)]);
+            // Proposed on day 27, the pool's last retained day.
+            let proposed = s
+                .apply_seal(ctx(7), 0, 1, fold, ATTESTER, SEAL_ID, 2, 27)
+                .await
+                .expect("a live pool seals");
+            // Day 28: the same attempt replays…
+            assert_eq!(
+                s.apply_seal(ctx(7), 0, 1, fold, ATTESTER, SEAL_ID, 3, 28)
+                    .await
+                    .unwrap(),
+                proposed
+            );
+            // …and a new attempt is refused.
+            assert!(matches!(
+                s.apply_seal(ctx(7), 0, 1, fold, ATTESTER, [0x5E; 32], 4, 28)
+                    .await,
+                Err(ApplyError::Rejected(DedupError::SealEpochExpired {
+                    fs_epoch: 0,
+                    current_day: 28,
+                }))
+            ));
+        });
+    }
+
     // Multi-bucket atomicity: three live fs-epochs all recover to the same committed point.
     #[test]
     fn every_live_bucket_recovers_together() {
@@ -2741,7 +2870,7 @@ mod tests {
             // record now holds only established facts, so equivocation is detected on those: the
             // fold and the count.
             let err = s
-                .apply_seal(ctx(7), 0, 1, [9; 32], ATTESTER, SEAL_ID, 4, day_at(4), 4)
+                .apply_seal(ctx(7), 0, 1, [9; 32], ATTESTER, SEAL_ID, 4, day_at(4))
                 .await
                 .unwrap_err();
             assert!(
@@ -2821,7 +2950,7 @@ mod tests {
             {
                 let mut s = fresh(context.child("us1"), "us").await;
                 s.apply_claim_batch(0, entries(&[(1, 7)]), 1, day_at(1)).await.unwrap();
-                s.apply_seal(ctx(7), 0, 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, 2, day_at(2), 2).await.unwrap();
+                s.apply_seal(ctx(7), 0, 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, 2, day_at(2)).await.unwrap();
                 s.apply_claim_batch(0, entries(&[(2, 9)]), 3, day_at(3)).await.unwrap();
                 s.sync().await.unwrap();
                 // Simulate the pre-Phase-7 store: the durable state has everything EXCEPT a
@@ -2863,7 +2992,7 @@ mod tests {
             // invisible, so there is nothing to recompute from — the idempotent arm answering from
             // the seal store is exactly the point.
             let replay =
-                s.apply_seal(ctx(7), 0, 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, 7, day_at(7), 7).await.unwrap();
+                s.apply_seal(ctx(7), 0, 1, fold_of(&[(1, 7)]), ATTESTER, SEAL_ID, 7, day_at(7)).await.unwrap();
             assert!(matches!(replay, ApplyResult::Sealed(SealHandle { record, .. }) if record.count == 1));
 
             // Unsoundness is durable: sync never commits the partial map as authoritative,
@@ -3551,13 +3680,13 @@ mod tests {
                 .unwrap();
             let fold = fold_of(&[(1, 7)]);
             let first = s
-                .apply_seal(ctx(7), 0, 1, fold, ATTESTER, SEAL_ID, 2, day_at(2), 2)
+                .apply_seal(ctx(7), 0, 1, fold, ATTESTER, SEAL_ID, 2, day_at(2))
                 .await
                 .unwrap();
 
             // Same everything ⇒ the original record, unchanged (the honest retry).
             let replay = s
-                .apply_seal(ctx(7), 0, 1, fold, ATTESTER, SEAL_ID, 3, day_at(3), 3)
+                .apply_seal(ctx(7), 0, 1, fold, ATTESTER, SEAL_ID, 3, day_at(3))
                 .await
                 .unwrap();
             assert_eq!(replay, first, "the identical tuple is idempotent");
@@ -3565,7 +3694,7 @@ mod tests {
             // A different attester, under the same attempt id or a fresh one.
             for (id, h) in [(SEAL_ID, 4), ([0x12; 32], 5)] {
                 let other_attester = s
-                    .apply_seal(ctx(7), 0, 1, fold, [0xB0; 20], id, h, day_at(h), h)
+                    .apply_seal(ctx(7), 0, 1, fold, [0xB0; 20], id, h, day_at(h))
                     .await
                     .unwrap_err();
                 assert!(
@@ -3580,7 +3709,7 @@ mod tests {
             // A different attempt id under the same attester, once the pool is confirmed.
             s.confirm(ctx(7), 0).await;
             let other_id = s
-                .apply_seal(ctx(7), 0, 1, fold, ATTESTER, [0x11; 32], 6, day_at(6), 6)
+                .apply_seal(ctx(7), 0, 1, fold, ATTESTER, [0x11; 32], 6, day_at(6))
                 .await
                 .unwrap_err();
             assert!(
@@ -3599,14 +3728,12 @@ mod tests {
     }
 
     // The record carries the facts the committee SIGNS into the seal handle: the fs-epoch
-    // of the single live pool the sum binding established, the applying block's instant as
-    // the network's YYYYMMDD day, and the attester/attempt pair the front door verified before submitting. The epoch and
-    // the day are not declared by the caller — `FsCommand::Seal` carries neither —
-    // which is what lets the enclave certify a day the committee stated rather than one an
-    // untrusted host chose. Claims here land in epoch 1, so a record that echoed some default
-    // (or the seal bucket's own epoch) would fail.
+    // of the single live pool the sum binding established, and the attester/attempt pair the
+    // front door verified before submitting — and nothing derived from when the seal applied
+    // (RFC-0019: no day). Claims here land in epoch 1 and the seal applies on day 9 (epoch 1),
+    // so a record that echoed some default, or the seal bucket's own epoch, would fail.
     #[test]
-    fn seal_record_carries_the_pool_epoch_and_the_block_day() {
+    fn seal_record_carries_the_pool_epoch_and_no_day() {
         deterministic::Runner::default().start(|context| async move {
             let mut s = fresh(context.child("a"), "sd").await;
             s.apply_claim_batch(1, entries(&[(1, 7)]), 1, day_at(1))
@@ -3623,7 +3750,6 @@ mod tests {
                     SEAL_ID,
                     seal_secs,
                     day_at(seal_secs),
-                    seal_secs,
                 )
                 .await
                 .unwrap();
@@ -3633,10 +3759,6 @@ mod tests {
             assert_eq!(
                 handle.record.fs_epoch, 1,
                 "the epoch the claims were made under"
-            );
-            assert_eq!(
-                handle.record.worldwide_day, 19_700_110,
-                "the applying block's instant (9 days after the Unix epoch) as a YYYYMMDD day"
             );
             assert_eq!(handle.record.applied_height, seal_secs);
             // The command's attester pair is recorded verbatim — the front door verified it, so
@@ -3648,7 +3770,7 @@ mod tests {
             assert_eq!(handle.record.seal_id, SEAL_ID, "the signed attempt id");
 
             // A replay on a LATER day returns the ORIGINAL statement, so a retried seal
-            // answers over the identical message rather than dating the batch to the retry.
+            // answers over the identical message.
             let later = 11 * SECS_PER_DAY;
             let replay = s
                 .apply_seal(
@@ -3660,7 +3782,6 @@ mod tests {
                     SEAL_ID,
                     later,
                     day_at(later),
-                    later,
                 )
                 .await
                 .unwrap();
@@ -3669,7 +3790,7 @@ mod tests {
             };
             assert_eq!(
                 replayed.record, handle.record,
-                "a replay must not re-date the batch"
+                "a replay returns the original record"
             );
         });
     }
@@ -3754,7 +3875,7 @@ mod tests {
             // reports the NAMED pool's count.
             for bad in [6u64, 4] {
                 let err = s
-                    .apply_seal(ctx(7), 0, bad, [0; 32], ATTESTER, SEAL_ID, 3, day_at(3), 3)
+                    .apply_seal(ctx(7), 0, bad, [0; 32], ATTESTER, SEAL_ID, 3, day_at(3))
                     .await
                     .unwrap_err();
                 assert!(
@@ -3763,7 +3884,7 @@ mod tests {
                 );
             }
             // A pool the cursor does not hold is refused as an empty pool, not found elsewhere.
-            let err = s.apply_seal(ctx(7), 2, 2, [0; 32], ATTESTER, SEAL_ID, 3, day_at(3), 3).await.unwrap_err();
+            let err = s.apply_seal(ctx(7), 2, 2, [0; 32], ATTESTER, SEAL_ID, 3, day_at(3)).await.unwrap_err();
             assert!(
                 matches!(err, ApplyError::Rejected(DedupError::SealCountMismatch { counted: 0, .. })),
                 "an absent pool must reject, got {err:?}"
@@ -3771,12 +3892,12 @@ mod tests {
 
             // Each pool seals on its own facts, under its own seal id.
             let e0 = s
-                .apply_seal(ctx(7), 0, 2, fold_of(&[(1, 7), (2, 7)]), ATTESTER, SEAL_ID, 4, day_at(4), 4)
+                .apply_seal(ctx(7), 0, 2, fold_of(&[(1, 7), (2, 7)]), ATTESTER, SEAL_ID, 4, day_at(4))
                 .await
                 .unwrap();
             assert!(matches!(e0, ApplyResult::Sealed(SealHandle { record, .. }) if record.count == 2 && record.fs_epoch == 0));
             let e1 = s
-                .apply_seal(ctx(7), 1, 4, fold_of(&[(3, 7), (4, 7), (5, 7), (6, 7)]), ATTESTER, [0x5E; 32], 5, day_at(5), 5)
+                .apply_seal(ctx(7), 1, 4, fold_of(&[(3, 7), (4, 7), (5, 7), (6, 7)]), ATTESTER, [0x5E; 32], 5, day_at(5))
                 .await
                 .unwrap();
             assert!(matches!(e1, ApplyResult::Sealed(SealHandle { record, .. }) if record.count == 4 && record.fs_epoch == 1));
@@ -3808,8 +3929,9 @@ mod tests {
     }
 
     // The per-`(ctx, fs_epoch)` pool is bucket-scoped: it is dropped with the claim
-    // bucket on eviction, so a FIRST seal against an evicted batch's stale count is
-    // rejected (`counted == 0`) — the scoping property a state-level pool would break.
+    // bucket on eviction, and a FIRST seal against an evicted batch is refused. The pool's
+    // epoch is past retention by then, so the refusal is `SealEpochExpired` (its attestation
+    // key is erased with it) before any binding reads the missing pool.
     #[test]
     fn seal_pool_drops_with_its_evicted_bucket() {
         deterministic::Runner::default().start(|context| async move {
@@ -3825,16 +3947,15 @@ mod tests {
                 .unwrap();
             assert_eq!(evicted, ApplyResult::Evicted { fs_epoch: 0 });
 
-            // A NEW seal now finds no pool (not the idempotent arm) → count binding rejects.
+            // A NEW seal (not the idempotent arm) names an expired pool → refused.
             let err = seal_own_fold(&mut s, ctx(7), 1, 28 * SECS_PER_DAY + 1)
                 .await
                 .unwrap_err();
             assert!(matches!(
                 err,
-                ApplyError::Rejected(DedupError::SealCountMismatch {
-                    declared: 1,
-                    counted: 0,
-                    ..
+                ApplyError::Rejected(DedupError::SealEpochExpired {
+                    fs_epoch: 0,
+                    current_day: 28,
                 })
             ));
         });
@@ -3851,7 +3972,7 @@ mod tests {
                 .unwrap();
             let f_fold = fold_of(&[(1, 7)]);
             let r1 = s
-                .apply_seal(ctx(7), 0, 1, f_fold, ATTESTER, SEAL_ID, 2, day_at(2), 2)
+                .apply_seal(ctx(7), 0, 1, f_fold, ATTESTER, SEAL_ID, 2, day_at(2))
                 .await
                 .unwrap();
 
@@ -3877,7 +3998,6 @@ mod tests {
                     SEAL_ID,
                     after,
                     day_at(after),
-                    after,
                 )
                 .await
                 .unwrap();
@@ -3923,17 +4043,7 @@ mod tests {
 
             // The identical retry is answered from the record, though the pool has grown since.
             let ApplyResult::Sealed(SealHandle { record: replay, .. }) = s
-                .apply_seal(
-                    ctx(7),
-                    0,
-                    1,
-                    record.f_fold,
-                    ATTESTER,
-                    SEAL_ID,
-                    4,
-                    day_at(4),
-                    4,
-                )
+                .apply_seal(ctx(7), 0, 1, record.f_fold, ATTESTER, SEAL_ID, 4, day_at(4))
                 .await
                 .unwrap()
             else {
@@ -3989,7 +4099,7 @@ mod tests {
                 .unwrap();
             let fold_1 = fold_of(&[(1, 7)]);
             let ApplyResult::Sealed(SealHandle { record: first, .. }) = s
-                .apply_seal(ctx(7), 0, 1, fold_1, ATTESTER, SEAL_ID, 2, day_at(2), 2)
+                .apply_seal(ctx(7), 0, 1, fold_1, ATTESTER, SEAL_ID, 2, day_at(2))
                 .await
                 .unwrap()
             else {
@@ -4002,7 +4112,7 @@ mod tests {
                 .unwrap();
             let fold_2 = fold_of(&[(1, 7), (2, 7)]);
             let ApplyResult::Sealed(SealHandle { record: second, .. }) = s
-                .apply_seal(ctx(7), 0, 2, fold_2, ATTESTER, RETRY_ID, 4, day_at(4), 4)
+                .apply_seal(ctx(7), 0, 2, fold_2, ATTESTER, RETRY_ID, 4, day_at(4))
                 .await
                 .unwrap()
             else {
@@ -4037,7 +4147,7 @@ mod tests {
             // The first attempt replays idempotently though the pool has grown past it, and the
             // replay does not move the head.
             let replay = s
-                .apply_seal(ctx(7), 0, 1, fold_1, ATTESTER, SEAL_ID, 5, day_at(5), 5)
+                .apply_seal(ctx(7), 0, 1, fold_1, ATTESTER, SEAL_ID, 5, day_at(5))
                 .await
                 .unwrap();
             assert_eq!(
@@ -4051,7 +4161,7 @@ mod tests {
 
             // A new attempt describing the pool as it was fails the count binding.
             let stale = s
-                .apply_seal(ctx(7), 0, 1, fold_1, ATTESTER, [0x5F; 32], 6, day_at(6), 6)
+                .apply_seal(ctx(7), 0, 1, fold_1, ATTESTER, [0x5F; 32], 6, day_at(6))
                 .await
                 .unwrap_err();
             assert!(
@@ -4063,7 +4173,7 @@ mod tests {
             );
             // The first attempt with the grown pool's aggregates mutates a proposed attempt.
             let mutated = s
-                .apply_seal(ctx(7), 0, 2, fold_2, ATTESTER, SEAL_ID, 7, day_at(7), 7)
+                .apply_seal(ctx(7), 0, 2, fold_2, ATTESTER, SEAL_ID, 7, day_at(7))
                 .await
                 .unwrap_err();
             assert!(
@@ -4102,7 +4212,7 @@ mod tests {
             );
             // The chosen attempt still replays; its sibling no longer does.
             let replay = s
-                .apply_seal(ctx(7), 0, 1, fold_1, ATTESTER, SEAL_ID, 9, day_at(9), 9)
+                .apply_seal(ctx(7), 0, 1, fold_1, ATTESTER, SEAL_ID, 9, day_at(9))
                 .await
                 .unwrap();
             assert_eq!(
@@ -4113,7 +4223,7 @@ mod tests {
                 })
             );
             let sibling = s
-                .apply_seal(ctx(7), 0, 2, fold_2, ATTESTER, RETRY_ID, 10, day_at(10), 10)
+                .apply_seal(ctx(7), 0, 2, fold_2, ATTESTER, RETRY_ID, 10, day_at(10))
                 .await
                 .unwrap_err();
             assert!(
@@ -4159,7 +4269,6 @@ mod tests {
                     RETRY_ID,
                     later + 1,
                     day_at(later + 1),
-                    later + 1,
                 )
                 .await
                 .unwrap()

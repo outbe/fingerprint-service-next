@@ -57,9 +57,20 @@ Message shapes at a glance:
   every leaf, so a producer folding bare fingerprints computes a different value and its seals
   are refused. Records lost to another batch, and re-claims of records this batch already holds,
   contribute nothing.
-- `DedupStatus` = `UNSPECIFIED` (compute-only) · `FIRST` (first claim, recorded) ·
-  `DUPLICATE` (already claimed under a *different* context — `winning_context` names it) ·
-  `IDEMPOTENT` (re-claim under the *same* context / retry).
+- `DedupStatus` = `UNSPECIFIED` (compute-only, or a refused item) · `FIRST` (first claim,
+  recorded) · `DUPLICATE` (already claimed under a *different* context — `winning_context` names
+  it) · `IDEMPOTENT` (re-claim under the *same* context / retry).
+- `ItemFingerprint.refusal` = `EPOCH_EXPIRED` (the item's key epoch is past its retention) ·
+  `EPOCH_AHEAD` (beyond the network's current epoch plus one) — the claim rule's verdict on the
+  item's epoch, judged on the consensus clock. A refused item carries no fingerprint and
+  `DedupStatus::UNSPECIFIED`; the page's other epochs are claimed normally. A node that has
+  applied no block since it started has no clock reading to judge by, so it answers the whole
+  page `UNAVAILABLE` (`ConsensusClockUnavailableError`, retryable) before any OPRF round.
+- Seal certificate (`SealBatchResponse` / `GetSealedBatchResponse`) = `group_key` (`PK_att` of
+  the sealed pool's epoch — the request's `fs_epoch`, which the responses do not echo) · `dst` ·
+  `handle_sig` over `"bdp-fs-handle-v4" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id ‖
+  u64le(count) ‖ f_fold(32) ‖ u32le(pool_epoch)` · `epoch_entry` (that epoch's directory entry).
+  No day.
 
 The generated wire code lives under `src/net/**` and is not documented here.
 
@@ -67,7 +78,7 @@ The generated wire code lives under `src/net/**` and is not documented here.
 
 | Item | Role |
 |---|---|
-| `FingerprintService<B, D>` | The single gRPC service, generic over an OPRF backend `B` and a dedup backend `D`. `build_preimage` maps each tx → `(key_epoch, canonical(tx))`; the batch handler groups items by epoch, runs one OPRF round per epoch via `B`, then claims that epoch's `F`s via `D`. Maps failures to `Status` (`InvalidArgument` bad input, `FailedPrecondition` unknown epoch, `Unavailable` committee unreachable, `Aborted` failed compute/dedup). |
+| `FingerprintService<B, D>` | The single gRPC service, generic over an OPRF backend `B` and a dedup backend `D`. `build_preimage` maps each tx → `(key_epoch, canonical(tx))`; the batch handler groups items by epoch, asks `D` whether the claim rule refuses the epoch (an expired epoch's items are answered with the refusal; an ahead verdict is used only when `B` has no key for the epoch), otherwise runs one OPRF round per epoch via `B`, then claims that epoch's `F`s via `D` (a refusal at the apply is answered per record the same way). A node that has applied no block since it started gets `ClaimCheck::NoAppliedDay` from `D` and answers `Unavailable` before any OPRF round. Maps failures to `Status` (`InvalidArgument` bad input, `FailedPrecondition` unknown epoch, `Unavailable` committee unreachable or no applied block yet, `Aborted` failed compute/dedup). |
 | `OprfBackend` (trait) / `OprfBackendError` | The OPRF seam, **defined here** beside `DedupBackend` (plan §3.5): `fingerprint_batch(epoch, preimages) → Vec<Fr>` — one round, one `F` per preimage in input order, combined signatures verified against `PK_e` before returning. The binary adapts `fp-p2p`'s `GatewayClient` / `DirectGateway` onto it at wiring time; the test-only in-process `InProcessOprf` reference gateway implements it directly. `OprfBackendError` (`UnknownEpoch` / `Unavailable` / `Failed`) funnels into `FpError` → `FailedPrecondition` / `Unavailable` / `Aborted`. Keeps this crate off the p2p mesh. |
 | `DedupBackend` (trait) / `NoDedup` | The dedup seam: `claim` (page of `ClaimEntry` under one cursor) and `seal` both **submit to the consensus log and await finalization**. Defined here so the transport crate has no dependency on the consensus engine (the binary adapts an `FsHandle`, avoiding an `fp-grpc → fp-consensus` cycle). `NoDedup` is the compute-only stub — never called on the empty-context path, errors if invoked. |
 | `serve` / `serve_mtls` | Bind the volo `FingerprintServiceServer` on a TCP socket. `serve` = plaintext h2c; `serve_mtls` (behind the `tls` feature → `volo-grpc/rustls`) takes a `ServerTlsConfig` for the mutually-authenticated public edge. Cert provisioning is a deployment concern outside this crate. |

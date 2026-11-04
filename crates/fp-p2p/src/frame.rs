@@ -64,12 +64,13 @@ pub(crate) enum Frame {
     /// The reply is an ordinary `"S"` [`Frame::Shards`] carrying exactly one shard: it *is*
     /// a shard on the same polynomial, verified against the same `Y_{e,i}` on the same
     /// gather path, so a separate reply variant would only duplicate the collect loop. A node
-    /// with no record for `(ctx, pool_epoch, seal_id)` (or one already certified under another
-    /// epoch) simply does not reply, exactly as a node without the share does not. `pool_epoch`
-    /// names which of the cursor's seals: a cursor is sealed once per claim pool. `seal_id`
-    /// names which attempt at it: attempts coexist, each with its own handle. Neither lets the
-    /// caller choose the message — the signer still rebuilds it from the record its own state
-    /// holds under those names.
+    /// with no record for `(ctx, pool_epoch, seal_id)`, or asked to sign with a share other
+    /// than the pool epoch's (`epoch != pool_epoch` — a pool is certified under its own
+    /// epoch's key alone), simply does not reply, exactly as a node without the share does
+    /// not. `pool_epoch` names which of the cursor's seals: a cursor is sealed once per claim
+    /// pool. `seal_id` names which attempt at it: attempts coexist, each with its own handle.
+    /// Neither lets the caller choose the message — the signer still rebuilds it from the
+    /// record its own state holds under those names.
     SignHandle {
         rid: u64,
         epoch: u32,

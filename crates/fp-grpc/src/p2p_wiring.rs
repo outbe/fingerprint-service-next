@@ -64,13 +64,8 @@ impl OprfBackend for P2pOprf {
     /// own gathers OPRF rounds through a serving host but has no seal path (sealing needs the
     /// FS engine, which such a host does not run). This test adapter says so rather than
     /// pretending; the production adapter over `DirectGateway` signs for real.
-    async fn signing_epoch(&self) -> Option<u32> {
-        None
-    }
-
     async fn sign_seal_handle(
         &self,
-        _fs_epoch: u32,
         _ctx: [u8; 32],
         _pool_epoch: u32,
         _seal_id: [u8; 32],
@@ -152,7 +147,8 @@ fn grpc_front_door_over_p2p_committee() {
                     me: pk.clone(),
                     node,
                     epoch,
-                    sharing: dealt.sharing.clone(), att_sharing: dealt.att_sharing.clone(),
+                    sharing: dealt.sharing.clone(),
+                    att_sharing: dealt.att_sharing.clone(),
                     members: g_members.clone(),
                     need,
                     timeout: Duration::from_secs(5),

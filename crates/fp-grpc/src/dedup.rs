@@ -11,7 +11,9 @@
 use std::future::Future;
 
 use fp_core::EpochEntry;
-use fp_types::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord};
+use fp_types::dedup::{
+    ClaimCheck, ClaimEntry, ClaimOutcome, ClaimRefusal, LoaderContext, SealHandle, SealRecord,
+};
 
 /// One epoch of the self-certifying directory as replicated state holds it: the canonical
 /// entry and, once the previous committee's `CertifyEpoch` has applied, its signature over
@@ -30,6 +32,8 @@ pub struct SignedEpochEntry {
 /// [`NotConfigured`](DedupBackendError::NotConfigured) → `FailedPrecondition` (permanent for
 /// this node — don't retry here), [`Busy`](DedupBackendError::Busy) → `ResourceExhausted`
 /// (retryable — shed load, NFR-6), [`Failed`](DedupBackendError::Failed) → `Aborted`.
+/// [`ClaimRefused`](DedupBackendError::ClaimRefused) is the one rejection kept typed, because
+/// the claim path answers it per record instead of failing the page.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum DedupBackendError {
     /// This deployment does not expose dedup (compute-only): permanent for this node.
@@ -45,6 +49,17 @@ pub enum DedupBackendError {
     /// so a new server-side rejection never needs a new variant or a proto change.
     #[error("{0}")]
     Failed(String),
+    /// The claim rule refused the whole claim into `fs_epoch` on the applying block's day —
+    /// the epoch is past its retention, or ahead of the network's clock. Deterministic on every
+    /// node, like [`Self::Failed`], but typed: it is a fact about the page's records in that
+    /// epoch, which `ComputeBatchFingerprint` reports per record, not a failed request.
+    #[error("claim into fs_epoch {fs_epoch} refused: {refusal:?}")]
+    ClaimRefused {
+        /// The refused epoch.
+        fs_epoch: u32,
+        /// Why.
+        refusal: ClaimRefusal,
+    },
 }
 
 /// A consensus-backed dedup backend. `claim`/`seal` **submit to the log and await
@@ -52,12 +67,26 @@ pub enum DedupBackendError {
 /// model).
 pub trait DedupBackend: Send + Sync + 'static {
     /// Claim a page of fingerprints (all in `fs_epoch`) under one cursor; await
-    /// finalization; return the per-entry first/duplicate outcome, in entry order.
+    /// finalization; return the per-entry first/duplicate outcome, in entry order. A claim the
+    /// rule refuses for its epoch (past retention, or ahead of the clock) is
+    /// [`DedupBackendError::ClaimRefused`].
     fn claim(
         &self,
         fs_epoch: u32,
         entries: Vec<ClaimEntry>,
     ) -> impl Future<Output = Result<Vec<ClaimOutcome>, DedupBackendError>> + Send;
+
+    /// Whether a claim into `fs_epoch` would be refused, judged by the claim rule on the day of
+    /// the last block this node applied — or [`ClaimCheck::NoAppliedDay`] while this node has
+    /// applied none since it started, which is not "claimable": it cannot yet tell a live epoch
+    /// from an erased one. A pure read of finalized state, asked before an epoch's OPRF round
+    /// is spent: the clock only moves forward, so an epoch refused as expired here is refused
+    /// by any later apply too. An epoch reported ahead is not final (the read's day lags the
+    /// applying block's), so the apply stays the authority for it and for everything else.
+    fn claim_refusal(
+        &self,
+        fs_epoch: u32,
+    ) -> impl Future<Output = Result<ClaimCheck, DedupBackendError>> + Send;
 
     /// Seal one of a batch's claim pools (`fs_epoch`); await finalization; return the handle.
     /// A cursor whose records settled in two epochs is sealed once per pool (PL-408).
@@ -71,9 +100,10 @@ pub trait DedupBackend: Send + Sync + 'static {
     /// `attester` and `seal_id` are ESTABLISHED FACTS by the time they cross this seam: the
     /// handler verified the enclave's signature over them and found the enclave an active
     /// deployment of that attester in the [`EnclaveRegistry`](crate::EnclaveRegistry) before
-    /// calling, and a request that failed either check never gets here. They are replicated with the seal so the record can
-    /// carry them — they are the remaining inputs to the handle message the committee signs,
-    /// and holding them is what lets `get_sealed_batch` return a certificate too.
+    /// calling, and a request that failed either check never gets here. They are replicated with
+    /// the seal so the record can carry them — they are the remaining inputs to the handle
+    /// message the committee signs, and holding them is what lets `get_sealed_batch` return a
+    /// certificate too.
     fn seal(
         &self,
         ctx: LoaderContext,
@@ -89,17 +119,18 @@ pub trait DedupBackend: Send + Sync + 'static {
     /// it.
     ///
     /// A second command rather than part of `seal`, because the signature covers the record
-    /// the seal produces (its count, fold and day). The apply verifies the certificate on
-    /// every replica — the key must be the one the finalized directory holds for `fs_epoch`,
-    /// and the signature must verify over the handle message rebuilt from the record — so a
-    /// certificate that cannot pass comes back as a rejection and nothing is stored. A record
-    /// that already holds one is an idempotent no-op returning the original.
+    /// the seal produces (its count, fold and pool epoch). The signing epoch is `pool_epoch`:
+    /// each pool is certified under its own epoch's attestation key, so no other epoch is
+    /// named. The apply verifies the certificate on every replica — the key must be the one
+    /// the finalized directory holds for `pool_epoch`, and the signature must verify over the
+    /// handle message rebuilt from the record — so a certificate that cannot pass comes back
+    /// as a rejection and nothing is stored. A record that already holds one is an idempotent
+    /// no-op returning the original.
     fn certify(
         &self,
         ctx: LoaderContext,
         pool_epoch: u32,
         seal_id: [u8; 32],
-        fs_epoch: u32,
         group_key: [u8; 96],
         signature: [u8; 48],
     ) -> impl Future<Output = Result<SealHandle, DedupBackendError>> + Send;
@@ -139,6 +170,10 @@ impl DedupBackend for NoDedup {
         Err(DedupBackendError::NotConfigured)
     }
 
+    async fn claim_refusal(&self, _fs_epoch: u32) -> Result<ClaimCheck, DedupBackendError> {
+        Err(DedupBackendError::NotConfigured)
+    }
+
     async fn seal(
         &self,
         _ctx: LoaderContext,
@@ -156,7 +191,6 @@ impl DedupBackend for NoDedup {
         _ctx: LoaderContext,
         _pool_epoch: u32,
         _seal_id: [u8; 32],
-        _fs_epoch: u32,
         _group_key: [u8; 96],
         _signature: [u8; 48],
     ) -> Result<SealHandle, DedupBackendError> {

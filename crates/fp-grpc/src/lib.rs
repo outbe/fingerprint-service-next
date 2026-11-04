@@ -13,7 +13,7 @@
 //!   **authenticated**: each carries a BDP enclave's Ed25519 signature, verified and then
 //!   checked against this deployment's [`EnclaveRegistry`] before anything is submitted, and
 //!   the sealed batch comes back with the committee's certificate (as does `GetSealedBatch`)
-//!   plus the signing epoch's self-certifying directory entry, which `GetEpoch` serves for
+//!   plus the pool epoch's self-certifying directory entry, which `GetEpoch` serves for
 //!   any epoch.
 //!
 //! Beside them, the same socket serves the gRPC-standard **`grpc.health.v1.Health`**

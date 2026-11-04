@@ -140,10 +140,6 @@ pub enum EvalMessage {
     /// [`OprfError::UnknownEpoch`]. The gather half of S4: the node ring erases the share
     /// (via `ApplyStatuses`), this stops the serving.
     RetireEpoch { epoch: u32 },
-    /// Which epoch this host would **sign** under right now: the newest epoch it holds a Live
-    /// share for and has a view of. `None` on a host that holds none (light, pre-boot, or
-    /// mid-rollover). Answered by the actor because it is the owner of both maps.
-    SigningEpoch { reply: oneshot::Sender<Option<u32>> },
 }
 
 /// What one round is pinned to, as decided by the actor (the [`EvalMessage::BeginRound`]
@@ -345,23 +341,11 @@ where
         Ok((combined, pk_e))
     }
 
-    /// The epoch this host would sign a seal handle under right now — the newest one whose
-    /// share is Live here and whose view it holds. `None` when it holds none.
-    ///
-    /// The seal path needs this because a certificate is signed under the **live** epoch, not
-    /// under the epoch the batch's claims were pooled in: a batch sealed after a rollover must
-    /// still be certifiable, and the shares of the pool's epoch may already be erased.
-    pub async fn signing_epoch(&self) -> Option<u32> {
-        let (reply, rx) = oneshot::channel();
-        self.to_actor
-            .unbounded_send(EvalMessage::SigningEpoch { reply })
-            .ok()?;
-        rx.await.ok().flatten()
-    }
-
-    /// Threshold-sign the **seal handle** of the cursor `ctx` for `epoch`: fan the CURSOR out
-    /// to the committee, gather `need` verified attestation shards of the pinned generation —
-    /// including this host's own, computed in-process — and combine to
+    /// Threshold-sign the **seal handle** of the cursor `ctx`'s `pool_epoch` pool under that
+    /// pool epoch's attestation key — each pool is certified under its own epoch's key
+    /// (RFC-0019), and a node asked for any other share does not answer. Fans the CURSOR out
+    /// to the committee, gathers `need` verified attestation shards of the pinned generation —
+    /// including this host's own, computed in-process — and combines to
     /// `[s_e]·H_seal(message)`; returns the signature **plus the pinned view's `PK_att`**,
     /// the key the caller must publish it under. The OPRF key never signs.
     ///
@@ -379,19 +363,19 @@ where
     /// being signed is derived by each signer from state, not supplied by the caller.
     ///
     /// One frame per seal, so this rides the EVAL channel and its existing quota.
-    /// An unknown/retired epoch fails [`OprfError::UnknownEpoch`]; the signature is
+    /// An unknown/retired pool epoch fails [`OprfError::UnknownEpoch`] — a pool past its
+    /// retention cannot be certified, because its key is erased; the signature is
     /// returned unverified against `PK_att`, exactly as `combine` returns σ unverified — the
     /// caller (the front door) is the trust anchor and re-checks it.
     pub async fn sign_handle(
         &self,
-        epoch: u32,
         ctx: &[u8; 32],
         pool_epoch: u32,
         seal_id: &[u8; 32],
         message: &[u8],
     ) -> Result<(Point<Suite>, GroupKey<Suite>), OprfError> {
         self.sign_point(
-            epoch,
+            pool_epoch,
             Suite::handle_point(message),
             RequestKind::Handle(ctx, pool_epoch, seal_id),
         )

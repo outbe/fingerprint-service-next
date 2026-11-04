@@ -273,6 +273,9 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
                     FsStoreMessage::IsClaimed { fs_epoch, f, response } => {
                         self.applier.is_claimed(fs_epoch, f, response);
                     }
+                    FsStoreMessage::ClaimRefusal { fs_epoch, response } => {
+                        self.applier.claim_refusal(fs_epoch, response);
+                    }
                     FsStoreMessage::SealOf { ctx, fs_epoch, seal_id, response } => {
                         self.applier.seal_of(ctx, fs_epoch, seal_id, response);
                     }
@@ -426,7 +429,8 @@ mod tests {
                 generation: 0,
                 opens_day: 0,
                 expires_day: 27,
-                sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
+                sharing: d.sharing.clone(),
+                att_sharing: d.att_sharing.clone(),
                 members: d
                     .shares
                     .iter()
@@ -516,7 +520,8 @@ mod tests {
                 generation: 0,
                 opens_day: 0,
                 expires_day: 27,
-                sharing: d.sharing.clone(), att_sharing: d.att_sharing.clone(),
+                sharing: d.sharing.clone(),
+                att_sharing: d.att_sharing.clone(),
                 members: d
                     .shares
                     .iter()

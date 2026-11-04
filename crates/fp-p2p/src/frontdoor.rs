@@ -108,16 +108,9 @@ where
         out
     }
 
-    /// The epoch this host would sign a seal handle under right now (see
-    /// [`CombineHandle::signing_epoch`](crate::CombineHandle::signing_epoch)). `None` when it
-    /// holds no live share — a light front door, or a node before its first epoch opens.
-    pub async fn signing_epoch(&self) -> Option<u32> {
-        self.gateway.signing_epoch().await
-    }
-
-    /// Threshold-sign the **seal handle** of the cursor `ctx` for `epoch` over this host's own
-    /// committee: gather the attestation shards, combine, and **verify the result against
-    /// `PK_att`** before returning it.
+    /// Threshold-sign the **seal handle** of the cursor `ctx`'s `pool_epoch` pool over this
+    /// host's own committee, under the pool epoch's attestation key: gather the attestation
+    /// shards, combine, and **verify the result against `PK_att`** before returning it.
     ///
     /// Only `ctx`, `pool_epoch` (which of the cursor's seals) and `seal_id` (which attempt at
     /// it) travel; `message` is this
@@ -136,7 +129,6 @@ where
     /// verifies under — the two values the seal response carries, compressed by the caller.
     pub async fn sign_seal_handle(
         &self,
-        epoch: u32,
         ctx: &[u8; 32],
         pool_epoch: u32,
         seal_id: &[u8; 32],
@@ -145,13 +137,13 @@ where
         let started = Instant::now();
         let (signature, pk_att) = self
             .gateway
-            .sign_handle(epoch, ctx, pool_epoch, seal_id, message)
+            .sign_handle(ctx, pool_epoch, seal_id, message)
             .await?;
         if !Suite::verify_handle(&pk_att, message, &signature) {
             return Err(OprfError::VerificationFailed);
         }
         tracing::debug!(
-            epoch,
+            pool_epoch,
             msg_len = message.len(),
             total_ms = started.elapsed().as_millis() as u64,
             "DirectGateway sign_seal_handle complete"

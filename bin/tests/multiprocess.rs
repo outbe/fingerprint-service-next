@@ -501,8 +501,12 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // The SEAL CERTIFICATE, over real processes: the committee threshold-signed the batch's
     // handle with the epoch key it holds as shares. Everything asserted here is what the BDP
     // enclave checks — the shapes, the delivered tag, and the pairing over the message this
-    // caller rebuilds from what it sent plus the epoch/day the COMMITTEE stated.
-    assert_eq!(sealed.group_key.len(), 96, "PK_e is a compressed G2 point");
+    // caller rebuilds from what it sent: the certificate is under the POOL's own epoch.
+    assert_eq!(
+        sealed.group_key.len(),
+        96,
+        "PK_att is a compressed G2 point"
+    );
     assert_eq!(
         sealed.handle_sig.len(),
         48,
@@ -513,56 +517,38 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         PsoFpV1::DST_SEAL,
         "the seal DST is delivered so the BDP hardcodes nothing"
     );
-    // The `v3` message: the committee's statement of this batch's cursor, attempt, COUNT and
-    // FOLD, plus the epoch it signed under and the day it dated the batch to. Rebuilt here from
-    // what this caller sent and what the response states — exactly what the enclave does.
-    let handle_msg = handle_message(
-        &e2e_attester(),
-        &ctx_a,
-        &E2E_SEAL_ID,
-        1,
-        &f_fold,
-        sealed.fs_epoch,
-        sealed.worldwide_day,
-    );
+    // The `v4` message: the committee's statement of this batch's cursor, attempt, COUNT and
+    // FOLD under its pool epoch — no day. Rebuilt here from what this caller sent alone,
+    // exactly what the enclave does.
+    let handle_msg = handle_message(&e2e_attester(), &ctx_a, &E2E_SEAL_ID, 1, &f_fold, epoch_a);
     assert!(
         PsoFpV1::verify_handle_bytes(
             sealed.group_key.as_ref(),
             &handle_msg,
             sealed.handle_sig.as_ref()
         ),
-        "the committee's seal certificate must verify under the delivered PK_e"
+        "the committee's seal certificate must verify under the delivered PK_att"
     );
-    // A day the response did not state does not verify — the reason the day is signed at all.
-    let redated = handle_message(
+    // Another pool epoch does not verify — the pool is bound, and so is its key.
+    let repooled = handle_message(
         &e2e_attester(),
         &ctx_a,
         &E2E_SEAL_ID,
         1,
         &f_fold,
-        sealed.fs_epoch,
-        sealed.worldwide_day + 1,
+        epoch_a + 1,
     );
     assert!(
         !PsoFpV1::verify_handle_bytes(
             sealed.group_key.as_ref(),
-            &redated,
+            &repooled,
             sealed.handle_sig.as_ref()
         ),
-        "a re-dated handle must not verify"
+        "a handle restated for another pool must not verify"
     );
-    // Nor do other CONTENTS: the same cursor and attempt, one record more. This is what the
-    // `v3` binding buys — a certificate that could not commit to the batch said only that
-    // something was sealed here.
-    let restated = handle_message(
-        &e2e_attester(),
-        &ctx_a,
-        &E2E_SEAL_ID,
-        2,
-        &f_fold,
-        sealed.fs_epoch,
-        sealed.worldwide_day,
-    );
+    // Nor do other CONTENTS: the same cursor and attempt, one record more — a certificate that
+    // could not commit to the batch would say only that something was sealed here.
+    let restated = handle_message(&e2e_attester(), &ctx_a, &E2E_SEAL_ID, 2, &f_fold, epoch_a);
     assert!(
         !PsoFpV1::verify_handle_bytes(
             sealed.group_key.as_ref(),
@@ -591,14 +577,6 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // **The certificate is recoverable too, byte for byte, from a DIFFERENT node.** That is
     // the point of storing it in replicated state: node 1 never gathered this signature and
     // cannot re-derive it — it reads what consensus recorded.
-    assert_eq!(
-        got.fs_epoch, sealed.fs_epoch,
-        "recovered signing epoch matches"
-    );
-    assert_eq!(
-        got.worldwide_day, sealed.worldwide_day,
-        "recovered committee day matches"
-    );
     assert_eq!(got.group_key, sealed.group_key, "the same committee key");
     assert_eq!(got.dst, sealed.dst, "the same hash-to-curve tag");
     assert_eq!(
@@ -610,7 +588,7 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "and it is a real certificate, not two empties"
     );
     // The read is self-sufficient: the two remaining inputs of the signed message come back
-    // with it, so this verification uses nothing but the response.
+    // with it, so this verification uses nothing but the response and the pool it asked for.
     assert_eq!(
         got.attester.as_ref(),
         &e2e_attester()[..],
@@ -623,12 +601,11 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         got.seal_id.as_ref(),
         got.count,
         &got.f_fold.as_ref().try_into().expect("32-byte fold"),
-        got.fs_epoch,
-        got.worldwide_day,
+        epoch_a,
     );
     assert!(
         PsoFpV1::verify_handle_bytes(got.group_key.as_ref(), &from_read, got.handle_sig.as_ref()),
-        "the handle message rebuilt from the READ ALONE must verify"
+        "the handle message rebuilt from the read and its request must verify"
     );
 
     let unsealed = get_sealed_once(&c1v2, [0xEE_u8; 32], epoch_a)

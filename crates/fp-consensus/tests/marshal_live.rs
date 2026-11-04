@@ -255,20 +255,11 @@ fn live_marshal_fs_converges() {
         assert_eq!(sealed.record.count, 1);
         // The record also carries what the committee will SIGN into the seal handle: the
         // fs-epoch of the single live pool the sum binding established (the claims above were
-        // made in epoch 0 — never a declared value, the `Seal` command carries no epoch), and
-        // the consensus day of the applying block. Both are FS-established facts, which is
-        // what lets the enclave certify a day the committee stated.
+        // made in epoch 0), whose attestation key certifies it. An FS-established fact; the
+        // record states no day.
         assert_eq!(
             sealed.record.fs_epoch, 0,
             "the pool epoch the claims were made under"
-        );
-        // 1970-01-01: the deterministic runtime's clock starts at the Unix epoch, so every
-        // block in it stamps an instant on the first day, and the record carries that instant
-        // as the network's YYYYMMDD day. The value is the BLOCK's, not the caller's — nothing
-        // in the `Seal` command carries a day.
-        assert_eq!(
-            sealed.record.worldwide_day, 19_700_101,
-            "the applying block's instant as a network day"
         );
         // ...and the attester pair the front door established, carried verbatim through
         // consensus onto every replica's record — the remaining two inputs to the handle
@@ -280,7 +271,7 @@ fn live_marshal_fs_converges() {
         assert_eq!(sealed.record.seal_id, SEAL_ID, "the signed attempt id");
 
         // Replay: an identical re-seal is an idempotent no-op returning the same record —
-        // INCLUDING the signed epoch/day, so a retried seal answers over the identical message.
+        // INCLUDING the signed epoch, so a retried seal answers over the identical message.
         let replay = fs_handles[0]
             .seal(ctx_10, 0, 1, fold_10, ATTESTER, SEAL_ID)
             .await
@@ -395,7 +386,8 @@ fn live_marshal_fs_converges() {
             generation: 0,
             opens_day: 0,
             expires_day: 27,
-            sharing: dk.sharing.clone(), att_sharing: dk.att_sharing.clone(),
+            sharing: dk.sharing.clone(),
+            att_sharing: dk.att_sharing.clone(),
             members: dk
                 .shares
                 .iter()
@@ -588,7 +580,8 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
             generation: 0,
             opens_day: 0,
             expires_day: 27,
-            sharing: dk.sharing.clone(), att_sharing: dk.att_sharing.clone(),
+            sharing: dk.sharing.clone(),
+            att_sharing: dk.att_sharing.clone(),
             members: members.clone(),
         });
         fs_handles[0].submit(FsCommand::AgreeQualifiedLogs {

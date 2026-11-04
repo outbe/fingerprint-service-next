@@ -40,15 +40,14 @@ use fp_core::{EpochStatus, FpSuite};
 
 use super::command::FsCommand;
 
-/// The applying block's consensus clock: its quorum-verified timestamp (`secs`) and that
-/// timestamp's genesis-relative day through the deployment calendar (`day`). Computed once
-/// per block by the applier and threaded through the fold, so no state transition reads a
-/// wall clock. `day` drives epochs, buckets and eviction; `secs` dates a seal to the
-/// network's `YYYYMMDD` day (`fp_canonical::worldwide_day`).
+/// The applying block's consensus clock: the genesis-relative day of its quorum-verified
+/// timestamp through the deployment calendar. Computed once per block by the applier and
+/// threaded through the fold, so no state transition reads a wall clock. It drives epochs,
+/// buckets and eviction, and it is never returned to a client: no record states a day
+/// (RFC-0019).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockClock {
     pub day: u64,
-    pub secs: u64,
 }
 
 /// The unified FS state: the committee/key half + the dedup half, each a lawful
@@ -337,12 +336,13 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                  {SNAPSHOT_FORMAT}): {e}"
             )))
         })?;
-        self.mgmt = ManagementState::restore(snapshot, keep_generations, calendar).map_err(|e| {
-            ApplyError::Storage(StorageFault::Message(format!(
+        self.mgmt =
+            ManagementState::restore(snapshot, keep_generations, calendar).map_err(|e| {
+                ApplyError::Storage(StorageFault::Message(format!(
                 "the durable management snapshot does not replay into a valid directory ({e}); \
                  refusing to serve a partially restored epoch directory"
             )))
-        })?;
+            })?;
         self.mgmt_written = true;
         Ok(())
     }
@@ -447,23 +447,18 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
             } => dedup_step!(
                 self,
                 self.dedup
-                    .apply_seal(
-                        ctx, fs_epoch, count, f_fold, attester, seal_id, height, day, clock.secs
-                    )
+                    .apply_seal(ctx, fs_epoch, count, f_fold, attester, seal_id, height, day)
                     .await
             ),
             FsCommand::Certify {
                 ctx,
                 pool_epoch,
                 seal_id,
-                fs_epoch,
                 group_key,
                 signature,
             } => {
-                self.apply_certify(
-                    ctx, pool_epoch, seal_id, fs_epoch, group_key, signature, height,
-                )
-                .await
+                self.apply_certify(ctx, pool_epoch, seal_id, group_key, signature, height)
+                    .await
             }
             FsCommand::Evict { fs_epoch } => {
                 dedup_step!(self, self.dedup.apply_evict(fs_epoch, height, day).await)
@@ -508,7 +503,12 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     ///
     /// 1. the cursor must be sealed, and the record must not already carry a certificate (both
     ///    owned by [`DedupState::apply_certify`]; a duplicate is an idempotent no-op);
-    /// 2. `group_key` must be **the key replicated state knows for `fs_epoch`** — the finalized
+    /// 2. the signing epoch is **the attempt's pool epoch**, by construction rather than by a
+    ///    check: the command carries no epoch of its own. Each pool is certified under its own
+    ///    epoch's attestation key (RFC-0019), dealt in the same ceremony as the pool's OPRF key
+    ///    and retained exactly as long, so every pool the service can still claim into can be
+    ///    certified and no key outside the pool's own can make a rival statement about it;
+    /// 3. `group_key` must be **the key replicated state knows for `pool_epoch`** — the finalized
     ///    directory's attestation key `PK_att`, published by the `Finalize` every replica
     ///    applied (never `PK_e`: the OPRF key evaluates caller-chosen points, so a signature
     ///    under it proves nothing). This is the
@@ -526,28 +526,20 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
     ///    epoch the log has not finalized yet is unknown to every replica alike, so such a
     ///    certificate is rejected uniformly (and the seal, already applied, simply stays
     ///    uncertified until a later attempt);
-    /// 3. the signature must verify under that key over the handle message rebuilt from the
-    ///    RECORD (`attester`, `ctx`, `seal_id`, `count`, `f_fold`, `worldwide_day`) plus the
-    ///    certificate's `fs_epoch` — so the certificate can only ever be about facts this state
-    ///    machine established, never about what a submitter said they were.
-    ///
-    /// Note the epoch axis: `fs_epoch` is the SIGNING epoch (the one live when the round ran),
-    /// while `record.fs_epoch` is the epoch the batch's claims were pooled under. They differ
-    /// whenever a batch is sealed across a rollover, and it is the signing one that is bound
-    /// into the message and stored with the certificate.
+    /// 4. the signature must verify under that key over the `v4` handle message rebuilt from
+    ///    the RECORD (`attester`, `ctx`, `seal_id`, `count`, `f_fold`, `fs_epoch`) — so the
+    ///    certificate can only ever be about facts this state machine established, never about
+    ///    what a submitter said they were, and never about when it was processed.
     ///
     /// The pairing check costs ~1 ms and runs on every replica for every certified seal. That
     /// is the price of the certificate being replicated state rather than a serving node's
     /// private artefact — and it is what lets any replica serve it later, including after the
-    /// signing epoch's shares are erased.
-    // The command's six fields plus the height; a struct-of-fields would only rename them.
-    #[allow(clippy::too_many_arguments)]
+    /// pool epoch's shares are erased.
     async fn apply_certify(
         mut self,
         ctx: LoaderContext,
         pool_epoch: u32,
         seal_id: [u8; 32],
-        fs_epoch: u32,
         group_key: [u8; 96],
         signature: [u8; 48],
         height: u64,
@@ -566,7 +558,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
             ));
         };
         // Already certified: first write wins, and a second valid certificate is a no-op. Taken
-        // BEFORE the key/signature checks so a duplicate stays a no-op even once the signing
+        // BEFORE the key/signature checks so a duplicate stays a no-op even once the pool
         // epoch has aged out of the directory (an honest retry must not turn into a rejection).
         if record.certificate.is_some() {
             return dedup_step!(
@@ -577,7 +569,6 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                         pool_epoch,
                         seal_id,
                         SealCertificate {
-                            fs_epoch,
                             group_key,
                             signature
                         },
@@ -586,6 +577,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                     .await
             );
         }
+        let fs_epoch = pool_epoch;
         let known = self.mgmt.directory().pk_att(fs_epoch);
         let Some(known) = known else {
             return Err(FsFailure::Rejected(
@@ -605,8 +597,7 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
             &record.seal_id,
             record.count,
             &record.f_fold,
-            fs_epoch,
-            record.worldwide_day,
+            record.fs_epoch,
         );
         if !S::verify_handle_bytes(&group_key, &message, &signature) {
             return Err(FsFailure::Rejected(
@@ -622,7 +613,6 @@ impl<S: FpSuite, E: StoreContext> FsState<S, E> {
                     pool_epoch,
                     seal_id,
                     SealCertificate {
-                        fs_epoch,
                         group_key,
                         signature
                     },
@@ -911,7 +901,6 @@ mod tests {
     const fn day_at(now_secs: u64) -> BlockClock {
         BlockClock {
             day: now_secs / fp_canonical::SECS_PER_DAY,
-            secs: now_secs,
         }
     }
 
@@ -987,7 +976,6 @@ mod tests {
             record.count,
             &record.f_fold,
             fs_epoch,
-            record.worldwide_day,
         );
         let need = d.att_sharing.required() as usize;
         let parts: Vec<_> = d.att_shares[..need]
@@ -1041,7 +1029,6 @@ mod tests {
                 ctx: ctx(9),
                 pool_epoch: 0,
                 seal_id: SEAL_ID,
-                fs_epoch: 0,
                 group_key,
                 signature,
             };
@@ -1057,7 +1044,6 @@ mod tests {
                 .expect("sealed")
                 .certificate
                 .expect("certified");
-            assert_eq!(stored.fs_epoch, 0);
             assert_eq!(stored.group_key, group_key);
             assert_eq!(stored.signature, signature);
 
@@ -1096,7 +1082,6 @@ mod tests {
                     ctx: ctx(9),
                     pool_epoch: 0,
                     seal_id,
-                    fs_epoch: 0,
                     group_key,
                     signature,
                 }
@@ -1130,7 +1115,6 @@ mod tests {
                 ctx: ctx(9),
                 pool_epoch: 0,
                 seal_id: RETRY_ID,
-                fs_epoch: 0,
                 group_key,
                 signature: first_sig,
             };
@@ -1168,7 +1152,7 @@ mod tests {
 
     /// The three ways a `Certify` is refused, each a deterministic rejection value: an unsealed
     /// cursor, a signature that does not verify, and a `group_key` that is not the committee's
-    /// for the declared epoch. The last is the load-bearing one — a signature verifies under
+    /// for the pool epoch. The last is the load-bearing one — a signature verifies under
     /// whatever key is offered with it, so without the directory check any party could sign the
     /// handle under a key of its own and have consensus store it as the committee's.
     #[test]
@@ -1183,7 +1167,6 @@ mod tests {
                 ctx: ctx(8),
                 pool_epoch: 0,
                 seal_id: SEAL_ID,
-                fs_epoch: 0,
                 group_key,
                 signature,
             };
@@ -1199,7 +1182,7 @@ mod tests {
 
             // A signature over a DIFFERENT batch's contents: the same committee, the same
             // cursor, the same epoch — only the count the message binds differs. It must fail,
-            // which is the whole point of `v3` binding the record's contents.
+            // which is the whole point of the handle binding the record's contents.
             let other = SealRecord {
                 count: record.count + 1,
                 ..record
@@ -1209,7 +1192,6 @@ mod tests {
                 ctx: ctx(9),
                 pool_epoch: 0,
                 seal_id: SEAL_ID,
-                fs_epoch: 0,
                 group_key,
                 signature: wrong_contents,
             };
@@ -1230,7 +1212,6 @@ mod tests {
                 ctx: ctx(9),
                 pool_epoch: 0,
                 seal_id: SEAL_ID,
-                fs_epoch: 0,
                 group_key: foreign_key,
                 signature: foreign_sig,
             };
@@ -1244,22 +1225,6 @@ mod tests {
                 "only the key the directory holds for the epoch may certify"
             );
 
-            // An epoch the directory has no record of at all lands in the same rejection.
-            let unknown = FsCommand::Certify {
-                ctx: ctx(9),
-                pool_epoch: 0,
-                seal_id: SEAL_ID,
-                fs_epoch: 7,
-                group_key,
-                signature,
-            };
-            assert!(matches!(
-                s.apply(unknown, 3, day_at(3)).await,
-                Err(FsApplyError::Rejected(FsRejection::Dedup(
-                    DedupError::CertifyKeyMismatch { .. }
-                )))
-            ));
-
             assert!(
                 s.seal_of(&ctx(9), 0)
                     .await
@@ -1272,49 +1237,127 @@ mod tests {
         });
     }
 
-    /// The certificate's epoch is the SIGNING epoch, and it need not be the record's claim-pool
-    /// epoch: a batch pooled under epoch 0 but certified after a rollover to epoch 1 verifies
-    /// under epoch 1's key, and that is what the record stores.
+    /// A pool whose own epoch the directory has never finalized has no key to certify it
+    /// under: a `Certify` for that pool is refused as a key mismatch, whatever key and
+    /// signature it offers, and the record stays uncertified.
     #[test]
-    fn certify_binds_the_signing_epoch_not_the_pool_epoch() {
+    fn certify_refuses_a_pool_whose_epoch_the_directory_does_not_hold() {
+        deterministic::Runner::default().start(|context| async move {
+            let d = dealt(0xA5);
+            let mut s = open(context.child("c6"), "c6").await;
+            // Claimed and sealed with no `Finalize` applied: the directory holds no epoch.
+            s.apply(claim(1), 1, day_at(1)).await.unwrap();
+            let fold = s.pool_sum(&ctx(9), 0).expect("the claimed pool").sum;
+            let seal = FsCommand::Seal {
+                ctx: ctx(9),
+                fs_epoch: 0,
+                count: 1,
+                f_fold: fold,
+                attester: ATTESTER,
+                seal_id: SEAL_ID,
+            };
+            let record = match s.apply(seal, 2, day_at(2)).await {
+                Ok(FsOutcome::Dedup(ApplyResult::Sealed(h))) => h.record,
+                other => panic!("expected a sealed record, got {:?}", other.is_ok()),
+            };
+
+            // A certificate that verifies under the key it carries, over the right message.
+            let (group_key, signature) = certificate_for(&d, &record, &ctx(9), 0);
+            let cmd = FsCommand::Certify {
+                ctx: ctx(9),
+                pool_epoch: 0,
+                seal_id: SEAL_ID,
+                group_key,
+                signature,
+            };
+            assert!(matches!(
+                s.apply(cmd, 3, day_at(3)).await,
+                Err(FsApplyError::Rejected(FsRejection::Dedup(
+                    DedupError::CertifyKeyMismatch { fs_epoch: 0, .. }
+                )))
+            ));
+            assert!(
+                s.seal_of(&ctx(9), 0)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .certificate
+                    .is_none(),
+                "the refused certificate did not touch the record"
+            );
+        });
+    }
+
+    /// Each pool is certified under its OWN epoch's key: a batch pooled under epoch 0 is not
+    /// certified by epoch 1's committee, even once epoch 1 is finalized and its key is the one
+    /// in the directory — that would be a second statement about the batch under a key that did
+    /// not exist when its claims were made. The command names no signing epoch, so the apply
+    /// judges the key against the pool epoch's, and the certificate stored is that epoch's.
+    #[test]
+    fn a_pool_is_certified_under_its_own_epochs_key() {
         deterministic::Runner::default().start(|context| async move {
             let pool_committee = dealt(0xA1);
-            let live_committee = dealt(0xC3);
+            let later_committee = dealt(0xC3);
             let mut s = open(context.child("c3"), "c3").await;
             let record = sealed(&mut s, &pool_committee).await;
             assert_eq!(record.fs_epoch, 0, "the claims were pooled under epoch 0");
 
-            // Epoch 1 is finalized with a DIFFERENT key — the rollover the seal outlived.
+            // Epoch 1 is finalized with a DIFFERENT key — a rollover the seal outlived.
             let rollover = FsCommand::Finalize {
                 epoch: 1,
                 generation: 0,
                 opens_day: 0,
                 expires_day: 27,
-                sharing: live_committee.sharing.clone(),
-                att_sharing: live_committee.att_sharing.clone(),
-                members: members_of(&live_committee),
+                sharing: later_committee.sharing.clone(),
+                att_sharing: later_committee.att_sharing.clone(),
+                members: members_of(&later_committee),
             };
             s.apply(rollover, 3, day_at(3)).await.unwrap();
 
-            let (group_key, signature) = certificate_for(&live_committee, &record, &ctx(9), 1);
+            // Epoch 1's key over a message naming epoch 1: valid under the directory's key for
+            // epoch 1, and still refused, because epoch 1 is not the pool.
+            let (group_key, signature) = certificate_for(&later_committee, &record, &ctx(9), 1);
             let cmd = FsCommand::Certify {
                 ctx: ctx(9),
                 pool_epoch: 0,
                 seal_id: SEAL_ID,
-                fs_epoch: 1,
                 group_key,
                 signature,
             };
-            s.apply(cmd, 4, day_at(4))
-                .await
-                .expect("the live epoch certifies a batch pooled earlier");
+            assert!(matches!(
+                s.apply(cmd, 4, day_at(4)).await,
+                Err(FsApplyError::Rejected(FsRejection::Dedup(
+                    DedupError::CertifyKeyMismatch { fs_epoch: 0, .. }
+                )))
+            ));
+            assert!(
+                s.seal_of(&ctx(9), 0)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .certificate
+                    .is_none(),
+                "the refused certificate did not touch the record"
+            );
 
+            // The pool's own epoch certifies it.
+            let (group_key, signature) = certificate_for(&pool_committee, &record, &ctx(9), 0);
+            let cmd = FsCommand::Certify {
+                ctx: ctx(9),
+                pool_epoch: 0,
+                seal_id: SEAL_ID,
+                group_key,
+                signature,
+            };
+            s.apply(cmd, 5, day_at(5))
+                .await
+                .expect("the pool's own epoch certifies it");
             let stored = s.seal_of(&ctx(9), 0).await.unwrap().unwrap();
-            assert_eq!(stored.fs_epoch, 0, "the record still names the pool epoch");
+            let pool_key = s.mgmt.directory().pk_att(stored.fs_epoch).expect("epoch 0");
             assert_eq!(
-                stored.certificate.unwrap().fs_epoch,
-                1,
-                "the certificate names the signing epoch"
+                stored.certificate.unwrap().group_key.as_slice(),
+                PsoFpV1::compress_key(&pool_key).as_slice(),
+                "the stored certificate is under the pool epoch's key"
             );
         });
     }
@@ -1823,7 +1866,8 @@ mod tests {
                 "the message must name the version found: {msg}"
             );
             assert!(
-                msg.to_string().contains(&format!("version {SNAPSHOT_FORMAT}")),
+                msg.to_string()
+                    .contains(&format!("version {SNAPSHOT_FORMAT}")),
                 "…and the version supported: {msg}"
             );
             assert!(

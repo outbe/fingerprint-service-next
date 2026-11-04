@@ -26,7 +26,8 @@ use rand_core::Rng;
 
 use fp_core::{EpochStatus, FpSuite};
 use fp_state::dedup::{
-    ClaimEntry, ClaimOutcome, DedupValue, LoaderContext, PoolSum, SealHandle, SealRecord,
+    ClaimCheck, ClaimEntry, ClaimOutcome, DedupValue, LoaderContext, PoolSum, SealHandle,
+    SealRecord,
 };
 use fp_state::fs::{FsCommand, FsRejection};
 use fp_state::management::{EpochDirectory, EpochEntryRecord, QualifiedLogs};
@@ -160,6 +161,12 @@ pub enum FsStoreMessage<S: FpSuite> {
         f: [u8; 32],
         response: oneshot::Sender<Option<DedupValue>>,
     },
+    /// Whether the claim rule would refuse a claim into `fs_epoch` on the last applied block's
+    /// day, or that no block has applied yet (see [`FsMailbox::claim_refusal`]).
+    ClaimRefusal {
+        fs_epoch: u32,
+        response: oneshot::Sender<ClaimCheck>,
+    },
     /// Query a finalized seal record (`GetSealedBatch`): the attempt `seal_id` names, or with
     /// none the pool's current attempt (the `Confirmed` one, else the latest proposal).
     SealOf {
@@ -264,7 +271,7 @@ impl<S: FpSuite> FsMailbox<S> {
     /// happens to have in hand.
     ///
     /// The apply is validated on every replica (`FsState::apply`): the attempt must be proposed,
-    /// `group_key` must be the one the finalized directory holds for `fs_epoch`, and the
+    /// `group_key` must be the one the finalized directory holds for `pool_epoch`, and the
     /// signature must verify over the handle message rebuilt from the record. A certificate
     /// this node cannot get past that check comes back [`FsSubmitError::Rejected`] — and a
     /// record that is already certified is an idempotent no-op returning the original.
@@ -273,7 +280,6 @@ impl<S: FpSuite> FsMailbox<S> {
         ctx: LoaderContext,
         pool_epoch: u32,
         seal_id: [u8; 32],
-        fs_epoch: u32,
         group_key: [u8; 96],
         signature: [u8; 48],
     ) -> Result<SealHandle, FsSubmitError> {
@@ -281,7 +287,6 @@ impl<S: FpSuite> FsMailbox<S> {
             ctx,
             pool_epoch,
             seal_id,
-            fs_epoch,
             group_key,
             signature,
         };
@@ -407,6 +412,27 @@ impl<S: FpSuite> FsMailbox<S> {
             response,
         });
         rx.await.ok().flatten()
+    }
+
+    /// Whether the claim rule refuses a claim into `fs_epoch` — the epoch past its retention, or
+    /// beyond the slack ahead of the clock — judged on the day of the **last applied** block,
+    /// by the same pure rule the `ClaimBatch` apply runs ([`fp_state::dedup::claim_refusal`]).
+    /// [`ClaimCheck::Claimable`] when the epoch is claimable on that day.
+    /// [`ClaimCheck::NoAppliedDay`] when no block has applied since this node started — a
+    /// restarted node keeps none until its first block applies, and until then it cannot tell
+    /// a claimable epoch from an erased one — or when the FS actor has closed: either way this
+    /// node has no day to answer from.
+    ///
+    /// A read, not a verdict: the apply that would carry a claim runs on a later block, whose
+    /// day can only be the same or later. So an epoch this reports expired stays expired, and
+    /// the front door answers it per record before spending an OPRF round on it. An epoch this
+    /// reports ahead may not be by the time the claim applies (a node catching up judges a day
+    /// the network has left), so for that verdict the apply remains the authority.
+    pub async fn claim_refusal(&self, fs_epoch: u32) -> ClaimCheck {
+        let (response, rx) = oneshot::channel();
+        self.sender
+            .send_lossy(FsStoreMessage::ClaimRefusal { fs_epoch, response });
+        rx.await.unwrap_or(ClaimCheck::NoAppliedDay)
     }
 
     /// The finalized [`SealRecord`] for a batch cursor, if it has been sealed — the read

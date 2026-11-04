@@ -2,8 +2,11 @@
 //! two-step seal. Per `ComputeBatchFingerprint` it builds the spec-0001
 //! `canonical(tx)`, drives the OPRF to `F`, and records/deduplicates each `F` in the
 //! batch's `loader_context` through consensus (returning the first/duplicate
-//! outcome); `SealBatch` finalizes the batch, binding its declared `count` and `f_fold` to the
-//! cursor's finalized claim pool. **Both are authenticated** as an active BDP enclave of the
+//! outcome, or a per-record refusal for an epoch the claim rule refuses — and `UNAVAILABLE`
+//! while the node has applied no block since it started, so has no day to judge an epoch
+//! on); `SealBatch`
+//! finalizes the batch, binding its declared `count` and `f_fold` to the cursor's finalized
+//! claim pool. **Both are authenticated** as an active BDP enclave of the
 //! attester they declare. Error handling mirrors the BDP pattern via `crate::error`.
 //!
 //! ## Who may claim and seal
@@ -34,31 +37,36 @@
 //!
 //! ## The certificate, made once and stored
 //!
-//! Both `SealBatch` and `GetSealedBatch` return the **seal certificate** (`fs_epoch`,
-//! `worldwide_day`, `group_key`, `dst`, `handle_sig`): the committee threshold-signs the
-//! batch's handle with the epoch's **attestation key** `s_e` — the second polynomial of the
-//! epoch's DKG ceremony, beside the OPRF key `k_e` — under the hash-to-curve domain
+//! Both `SealBatch` and `GetSealedBatch` return the **seal certificate** (`group_key`, `dst`,
+//! `handle_sig`): the committee threshold-signs the batch's handle with the
+//! **pool epoch's attestation key** `s_e` — the second polynomial of that epoch's DKG ceremony,
+//! beside the OPRF key `k_e` — under the hash-to-curve domain
 //! [`DST_SEAL`](fp_core::FpSuite::DST_SEAL). `group_key` is therefore `PK_att`, never
 //! `PK_e`: the OPRF key evaluates caller-chosen points, so a signature under it would be
 //! obtainable through the OPRF path.
 //!
-//! **It is made once, at seal time, and lands in replicated state.** After the seal applies,
-//! this node builds the `v3` handle message from the finalized record and the **live** signing
-//! epoch (the epoch whose share it holds now — not the record's pool epoch, whose shares may
-//! already be erased when a batch is sealed after a rollover), runs one committee round over
-//! the cursor, verifies the bytes, and submits a `Certify` command; every replica re-verifies
-//! it against the epoch directory and stores it on the record ([`Self::certify_seal`]). The
-//! response is then answered from the **stored** certificate, not from the signature this node
-//! happens to hold.
+//! **Each pool is certified under its own epoch's key** (RFC-0019). The attestation key is
+//! dealt in the same ceremony as the pool's OPRF key and retained exactly as long, so every pool
+//! the service can still claim into can be certified, and a pool past its retention can be
+//! neither sealed nor certified. A certificate is therefore always under the key of the pool
+//! the request named — which is why neither response echoes an epoch — and the epoch entry
+//! delivered with it is that epoch's.
 //!
-//! Every input to the signed message is a fact the FS established: the count and fold it bound
-//! to the cursor's claim pool, the consensus day the seal applied on, and the attester address
-//! and attempt id the front door authenticated. Only `fs_epoch` is not the record's — it is the
-//! epoch the committee signed under.
+//! **It is made once, at seal time, and lands in replicated state.** After the seal applies,
+//! this node builds the `v4` handle message from the finalized record, runs one committee round
+//! over the cursor under the pool epoch's shares, verifies the bytes, and submits a `Certify`
+//! command; every replica re-verifies it against the epoch directory and stores it on the record
+//! ([`Self::certify_seal`]). The response is then answered from the **stored** certificate, not
+//! from the signature this node happens to hold.
+//!
+//! Every input to the signed message is a fact the FS established, and none derives from when it
+//! processed the request: the count and fold it bound to the cursor's claim pool, the pool's
+//! epoch, and the attester address and attempt id the front door authenticated. The certificate
+//! states no day.
 //!
 //! That is what makes `GetSealedBatch` trivial and honest: it returns the stored certificate
 //! or nothing, and **never signs**. Any replica answers identically — including one that never
-//! served the seal, and one whose shares for the signing epoch are long erased, neither of
+//! served the seal, and one whose shares for the pool epoch are long erased, neither of
 //! which could re-derive a signature — and a retry's answer is identical by construction
 //! rather than by re-deriving a deterministic signature.
 //!
@@ -72,10 +80,10 @@
 //! the FS could not check one. `Σ C_j` is computed in the BDP enclave and travels to L2 through
 //! its per-batch quote.
 //!
-//! ## The signing epoch's directory entry
+//! ## The pool epoch's directory entry
 //!
-//! A certificate says "signed under `group_key` for `fs_epoch`"; the **epoch entry** beside it
-//! ([`epoch_entry`]) says that `group_key` IS epoch `fs_epoch`'s key — its canonical directory
+//! A certificate says "signed under `group_key` for the pool epoch"; the **epoch entry** beside
+//! it ([`epoch_entry`]) says that `group_key` IS that epoch's key — its canonical directory
 //! entry, signed by the epoch before it. `GetEpoch` serves any epoch's entry, so a consumer
 //! walks the chain from epoch 0 and needs no committee configuration beyond epoch 0's key.
 
@@ -93,15 +101,16 @@ use fp_core::{
     FpSuite, PageItem, PsoFpV1,
 };
 use fp_types::dedup::{
-    ClaimEntry, ClaimStatus, LoaderContext, SealCertificate, SealRecord, SealState,
+    ClaimCheck, ClaimEntry, ClaimRefusal, ClaimStatus, LoaderContext, SealCertificate, SealRecord,
+    SealState,
 };
 
 use crate::convert::{fingerprint_parts, fixed, fixed32, preimage_from, require_loader_context};
-use crate::dedup::{DedupBackend, SignedEpochEntry};
+use crate::dedup::{DedupBackend, DedupBackendError, SignedEpochEntry};
 use crate::enclave::{EnclaveRegistry, EnclaveStatus, NoEnclaves};
 use crate::error::{fp_error_to_status, invalid_argument, FpError};
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2 as pb;
-use crate::oprf_backend::OprfBackend;
+use crate::oprf_backend::{OprfBackend, OprfBackendError};
 
 /// The v2 service: computes fingerprints over any [`OprfBackend`] AND
 /// records/deduplicates them (in the batch's `loader_context`) via any
@@ -206,19 +215,21 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
         }
     }
 
-    /// The signing epoch's directory entry for a certified seal response, or `None` when
-    /// there is no certificate or this node's directory does not hold the entry (a normal
-    /// answer — the certificate stands on its own; the entry is what ties its key to the
-    /// chain).
+    /// The directory entry of `pool_epoch` — the epoch whose key made `certificate` — for a
+    /// certified seal response, or `None` when there is no certificate or this node's directory
+    /// does not hold the entry (a normal answer — the certificate stands on its own; the entry
+    /// is what ties its key to the chain).
     async fn epoch_entry_of(
         &self,
+        pool_epoch: u32,
         certificate: Option<&SealCertificate>,
     ) -> Option<pb::EpochEntry> {
-        let fs_epoch = certificate?.fs_epoch;
-        match self.dedup.get_epoch(fs_epoch).await {
+        // No certificate, no entry: the entry is what ties a certificate's key to the chain.
+        certificate?;
+        match self.dedup.get_epoch(pool_epoch).await {
             Ok(entry) => entry.map(epoch_entry),
             Err(e) => {
-                debug!(fs_epoch, error = %e, "no directory entry to attach to the seal response");
+                debug!(pool_epoch, error = %e, "no directory entry to attach to the seal response");
                 None
             }
         }
@@ -230,17 +241,14 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
     /// none to produce.
     ///
     /// Every input to the signed message comes out of `record`: the count and fold the FS bound
-    /// to the cursor's claim pool, the day the seal applied on, and the attester address and
-    /// attempt id the front door verified at seal time. Nothing is taken from the calling
-    /// request. The one value that is not the record's is `fs_epoch`: the **live** signing
-    /// epoch ([`OprfBackend::signing_epoch`](crate::OprfBackend::signing_epoch)), deliberately
-    /// not `record.fs_epoch` — a batch sealed after a rollover would otherwise need shares that
-    /// are being erased precisely so they cannot be used later.
+    /// to the cursor's claim pool, the pool's epoch, and the attester address and attempt id
+    /// the front door verified at seal time. Nothing is taken from the calling request. The
+    /// pool epoch is also the signing epoch: each pool is certified under its own epoch's
+    /// attestation key, which lives exactly as long as the pool can be claimed into.
     ///
     /// `None` is a normal answer, never an error:
     ///
-    /// - this node holds no live share, so it has no epoch to sign under;
-    /// - the committee could not sign (no quorum, transport, an epoch it does not serve);
+    /// - the committee could not sign (no quorum, transport, a pool epoch it does not serve);
     /// - the certificate did not verify here;
     /// - the `Certify` apply refused it, or the submission failed.
     ///
@@ -254,17 +262,11 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
         ctx: LoaderContext,
         record: &SealRecord,
     ) -> Option<SealCertificate> {
-        let Some(fs_epoch) = self.oprf.signing_epoch().await else {
-            warn!(
-                pool_epoch = record.fs_epoch,
-                "SealBatch: no live signing epoch on this node; returning no certificate"
-            );
-            return None;
-        };
-        // Exactly the bytes the BDP recomputes from what it sent (`bdp-fs-handle-v3`), built
-        // from the record's established facts plus the epoch about to sign. Only the cursor, the
-        // pool and the attempt id travel to the committee; every signer rebuilds these bytes from
-        // its own record of that attempt.
+        let fs_epoch = record.fs_epoch;
+        // Exactly the bytes every consumer recomputes (`bdp-fs-handle-v4`), built from the
+        // record's established facts. Only the cursor, the pool and the attempt id travel to the
+        // committee; every signer rebuilds these bytes from its own record of that attempt, and
+        // signs with the pool epoch's share.
         let message = handle_message(
             &record.attester,
             ctx.as_bytes(),
@@ -272,17 +274,10 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
             record.count,
             &record.f_fold,
             fs_epoch,
-            record.worldwide_day,
         );
         let certificate = match self
             .oprf
-            .sign_seal_handle(
-                fs_epoch,
-                *ctx.as_bytes(),
-                record.fs_epoch,
-                record.seal_id,
-                message.clone(),
-            )
+            .sign_seal_handle(*ctx.as_bytes(), fs_epoch, record.seal_id, message.clone())
             .await
         {
             Ok(c) => c,
@@ -317,19 +312,12 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
             return None;
         };
         // Into the log: replicated state, not this node's memory, is where a certificate has to
-        // live — the node a later read reaches is not this one, and the signing epoch's shares
+        // live — the node a later read reaches is not this one, and the pool epoch's shares
         // will be erased long before the record's retention ends. Await the apply exactly as
         // the seal's was awaited, and answer with what the apply stored.
         match self
             .dedup
-            .certify(
-                ctx,
-                record.fs_epoch,
-                record.seal_id,
-                fs_epoch,
-                group_key,
-                signature,
-            )
+            .certify(ctx, fs_epoch, record.seal_id, group_key, signature)
             .await
         {
             Ok(handle) => handle.record.certificate,
@@ -452,24 +440,24 @@ fn page_item(item: &pb::compute_batch_fingerprint_request::Item) -> Result<PageI
     })
 }
 
-/// The wire form of a stored certificate: `(fs_epoch, group_key, dst, handle_sig)`, or four
-/// empty values for the contracted *no certificate* answer. Both handlers build their response
-/// through this, so a certified seal and a certified read are byte-identical by construction.
+/// The wire form of a stored certificate: `(group_key, dst, handle_sig)`, all empty for the
+/// contracted *no certificate* answer. Both handlers build their response through this, so a
+/// certified seal and a certified read are byte-identical by construction.
+///
+/// No epoch travels with it: a certificate is only ever made under the key of the record's
+/// own pool epoch, which is the epoch the request named, so a consumer already holds it.
 ///
 /// `dst` is this service's protocol constant rather than a stored value — the tag is not a
 /// per-seal fact, it is what `handle_sig` was made under, and it is delivered only because the
 /// BDP configures no committee and must hardcode nothing.
-fn certificate_fields(certificate: Option<SealCertificate>) -> (u32, Bytes, FastStr, Bytes) {
+fn certificate_fields(certificate: Option<SealCertificate>) -> (Bytes, FastStr, Bytes) {
     match certificate {
         Some(c) => (
-            c.fs_epoch,
             Bytes::copy_from_slice(&c.group_key),
             FastStr::new(std::str::from_utf8(PsoFpV1::DST_SEAL).expect("DST_SEAL is ASCII")),
             Bytes::copy_from_slice(&c.signature),
         ),
-        // The response's `fs_epoch` is the CERTIFICATE's signing epoch, so with no certificate
-        // there is no epoch to state either.
-        None => (0, Bytes::new(), FastStr::empty(), Bytes::new()),
+        None => (Bytes::new(), FastStr::empty(), Bytes::new()),
     }
 }
 
@@ -500,6 +488,29 @@ fn epoch_entry(signed: SignedEpochEntry) -> pb::EpochEntry {
 /// safe and is what makes a refusal diagnosable at all.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The wire claim-refusal enum.
+type ClaimRefusalPb = pb::compute_batch_fingerprint_response::item_fingerprint::ClaimRefusal;
+
+/// The answer for an item whose key epoch the claim rule refused: no fingerprint, no dedup
+/// outcome (nothing was claimed), the refused epoch, and why.
+fn refused_item(
+    item_id: FastStr,
+    epoch: u32,
+    refusal: ClaimRefusal,
+) -> pb::compute_batch_fingerprint_response::ItemFingerprint {
+    pb::compute_batch_fingerprint_response::ItemFingerprint {
+        item_id,
+        fingerprint: None,
+        dedup_status: pb::DedupStatus::DEDUP_STATUS_UNSPECIFIED,
+        winning_context: Bytes::new(),
+        fs_epoch: epoch,
+        refusal: match refusal {
+            ClaimRefusal::EpochExpired => ClaimRefusalPb::CLAIM_REFUSAL_EPOCH_EXPIRED,
+            ClaimRefusal::EpochAhead => ClaimRefusalPb::CLAIM_REFUSAL_EPOCH_AHEAD,
+        },
+    }
 }
 
 /// Map a dedup [`ClaimStatus`] to the wire `(DedupStatus, winning_context)` pair.
@@ -558,15 +569,73 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
 
         let mut results = Vec::with_capacity(batch.len());
         for (epoch, items) in by_epoch {
+            // C1 per record: an epoch the claim rule refuses — past its retention, or ahead of
+            // the network's clock — refuses its own items and nothing else, and the page's other
+            // epochs are claimed. The read judges the day of the last block this node applied,
+            // which lags the applying block's. Only its *expired* verdict is final: the clock
+            // only moves forward, so the apply would refuse that epoch too, and asking first
+            // spends no committee work on a key that may be erased already.
+            //
+            // A node that has applied no block since it started has no day to judge on, and it
+            // must not go on to the OPRF as if the epoch were claimable: an erased epoch's key
+            // would answer `KeyUnavailable`, which a producer takes as final. It answers
+            // `UNAVAILABLE` instead — the page is retried, and the node's next block gives it a
+            // day.
+            let check = self.dedup.claim_refusal(epoch).await.map_err(|e| {
+                warn!(epoch, error = %e, "v2 ComputeBatchFingerprint dedup failed");
+                fp_error_to_status(FpError::from(e))
+            })?;
+            let read = match check {
+                ClaimCheck::NoAppliedDay => {
+                    warn!(
+                        epoch,
+                        "v2 ComputeBatchFingerprint: no block applied since start; retry later"
+                    );
+                    return Err(fp_error_to_status(FpError::ConsensusClockUnavailable));
+                }
+                ClaimCheck::Claimable => None,
+                ClaimCheck::Refused(refusal) => Some(refusal),
+            };
+            if read == Some(ClaimRefusal::EpochExpired) {
+                debug!(
+                    epoch,
+                    items = items.len(),
+                    "v2 ComputeBatchFingerprint: epoch expired"
+                );
+                results.extend(
+                    items
+                        .into_iter()
+                        .map(|(id, _)| refused_item(id, epoch, ClaimRefusal::EpochExpired)),
+                );
+                continue;
+            }
             let (ids, preimages): (Vec<FastStr>, Vec<Vec<u8>>) = items.into_iter().unzip();
-            let fingerprints = self
-                .oprf
-                .fingerprint_batch(epoch, preimages)
-                .await
-                .map_err(|e| {
+            let fingerprints = match self.oprf.fingerprint_batch(epoch, preimages).await {
+                Ok(fingerprints) => fingerprints,
+                // An *ahead* verdict from a lagging read is not final — a node catching up
+                // judges a day the network has left — so the epoch is evaluated and claimed, and
+                // the apply decides. Only when the committee has no key for it yet is the read's
+                // verdict the answer: the claim could not be made, and a key not dealt yet is
+                // what an epoch ahead of the clock looks like.
+                Err(OprfBackendError::UnknownEpoch { .. })
+                    if read == Some(ClaimRefusal::EpochAhead) =>
+                {
+                    debug!(
+                        epoch,
+                        items = ids.len(),
+                        "v2 ComputeBatchFingerprint: epoch ahead, no key yet"
+                    );
+                    results.extend(
+                        ids.into_iter()
+                            .map(|id| refused_item(id, epoch, ClaimRefusal::EpochAhead)),
+                    );
+                    continue;
+                }
+                Err(e) => {
                     warn!(epoch, error = %e, "v2 ComputeBatchFingerprint OPRF failed");
-                    fp_error_to_status(FpError::from(e))
-                })?;
+                    return Err(fp_error_to_status(FpError::from(e)));
+                }
+            };
             let fps: Vec<[u8; 32]> = fingerprints.iter().map(fr_to_be32).collect();
 
             // Record/deduplicate this epoch's F's in context (submit → await
@@ -577,10 +646,26 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
             // Claimed, the second Idempotent under the same cursor). An F-keyed map
             // would collapse those two into one entry and mis-report both.
             let entries: Vec<ClaimEntry> = fps.iter().map(|f| ClaimEntry::new(*f, ctx)).collect();
-            let applied = self.dedup.claim(epoch, entries).await.map_err(|e| {
-                warn!(epoch, error = %e, "v2 ComputeBatchFingerprint dedup failed");
-                fp_error_to_status(FpError::from(e))
-            })?;
+            let applied = match self.dedup.claim(epoch, entries).await {
+                Ok(applied) => applied,
+                // The read above judged the last applied block; the claim applied on a later
+                // one, whose day may have crossed the epoch's bound since. The rule is the
+                // apply's, so its refusal is answered exactly as the read's would have been.
+                Err(DedupBackendError::ClaimRefused { refusal, .. }) => {
+                    debug!(
+                        epoch,
+                        ?refusal,
+                        items = ids.len(),
+                        "v2 ComputeBatchFingerprint: claim refused"
+                    );
+                    results.extend(ids.into_iter().map(|id| refused_item(id, epoch, refusal)));
+                    continue;
+                }
+                Err(e) => {
+                    warn!(epoch, error = %e, "v2 ComputeBatchFingerprint dedup failed");
+                    return Err(fp_error_to_status(FpError::from(e)));
+                }
+            };
             debug_assert_eq!(
                 applied.len(),
                 fps.len(),
@@ -596,6 +681,7 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
                     winning_context,
                     // The pool this claim landed in — what the BDP names when it seals.
                     fs_epoch: epoch,
+                    refusal: ClaimRefusalPb::CLAIM_REFUSAL_UNSPECIFIED,
                 });
             }
         }
@@ -683,16 +769,14 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
             Some(c) => Some(c),
             None => self.certify_seal(ctx, &record).await,
         };
-        let epoch_entry = self.epoch_entry_of(certificate.as_ref()).await;
-        let (fs_epoch, group_key, dst, handle_sig) = certificate_fields(certificate);
+        // The sealed pool's epoch — the one any certificate was signed under.
+        let epoch_entry = self
+            .epoch_entry_of(record.fs_epoch, certificate.as_ref())
+            .await;
+        let (group_key, dst, handle_sig) = certificate_fields(certificate);
         Ok(Response::new(pb::SealBatchResponse {
             sealed: true,
             applied_height: record.applied_height,
-            // The certificate's OWN epoch — the one it was signed under, which is the live
-            // epoch at certification time and not necessarily the record's pool epoch. The day
-            // is the record's: what the committee dated the batch to, and what it signed.
-            fs_epoch,
-            worldwide_day: record.worldwide_day,
             group_key,
             dst,
             handle_sig,
@@ -709,7 +793,7 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
     /// this returns exactly the bytes `SealBatch` returned for that attempt. With no `seal_id`
     /// it reads the pool's current attempt — the one settlement chose, else the latest
     /// proposal. That is what lets any replica answer — including one that never
-    /// served the seal, and one whose shares for the signing epoch have been erased. The two
+    /// served the seal, and one whose shares for the pool epoch have been erased. The two
     /// remaining inputs of the signed message (`attester`, `seal_id`) come back with it, so a
     /// reader can rebuild the message from this response alone.
     ///
@@ -741,16 +825,16 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         let resp = match record {
             Some(r) => {
                 // A pure read of what consensus recorded — no round, no signature.
-                let epoch_entry = self.epoch_entry_of(r.certificate.as_ref()).await;
-                let (fs_epoch, group_key, dst, handle_sig) = certificate_fields(r.certificate);
+                // The pool's epoch, which any certificate was signed under.
+                let epoch_entry = self
+                    .epoch_entry_of(r.fs_epoch, r.certificate.as_ref())
+                    .await;
+                let (group_key, dst, handle_sig) = certificate_fields(r.certificate);
                 pb::GetSealedBatchResponse {
                     sealed: true,
                     count: r.count,
                     applied_height: r.applied_height,
                     f_fold: Bytes::copy_from_slice(&r.f_fold),
-                    // The certificate's signing epoch; the day is the record's own.
-                    fs_epoch,
-                    worldwide_day: r.worldwide_day,
                     group_key,
                     dst,
                     handle_sig,
@@ -824,9 +908,6 @@ mod tests {
 
     const SECS_V1: u64 = 20_354 * 86_400;
     const EPOCH_V1: u32 = 2907;
-    /// The day the mock committee dates a sealed batch to (the record's `worldwide_day`,
-    /// a `YYYYMMDD` network day).
-    const SEAL_DAY: u64 = 20_260_910;
     const SEAL_ID: [u8; 32] = [0x5D; 32];
     const CTX: [u8; 32] = [0x33; 32];
 
@@ -1020,6 +1101,14 @@ mod tests {
         certify_fails: bool,
         /// The epoch directory entries this replica holds, by epoch.
         entries: HashMap<u32, SignedEpochEntry>,
+        /// Epochs the claim-refusal READ reports refused (the last applied block's verdict).
+        refused_on_read: HashMap<u32, ClaimRefusal>,
+        /// Epochs whose CLAIM the apply refuses — a block that crossed the bound after the read.
+        refused_on_claim: HashMap<u32, ClaimRefusal>,
+        /// Epochs a claim was submitted for, in order.
+        claimed: Arc<Mutex<Vec<u32>>>,
+        /// The claim-refusal read answers that no block has applied since the node started.
+        no_applied_day: bool,
     }
     impl MockDedup {
         fn new(statuses: impl IntoIterator<Item = ClaimStatus>) -> Self {
@@ -1030,7 +1119,26 @@ mod tests {
                 certifies: Arc::new(Mutex::new(Vec::new())),
                 certify_fails: false,
                 entries: HashMap::new(),
+                refused_on_read: HashMap::new(),
+                refused_on_claim: HashMap::new(),
+                claimed: Arc::new(Mutex::new(Vec::new())),
+                no_applied_day: false,
             }
+        }
+        /// A mock standing in for a node that has applied no block since it started.
+        fn before_the_first_block(mut self) -> Self {
+            self.no_applied_day = true;
+            self
+        }
+        /// A mock whose claim-refusal read refuses `epoch`.
+        fn refusing_on_read(mut self, epoch: u32, refusal: ClaimRefusal) -> Self {
+            self.refused_on_read.insert(epoch, refusal);
+            self
+        }
+        /// A mock whose claim apply refuses `epoch` (the read does not).
+        fn refusing_on_claim(mut self, epoch: u32, refusal: ClaimRefusal) -> Self {
+            self.refused_on_claim.insert(epoch, refusal);
+            self
         }
         /// A mock whose directory holds `entry` for its epoch.
         fn with_entry(mut self, entry: SignedEpochEntry) -> Self {
@@ -1064,9 +1172,13 @@ mod tests {
     impl DedupBackend for MockDedup {
         async fn claim(
             &self,
-            _fs_epoch: u32,
+            fs_epoch: u32,
             entries: Vec<ClaimEntry>,
         ) -> Result<Vec<ClaimOutcome>, DedupBackendError> {
+            self.claimed.lock().unwrap().push(fs_epoch);
+            if let Some(&refusal) = self.refused_on_claim.get(&fs_epoch) {
+                return Err(DedupBackendError::ClaimRefused { fs_epoch, refusal });
+            }
             let mut q = self.statuses.lock().unwrap();
             Ok(entries
                 .iter()
@@ -1075,6 +1187,16 @@ mod tests {
                     status: q.pop_front().expect("scripted status"),
                 })
                 .collect())
+        }
+        async fn claim_refusal(&self, fs_epoch: u32) -> Result<ClaimCheck, DedupBackendError> {
+            if self.no_applied_day {
+                return Ok(ClaimCheck::NoAppliedDay);
+            }
+            Ok(self
+                .refused_on_read
+                .get(&fs_epoch)
+                .copied()
+                .map_or(ClaimCheck::Claimable, ClaimCheck::Refused))
         }
         async fn seal(
             &self,
@@ -1100,9 +1222,8 @@ mod tests {
                     f_fold,
                     count,
                     applied_height: 7,
-                    // The pool the request named; the day is the committee's own statement.
+                    // The pool the request named.
                     fs_epoch,
-                    worldwide_day: SEAL_DAY,
                     // The two facts the front door verified, recorded as the real state
                     // machine records them (they are what the certificate is built from).
                     attester,
@@ -1117,11 +1238,10 @@ mod tests {
             ctx: LoaderContext,
             pool_epoch: u32,
             seal_id: [u8; 32],
-            fs_epoch: u32,
             group_key: [u8; 96],
             signature: [u8; 48],
         ) -> Result<SealHandle, DedupBackendError> {
-            self.certifies.lock().unwrap().push((ctx, fs_epoch));
+            self.certifies.lock().unwrap().push((ctx, pool_epoch));
             if self.certify_fails {
                 return Err(DedupBackendError::Failed("certify refused".into()));
             }
@@ -1133,7 +1253,6 @@ mod tests {
             // First write wins, exactly as the apply does.
             if record.certificate.is_none() {
                 record.certificate = Some(SealCertificate {
-                    fs_epoch,
                     group_key,
                     signature,
                 });
@@ -1281,10 +1400,10 @@ mod tests {
         assert_eq!(status.code(), Code::FailedPrecondition);
     }
 
-    // A certified seal response carries the SIGNING epoch's directory entry — the statement
-    // that its `group_key` is that epoch's attestation key — and the read returns the same.
+    // A certified seal response carries the POOL epoch's directory entry — the statement that
+    // its `group_key` is that epoch's attestation key — and the read returns the same.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_certified_seal_responses_carry_the_signing_epochs_entry() {
+    async fn v2_certified_seal_responses_carry_the_pool_epochs_entry() {
         let want = signed_entry();
         let svc = sealing_service(MockDedup::new([]).with_entry(want.clone()));
         let sealed = svc
@@ -1296,11 +1415,11 @@ mod tests {
         let entry = sealed
             .epoch_entry
             .as_ref()
-            .expect("the signing epoch's entry rides the seal response");
+            .expect("the pool epoch's entry rides the seal response");
         assert_entry_matches(entry, &want);
         assert_eq!(
-            entry.epoch, sealed.fs_epoch,
-            "the entry is the certificate's signing epoch's"
+            entry.epoch, EPOCH_V1,
+            "the entry is the sealed pool's epoch's, whose key made the certificate"
         );
         // The certificate's key IS the entry's key: compressed on the seal, EIP-2537 on the entry.
         let group_key: [u8; 96] = sealed.group_key.as_ref().try_into().unwrap();
@@ -1324,7 +1443,7 @@ mod tests {
             "the read serves the same entry"
         );
 
-        // No certificate ⇒ no entry either (nothing states a signing epoch).
+        // No certificate ⇒ no entry either (nothing to certify the key of).
         let svc = sealing_service(MockDedup::refusing_certificates().with_entry(want));
         let uncertified = svc
             .seal_batch(Request::new(honest_seal()))
@@ -1334,7 +1453,7 @@ mod tests {
         assert!(uncertified.handle_sig.is_empty());
         assert!(
             uncertified.epoch_entry.is_none(),
-            "no certificate ⇒ no signing epoch to name"
+            "no certificate ⇒ no entry"
         );
     }
 
@@ -1349,12 +1468,8 @@ mod tests {
         ) -> Result<Vec<ark_bn254::Fr>, crate::oprf_backend::OprfBackendError> {
             Err(crate::oprf_backend::OprfBackendError::UnknownEpoch { epoch })
         }
-        async fn signing_epoch(&self) -> Option<u32> {
-            None
-        }
         async fn sign_seal_handle(
             &self,
-            _fs_epoch: u32,
             _ctx: [u8; 32],
             _pool_epoch: u32,
             _seal_id: [u8; 32],
@@ -1376,6 +1491,15 @@ mod tests {
     }
 
     fn item(id: &str, units: u64) -> pb::compute_batch_fingerprint_request::Item {
+        item_at(id, units, SECS_V1)
+    }
+
+    /// An item settled at `settlement_date` (so in that instant's key epoch).
+    fn item_at(
+        id: &str,
+        units: u64,
+        settlement_date: u64,
+    ) -> pb::compute_batch_fingerprint_request::Item {
         pb::compute_batch_fingerprint_request::Item {
             item_id: FastStr::new(id),
             transaction_data: Some(pb::TransactionFingerprintData {
@@ -1386,7 +1510,7 @@ mod tests {
                     atto: 0,
                     _unknown_fields: Default::default(),
                 }),
-                settlement_date: SECS_V1,
+                settlement_date,
                 direction: pb::Direction::DIRECTION_DEBIT,
                 _unknown_fields: Default::default(),
             }),
@@ -1467,6 +1591,208 @@ mod tests {
             by_id["b"].fingerprint.as_ref().unwrap().fingerprint,
             "same tx ⇒ same F on both items"
         );
+    }
+
+    /// The settlement instant four epochs before `SECS_V1` — an epoch this test committee holds
+    /// no key for, which a refused epoch must never need.
+    const SECS_OLD: u64 = SECS_V1 - 28 * 86_400;
+    const EPOCH_OLD: u32 = EPOCH_V1 - 4;
+
+    // C1 per record: an epoch the claim rule refuses refuses its own items — each with the
+    // refusal, no fingerprint, no dedup outcome and the refused epoch — and the page's other
+    // epoch is claimed normally. The refused epoch spends no OPRF round (the committee holds
+    // no key for it, so a round would have failed the page) and submits no claim.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_refuses_an_expired_epoch_per_record_and_claims_the_rest() {
+        assert_eq!(fp_canonical::epoch_of(SECS_OLD, 0), EPOCH_OLD);
+        let mock = MockDedup::new([ClaimStatus::Claimed])
+            .refusing_on_read(EPOCH_OLD, ClaimRefusal::EpochExpired);
+        let claimed = mock.claimed.clone();
+        let svc = claiming_service(mock);
+        let req = honest_page(vec![
+            item_at("old-1", 11, SECS_OLD),
+            item("new", 22),
+            item_at("old-2", 33, SECS_OLD),
+        ]);
+        let resp = svc
+            .compute_batch_fingerprint(Request::new(req))
+            .await
+            .expect("the page is answered, not failed")
+            .into_inner();
+        let by_id: HashMap<_, _> = resp
+            .results
+            .iter()
+            .map(|r| (r.item_id.to_string(), r))
+            .collect();
+        assert_eq!(by_id.len(), 3, "one result per item");
+        for id in ["old-1", "old-2"] {
+            let r = by_id[id];
+            assert_eq!(
+                r.refusal,
+                ClaimRefusalPb::CLAIM_REFUSAL_EPOCH_EXPIRED,
+                "{id}"
+            );
+            assert!(
+                r.fingerprint.is_none(),
+                "{id}: a refused item has no fingerprint"
+            );
+            assert_eq!(
+                r.dedup_status,
+                pb::DedupStatus::DEDUP_STATUS_UNSPECIFIED,
+                "{id}"
+            );
+            assert!(r.winning_context.is_empty(), "{id}");
+            assert_eq!(r.fs_epoch, EPOCH_OLD, "{id}: the refused epoch");
+        }
+        let new = by_id["new"];
+        assert_eq!(new.refusal, ClaimRefusalPb::CLAIM_REFUSAL_UNSPECIFIED);
+        assert!(new.fingerprint.is_some());
+        assert_eq!(new.dedup_status, pb::DedupStatus::DEDUP_STATUS_FIRST);
+        assert_eq!(new.fs_epoch, EPOCH_V1);
+        assert_eq!(
+            *claimed.lock().unwrap(),
+            vec![EPOCH_V1],
+            "only the claimable epoch reached consensus"
+        );
+    }
+
+    // The read judges the last applied block, the claim a later one: an epoch that crossed its
+    // bound in between is refused by the apply, and that refusal is answered per record exactly
+    // as the read's would have been — here as ahead of the clock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_answers_a_refused_claim_per_record() {
+        let svc = claiming_service(
+            MockDedup::new([]).refusing_on_claim(EPOCH_V1, ClaimRefusal::EpochAhead),
+        );
+        let req = honest_page(vec![item("a", 11), item("b", 22)]);
+        let resp = svc
+            .compute_batch_fingerprint(Request::new(req))
+            .await
+            .expect("the page is answered, not failed")
+            .into_inner();
+        assert_eq!(resp.results.len(), 2);
+        for r in &resp.results {
+            assert_eq!(r.refusal, ClaimRefusalPb::CLAIM_REFUSAL_EPOCH_AHEAD);
+            assert!(
+                r.fingerprint.is_none(),
+                "nothing was claimed, so nothing is returned"
+            );
+            assert_eq!(r.dedup_status, pb::DedupStatus::DEDUP_STATUS_UNSPECIFIED);
+            assert_eq!(r.fs_epoch, EPOCH_V1);
+        }
+    }
+
+    // The read judges the last block THIS node applied, which lags the network on a node that
+    // is catching up: its *ahead* verdict is not final. An epoch the committee can evaluate is
+    // evaluated and claimed, and the apply decides — here it accepts the claim.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_claims_an_epoch_a_lagging_read_calls_ahead() {
+        let mock = MockDedup::new([ClaimStatus::Claimed])
+            .refusing_on_read(EPOCH_V1, ClaimRefusal::EpochAhead);
+        let claimed = mock.claimed.clone();
+        let svc = claiming_service(mock);
+        let resp = svc
+            .compute_batch_fingerprint(Request::new(honest_page(vec![item("a", 11)])))
+            .await
+            .expect("the page is answered")
+            .into_inner();
+        let r = &resp.results[0];
+        assert_eq!(r.refusal, ClaimRefusalPb::CLAIM_REFUSAL_UNSPECIFIED);
+        assert!(r.fingerprint.is_some());
+        assert_eq!(r.dedup_status, pb::DedupStatus::DEDUP_STATUS_FIRST);
+        assert_eq!(
+            *claimed.lock().unwrap(),
+            vec![EPOCH_V1],
+            "the apply decided"
+        );
+    }
+
+    // An epoch the read calls ahead AND the committee holds no key for yet cannot be claimed
+    // at all: its items carry the read's verdict, and the page's other epoch is claimed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_refuses_an_ahead_epoch_with_no_key_per_record() {
+        const SECS_AHEAD: u64 = SECS_V1 + 14 * 86_400;
+        let epoch_ahead = fp_canonical::epoch_of(SECS_AHEAD, 0);
+        assert!(epoch_ahead > EPOCH_V1);
+        let mock = MockDedup::new([ClaimStatus::Claimed])
+            .refusing_on_read(epoch_ahead, ClaimRefusal::EpochAhead);
+        let claimed = mock.claimed.clone();
+        let svc = claiming_service(mock);
+        let resp = svc
+            .compute_batch_fingerprint(Request::new(honest_page(vec![
+                item_at("ahead", 11, SECS_AHEAD),
+                item("now", 22),
+            ])))
+            .await
+            .expect("the page is answered, not failed")
+            .into_inner();
+        let by_id: HashMap<_, _> = resp
+            .results
+            .iter()
+            .map(|r| (r.item_id.to_string(), r))
+            .collect();
+        let ahead = by_id["ahead"];
+        assert_eq!(ahead.refusal, ClaimRefusalPb::CLAIM_REFUSAL_EPOCH_AHEAD);
+        assert!(ahead.fingerprint.is_none());
+        assert_eq!(
+            ahead.dedup_status,
+            pb::DedupStatus::DEDUP_STATUS_UNSPECIFIED
+        );
+        assert_eq!(ahead.fs_epoch, epoch_ahead);
+        assert_eq!(
+            by_id["now"].dedup_status,
+            pb::DedupStatus::DEDUP_STATUS_FIRST
+        );
+        assert_eq!(
+            *claimed.lock().unwrap(),
+            vec![EPOCH_V1],
+            "only the evaluable epoch reached consensus"
+        );
+    }
+
+    // An epoch the claim rule does NOT refuse but this committee holds no key for is still a
+    // failed page (`KeyUnavailable`): the refusal is the claim rule's verdict alone, never a
+    // guess from a missing key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_without_a_key_for_a_claimable_epoch_still_fails() {
+        let svc = claiming_service(MockDedup::new([]));
+        let status = svc
+            .compute_batch_fingerprint(Request::new(honest_page(vec![item_at(
+                "old", 11, SECS_OLD,
+            )])))
+            .await
+            .expect_err("no key, no refusal");
+        assert_eq!(status.code(), Code::FailedPrecondition);
+    }
+
+    // A node that has applied no block since it started has no day to judge an epoch on, so it
+    // answers the page `UNAVAILABLE` (retryable, typed) BEFORE any OPRF round — not the
+    // `FAILED_PRECONDITION` an erased epoch's missing key would give, which a producer takes as
+    // final — and claims nothing. Once it has a day (the mock's default), the same page gets
+    // the claim rule's answer again: here, the claimable-but-keyless epoch's `KeyUnavailable`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_batch_before_the_first_applied_block_is_unavailable() {
+        let page = || honest_page(vec![item_at("old", 11, SECS_OLD), item("now", 22)]);
+        let mock = MockDedup::new([]).before_the_first_block();
+        let claimed = mock.claimed.clone();
+        let svc = claiming_service(mock);
+        let status = svc
+            .compute_batch_fingerprint(Request::new(page()))
+            .await
+            .expect_err("no applied day, no answer yet");
+        assert_eq!(status.code(), Code::Unavailable);
+        assert!(
+            String::from_utf8_lossy(status.details()).contains("ConsensusClockUnavailableError"),
+            "the typed detail says why"
+        );
+        assert!(claimed.lock().unwrap().is_empty(), "nothing was claimed");
+
+        let svc = claiming_service(MockDedup::new([]));
+        let status = svc
+            .compute_batch_fingerprint(Request::new(page()))
+            .await
+            .expect_err("a day, but no key for the old epoch");
+        assert_eq!(status.code(), Code::FailedPrecondition);
     }
 
     // v2 requires a loader_context (it always dedups) — empty is rejected.
@@ -1699,16 +2025,16 @@ mod tests {
         assert_eq!(seal_id, SEAL_ID, "seal_id forwarded");
     }
 
-    /// The `v3` handle message for the record `honest_seal()` produces, under `fs_epoch`.
-    fn expected_message(fs_epoch: u32) -> Vec<u8> {
-        handle_message(&attester(), &CTX, &SEAL_ID, 5, &[3; 32], fs_epoch, SEAL_DAY)
+    /// The `v4` handle message for the record `honest_seal()` produces, for `pool_epoch`.
+    fn expected_message(pool_epoch: u32) -> Vec<u8> {
+        handle_message(&attester(), &CTX, &SEAL_ID, 5, &[3; 32], pool_epoch)
     }
 
     // The seal certificate: a correctly signed request comes back with a threshold signature
-    // over the `v3` handle, and it verifies under the BDP's own rule, over the response's own
-    // bytes — and over a message built from the RECORD's count and fold, which is what `v3`
-    // added: a certificate that did not commit to the batch's contents certified only that
-    // SOMETHING was sealed under this cursor.
+    // over the `v4` handle, and it verifies under the BDP's own rule, over the response's own
+    // bytes — over a message built from the RECORD's count and fold (a certificate that did
+    // not commit to the batch's contents certified only that SOMETHING was sealed under this
+    // cursor) and the pool epoch, whose key signed it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_returns_a_verifiable_certificate() {
         let svc = sealing_service(MockDedup::new([]));
@@ -1719,14 +2045,6 @@ mod tests {
             .into_inner();
 
         assert!(resp.sealed);
-        assert_eq!(
-            resp.fs_epoch, EPOCH_V1,
-            "the epoch the certificate was signed under"
-        );
-        assert_eq!(
-            resp.worldwide_day, SEAL_DAY,
-            "the day the committee dated the batch to"
-        );
         assert_eq!(resp.group_key.len(), 96, "PK_att is a compressed G2 point");
         assert_eq!(
             resp.handle_sig.len(),
@@ -1743,8 +2061,9 @@ mod tests {
             "the BDP refuses any other shape"
         );
 
-        // The consumer's check, over exactly what the wire carries.
-        let message = expected_message(resp.fs_epoch);
+        // The consumer's check, over exactly what the wire carries and the pool it asked to
+        // seal: the certificate is signed under the requested pool's epoch.
+        let message = expected_message(EPOCH_V1);
         assert!(
             bdp_verify(
                 resp.group_key.as_ref(),
@@ -1754,35 +2073,20 @@ mod tests {
             ),
             "e(handle_sig, G2) == e(H2C(handle_message, dst), group_key) must hold"
         );
-        // ...and only over that message: a handle re-dated by an untrusted host does not verify.
-        let redated = handle_message(
-            &attester(),
-            &CTX,
-            &SEAL_ID,
-            5,
-            &[3; 32],
-            resp.fs_epoch,
-            SEAL_DAY + 1,
-        );
+        // ...and only over that message: the same handle restated for another pool does not
+        // verify.
+        let repooled = handle_message(&attester(), &CTX, &SEAL_ID, 5, &[3; 32], EPOCH_V1 + 1);
         assert!(
             !bdp_verify(
                 resp.group_key.as_ref(),
                 resp.dst.as_str(),
                 resp.handle_sig.as_ref(),
-                &redated
+                &repooled
             ),
-            "the signed day is bound"
+            "the signed pool epoch is bound"
         );
-        // Nor over other CONTENTS — the `v3` binding: same cursor, same attempt, one record more.
-        let restated = handle_message(
-            &attester(),
-            &CTX,
-            &SEAL_ID,
-            6,
-            &[3; 32],
-            resp.fs_epoch,
-            SEAL_DAY,
-        );
+        // Nor over other CONTENTS: same cursor, same attempt, one record more.
+        let restated = handle_message(&attester(), &CTX, &SEAL_ID, 6, &[3; 32], EPOCH_V1);
         assert!(
             !bdp_verify(
                 resp.group_key.as_ref(),
@@ -1792,15 +2096,7 @@ mod tests {
             ),
             "the signed count is bound"
         );
-        let refolded = handle_message(
-            &attester(),
-            &CTX,
-            &SEAL_ID,
-            5,
-            &[4; 32],
-            resp.fs_epoch,
-            SEAL_DAY,
-        );
+        let refolded = handle_message(&attester(), &CTX, &SEAL_ID, 5, &[4; 32], EPOCH_V1);
         assert!(
             !bdp_verify(
                 resp.group_key.as_ref(),
@@ -1853,8 +2149,6 @@ mod tests {
             "the ORIGINAL certificate, byte for byte"
         );
         assert_eq!(retry.group_key, first.group_key);
-        assert_eq!(retry.fs_epoch, first.fs_epoch);
-        assert_eq!(retry.worldwide_day, first.worldwide_day);
         assert_eq!(
             certifies.lock().unwrap().len(),
             1,
@@ -1885,10 +2179,7 @@ mod tests {
         );
         assert!(resp.group_key.is_empty());
         assert!(resp.dst.is_empty());
-        assert_eq!(
-            resp.fs_epoch, 0,
-            "no certificate ⇒ no signing epoch to state"
-        );
+        assert!(resp.epoch_entry.is_none(), "no certificate, no epoch entry");
         assert_eq!(attempts.lock().unwrap().len(), 1);
 
         // The replay tries again (the record still carries none) — here it is allowed to
@@ -1915,42 +2206,65 @@ mod tests {
         );
     }
 
-    // The certificate is signed under the LIVE epoch. The stored record is pooled under an
-    // older one, so a handler that signed under `record.fs_epoch` would ask for a key whose
-    // shares are being erased precisely so they cannot be used later.
+    // The certificate is signed under the POOL's epoch, whatever else the committee serves. The
+    // stored record is pooled under `EPOCH_V1 - 1`, which this committee holds no key for: the
+    // round is asked for the pool's own key, finds none, and the seal answers with no
+    // certificate rather than one under the epoch the committee serves now.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_the_certificate_names_the_live_signing_epoch() {
+    async fn v2_the_certificate_is_signed_under_the_pool_epoch() {
         let pooled_earlier = SealRecord {
             f_fold: [3; 32],
             count: 5,
             applied_height: 7,
             fs_epoch: EPOCH_V1 - 1,
-            worldwide_day: SEAL_DAY,
             attester: attester(),
             seal_id: SEAL_ID,
             certificate: None,
             state: SealState::Proposed,
         };
-        let svc = sealing_service(MockDedup::with_stored_seal(pooled_earlier));
+        let mut seal = honest_seal();
+        seal.fs_epoch = EPOCH_V1 - 1;
+        let message = seal_request_message(
+            &ATTESTER,
+            &CTX,
+            &SEAL_ID,
+            seal.count,
+            &[3; 32],
+            seal.fs_epoch,
+        );
+        seal.enclave_sig = Bytes::copy_from_slice(&sign_as_enclave(&ENCLAVE_SEED, &message));
+        let mock = MockDedup::with_stored_seal(pooled_earlier);
+        let certifies = mock.certifies.clone();
+        let svc = sealing_service(mock);
+        let resp = svc
+            .seal_batch(Request::new(seal))
+            .await
+            .expect("seal")
+            .into_inner();
+        assert!(resp.sealed);
+        assert!(
+            resp.handle_sig.is_empty(),
+            "no key for the pool's epoch ⇒ no certificate, never one under another epoch"
+        );
+        assert!(
+            certifies.lock().unwrap().is_empty(),
+            "nothing reached the Certify command"
+        );
+
+        // The pool the committee does hold a key for is certified under that key, and the
+        // message binds it.
+        let svc = sealing_service(MockDedup::new([]));
         let resp = svc
             .seal_batch(Request::new(honest_seal()))
             .await
             .expect("seal")
             .into_inner();
-
-        assert_eq!(
-            resp.fs_epoch, EPOCH_V1,
-            "signed under the epoch the node serves NOW"
-        );
-        assert!(
-            bdp_verify(
-                resp.group_key.as_ref(),
-                resp.dst.as_str(),
-                resp.handle_sig.as_ref(),
-                &expected_message(EPOCH_V1)
-            ),
-            "the message binds the SIGNING epoch, so it verifies under the live key"
-        );
+        assert!(bdp_verify(
+            resp.group_key.as_ref(),
+            resp.dst.as_str(),
+            resp.handle_sig.as_ref(),
+            &expected_message(EPOCH_V1)
+        ));
     }
 
     // The four identity fields are REQUIRED. An omitted one is INVALID_ARGUMENT (a shape
@@ -2299,7 +2613,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_get_sealed_batch_returns_record_and_certificate() {
         let certificate = SealCertificate {
-            fs_epoch: 12,
             group_key: [0x6B; 96],
             signature: [0x51; 48],
         };
@@ -2308,7 +2621,6 @@ mod tests {
             count: 9,
             applied_height: 42,
             fs_epoch: EPOCH_V1,
-            worldwide_day: SEAL_DAY,
             attester: attester(),
             seal_id: SEAL_ID,
             certificate: Some(certificate),
@@ -2336,12 +2648,7 @@ mod tests {
         );
         assert_eq!(resp.count, 9);
         assert_eq!(resp.applied_height, 42);
-        assert_eq!(resp.worldwide_day, SEAL_DAY);
-        // The certificate, verbatim — epoch, key and signature as stored.
-        assert_eq!(
-            resp.fs_epoch, 12,
-            "the CERTIFICATE's signing epoch, not the pool epoch"
-        );
+        // The certificate, verbatim — key and signature as stored.
         assert_eq!(resp.group_key.as_ref(), &[0x6B; 96]);
         assert_eq!(resp.handle_sig.as_ref(), &[0x51; 48]);
         assert_eq!(
@@ -2380,8 +2687,6 @@ mod tests {
             .expect("read")
             .into_inner();
 
-        assert_eq!(read.fs_epoch, sealed.fs_epoch);
-        assert_eq!(read.worldwide_day, sealed.worldwide_day);
         assert_eq!(read.group_key, sealed.group_key, "the same committee key");
         assert_eq!(read.dst, sealed.dst, "the same tag");
         assert_eq!(
@@ -2392,15 +2697,15 @@ mod tests {
             !read.handle_sig.is_empty(),
             "and it is a real certificate, not two empties"
         );
-        // The read is self-sufficient: the message can be rebuilt from it alone.
+        // The read is self-sufficient: the message can be rebuilt from it and the request's own
+        // pool epoch alone.
         let message = handle_message(
             &read.attester.as_ref().try_into().expect("20-byte attester"),
             &CTX,
             read.seal_id.as_ref(),
             read.count,
             &read.f_fold.as_ref().try_into().expect("32-byte fold"),
-            read.fs_epoch,
-            read.worldwide_day,
+            EPOCH_V1,
         );
         assert!(
             bdp_verify(
@@ -2409,7 +2714,7 @@ mod tests {
                 read.handle_sig.as_ref(),
                 &message
             ),
-            "the handle message rebuilt from the READ ALONE must verify"
+            "the handle message rebuilt from the read and its request must verify"
         );
     }
 
@@ -2422,7 +2727,6 @@ mod tests {
             count: 9,
             applied_height: 42,
             fs_epoch: EPOCH_V1,
-            worldwide_day: SEAL_DAY,
             attester: attester(),
             seal_id: SEAL_ID,
             certificate: None,
@@ -2455,13 +2759,12 @@ mod tests {
     }
 
     // The certificate outlives the key that made it. This node holds NO shares at all — the
-    // signing epoch's are erased — and the read still answers with the stored certificate,
+    // pool epoch's are erased — and the read still answers with the stored certificate,
     // because reading is not signing. A read that re-derived the signature could not do this,
     // which is the concrete reason the certificate is replicated state.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_a_certificate_survives_the_erasure_of_its_signing_epoch() {
+    async fn v2_a_certificate_survives_the_erasure_of_its_pool_epochs_key() {
         let certificate = SealCertificate {
-            fs_epoch: 12,
             group_key: [0x6B; 96],
             signature: [0x51; 48],
         };
@@ -2470,7 +2773,6 @@ mod tests {
             count: 9,
             applied_height: 42,
             fs_epoch: EPOCH_V1,
-            worldwide_day: SEAL_DAY,
             attester: attester(),
             seal_id: SEAL_ID,
             certificate: Some(certificate),
@@ -2489,10 +2791,6 @@ mod tests {
             .expect("read")
             .into_inner();
         assert!(resp.sealed);
-        assert_eq!(
-            resp.fs_epoch, 12,
-            "the certificate's own epoch, long retired"
-        );
         assert_eq!(resp.group_key.as_ref(), &[0x6B; 96]);
         assert_eq!(
             resp.handle_sig.as_ref(),
@@ -2549,7 +2847,6 @@ mod tests {
             count: 9,
             applied_height: 42,
             fs_epoch: EPOCH_V1,
-            worldwide_day: SEAL_DAY,
             attester: attester(),
             seal_id: SEAL_ID,
             certificate: None,

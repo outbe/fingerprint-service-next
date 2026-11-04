@@ -26,7 +26,9 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pb;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintService as _;
 use fp_grpc::oprf_backend::{HandleCertificate, OprfBackend, OprfBackendError};
 use fp_grpc::FingerprintService;
-use fp_types::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord, SealState};
+use fp_types::dedup::{
+    ClaimCheck, ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord, SealState,
+};
 
 use common::{registry, Deployment, StubL2};
 
@@ -40,9 +42,9 @@ const SEAL_ID: [u8; 32] = [0x5D; 32];
 const F_FOLD: [u8; 32] = [3; 32];
 const COUNT: u64 = 5;
 
-/// An OPRF backend that can do nothing but say it holds no signing epoch — the seal path
-/// then records the seal and answers with no certificate, which is the contracted
-/// *no certificate (yet)* response and is orthogonal to admission.
+/// An OPRF backend that serves no epoch at all — the seal path then records the seal and
+/// answers with no certificate, which is the contracted *no certificate (yet)* response and is
+/// orthogonal to admission.
 struct NoCommittee;
 
 impl OprfBackend for NoCommittee {
@@ -53,18 +55,14 @@ impl OprfBackend for NoCommittee {
     ) -> Result<Vec<Fr>, OprfBackendError> {
         unreachable!("this test never computes a fingerprint")
     }
-    async fn signing_epoch(&self) -> Option<u32> {
-        None
-    }
     async fn sign_seal_handle(
         &self,
-        _fs_epoch: u32,
         _ctx: [u8; 32],
-        _pool_epoch: u32,
+        pool_epoch: u32,
         _seal_id: [u8; 32],
         _message: Vec<u8>,
     ) -> Result<HandleCertificate, OprfBackendError> {
-        unreachable!("no signing epoch ⇒ no round")
+        Err(OprfBackendError::UnknownEpoch { epoch: pool_epoch })
     }
 }
 
@@ -99,7 +97,6 @@ impl DedupBackend for RecordingDedup {
                 count,
                 applied_height: 7,
                 fs_epoch,
-                worldwide_day: 0,
                 attester,
                 seal_id,
                 certificate: None,
@@ -112,11 +109,13 @@ impl DedupBackend for RecordingDedup {
         _ctx: LoaderContext,
         _pool_epoch: u32,
         _seal_id: [u8; 32],
-        _fs_epoch: u32,
         _group_key: [u8; 96],
         _signature: [u8; 48],
     ) -> Result<SealHandle, DedupBackendError> {
-        unreachable!("no certificate is produced without a signing epoch")
+        unreachable!("no certificate is produced without a committee")
+    }
+    async fn claim_refusal(&self, _fs_epoch: u32) -> Result<ClaimCheck, DedupBackendError> {
+        unreachable!("this test never claims")
     }
     async fn get_sealed_batch(
         &self,

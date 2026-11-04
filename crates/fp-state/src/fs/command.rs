@@ -85,28 +85,27 @@ pub enum FsCommand<S: FpSuite> {
     /// Attach the committee's certificate to an already-sealed cursor's record.
     ///
     /// A **separate command** rather than a field on `Seal`, because the signature can only be
-    /// gathered once the seal is finalized: the message binds the record's count, fold and day,
+    /// gathered once the seal is finalized: the message binds the record's count and fold,
     /// which are the apply's output, not the request's input. The serving node runs the round
     /// and submits this; every replica then applies the same verified certificate, so a later
     /// `GetSealedBatch` on any node returns the identical bytes without signing anything.
     ///
     /// The apply is deterministic and self-contained (see `FsState::apply`): the attempt must be
     /// proposed, its record must not already carry a certificate (first write wins; a duplicate is
-    /// a no-op), `group_key` must be the key replicated state knows for `fs_epoch`, and the
+    /// a no-op), `group_key` must be the key replicated state knows for `pool_epoch`, and the
     /// signature must verify over the handle message rebuilt from the record.
     Certify {
         /// The sealed batch cursor being certified.
         ctx: LoaderContext,
         /// The pool the sealed record lives in (`Seal::fs_epoch`): which of the cursor's seals
-        /// this certificate is for.
+        /// this certificate is for. It is also the epoch whose key made the signature — each
+        /// pool is certified under its own epoch's attestation key (RFC-0019), so the command
+        /// carries no separate signing epoch.
         pool_epoch: u32,
         /// The attempt being certified (`Seal::seal_id`): attempts at a batch coexist, and each
         /// has its own handle.
         seal_id: [u8; 32],
-        /// The committee **signing** epoch — the epoch whose key made the signature, which is
-        /// the one live at certification time (not necessarily the record's claim-pool epoch).
-        fs_epoch: u32,
-        /// That epoch's threshold public key: BLS12-381 G2, compressed.
+        /// `pool_epoch`'s threshold attestation public key: BLS12-381 G2, compressed.
         group_key: [u8; 96],
         /// The threshold BLS signature over the handle message: BLS12-381 G1, compressed.
         signature: [u8; 48],
@@ -189,14 +188,12 @@ impl<S: FpSuite> Clone for FsCommand<S> {
                 ctx,
                 pool_epoch,
                 seal_id,
-                fs_epoch,
                 group_key,
                 signature,
             } => FsCommand::Certify {
                 ctx: *ctx,
                 pool_epoch: *pool_epoch,
                 seal_id: *seal_id,
-                fs_epoch: *fs_epoch,
                 group_key: *group_key,
                 signature: *signature,
             },
@@ -264,7 +261,6 @@ impl<S: FpSuite> Write for FsCommand<S> {
                 ctx,
                 pool_epoch,
                 seal_id,
-                fs_epoch,
                 group_key,
                 signature,
             } => {
@@ -272,7 +268,6 @@ impl<S: FpSuite> Write for FsCommand<S> {
                 ctx.write(buf);
                 pool_epoch.write(buf);
                 seal_id.write(buf);
-                fs_epoch.write(buf);
                 group_key.write(buf);
                 signature.write(buf);
             }
@@ -322,7 +317,7 @@ impl<S: FpSuite> EncodeSize for FsCommand<S> {
         1 + match self {
             FsCommand::ClaimBatch { claims, .. } => 4 + claims.encode_size(),
             FsCommand::Seal { .. } => LoaderContext::SIZE + 4 + 8 + 32 + 20 + 32,
-            FsCommand::Certify { .. } => LoaderContext::SIZE + 4 + 32 + 4 + 96 + 48,
+            FsCommand::Certify { .. } => LoaderContext::SIZE + 4 + 32 + 96 + 48,
             FsCommand::Evict { .. } => 4,
             FsCommand::Finalize {
                 epoch,
@@ -382,14 +377,12 @@ impl<S: FpSuite> Read for FsCommand<S> {
                 let ctx = LoaderContext::read(buf)?;
                 let pool_epoch = u32::read(buf)?;
                 let seal_id = <[u8; 32]>::read(buf)?;
-                let fs_epoch = u32::read(buf)?;
                 let group_key = <[u8; 96]>::read(buf)?;
                 let signature = <[u8; 48]>::read(buf)?;
                 Ok(FsCommand::Certify {
                     ctx,
                     pool_epoch,
                     seal_id,
-                    fs_epoch,
                     group_key,
                     signature,
                 })
@@ -522,7 +515,6 @@ mod tests {
             ctx: ctx(3),
             pool_epoch: 5,
             seal_id: [0x5D; 32],
-            fs_epoch: 12,
             group_key: [0x6B; 96],
             signature: [0x51; 48],
         });
@@ -617,7 +609,6 @@ mod tests {
                     ctx: ctx(1),
                     pool_epoch: 1,
                     seal_id: [0; 32],
-                    fs_epoch: 1,
                     group_key: [0; 96],
                     signature: [0; 48],
                 },
@@ -660,7 +651,7 @@ mod tests {
         let certify_vector = format!(
             "06\
              0303030303030303030303030303030303030303030303030303030303030303\
-             00000005{}0000000c{}{}",
+             00000005{}{}{}",
             "5d".repeat(32),
             "6b".repeat(96),
             "51".repeat(48)
@@ -721,14 +712,14 @@ mod tests {
                     ctx: ctx(3),
                     pool_epoch: 5,
                     seal_id: [0x5D; 32],
-                    fs_epoch: 12,
                     group_key: [0x6B; 96],
                     signature: [0x51; 48],
                 },
                 &certify_vector,
-                "Certify: tag 06, ctx, pool_epoch 5 BE u32, seal_id(32), fs_epoch 12 BE u32, \
-                 group_key (96B G2), signature (48B G1) — RE-PINNED (+4 bytes) for seal-per-pool, \
-                 and again (+32 bytes) for per-attempt certificates",
+                "Certify: tag 06, ctx, pool_epoch 5 BE u32, seal_id(32), group_key (96B G2), \
+                 signature (48B G1) — RE-PINNED (+4 bytes) for seal-per-pool, again (+32 bytes) \
+                 for per-attempt certificates, and again (-4 bytes) when the signing epoch was \
+                 dropped: a pool is always certified under its own epoch's key (RFC-0019)",
             ),
             (
                 Cmd::DestructionAck {

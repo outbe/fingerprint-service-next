@@ -17,6 +17,7 @@ package net.pso.transaction_fingerprinting.common.v1;
 //   DedupRejectedError         ABORTED
 //   EnclaveRejectedError       PERMISSION_DENIED
 //   EnclaveRegistryUnavailableError UNAVAILABLE
+//   ConsensusClockUnavailableError  UNAVAILABLE
 //   InternalError              INTERNAL
 
 // Malformed / unfingerprintable request input.
@@ -75,6 +76,14 @@ message EnclaveRejectedError {
 // once L2 is reachable again, so a client retries it.
 message EnclaveRegistryUnavailableError {
   string reason = 1;
+}
+
+// The service cannot yet judge which key epochs a claim may use: this node has applied no
+// finalized block since it started, so it has no consensus day to judge them on (it cannot
+// tell an epoch it may claim into from one whose keys are already erased). Not a verdict on
+// the request — the node gains a day with the next block it applies, so a client retries.
+message ConsensusClockUnavailableError {
+  string message = 1;
 }
 
 // An unexpected internal failure.

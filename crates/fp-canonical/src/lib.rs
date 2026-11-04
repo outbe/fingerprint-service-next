@@ -381,7 +381,9 @@ pub fn epoch_of(settlement_secs: u64, genesis_secs: u64) -> u32 {
 /// satisfies `(D−1) 10:00Z ≤ secs < D 10:00Z`.
 ///
 /// Independent of [`Calendar`]: the genesis-relative day index drives epochs, eviction and
-/// the claim pools, this is only what a seal is dated to on the wire (`SealRecord::worldwide_day`).
+/// the claim pools, while this is the network's "today" at an instant and the day an epoch's
+/// directory entry opens on (`start_wwd`). No seal states a day: the day a batch settles under
+/// is named by its submitter (RFC-0019).
 pub const fn worldwide_day(secs: u64) -> u64 {
     let (y, m, d) = civil_from_days((secs + 14 * 3_600) / SECS_PER_DAY);
     y * 10_000 + m * 100 + d
@@ -437,6 +439,25 @@ mod worldwide_day_tests {
             "2024-02-29T00:00Z"
         );
         assert_eq!(worldwide_day(1_709_164_800 + SECS_PER_DAY), 20_240_301);
+    }
+
+    /// The cross-repo "today" vector: the provider (`today_at`) and L2
+    /// (`WorldwideDay.today`) pin the same UTC+14 dates of these instants.
+    #[test]
+    fn today_matches_the_shared_vector() {
+        for (secs, day) in [
+            (0, 19_700_101),
+            (35_999, 19_700_101),
+            (36_000, 19_700_102),
+            (1_709_114_399, 20_240_228),
+            (1_709_114_400, 20_240_229),
+            (1_790_243_999, 20_260_924),
+            (1_790_244_000, 20_260_925),
+            (1_798_711_199, 20_261_231),
+            (1_798_711_200, 20_270_101),
+        ] {
+            assert_eq!(worldwide_day(secs), day, "{secs}");
+        }
     }
 
     /// The chosen day's span always contains the instant: `(D−1) 10:00Z ≤ t < D 10:00Z`

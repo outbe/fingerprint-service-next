@@ -2,10 +2,10 @@
 //! engine adapter) speaks, independent of the state machine that produces them.
 //!
 //! Moved here from `fp-state::dedup` (Phase 6 seam work) so `fp-grpc` can name
-//! [`ClaimEntry`]/[`ClaimOutcome`]/[`ClaimStatus`]/[`LoaderContext`]/[`SealHandle`]/
-//! [`SealRecord`] **without** depending on fp-state (and, transitively, on the
-//! commonware storage/runtime subtree). fp-state re-exports everything here at the
-//! old paths, so the state machine's callers and its golden vectors are unchanged.
+//! [`ClaimEntry`]/[`ClaimOutcome`]/[`ClaimStatus`]/[`ClaimRefusal`]/[`ClaimCheck`]/
+//! [`LoaderContext`]/[`SealHandle`]/[`SealRecord`] **without** depending on fp-state (and,
+//! transitively, on the commonware storage/runtime subtree). fp-state re-exports everything
+//! here at the old paths, so the state machine's callers and its golden vectors are unchanged.
 //!
 //! Codec discipline: only `commonware-codec` traits are used — fixed-layout,
 //! big-endian, no storage types. The encodings are pinned by the `FsCommand`
@@ -139,18 +139,25 @@ impl FixedSize for ClaimEntry {
 /// fp-state — the codec impl here is the one the store persists with):
 ///
 /// ```text
-/// f_fold(32) ‖ count(8) ‖ applied_height(8) ‖ fs_epoch(4) ‖ worldwide_day(8)
+/// f_fold(32) ‖ count(8) ‖ applied_height(8) ‖ fs_epoch(4)
 ///            ‖ attester(20) ‖ seal_id(32)
-///            ‖ certified(1) ‖ cert_fs_epoch(4) ‖ group_key(96) ‖ signature(48)
-///            ‖ state(1)                                                           = 262 bytes
+///            ‖ certified(1) ‖ group_key(96) ‖ signature(48)
+///            ‖ state(1)                                                           = 250 bytes
 /// ```
 ///
-/// **The last four fields are what the committee signs.** `fs_epoch`/`worldwide_day` were
-/// appended when the seal certificate landed (sealing plan phase 3): the handle message binds
-/// the epoch and the day, and both must come from FS-established state rather than from the
-/// response, or the enclave would certify a day an untrusted host chose. Keeping them in the
-/// record is also what makes a replayed `Seal` return the committee's ORIGINAL statement, so
-/// the certificate is stable across retries.
+/// **`f_fold`, `count`, `fs_epoch`, `attester` and `seal_id` are what the committee signs**
+/// (the `v4` handle, [`fp_core::handle_message`]): the count and the fold, the pool epoch, and
+/// who sealed it under which attempt. The rest — `applied_height`, the certificate slot and the
+/// `state` byte — is bookkeeping about the record, not part of the signed statement. The signed
+/// facts all come from FS-established state rather than from the response, and keeping them in
+/// the record is what makes a replayed `Seal` return the committee's ORIGINAL statement, so the
+/// certificate is stable across retries.
+///
+/// The record carries **no day** (RFC-0019). It used to carry the `YYYYMMDD` day of the
+/// applying block's instant, signed into the `v3` handle; a statement derived from when the
+/// committee processed a request is not a transaction fact, and the day a batch settles under
+/// is the submitter's to name and the enclave's to sign. The apply epoch that decides when the
+/// record is evicted is the seal bucket it is stored in, which is internal to the store.
 ///
 /// `attester`/`seal_id` were appended with the seal-time attester check (phase 2), and they
 /// belong here for exactly the reason the other fields do: once the front door has verified
@@ -169,7 +176,7 @@ impl FixedSize for ClaimEntry {
 /// serving node because a certificate is a *committee statement about finalized state*, and
 /// replicated state is the only place every replica can serve the same one: the node that
 /// gathered the signature is not necessarily the node a later `GetSealedBatch` reaches, and the
-/// signing epoch's shares are erased long before the record's retention ends. Storing it also
+/// pool epoch's shares are erased no later than the record's retention ends. Storing it also
 /// makes the read path pure — it returns bytes, it never signs — and makes a retry's answer
 /// byte-identical by construction rather than by re-deriving a deterministic signature.
 ///
@@ -184,7 +191,9 @@ impl FixedSize for ClaimEntry {
 /// already the one we get.
 ///
 /// The trailing `state` byte (the two-step seal) is the same kind of change, made the
-/// same way: appended after the certificate slot so no earlier offset moves.
+/// same way: appended after the certificate slot so no earlier offset moves. Dropping the day
+/// (RFC-0019) is the same kind of change again, and it does move the offsets after `fs_epoch`;
+/// so does dropping the certificate's signing epoch, which moves the `state` byte.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SealRecord {
     /// The batch's fold over its won records, as the FS recomputed it — `Σ Poseidon2(F ‖ ctx)`
@@ -196,15 +205,9 @@ pub struct SealRecord {
     /// The finalized FS block height the seal was applied at.
     pub applied_height: u64,
     /// The fs-epoch the sealed claims were made under — the single live `(ctx, fs_epoch)` pool
-    /// the sum binding established, not a value the request declared. It names the committee
-    /// key epoch the handle is signed under.
+    /// the sum binding established, not a value the request declared. It is also the epoch
+    /// whose attestation key signs the handle (`PK_att(pool_epoch)`), and it is in the handle.
     pub fs_epoch: u32,
-    /// The network day the committee dates this batch to: the `YYYYMMDD` day of the
-    /// applying block's consensus instant under the overlap rule
-    /// (`fp_canonical::worldwide_day` — the later of the two days the instant belongs to).
-    /// Not the genesis-relative day index that keys the buckets. Signed into the handle, so
-    /// the enclave certifies a day the **committee** stated.
-    pub worldwide_day: u64,
     /// The 20-byte L2 address of the attester that sealed this batch — **established** before
     /// the seal was submitted (the enclave's signature verified, and L2 holds that enclave as an
     /// active deployment of this attester), never merely copied off the wire. It is the first field of the handle
@@ -261,25 +264,23 @@ impl SealState {
 /// The committee's threshold signature over a sealed batch's handle, as agreed through
 /// consensus and stored on the [`SealRecord`].
 ///
-/// The three fields are exactly what a verifier needs and what the seal response carries: the
-/// signing epoch, the group key that epoch's committee holds, and the signature. The signed
-/// bytes are not stored — they are rebuilt from `(record, fs_epoch)` by
-/// [`fp_core::handle_message`], so the record cannot disagree with what was signed over it.
+/// The two fields are what a verifier needs beside the record and what the seal response
+/// carries: the group key the signing committee holds, and the signature. The **signing
+/// epoch is the record's own `fs_epoch`** — each pool is certified under its own epoch's
+/// attestation key (RFC-0019), and the handle message already binds that epoch — so the
+/// certificate carries no epoch of its own. The signed bytes are not stored either — they are
+/// rebuilt from the record by [`fp_core::handle_message`], so the record cannot disagree with
+/// what was signed over it.
 ///
-/// Fixed 148-byte layout, big-endian like everything else here:
+/// Fixed 144-byte layout, big-endian like everything else here:
 ///
 /// ```text
-/// fs_epoch(4) ‖ group_key(96) ‖ signature(48)
+/// group_key(96) ‖ signature(48)
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SealCertificate {
-    /// The committee **signing** epoch: the epoch whose key made `signature`, which is the
-    /// epoch that was live when the batch was certified. It is not necessarily the record's
-    /// `fs_epoch` (the epoch the batch's claims were pooled under) — the two differ when a
-    /// batch is sealed after a rollover — and it is the epoch bound into the signed message.
-    pub fs_epoch: u32,
-    /// The committee's **attestation** public key `PK_att` for [`Self::fs_epoch`] (never the
-    /// OPRF key `PK_e`): BLS12-381 G2, compressed, 96 bytes. Stored so a reader is not forced
+    /// The committee's **attestation** public key `PK_att` for the record's pool epoch (never
+    /// the OPRF key `PK_e`): BLS12-381 G2, compressed, 96 bytes. Stored so a reader is not forced
     /// to consult the epoch directory (and so a certificate stays verifiable after that epoch
     /// is retired).
     pub group_key: [u8; 96],
@@ -290,7 +291,6 @@ pub struct SealCertificate {
 
 impl Write for SealCertificate {
     fn write(&self, buf: &mut impl bytes::BufMut) {
-        self.fs_epoch.write(buf);
         self.group_key.write(buf);
         self.signature.write(buf);
     }
@@ -299,11 +299,9 @@ impl Write for SealCertificate {
 impl Read for SealCertificate {
     type Cfg = ();
     fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
-        let fs_epoch = u32::read(buf)?;
         let group_key = <[u8; 96]>::read(buf)?;
         let signature = <[u8; 48]>::read(buf)?;
         Ok(Self {
-            fs_epoch,
             group_key,
             signature,
         })
@@ -311,7 +309,7 @@ impl Read for SealCertificate {
 }
 
 impl FixedSize for SealCertificate {
-    const SIZE: usize = 4 + 96 + 48;
+    const SIZE: usize = 96 + 48;
 }
 
 impl Write for SealRecord {
@@ -320,11 +318,10 @@ impl Write for SealRecord {
         self.count.write(buf);
         self.applied_height.write(buf);
         self.fs_epoch.write(buf);
-        self.worldwide_day.write(buf);
         self.attester.write(buf);
         self.seal_id.write(buf);
         // The `Option` as a flag byte plus a fixed slot, NOT a length-prefixed encoding: the
-        // record must stay `FixedSize` (it is a freezer value), and 148 zero bytes per
+        // record must stay `FixedSize` (it is a freezer value), and 144 zero bytes per
         // uncertified seal is the price of that. Zeroed rather than arbitrary so the encoding
         // of a given record is unique.
         match &self.certificate {
@@ -351,7 +348,6 @@ impl Read for SealRecord {
         let count = u64::read(buf)?;
         let applied_height = u64::read(buf)?;
         let fs_epoch = u32::read(buf)?;
-        let worldwide_day = u64::read(buf)?;
         let attester = <[u8; 20]>::read(buf)?;
         let seal_id = <[u8; 32]>::read(buf)?;
         // Total over the flag byte: any value but 0/1 is a corrupt record, and the slot is
@@ -383,7 +379,6 @@ impl Read for SealRecord {
             count,
             applied_height,
             fs_epoch,
-            worldwide_day,
             attester,
             seal_id,
             certificate,
@@ -393,7 +388,7 @@ impl Read for SealRecord {
 }
 
 impl FixedSize for SealRecord {
-    const SIZE: usize = 32 + 8 + 8 + 4 + 8 + 20 + 32 + 1 + SealCertificate::SIZE + 1;
+    const SIZE: usize = 32 + 8 + 8 + 4 + 20 + 32 + 1 + SealCertificate::SIZE + 1;
 }
 
 /// The per-entry result of a claim.
@@ -409,6 +404,39 @@ pub enum ClaimStatus {
         /// The cursor that already holds this `F`.
         winning_ctx: LoaderContext,
     },
+}
+
+/// Why a claim into a key epoch is refused — the consensus rule's two epoch bounds, judged on the
+/// applying block's day (`docs/consensus-time.md` §7). A refusal is about the epoch, never about
+/// one record: every claim a page makes into that epoch is refused alike, and the page's other
+/// epochs are unaffected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClaimRefusal {
+    /// The epoch is past its retention (`e_end + W`): its claim bucket is evicted and its keys
+    /// are erased. Final for the record.
+    EpochExpired,
+    /// The epoch is beyond the applying block's epoch plus the one-epoch slack — the record
+    /// settled later than the network's clock allows. Transient: the record becomes claimable
+    /// once the network's clock reaches its epoch.
+    EpochAhead,
+}
+
+/// What a node's finalized state says about claiming into a key epoch, read **before** a
+/// claim is submitted: the claim rule judged on the day of the last block the node applied —
+/// or that the node has no such day yet.
+///
+/// "No day yet" is its own answer, not "claimable": a node applies no block between starting
+/// and the first block it finalizes, and until then it cannot tell an epoch it may claim into
+/// from one whose keys are already erased. A caller asked to claim in that window answers
+/// "not now", never "go ahead".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClaimCheck {
+    /// The node has applied no block since it started, so it has no day to judge the epoch on.
+    NoAppliedDay,
+    /// The epoch is claimable on the last applied block's day.
+    Claimable,
+    /// The claim rule refuses the epoch on the last applied block's day.
+    Refused(ClaimRefusal),
 }
 
 /// The outcome for one fingerprint in a `ClaimBatch`.
@@ -466,7 +494,7 @@ mod tests {
         assert_eq!(ClaimEntry::decode(bytes).unwrap(), e);
     }
 
-    /// The record's exact 262-byte layout — it is replicated state AND the source of every
+    /// The record's exact 250-byte layout — it is replicated state AND the source of every
     /// value the committee signs, so a field reorder must fail here rather than surface as
     /// certificates the BDP silently refuses. An UNcertified record is pinned here; the
     /// certified layout is pinned by the test below.
@@ -477,7 +505,6 @@ mod tests {
             count: 9,
             applied_height: 100,
             fs_epoch: 2907,
-            worldwide_day: 20_354,
             attester: [0xA7; 20],
             seal_id: [0x5D; 32],
             certificate: None,
@@ -485,32 +512,34 @@ mod tests {
         };
         let bytes = r.encode();
         assert_eq!(bytes.len(), SealRecord::SIZE);
-        assert_eq!(SealRecord::SIZE, 262);
+        assert_eq!(SealRecord::SIZE, 250);
         assert_eq!(&bytes[..32], &[1u8; 32], "f_fold first");
         assert_eq!(&bytes[32..40], &9u64.to_be_bytes(), "count");
         assert_eq!(&bytes[40..48], &100u64.to_be_bytes(), "applied_height");
         assert_eq!(&bytes[48..52], &2907u32.to_be_bytes(), "fs_epoch");
-        assert_eq!(&bytes[52..60], &20_354u64.to_be_bytes(), "worldwide_day");
-        assert_eq!(&bytes[60..80], &[0xA7; 20], "attester address");
-        assert_eq!(&bytes[80..112], &[0x5D; 32], "seal_id");
-        assert_eq!(bytes[112], 0, "no certificate ⇒ flag byte 0");
         assert_eq!(
-            &bytes[113..261],
+            &bytes[52..72],
+            &[0xA7; 20],
+            "attester address, right after the pool epoch"
+        );
+        assert_eq!(&bytes[72..104], &[0x5D; 32], "seal_id");
+        assert_eq!(bytes[104], 0, "no certificate ⇒ flag byte 0");
+        assert_eq!(
+            &bytes[105..249],
             &[0u8; SealCertificate::SIZE],
             "and a zeroed slot"
         );
-        assert_eq!(bytes[261], 0, "a Seal proposes ⇒ state byte 0");
+        assert_eq!(bytes[249], 0, "a Seal proposes ⇒ state byte 0");
         assert_eq!(SealRecord::decode(bytes).unwrap(), r);
     }
 
-    /// The certified record: the same 262 bytes with the flag set and the certificate in the
+    /// The certified record: the same 250 bytes with the flag set and the certificate in the
     /// slot, at the offsets `fp-grpc` and the freezer both depend on. The certificate rides
     /// *inside* the record because a committee statement about finalized state has to be
-    /// readable from any replica, long after the signing epoch's shares are gone.
+    /// readable from any replica, after the pool epoch's shares are gone.
     #[test]
     fn a_certified_seal_record_pins_the_certificate_slot() {
         let certificate = SealCertificate {
-            fs_epoch: 12,
             group_key: [0x6B; 96],
             signature: [0x51; 48],
         };
@@ -519,7 +548,6 @@ mod tests {
             count: 9,
             applied_height: 100,
             fs_epoch: 2907,
-            worldwide_day: 20_354,
             attester: [0xA7; 20],
             seal_id: [0x5D; 32],
             certificate: Some(certificate),
@@ -531,15 +559,10 @@ mod tests {
             SealRecord::SIZE,
             "certified and uncertified records are the same width"
         );
-        assert_eq!(bytes[112], 1, "a certificate ⇒ flag byte 1");
-        assert_eq!(
-            &bytes[113..117],
-            &12u32.to_be_bytes(),
-            "the certificate's signing epoch"
-        );
-        assert_eq!(&bytes[117..213], &[0x6B; 96], "group_key (compressed G2)");
-        assert_eq!(&bytes[213..261], &[0x51; 48], "signature (compressed G1)");
-        assert_eq!(SealCertificate::SIZE, 148);
+        assert_eq!(bytes[104], 1, "a certificate ⇒ flag byte 1");
+        assert_eq!(&bytes[105..201], &[0x6B; 96], "group_key (compressed G2)");
+        assert_eq!(&bytes[201..249], &[0x51; 48], "signature (compressed G1)");
+        assert_eq!(SealCertificate::SIZE, 144);
         assert_eq!(SealRecord::decode(bytes).unwrap(), r);
     }
 
@@ -552,14 +575,13 @@ mod tests {
             count: 9,
             applied_height: 100,
             fs_epoch: 2907,
-            worldwide_day: 20_354,
             attester: [0xA7; 20],
             seal_id: [0x5D; 32],
             certificate: None,
             state: SealState::Proposed,
         };
         let mut bytes = r.encode().to_vec();
-        bytes[112] = 2;
+        bytes[104] = 2;
         assert!(SealRecord::decode(bytes::Bytes::from(bytes)).is_err());
     }
 
@@ -573,7 +595,6 @@ mod tests {
             count: 9,
             applied_height: 100,
             fs_epoch: 2907,
-            worldwide_day: 20_354,
             attester: [0xA7; 20],
             seal_id: [0x5D; 32],
             certificate: None,

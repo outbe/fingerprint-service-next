@@ -183,13 +183,12 @@ impl crate::SealLookup for MemSeals {
 }
 
 /// The seal record every `"H"` test host holds for the cursor under test.
-fn test_seal_record(day: u64) -> fp_state::dedup::SealRecord {
+fn test_seal_record() -> fp_state::dedup::SealRecord {
     fp_state::dedup::SealRecord {
         f_fold: [0x1F; 32],
         count: 7,
         applied_height: 11,
         fs_epoch: 1,
-        worldwide_day: day,
         attester: [0xA7; 20],
         seal_id: [0x11; 32],
         certificate: None,
@@ -888,7 +887,11 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_att() {
         let n = 4usize;
         let epoch = 1u32;
         let ctx = [0xC7u8; 32];
-        let record = test_seal_record(20_331);
+        let record = test_seal_record();
+        assert_eq!(
+            record.fs_epoch, epoch,
+            "the record is pooled in the epoch the hosts hold"
+        );
         let dealt = LocalCommittee::<Suite>::generate(&mut context, b"seal-handle", n)
             .unwrap()
             .dealt_key();
@@ -925,19 +928,18 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_att() {
         link_all(&oracle, &node_pks).await;
 
         let gateway = DirectGateway::new(host0.expect("host 0 keeps its gather seam"));
-        // The message the gatherer verifies against: rebuilt from its own record, with the
-        // epoch it is signing under — the same derivation every signer runs.
+        // The message the gatherer verifies against: rebuilt from its own record, whose pool
+        // epoch is also the epoch whose key signs — the same derivation every signer runs.
         let msg = fp_core::handle_message(
             &record.attester,
             &ctx,
             &record.seal_id,
             record.count,
             &record.f_fold,
-            epoch,
-            record.worldwide_day,
+            record.fs_epoch,
         );
         let (sig, pk_att) = gateway
-            .sign_seal_handle(epoch, &ctx, record.fs_epoch, &record.seal_id, &msg)
+            .sign_seal_handle(&ctx, record.fs_epoch, &record.seal_id, &msg)
             .await
             .expect("seal-handle round");
 
@@ -972,26 +974,25 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_att() {
             "signature != reference"
         );
 
-        // The signature is over THIS statement only, and no other epoch can be signed for.
+        // The signature is over THIS statement only, and no other pool can be signed for.
         let other = fp_core::handle_message(
             &record.attester,
             &ctx,
             &record.seal_id,
             record.count,
             &record.f_fold,
-            epoch,
-            record.worldwide_day + 1,
+            record.fs_epoch + 1,
         );
         assert!(
             !Suite::verify_handle(&pk_att, &other, &sig),
-            "another day must not verify"
+            "another pool epoch must not verify"
         );
         assert!(
             gateway
-                .sign_seal_handle(2, &ctx, record.fs_epoch, &record.seal_id, &msg)
+                .sign_seal_handle(&ctx, 2, &record.seal_id, &msg)
                 .await
                 .is_err(),
-            "an unheld epoch cannot be signed"
+            "a pool whose epoch no host holds a share of cannot be signed"
         );
 
         // An UNSEALED cursor: every host looks it up, finds nothing, and stays silent, so the
@@ -1005,18 +1006,11 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_att() {
             &record.seal_id,
             record.count,
             &record.f_fold,
-            epoch,
-            record.worldwide_day,
+            record.fs_epoch,
         );
         assert!(
             gateway
-                .sign_seal_handle(
-                    epoch,
-                    &unsealed,
-                    record.fs_epoch,
-                    &record.seal_id,
-                    &unsealed_msg
-                )
+                .sign_seal_handle(&unsealed, record.fs_epoch, &record.seal_id, &unsealed_msg)
                 .await
                 .is_err(),
             "an unsealed cursor must gather no shards at all"
@@ -1031,12 +1025,11 @@ fn sign_handle_round_yields_a_certificate_verifiable_under_pk_att() {
             &unknown_attempt,
             record.count,
             &record.f_fold,
-            epoch,
-            record.worldwide_day,
+            record.fs_epoch,
         );
         assert!(
             gateway
-                .sign_seal_handle(epoch, &ctx, record.fs_epoch, &unknown_attempt, &unknown_msg)
+                .sign_seal_handle(&ctx, record.fs_epoch, &unknown_attempt, &unknown_msg)
                 .await
                 .is_err(),
             "an attempt no host holds must gather no shards at all"
@@ -1138,76 +1131,96 @@ fn sign_entry_round_yields_a_signature_verifiable_under_pk_att() {
     });
 }
 
-/// A record that already carries a certificate under ANOTHER epoch is settled: its committee
-/// statement exists, and a second one under a second epoch would be a rival. Every host stays
-/// silent, so the round gathers nothing — the same silence as an unsealed cursor.
-///
-/// (The same epoch is deliberately NOT refused: threshold BLS has no nonce, so re-signing
-/// reproduces the stored bytes, which is how a lost reply heals.)
+/// A pool is certified under its OWN epoch's attestation key, and a node asked to sign a
+/// handle with any other share stays silent — even for a record its state holds — so no
+/// caller can obtain a rival certificate for a batch under a key the handle does not name.
+/// Driven with raw `"H"` frames, because the gateway always asks for the pool epoch's share:
+/// the matching frame is answered with a shard, the mismatched one with nothing.
 #[test]
-fn a_record_certified_under_another_epoch_is_not_signed_again() {
+fn a_share_other_than_the_pool_epochs_does_not_sign() {
     let executor = deterministic::Runner::timed(Duration::from_secs(120));
     executor.start(|mut context| async move {
-        let n = 4usize;
         let epoch = 1u32;
-        let ctx = [0xC7u8; 32];
-        // Certified under epoch 5; the round below asks for epoch 1.
-        let record = fp_state::dedup::SealRecord {
-            certificate: Some(fp_state::dedup::SealCertificate {
-                fs_epoch: 5,
-                group_key: [0x6B; 96],
-                signature: [0x51; 48],
-            }),
-            ..test_seal_record(20_331)
+        let (ours, foreign) = ([0xC7u8; 32], [0xC8u8; 32]);
+        // `ours` is pooled in the epoch the host holds a share of; `foreign` in epoch 5.
+        let record = test_seal_record();
+        let foreign_record = fp_state::dedup::SealRecord {
+            fs_epoch: 5,
+            ..test_seal_record()
         };
-        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"seal-handle-2", n)
+        let dealt = LocalCommittee::<Suite>::generate(&mut context, b"seal-handle-2", 4)
             .unwrap()
             .dealt_key();
         let need = dealt.sharing.required() as usize;
-        let node_pks: Vec<ed25519::PublicKey> = (0..n)
-            .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
-            .collect();
-        let oracle = sim_network(&mut context, &node_pks).await;
-        let mem = members(&node_pks, &dealt);
-
-        let mut host0: Option<Handle> = None;
-        for (i, pk) in node_pks.iter().enumerate() {
-            let (mailbox, handle) = start_merged_with_seals(
-                &mut context,
-                &oracle,
-                pk.clone(),
-                share_ring(epoch, 0, &dealt, i),
-                epoch,
-                &dealt,
-                mem.clone(),
-                need,
-                Duration::from_secs(5),
-                Some(MemSeals::one(ctx, record)),
-            )
-            .await;
-            drop(mailbox);
-            if i == 0 {
-                host0 = Some(handle);
-            }
-        }
-        link_all(&oracle, &node_pks).await;
-
-        let gateway = DirectGateway::new(host0.expect("host 0 keeps its gather seam"));
-        let msg = fp_core::handle_message(
-            &record.attester,
-            &ctx,
-            &record.seal_id,
-            record.count,
-            &record.f_fold,
+        let host = ed25519::PrivateKey::random(&mut context).public_key();
+        let probe = ed25519::PrivateKey::random(&mut context).public_key();
+        let peers = [host.clone(), probe.clone()];
+        let oracle = sim_network(&mut context, &peers).await;
+        let seals: std::sync::Arc<dyn crate::SealLookup> = std::sync::Arc::new(MemSeals {
+            seals: std::collections::BTreeMap::from([(ours, record), (foreign, foreign_record)]),
+            ..Default::default()
+        });
+        let (_mailbox, _handle) = start_merged_with_seals(
+            &mut context,
+            &oracle,
+            host.clone(),
+            share_ring(epoch, 0, &dealt, 0),
             epoch,
-            record.worldwide_day,
+            &dealt,
+            members(std::slice::from_ref(&host), &dealt),
+            need,
+            Duration::from_secs(5),
+            Some(seals),
+        )
+        .await;
+        let (mut to_host, mut from_host) = oracle
+            .control(probe.clone())
+            .register(0, Quota::per_second(NonZeroU32::MAX))
+            .await
+            .unwrap();
+        link_all(&oracle, &peers).await;
+
+        // The pool epoch's own share: answered with one shard.
+        to_host.send(
+            Recipients::One(host.clone()),
+            Frame::SignHandle {
+                rid: 1,
+                epoch,
+                generation: 0,
+                ctx: ours,
+                pool_epoch: epoch,
+                seal_id: record.seal_id,
+            }
+            .encode(),
+            false,
         );
+        let (_, reply) = from_host.recv().await.expect("the host answers");
         assert!(
-            gateway
-                .sign_seal_handle(epoch, &ctx, record.fs_epoch, &record.seal_id, &msg)
-                .await
-                .is_err(),
-            "a batch already certified under another epoch must not be re-certified under this one"
+            matches!(Frame::decode(reply.as_ref()), Ok(Frame::Shards { rid: 1, ref shards, .. }) if shards.len() == 1),
+            "the pool epoch's share signs"
+        );
+
+        // Epoch 1's share asked to sign a handle of a pool of epoch 5: silence.
+        to_host.send(
+            Recipients::One(host.clone()),
+            Frame::SignHandle {
+                rid: 2,
+                epoch,
+                generation: 0,
+                ctx: foreign,
+                pool_epoch: 5,
+                seal_id: foreign_record.seal_id,
+            }
+            .encode(),
+            false,
+        );
+        let reply = futures::select! {
+            r = from_host.recv().fuse() => Some(r),
+            _ = context.sleep(Duration::from_secs(3)).fuse() => None,
+        };
+        assert!(
+            reply.is_none(),
+            "a share other than the pool epoch's must not sign, got {reply:?}"
         );
     });
 }

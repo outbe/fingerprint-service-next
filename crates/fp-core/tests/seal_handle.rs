@@ -23,18 +23,19 @@ use fp_core::{handle_message, FpSuite, PsoFpV1};
 /// `test_seal_id_and_handle_message_are_pinned` uses, so the two repos pin one tuple.
 const ATTESTER: [u8; 20] = [0xA7; 20];
 const CTX: [u8; 32] = [0xC7; 32];
-/// `SHA-256("bdp-seal-id-v1" ‖ CTX ‖ u64le(5))` — the BDP's `seal_id(CTX, 5)`.
+/// The opaque seal id of the cross-repo pin (the BDP's retired `v1` id of `(CTX, 5)`; the FS
+/// carries the id as bytes and derives nothing from it).
 const SEAL_ID_HEX: &str = "10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b";
-const FS_EPOCH: u32 = 9;
-const WORLDWIDE_DAY: u64 = 20_331;
-/// The `v3` contents binding — the finalized record's count and fold, pinned with the rest
-/// of the tuple so both repos hash the identical preimage.
+/// The pool epoch — the epoch the batch's claims were pooled under, whose attestation key signs.
+const POOL_EPOCH: u32 = 9;
+/// The contents binding — the finalized record's count and fold, pinned with the rest of the
+/// tuple so every consumer hashes the identical preimage.
 const COUNT: u64 = 42;
 const F_FOLD: [u8; 32] = [0xF0; 32];
 
 /// `H2C(handle_message, "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_")`, compressed G1,
-/// for the pinned `v3` tuple (attester `A7×20`, ctx `C7×32`, `seal_id(ctx, 5)`, count 42,
-/// fold `F0×32`, epoch 9, day 20 331).
+/// for the pinned `v4` tuple (attester `A7×20`, ctx `C7×32`, the pinned seal id, count 42,
+/// fold `F0×32`, pool epoch 9).
 ///
 /// **Provenance.** The `v2` vector this replaces was produced by *arkworks* in the consumer
 /// repo (`bank-data-provider`), with the construction `bdp-sync-prover`'s `seal::hash_to_g1`
@@ -44,15 +45,16 @@ const F_FOLD: [u8; 32] = [0xF0; 32];
 /// `CanonicalSerialize::serialize_compressed`. That vector established the fact this test
 /// exists for: **blst (here) and arkworks (there) land on the same point for the same tag**.
 ///
-/// The `v3` message changes the PREIMAGE, not the construction — same tag, same suite, same
-/// encoding — so the cross-library agreement carries over, and the value below is recomputed
-/// here (`commonware`'s `HashToGroup for G1`, i.e. `blst_hash_to_g1`) for the new tuple. The
+/// The `v3` and `v4` messages change the PREIMAGE, not the construction — same tag, same
+/// suite, same encoding — so the cross-library agreement carries over, and the value below is
+/// recomputed here (`commonware`'s `HashToGroup for G1`, i.e. `blst_hash_to_g1`) for the `v4`
+/// tuple. The
 /// BDP pins the identical tuple and must reproduce these 48 bytes; if it does not, the two
 /// repos disagree and every seal certificate is refused — which is exactly what this pin is
 /// for. It also pins the *encoding*: arkworks' BLS12-381 impl emits the zcash/IETF form
 /// (big-endian x, flags in byte 0), which is what commonware's codec emits too.
 const HANDLE_POINT_HEX: &str =
-    "b2a65457b260a50c91dc8a9ce8e224b6a922bb9f4d8503d4464ba6304b79a9b1084ef6c22fb0702f20455b4bd7ce9e0e";
+    "b951309c22f33e759d25d958861b506da950d3b60c2f46893874650596913ed5f5d66c92abba442ddcd7eaec0e06f272";
 
 fn seal_id() -> [u8; 32] {
     hex::decode(SEAL_ID_HEX)
@@ -62,15 +64,7 @@ fn seal_id() -> [u8; 32] {
 }
 
 fn pinned_message() -> Vec<u8> {
-    handle_message(
-        &ATTESTER,
-        &CTX,
-        &seal_id(),
-        COUNT,
-        &F_FOLD,
-        FS_EPOCH,
-        WORLDWIDE_DAY,
-    )
+    handle_message(&ATTESTER, &CTX, &seal_id(), COUNT, &F_FOLD, POOL_EPOCH)
 }
 
 /// The DST is the protocol constant the service delivers to the BDP on every seal; it must
@@ -153,7 +147,7 @@ fn threshold_handle_signature_round_trips_and_is_deterministic() {
 }
 
 /// A handle signed under one epoch's key does not verify under another's — the reason
-/// `fs_epoch` is in the message AND the key is delivered with the certificate.
+/// `pool_epoch` is in the message AND the key is delivered with the certificate.
 #[test]
 fn a_handle_signed_under_another_epoch_key_fails() {
     let mut rng = StdRng::seed_from_u64(0x5EA2);
@@ -178,19 +172,11 @@ fn a_handle_signed_under_another_epoch_key_fails() {
         "another epoch's key must not"
     );
 
-    // And the message is bound: the same key over a different day is a different statement.
-    let other_day = handle_message(
-        &ATTESTER,
-        &CTX,
-        &seal_id(),
-        COUNT,
-        &F_FOLD,
-        FS_EPOCH,
-        WORLDWIDE_DAY + 1,
-    );
+    // And the message is bound: the same key over another pool is a different statement.
+    let other_pool = handle_message(&ATTESTER, &CTX, &seal_id(), COUNT, &F_FOLD, POOL_EPOCH + 1);
     assert!(
-        !PsoFpV1::verify_handle(sharing_a.public(), &other_day, &sig),
-        "day is bound"
+        !PsoFpV1::verify_handle(sharing_a.public(), &other_pool, &sig),
+        "pool epoch is bound"
     );
 }
 

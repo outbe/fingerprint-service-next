@@ -249,17 +249,17 @@ impl InProcessOprf {
     /// exercised by fp-p2p's own seal-handle round tests.
     fn sign_handle_sync(
         &self,
-        fs_epoch: u32,
+        pool_epoch: u32,
         message: &[u8],
     ) -> Result<HandleCertificate, OprfBackendError> {
         let committee = self
             .committees
-            .get(&fs_epoch)
-            .ok_or(OprfBackendError::UnknownEpoch { epoch: fs_epoch })?;
+            .get(&pool_epoch)
+            .ok_or(OprfBackendError::UnknownEpoch { epoch: pool_epoch })?;
         let point = Suite::handle_point(message);
         let combined = committee
             .att_gateway
-            .combine(&committee.att_sharing, fs_epoch, &[point])
+            .combine(&committee.att_sharing, pool_epoch, &[point])
             .map_err(|e| OprfBackendError::Failed(format!("handle combine failed: {e:?}")))?;
         let signature = *combined
             .first()
@@ -290,21 +290,15 @@ impl OprfBackend for InProcessOprf {
         self.fingerprint_batch_sync(epoch, &preimages)
     }
 
-    /// The single epoch this reference backend was built for — it holds exactly one committee.
-    async fn signing_epoch(&self) -> Option<u32> {
-        self.committees.keys().next_back().copied()
-    }
-
     async fn sign_seal_handle(
         &self,
-        fs_epoch: u32,
         _ctx: [u8; 32],
-        _pool_epoch: u32,
+        pool_epoch: u32,
         _seal_id: [u8; 32],
         message: Vec<u8>,
     ) -> Result<HandleCertificate, OprfBackendError> {
         // `ctx` is what would travel to the committee; in process there is no frame, and the
         // caller's message is already the one this backend's nodes would rebuild.
-        self.sign_handle_sync(fs_epoch, &message)
+        self.sign_handle_sync(pool_epoch, &message)
     }
 }

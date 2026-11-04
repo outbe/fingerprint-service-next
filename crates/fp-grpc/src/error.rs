@@ -71,6 +71,12 @@ pub enum FpError {
     /// request.
     #[error("enclave registry unavailable: {0}")]
     EnclaveRegistryUnavailable(String),
+    /// This node has applied no finalized block since it started, so it has no consensus day
+    /// to judge a claim's key epoch on. Retryable: the next block it applies gives it one. Kept
+    /// apart from the OPRF's `KeyUnavailable` (`FAILED_PRECONDITION`, final for the epoch),
+    /// which is what a claim into an erased epoch would otherwise reach.
+    #[error("no block applied since this node started; the claim rule has no day to judge by")]
+    ConsensusClockUnavailable,
     /// An unexpected internal failure.
     #[error("internal error: {0}")]
     Internal(String),
@@ -92,6 +98,11 @@ impl From<DedupBackendError> for FpError {
             DedupBackendError::NotConfigured => FpError::DedupNotConfigured,
             DedupBackendError::Busy => FpError::DedupOverloaded,
             DedupBackendError::Failed(msg) => FpError::DedupRejected(msg),
+            // Reached only off the claim path, which answers a refusal per record; anywhere
+            // else it is the deterministic rejection it is.
+            refused @ DedupBackendError::ClaimRefused { .. } => {
+                FpError::DedupRejected(refused.to_string())
+            }
         }
     }
 }
@@ -201,6 +212,15 @@ pub fn fp_error_to_status(err: FpError) -> Status {
                 _unknown_fields: Default::default(),
             },
         ),
+        FpError::ConsensusClockUnavailable => build_status(
+            Code::Unavailable,
+            &msg,
+            "ConsensusClockUnavailableError",
+            &errpb::ConsensusClockUnavailableError {
+                message: m(),
+                _unknown_fields: Default::default(),
+            },
+        ),
         FpError::Internal(_) => build_status(
             Code::Internal,
             &msg,
@@ -244,6 +264,7 @@ mod tests {
                 FpError::EnclaveRegistryUnavailable("x".into()),
                 Code::Unavailable,
             ),
+            (FpError::ConsensusClockUnavailable, Code::Unavailable),
             (FpError::Internal("x".into()), Code::Internal),
         ];
         for (err, code) in cases {

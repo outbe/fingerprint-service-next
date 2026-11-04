@@ -242,16 +242,26 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   and one verify, not one round per item.
 - **Consensus-ordered global dedup.** Each `(epoch, F)` is claimed at most once;
   retries under the same context are idempotent, and cross-node collisions
-  resolve first-wins by consensus order.
+  resolve first-wins by consensus order. A claim page is judged one key epoch at
+  a time: an epoch past its retention, or ahead of the network's clock, refuses
+  its own records (each answered with the refusal instead of a fingerprint) and
+  the page's other epochs are claimed. A node that has applied no block since
+  it started cannot judge an epoch yet, so it answers the page `UNAVAILABLE`
+  and the producer retries.
 - **Two-step seal, with a committee certificate.** A batch's declared contents
   are bound to the records it actually won and finalized in the replicated
   store, and the committee threshold-signs the resulting handle with the
-  epoch's **attestation shares** (`s_e`, dealt in the same ceremony as the OPRF
-  key, reshared with it, and never used for an evaluation), under the seal
-  hash-to-curve tag. The signature covers the batch's own count and fold as
-  well as the committee's epoch and day, so a certificate states *what* was
-  sealed rather than merely that something was; the key and the tag are
-  delivered with every seal, so no consumer configures a committee.
+  **pool epoch's attestation shares** (`s_e`, dealt in the same ceremony as
+  that epoch's OPRF key, reshared with it, retained exactly as long, and never
+  used for an evaluation), under the seal hash-to-curve tag. The signature
+  covers the batch's cursor, attempt, count, fold and pool epoch — transaction
+  facts only, with no day and nothing derived from when the committee processed
+  the request — so a certificate states *what* was sealed rather than merely
+  that something was. Every pool the service can still claim into can be
+  certified, and a pool past its retention can be neither sealed nor
+  certified. The certificate is always under the requested pool's epoch, so it
+  carries no epoch of its own. The key and the tag are delivered with every
+  seal, so no consumer configures a committee.
 - **A self-certifying epoch directory.** Every finalized epoch has one canonical
   entry (`version ‖ epoch ‖ PK_att ‖ dst ‖ start_wwd ‖ members_hash ‖ prev_hash`,
   digested with keccak256) built once from the epoch's first generation, and
@@ -264,7 +274,7 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   `entry(e).pk_att` — the key the epoch's seal certificates verify under.
   Epoch 0's entry carries no signature.
 - **The certificate is finalized state, made once.** It is gathered at seal time
-  under the epoch the committee is signing with then, agreed through consensus —
+  under the pool epoch's key, agreed through consensus —
   every replica re-verifies it against the epoch directory before storing it —
   and served from the record thereafter. So a read never signs, any node answers
   the identical bytes, a lost response is recoverable in full, and a certificate

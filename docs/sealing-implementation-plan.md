@@ -36,6 +36,10 @@ into that document.
    the consensus clock trustworthy — `ClaimEpochFuture` from above (`PL-386`:
    `fs_epoch ≤ epoch_of(block day) + FUTURE_EPOCH_SLACK(1)`, in the claim-path epoch
    validation), so a future-dated claim can no longer outlive its seal bucket.
+   *Since RFC-0019* both bounds refuse per record at the front door: they are one pure
+   function (`claim_refusal`), and `ComputeBatchFingerprint` answers a refused epoch's items
+   with `ItemFingerprint.refusal` (`EPOCH_EXPIRED` / `EPOCH_AHEAD`) while the page's other
+   epochs are claimed. The consensus rule itself is unchanged.
 2. **`ClaimAfterConfirm` freeze** (named `ClaimAfterSeal` before the two-step seal): ✅
    **landed**; since the two-step seal it attaches only to a `Confirmed` record, and a `Seal`
    request cuts a `Proposed` one (see the addendum below). The claim apply consults the seal
@@ -385,6 +389,17 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    verifies the bytes, and submits a `Certify` command; consensus stores it on the record. The
    response is then answered from the stored certificate.
 
+   *Superseded by RFC-0019 (`bank-data-provider/docs/rfc/0019-settlement-day.md`):* each pool
+   is certified under **its own epoch's** attestation key, `PK_att(pool_epoch)`. That key is
+   dealt with the pool's OPRF key and retained exactly as long (both end after genesis day
+   `7e + 27`), so every pool the service can still claim into can be certified, and a pool
+   past its retention is refused at the seal (`SealEpochExpired`). A `"H"` frame whose share
+   epoch is not the pool's gets no reply, and `signing_epoch` is gone from the seams. With the
+   signing epoch always the pool's, nothing names it separately any more: `Certify` and the
+   stored certificate carry no epoch (the apply judges the key against the pool epoch's), and
+   `SealBatchResponse.fs_epoch` / `GetSealedBatchResponse.fs_epoch` are reserved. The record
+   carries no day and no certificate epoch (250 bytes), and the handle is `v4` (item 6).
+
    - `fp-core`: `FpSuite::{DST_SEAL, handle_point, sign_handle_partial, combine_handle,
      verify_handle, verify_handle_bytes}` beside the OPRF formulas, and
      `fp_core::seal::handle_message` — the frozen `bdp-fs-handle-v3` layout (item 6), pinned
@@ -449,8 +464,8 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
 
    | Field | What it is |
    |---|---|
-   | `fs_epoch` | the committee **signing** epoch that produced the signature (the live one at certification time, which differs from the claim-pool epoch when a batch is sealed across a rollover) |
-   | `worldwide_day` | the network day the committee dates the batch to, as `YYYYMMDD`: the later of the two days the seal's applying instant belongs to (`fp_canonical::worldwide_day`) |
+   | `fs_epoch` | the committee **signing** epoch that produced the signature (the live one at certification time, which differs from the claim-pool epoch when a batch is sealed across a rollover) — *removed by RFC-0019, which always signs under the pool epoch the request names; fields 3 and 7 are reserved* |
+   | `worldwide_day` | the network day the committee dates the batch to, as `YYYYMMDD`: the later of the two days the seal's applying instant belongs to (`fp_canonical::worldwide_day`) — *removed by RFC-0019; fields 4 and 8 are reserved* |
    | `group_key` | the committee's threshold public key for `fs_epoch`: BLS12-381 **G2, compressed, 96 bytes** |
    | `dst` | the RFC 9380 hash-to-curve domain separation tag the signature verifies under: non-empty ASCII |
    | `handle_sig` | the threshold BLS signature over the message below: BLS12-381 **G1, compressed, 48 bytes** |
@@ -460,6 +475,18 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
                   ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
    verify: e(handle_sig, G2) == e(H2C(handle_message, dst), group_key)
    ```
+
+   *Superseded by RFC-0019:* the `v4` handle drops the day and names the pool epoch, whose
+   key signs:
+
+   ```text
+   handle_message = "bdp-fs-handle-v4" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
+                  ‖ u64le(count) ‖ f_fold(32) ‖ u32le(pool_epoch)
+   verify: e(handle_sig, G2) == e(H2C(handle_message, dst), PK_att(pool_epoch))
+   ```
+
+   The certificate states transaction facts only. The day a batch settles under is named by
+   its submitter and signed by the enclave. Pinned by `fp_core::seal`'s cross-repo vectors.
 
    The certificate is the committee's statement of the batch's **cursor, attempt, count,
    fold, epoch and day**. `ctx` is the request's `loader_context` and `seal_id` is

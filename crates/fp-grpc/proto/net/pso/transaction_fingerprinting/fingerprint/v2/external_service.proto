@@ -35,9 +35,9 @@ import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
 //
 // **What the seal returns.** The BDP configures no committee — no group key, no
 // hash-to-curve tag, no pin — so every sealed response carries the committee key the
-// handle was signed under and the tag it verifies under (see `SealBatchResponse`), plus
-// the signing epoch's self-certifying directory entry (`EpochEntry`), which ties that key
-// to the chain of committees before it.
+// handle was signed under — the attestation key of the sealed pool's own epoch — and the
+// tag it verifies under (see `SealBatchResponse`), plus that epoch's self-certifying
+// directory entry (`EpochEntry`), which ties the key to the chain of committees before it.
 
 // The raw debit/credit signal (spec-0001 §4.3).
 enum Direction {
@@ -135,17 +135,40 @@ message ComputeBatchFingerprintRequest {
 
 message ComputeBatchFingerprintResponse {
   message ItemFingerprint {
+    // Why the service refused to claim an item: a fact about the item's key epoch, judged by
+    // the claim rule on the consensus clock — never about the item itself, and never about
+    // the rest of the page.
+    enum ClaimRefusal {
+      CLAIM_REFUSAL_UNSPECIFIED = 0;  // not refused: the item was fingerprinted and claimed
+      // The item's epoch is past its retention: it settled more than three epochs before the
+      // network's current one (the epoch's last day, genesis day 7e + 27, has passed), and the
+      // epoch's keys are erased. Final for the item.
+      CLAIM_REFUSAL_EPOCH_EXPIRED = 1;
+      // The item's epoch is beyond the network's current epoch plus one: it settled later
+      // than the network's clock allows. Transient — the item becomes claimable once the
+      // network's clock reaches its epoch.
+      CLAIM_REFUSAL_EPOCH_AHEAD = 2;
+    }
+
     string item_id = 1;
+    // Unset when the item is refused (`refusal`).
     Fingerprint fingerprint = 10;
-    // The dedup outcome of recording this F.
+    // The dedup outcome of recording this F. `DEDUP_STATUS_UNSPECIFIED` when the item is
+    // refused: nothing was claimed.
     DedupStatus dedup_status = 20;
     // When DUPLICATE: the loader_context that already holds this F.
     bytes winning_context = 21;
     // The key epoch this item's settlement date selected — the `(loader_context, fs_epoch)`
     // claim pool the claim landed in. A seal is per pool: a batch whose items settled in two
     // epochs is sealed once per `fs_epoch` (`SealBatchRequest.fs_epoch`), so the producer
-    // groups its won records by this value.
+    // groups its won records by this value. Set on a refused item too: the epoch refused.
     uint32 fs_epoch = 22;
+    // Set when the service refused to claim this item. The page's items are judged one key
+    // epoch at a time: an epoch the claim rule refuses refuses its own items, each answered
+    // with this value and no fingerprint, and the page's other epochs are claimed normally.
+    // A refused item was not fingerprinted, is not in any claim pool, and contributes nothing
+    // to a seal.
+    ClaimRefusal refusal = 23;
   }
 
   // One result per request item. Order is not guaranteed.
@@ -296,25 +319,32 @@ message SealBatchResponse {
   //
   // Every value in the signed message comes from the FINALIZED seal record — the
   // attester and attempt id the seal was recorded under, the count and fold the FS
-  // bound to the cursor's claim pool, and the consensus day the seal applied on — so
-  // the enclave certifies facts the committee established, not values an untrusted
-  // host put in a response. Only `fs_epoch` is not the record's: it is the epoch the
-  // committee signed under, which is the live one at certification time.
+  // bound to the cursor's claim pool, and the pool's epoch — so the enclave certifies
+  // facts the committee established, not values an untrusted host put in a response.
+  // The certificate states transaction facts only: nothing in it is derived from when the
+  // committee processed the request, and it carries no day. The day a batch settles under
+  // is named by its submitter and signed by the enclave.
+  //
+  // **Each pool is certified under its own epoch's key.** The committee signs a pool's
+  // handle with the attestation key of the pool's epoch, `PK_att(pool_epoch)` where
+  // `pool_epoch` is `SealBatchRequest.fs_epoch` — dealt in the same ceremony as the pool's
+  // OPRF key and retained exactly as long. Every pool the
+  // service can still claim into can therefore be certified, and a pool past its retention
+  // can be neither sealed nor certified.
   //
   // `attester` and `seal_id` are required and verified, so every input to the signed bytes
   // is always present and established. An empty `handle_sig` means *no seal certificate is
   // (yet) available* — the BDP's `NotServedYet` path, never an error and never a statement
   // about the seal: **the batch is sealed** (`sealed = true`, `applied_height` set) either
-  // way. The certificate is produced once, at seal time, under the epoch the committee is
-  // signing with then; if that round did not complete, a later `GetSealedBatch` — or a
-  // replayed `SealBatch`, which re-runs the certification for a record that carries none —
-  // may return it.
+  // way. The certificate is produced once, at seal time, under the pool epoch's key; if that
+  // round did not complete, a later `GetSealedBatch` — or a replayed `SealBatch`, which
+  // re-runs the certification for a record that carries none — may return it.
   //
   // `group_key` and `dst` travel with **every** seal rather than being configured
   // once, because the BDP is not a place a committee's key set can be kept current:
   // it pins no committee, verifies under exactly the two values delivered here, and
   // discloses both on the wire bound into its own signature. Whether `group_key` is
-  // the committee's real key for `fs_epoch` is L2's question, answered against the
+  // the committee's real key for the pool epoch is L2's question, answered against the
   // committee's on-chain epoch directory — not the BDP's, and not a config file.
   //
   // The BDP additionally echo-checks `{attester, loader_context, seal_id}` against
@@ -326,23 +356,21 @@ message SealBatchResponse {
   // whose proposer was authenticated.
   // ---------------------------------------------------------------------------
 
-  // The committee signing epoch that produced `handle_sig` — the epoch whose key the
-  // committee signed with at certification time. It is NOT the epoch the batch's claims
-  // were pooled under: the two coincide in the ordinary case, and differ when the batch is
-  // sealed after an epoch rollover.
-  uint32 fs_epoch = 3;
+  // Field 3 was `fs_epoch`, an echo of `SealBatchRequest.fs_epoch`. A certificate is only
+  // ever made under the requested pool's epoch key, and the signed message binds that
+  // epoch, so the echo stated nothing the request did not: a verifier takes the pool epoch
+  // from its own request. Reserved so the number cannot come back meaning something else.
+  reserved 3;
+  reserved "fs_epoch";
 
-  // The network day the committee dates this batch to, as `YYYYMMDD` (e.g. 20260910).
-  // A worldwide day `D` is the span during which the local calendar date `D` exists
-  // somewhere on Earth, `[(D−1) 10:00Z, (D+1) 12:00Z)`, so consecutive days overlap and
-  // one instant belongs to two of them; the committee dates a batch to the **later** of
-  // the two days of the instant its seal was applied at (the calendar date at UTC+14),
-  // deterministically and as part of consensus, so every node states the same day.
-  // Signed, so the enclave certifies a day the **committee** stated rather than one an
-  // untrusted host put in the response.
-  uint64 worldwide_day = 4;
+  // Field 4 was `worldwide_day`, the day the committee dated the batch to (the date at
+  // UTC+14 of the instant its seal applied). The service no longer states a day: it derived
+  // from processing time, not from the batch. Reserved so the number cannot come back
+  // meaning something else; v2 is generated with `keep_unknown_fields`.
+  reserved 4;
+  reserved "worldwide_day";
 
-  // The committee's attestation public key `PK_att` for `fs_epoch` — the key
+  // The committee's attestation public key `PK_att` for the pool epoch — the key
   // `handle_sig` verifies under, never the OPRF key: BLS12-381 **G2, compressed,
   // 96 bytes**. The same key `epoch_entry.pk_att` carries in the EIP-2537 layout.
   bytes group_key = 5;
@@ -357,18 +385,17 @@ message SealBatchResponse {
   // The committee's threshold BLS signature over the handle message: BLS12-381
   // **G1, compressed, 48 bytes**.
   //
-  //     handle_message = "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
-  //                    ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
+  //     handle_message = "bdp-fs-handle-v4" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
+  //                    ‖ u64le(count) ‖ f_fold(32) ‖ u32le(pool_epoch)
   //
-  //     verify: e(handle_sig, G2) == e(H2C(handle_message, dst), group_key)
+  //     verify: e(handle_sig, G2) == e(H2C(handle_message, dst), PK_att(pool_epoch))
   //
   // The certificate is **the committee's statement of the batch's cursor, attempt, count,
-  // fold, epoch and day**: `attester` and `ctx` are this request's `attester` and
+  // fold and pool**: `attester` and `ctx` are this request's `attester` and
   // `loader_context`, `seal_id` the `SealBatchRequest.seal_id` the BDP supplied, `count`
   // and `f_fold` the **finalized record's** (the values the FS established and bound to
-  // the cursor's claim pool, not whatever the request declared), `fs_epoch` the committee
-  // signing epoch that produced this signature, and `worldwide_day` the record's
-  // `YYYYMMDD` network day (see the field above).
+  // the cursor's claim pool, not whatever the request declared), and `pool_epoch` the
+  // pool's epoch — the request's `fs_epoch`, whose attestation key `group_key` is.
   //
   // `count` and `f_fold` are inside the signed bytes because a certificate that did not
   // commit to the batch's contents certified only that *something* was sealed under this
@@ -380,9 +407,9 @@ message SealBatchResponse {
   // and binding it would make the certificate depend on this network's block numbering.
   bytes handle_sig = 7;
 
-  // The signing epoch's (`fs_epoch`) canonical directory entry — the statement that
-  // `group_key` IS the committee's attestation key for `fs_epoch`, signed by the epoch
-  // before it. Unset when there is no certificate, or when this node's directory does
+  // The pool epoch's (`SealBatchRequest.fs_epoch`) canonical directory entry — the
+  // statement that `group_key` IS the committee's attestation key for that epoch, signed by
+  // the epoch before it. Unset when there is no certificate, or when this node's directory does
   // not hold the entry.
   EpochEntry epoch_entry = 8;
 }
@@ -492,15 +519,17 @@ message GetSealedBatchResponse {
   // is unsealed (`sealed` says that): the certification round at seal time may not have
   // completed. A replayed `SealBatch` re-runs it for a record that carries none.
   //
-  // `fs_epoch` is the **certificate's signing epoch** — the epoch whose key produced
-  // `handle_sig`, which is the epoch that was live when the batch was certified, not the
-  // epoch the batch's claims were pooled under.
-  uint32 fs_epoch = 7;
-  // The record's `YYYYMMDD` network day, exactly as `SealBatchResponse.worldwide_day`.
-  uint64 worldwide_day = 8;
+  // Any `handle_sig` was produced under the key of the pool epoch the request named
+  // (`GetSealedBatchRequest.fs_epoch`). Field 7 was `fs_epoch`, an echo of that request field,
+  // and field 8 was `worldwide_day`, as on `SealBatchResponse` (fields 3 and 4); both are
+  // reserved for the same reasons.
+  reserved 7;
+  reserved "fs_epoch";
+  reserved 8;
+  reserved "worldwide_day";
 
   // **The read is fully self-sufficient**: it returns the same certificate `SealBatch`
-  // did — the same `fs_epoch`, `group_key`, `dst` and `handle_sig` bytes — with no extra
+  // did — the same `group_key`, `dst` and `handle_sig` bytes — with no extra
   // request fields, because the certificate is part of the finalized record. The read
   // NEVER signs: it serves what consensus recorded, so any replica answers identically,
   // including one that never served the seal.
@@ -509,12 +538,10 @@ message GetSealedBatchResponse {
   // is (yet) available, the BDP's `NotServedYet` path, not an error and not a statement
   // about the seal. It is what a cursor whose certification round did not complete reads
   // back as, until a replayed `SealBatch` certifies it. The record's own facts (`count`,
-  // `f_fold`, `worldwide_day`, `attester`, `seal_id`) are returned regardless.
+  // `f_fold`, `attester`, `seal_id`) are returned regardless.
   //
-  // `fs_epoch` is the **certificate's signing epoch** — the epoch whose key produced
-  // `handle_sig`, which is the epoch that was live when the batch was certified, not the
-  // epoch the batch's claims were pooled under. `group_key` is that epoch's attestation
-  // key `PK_att`, exactly as on `SealBatchResponse`.
+  // `group_key` is the pool epoch's attestation key `PK_att(pool_epoch)`, exactly as on
+  // `SealBatchResponse`.
   bytes group_key = 9;
   string dst = 10;
   bytes handle_sig = 11;
@@ -524,15 +551,15 @@ message GetSealedBatchResponse {
   // verified, and the id that signature covered), not values echoed off a request.
   //
   // They are here so a reader can **rebuild the handle message from this response alone**:
-  // `attester`, `loader_context`, `seal_id`, `count`, `f_fold`, `fs_epoch` and
-  // `worldwide_day` are then all in hand, which is exactly the v3 preimage. Without them a
+  // `attester`, `loader_context`, `seal_id`, `count`, `f_fold` and the pool epoch (the
+  // request's `fs_epoch`) are then all in hand, which is exactly the v4 preimage. Without them a
   // recovering party would have to have kept its own copy of what it sent, which is the
   // situation this RPC exists to repair.
   bytes attester = 12;
   bytes seal_id = 13;
 
-  // The certificate's signing epoch's directory entry, exactly as `SealBatchResponse`
-  // returns it. Unset without a certificate, or when this node's directory does not hold it.
+  // The pool epoch's directory entry, exactly as `SealBatchResponse` returns it. Unset
+  // without a certificate, or when this node's directory does not hold it.
   EpochEntry epoch_entry = 14;
 
   // The attempt's state. `SEAL_STATE_PROPOSED` until settlement chooses an attempt for the
@@ -547,15 +574,20 @@ message GetSealedBatchResponse {
  *
  * INVALID_ARGUMENT - when the input data is wrong
  * PERMISSION_DENIED - when a claim page's or seal's enclave signature does not authenticate
- * UNAVAILABLE - when the service cannot currently check an enclave against L2
+ * UNAVAILABLE - when the service cannot currently check an enclave against L2, or (on a
+ *   claim page) has applied no block since it started
  * ABORTED - when the computation, dedup, or seal could not complete
  */
 service FingerprintService {
   // Compute a batch of fingerprints AND record/deduplicate each F in the batch's
   // loader_context via consensus, returning the first/duplicate outcome per item, after
-  // authenticating the enclave that signed the page.
+  // authenticating the enclave that signed the page. Items whose key epoch the claim rule
+  // refuses (past its retention, or ahead of the clock) come back with
+  // `ItemFingerprint.refusal` set, and the page is not failed.
   //
   // PERMISSION_DENIED - the page signature does not authenticate an active enclave of `attester`
+  // UNAVAILABLE (ConsensusClockUnavailableError) - this node has applied no block since it
+  //   started, so it has no consensus day to judge the page's key epochs on; retry the page
   rpc ComputeBatchFingerprint(ComputeBatchFingerprintRequest) returns (ComputeBatchFingerprintResponse);
 
   // Finalize a sealed batch (BDP-attested aggregates) in the replicated store, after
@@ -563,6 +595,8 @@ service FingerprintService {
   // certificate.
   //
   // PERMISSION_DENIED - the enclave signature does not authenticate an active enclave of `attester`
+  // ABORTED (DedupRejectedError) - among the seal's rejections: a new seal into a pool
+  //   whose epoch is past its retention, which can no longer be bound or certified
   rpc SealBatch(SealBatchRequest) returns (SealBatchResponse);
 
   // Read a sealed batch's finalized record by cursor — recovers a lost SealBatch response

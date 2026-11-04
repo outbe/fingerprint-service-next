@@ -50,7 +50,7 @@ use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
 use fp_core::{EpochStatus, FpSuite, PsoFpV1};
 use fp_node::FpNode;
 use fp_p2p::{Ceremony, DirectGateway, DkgShare, EvalActor, EvalConfig, OprfError};
-use fp_state::dedup::DedupConfig;
+use fp_state::dedup::{ClaimCheck, ClaimRefusal, DedupConfig};
 use fp_state::fs::{FsCommand, FsState, MgmtRestore};
 use fp_state::management::canonical_window;
 use fp_state::management::LocalAgreement;
@@ -304,8 +304,34 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         engine_handles.push(handles); // held to the end (Handle has no Drop; never aborted)
     }
 
+    // The claim-refusal read judges the day of the last applied block, so before any block
+    // has applied it says so — never "claimable", not even for the live epoch. (One read only:
+    // the engines are running, so a later one may already see the first block applied.)
+    assert_eq!(
+        fs_handles[0].claim_refusal(EPOCH_CUR).await,
+        ClaimCheck::NoAppliedDay,
+        "no block applied yet: no day to judge by"
+    );
+
     // Consensus mesh warmup so the engines finalize blocks (and emit height pings).
     context.sleep(Duration::from_secs(5)).await;
+
+    // On a day of epoch 0, the read answers by the claim rule: the live epoch and one epoch
+    // of slack are claimable, the one after is ahead of the clock.
+    assert!(current_day(&fs_handles[0]).await < canonical_window(EPOCH_NEXT).0);
+    assert_eq!(
+        fs_handles[0].claim_refusal(EPOCH_CUR).await,
+        ClaimCheck::Claimable
+    );
+    assert_eq!(
+        fs_handles[0].claim_refusal(EPOCH_NEXT).await,
+        ClaimCheck::Claimable,
+        "one epoch of slack"
+    );
+    assert_eq!(
+        fs_handles[0].claim_refusal(EPOCH_NEXT + 1).await,
+        ClaimCheck::Refused(ClaimRefusal::EpochAhead)
+    );
 
     // Deterministic membership (share index = sorted position in node_set — mirrors node-full).
     let finalize_members: Vec<(u32, String, ed25519::PublicKey)> = node_set
@@ -629,6 +655,27 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     assert_eq!(
         fs_handles[0].epoch_status(0, past_expiry).await,
         Some(EpochStatus::Expired)
+    );
+    // The claim-refusal read moved with the applied blocks: epoch 0 is now past its retention,
+    // while the applied day's own epoch and its slack stay claimable.
+    wait_for_day(&context, &fs_handles[0], past_expiry).await;
+    let applied_epoch =
+        (current_day(&fs_handles[0]).await / u64::from(fp_canonical::EPOCH_LEN_DAYS)) as u32;
+    assert_eq!(
+        fs_handles[0].claim_refusal(0).await,
+        ClaimCheck::Refused(ClaimRefusal::EpochExpired)
+    );
+    assert_eq!(
+        fs_handles[0].claim_refusal(applied_epoch).await,
+        ClaimCheck::Claimable
+    );
+    assert_eq!(
+        fs_handles[0].claim_refusal(applied_epoch + 1).await,
+        ClaimCheck::Claimable
+    );
+    assert_eq!(
+        fs_handles[0].claim_refusal(applied_epoch + 2).await,
+        ClaimCheck::Refused(ClaimRefusal::EpochAhead)
     );
 
     // ---- Reshare of e+1: generation 1 of the rolled-over epoch preserves its PK_e. ----

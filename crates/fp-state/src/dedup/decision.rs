@@ -63,9 +63,9 @@ pub fn claim_decision(
 /// * a single pool whose size differs from `declared`.
 ///
 /// The `counted` carried by the rejection is the cursor's total first-claims across every
-/// live pool — a **diagnostic**, never the compared value. Phase 3's `ProposeSeal` names the
-/// epoch (`worldwide_day` under the request signature) and supersedes this with the exact
-/// per-epoch lookup.
+/// live pool — a **diagnostic**, never the compared value. A seal names its pool epoch
+/// (`fs_epoch`, under the enclave's request signature), and the apply feeds this binding that
+/// pool alone.
 pub fn seal_count_binding(
     ctx: LoaderContext,
     declared: u64,

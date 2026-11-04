@@ -40,9 +40,10 @@ that is wrong whenever real block production deviates from
 Put a **timestamp in every block**, stamped by the leader and validated by
 verifiers (monotone, bounded ahead-drift). The timestamp of the block being
 applied **is** consensus time: `now_secs = block.timestamp`,
-`current_day = (now_secs − genesis_secs) / 86_400`. (That index stays internal: the day
-a seal is dated to on the wire, `SealRecord::worldwide_day`, is the network's `YYYYMMDD`
-day of the same instant, `fp_canonical::worldwide_day(now_secs)`.) Everything downstream is
+`current_day = (now_secs − genesis_secs) / 86_400`. (That index stays internal, and no
+client is ever told consensus time: a seal states no day (RFC-0019), and the network's
+`YYYYMMDD` day of an instant, `fp_canonical::worldwide_day(now_secs)`, appears only as an
+epoch directory entry's `start_wwd`.) Everything downstream is
 unchanged in shape — the existing reaction chain already does exactly what we
 want, it just reads a better clock:
 
@@ -279,6 +280,29 @@ reject claim unless fs_epoch <= epoch_of(block day) + FUTURE_EPOCH_SLACK   // sl
 `DedupError::ClaimEpochFuture`, checked beside `ClaimEpochExpired` in
 `apply_claim_batch`; the one-epoch slack covers a settlement landing just past
 an epoch boundary a hair before the chain's clock crosses it.
+
+Both bounds are one pure function, `fp_state::dedup::claim_refusal(fs_epoch, day)`,
+and they are per epoch: a `ClaimBatch` names one epoch, so a refusal rejects that
+command whole and nothing else. The front door answers it per record
+(`ComputeBatchFingerprintResponse.ItemFingerprint.refusal`): before an epoch's OPRF
+round it asks the same function against the last applied block's day
+(`FsMailbox::claim_refusal`). That day lags the applying block's, so only an
+*expired* verdict is final there; an *ahead* verdict answers the epoch's items
+only when the committee holds no key for it, and otherwise the epoch is claimed
+and the apply decides. A refusal the apply itself returns — a later block, whose
+day crossed the bound — is answered the same way. The page's other epochs are
+claimed normally.
+
+A node has no applied day between starting and the first block it applies
+(the applier keeps none across a restart), and in that window the read cannot
+tell a claimable epoch from an erased one. It says so —
+`ClaimCheck::NoAppliedDay`, through `fp_state::dedup::claim_check` — rather
+than reporting the epoch claimable, and the front door answers the page
+`UNAVAILABLE` (`ConsensusClockUnavailableError`) before any OPRF round. Going
+on to the OPRF instead would turn a claim into an erased epoch into
+`KeyUnavailable` (`FAILED_PRECONDITION`), which a producer treats as final. The
+window closes with the first block the node applies — on a live network, within
+about one idle-pace heartbeat (§6).
 
 ## 8. Testing strategy (replacing the compressed anchor)
 

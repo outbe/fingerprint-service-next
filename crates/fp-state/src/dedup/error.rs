@@ -9,6 +9,7 @@
 //! state unchanged and the log continues.
 
 use super::context::LoaderContext;
+use fp_types::dedup::ClaimRefusal;
 
 /// A rejected dedup mutation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -55,10 +56,10 @@ pub enum DedupError {
     },
 
     /// A `Certify` named an attempt (`ctx`, pool, `seal_id`) that was never proposed. There is
-    /// no record to attach the
-    /// committee's statement to, and no handle message it could have been made over: the
-    /// message binds the record's count, fold and day. Deterministic on every node — the same
-    /// ordered log yields the same seal store — so it is a rejection, not a fault.
+    /// no record to attach the committee's statement to, and no handle message it could have
+    /// been made over: the message binds the record's count, fold and pool epoch.
+    /// Deterministic on every node — the same ordered log yields the same seal store — so it is
+    /// a rejection, not a fault.
     #[error("loader_context {ctx:?}: certify rejected — the batch is not sealed")]
     CertifyUnsealed {
         /// The unsealed cursor a certificate named.
@@ -66,7 +67,7 @@ pub enum DedupError {
     },
 
     /// A `Certify` carried a `group_key` that is not the one replicated state knows for its
-    /// `fs_epoch` (or named an epoch the finalized directory has no record of). Refused
+    /// pool epoch (or named an epoch the finalized directory has no record of). Refused
     /// **before** the signature is checked: a signature verifies against whatever key is
     /// offered with it, so accepting a caller's key would let any party mint a certificate
     /// under a key of its own and have every replica store it as the committee's.
@@ -74,7 +75,7 @@ pub enum DedupError {
     CertifyKeyMismatch {
         /// The cursor being certified.
         ctx: LoaderContext,
-        /// The signing epoch the certificate declared.
+        /// The attempt's pool epoch, whose attestation key signs the certificate.
         fs_epoch: u32,
     },
 
@@ -87,7 +88,7 @@ pub enum DedupError {
     CertifyInvalidSignature {
         /// The cursor being certified.
         ctx: LoaderContext,
-        /// The signing epoch the certificate declared.
+        /// The attempt's pool epoch, whose attestation key signs the certificate.
         fs_epoch: u32,
     },
 
@@ -104,6 +105,19 @@ pub enum DedupError {
     ClaimAfterConfirm {
         /// The sealed batch cursor a new claim targeted.
         ctx: LoaderContext,
+    },
+
+    /// A new `Seal` named a pool whose epoch is past its retention (`e_end + W`) on the
+    /// applying block's day. The pool's claim bucket is evicted and the epoch's keys are erased,
+    /// so nothing could bind the seal and no certificate could be made under the pool's own
+    /// attestation key: a pool the service can no longer claim into cannot be sealed either.
+    /// A replay of an attempt proposed while the pool was live stays an idempotent no-op.
+    #[error("fs_epoch {fs_epoch}: seal rejected — the pool's epoch expired at day {current_day}")]
+    SealEpochExpired {
+        /// The expired pool epoch.
+        fs_epoch: u32,
+        /// The consensus current day at the seal's block.
+        current_day: u64,
     },
 
     /// A new `Seal` that does not bind to exactly one finalized first-claim pool of
@@ -193,4 +207,20 @@ pub enum DedupError {
         /// The bucket the premature evict targeted.
         fs_epoch: u32,
     },
+}
+
+impl DedupError {
+    /// The refused epoch and the claim refusal this rejection is, if it is one:
+    /// [`Self::ClaimEpochExpired`] and [`Self::ClaimEpochFuture`] refuse a page's claims into one
+    /// epoch on the applying block's day, which the front door answers per record rather than
+    /// as a failed page.
+    pub fn claim_refusal(&self) -> Option<(u32, ClaimRefusal)> {
+        match *self {
+            Self::ClaimEpochExpired { fs_epoch, .. } => {
+                Some((fs_epoch, ClaimRefusal::EpochExpired))
+            }
+            Self::ClaimEpochFuture { fs_epoch, .. } => Some((fs_epoch, ClaimRefusal::EpochAhead)),
+            _ => None,
+        }
+    }
 }

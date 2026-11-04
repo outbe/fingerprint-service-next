@@ -2,7 +2,7 @@
 
 > Single source of truth for shared FS wire constants + type aliases, plus the dedup outcome vocabulary.
 
-Centralizes what the FS binaries (`node-full`, `node-light`) previously duplicated behind "must match" comments: the p2p handshake **namespaces**, the multiplexed **channel ids** with their quotas, the frame/backlog limits, and the **suite** type alias. Putting them in one crate mirrors alto's `types/` crate and turns the "must match" invariant into a compile-time fact. The `dedup` module holds the dedup **outcome vocabulary** (`ClaimEntry`/`ClaimOutcome`/`ClaimStatus`/`LoaderContext`/`SealHandle`/`SealRecord`) so transport-facing crates (fp-grpc) can speak it without an fp-state — and thus commonware-storage/runtime — dependency. Otherwise only truly-shared constants + aliases live here; the consensus block (`FsBlock`) stays in `fp-consensus`.
+Centralizes what the FS binaries (`node-full`, `node-light`) previously duplicated behind "must match" comments: the p2p handshake **namespaces**, the multiplexed **channel ids** with their quotas, the frame/backlog limits, and the **suite** type alias. Putting them in one crate mirrors alto's `types/` crate and turns the "must match" invariant into a compile-time fact. The `dedup` module holds the dedup **outcome vocabulary** (`ClaimEntry`/`ClaimOutcome`/`ClaimStatus`/`ClaimRefusal`/`ClaimCheck`/`LoaderContext`/`SealHandle`/`SealRecord`) so transport-facing crates (fp-grpc) can speak it without an fp-state — and thus commonware-storage/runtime — dependency. Otherwise only truly-shared constants + aliases live here; the consensus block (`FsBlock`) stays in `fp-consensus`.
 
 ## Key items
 

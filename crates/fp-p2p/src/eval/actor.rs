@@ -329,13 +329,6 @@ where
                     Some(EvalMessage::RetireEpoch { epoch }) => {
                         views.remove(&epoch);
                     }
-                    // The newest epoch this host could sign a seal handle under: a Live share
-                    // AND a view to gather against. Answered here because the actor owns both
-                    // maps; O(#epochs) over a map with a handful of entries.
-                    Some(EvalMessage::SigningEpoch { reply }) => {
-                        let live = views.keys().rev().copied().find(|e| node.is_live(*e));
-                        let _ = reply.send(live);
-                    }
                     // NOT `break`. A closed control channel means every mailbox handle was
                     // dropped — it does NOT mean this host has stopped serving `Evaluate`.
                     // Breaking here would silently kill the node half with the p2p receiver
@@ -428,38 +421,33 @@ where
                             // mailbox, which must never sit on the routing loop.
                             drop(context.child("sign_handle").shared(true).spawn(move |_| async move {
                                 let Ok(Frame::SignHandle { ctx, pool_epoch, seal_id, .. }) = Frame::decode(bytes.as_ref()) else { return };
+                                // A pool is certified under its OWN epoch's attestation key, and
+                                // under no other: the share asked for must be the pool epoch's.
+                                // Any other share would make a rival statement about the batch,
+                                // under a key the handle message does not name.
+                                if epoch != pool_epoch {
+                                    tracing::debug!(rid, epoch, pool_epoch, "node SignHandle: the share is not the pool epoch's, not replying");
+                                    return;
+                                }
                                 let ctx = LoaderContext::new(ctx);
                                 // THE rule: sign what our own state says, or say nothing.
                                 let Some(record) = seals.attempt_of(ctx, pool_epoch, seal_id).await else {
                                     tracing::debug!(rid, epoch, "node SignHandle: no sealed record for this cursor, not replying");
                                     return;
                                 };
-                                // A record already certified under ANOTHER epoch is settled: its
-                                // certificate is the committee's one statement about this batch,
-                                // and signing a second handle under a second epoch would create a
-                                // rival one. (The same epoch is harmless — threshold BLS has no
-                                // nonce, so it reproduces the very bytes already stored — and is
-                                // the path a lost reply heals on.)
-                                if let Some(existing) = record.certificate {
-                                    if existing.fs_epoch != epoch {
-                                        tracing::debug!(
-                                            rid, epoch, certified_under = existing.fs_epoch,
-                                            "node SignHandle: the record is already certified under another epoch, not replying"
-                                        );
-                                        return;
-                                    }
-                                }
-                                // The epoch signed into the message is the frame's — which is
-                                // the epoch whose share is about to make the signature, so the
-                                // message can never name an epoch other than the signer's.
+                                // The epoch signed into the message is the record's pool epoch,
+                                // which the check above made the share's: the message always
+                                // names the key that verifies it. Re-signing a record that is
+                                // already certified is harmless — threshold BLS has no nonce, so
+                                // it reproduces the very bytes already stored — and is the path
+                                // a lost reply heals on.
                                 let message = fp_core::handle_message(
                                     &record.attester,
                                     ctx.as_bytes(),
                                     &record.seal_id,
                                     record.count,
                                     &record.f_fold,
-                                    epoch,
-                                    record.worldwide_day,
+                                    record.fs_epoch,
                                 );
                                 let sign_t0 = Instant::now();
                                 let partial = Suite::sign_handle_partial(&share, &message);

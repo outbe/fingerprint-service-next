@@ -10,9 +10,9 @@
 //!
 //! ## What lives here
 //! - The **outcome vocabulary** — [`ClaimEntry`] (+ decode bounds), [`LoaderContext`],
-//!   [`ClaimOutcome`]/[`ClaimStatus`], [`SealHandle`], [`SealRecord`] — is defined in
-//!   [`fp_types::dedup`] since Phase 6 (so transport crates can name it without this
-//!   crate's storage cone) and re-exported here at the old paths ([`command`]/[`context`]
+//!   [`ClaimOutcome`]/[`ClaimStatus`]/[`ClaimRefusal`]/[`ClaimCheck`], [`SealHandle`], [`SealRecord`] — is
+//!   defined in [`fp_types::dedup`] since Phase 6 (so transport crates can name it without
+//!   this crate's storage cone) and re-exported here at the old paths ([`command`]/[`context`]
 //!   are path-stability shims). The ordered inputs (Claim/Seal/Evict) themselves are
 //!   variants of the unified `FsCommand` (`crate::fs::command`, the same log the
 //!   management commands ride); there is no separate dedup command codec.
@@ -63,7 +63,8 @@ pub use context::LoaderContext;
 pub use decision::{claim_decision, seal_count_binding, seal_sum_binding, BucketSums, PoolSum};
 pub use error::DedupError;
 pub use state::{
-    ApplyError, ApplyFailure, ApplyResult, ClaimOutcome, ClaimStatus, DedupConfig, DedupState,
-    SealHandle, SidecarRecord, StorageFault, StoreContext, MGMT_SNAPSHOT_SIDECAR,
+    claim_check, claim_refusal, ApplyError, ApplyFailure, ApplyResult, ClaimCheck, ClaimOutcome,
+    ClaimRefusal, ClaimStatus, DedupConfig, DedupState, SealHandle, SidecarRecord, StorageFault,
+    StoreContext, MGMT_SNAPSHOT_SIDECAR,
 };
 pub use value::{DedupValue, SealCertificate, SealRecord, SealState};

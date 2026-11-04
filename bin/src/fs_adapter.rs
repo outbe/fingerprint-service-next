@@ -11,7 +11,10 @@
 use fp_consensus::{FsMailbox, FsSubmitError};
 use fp_core::{FpSuite, PsoFpV1};
 use fp_grpc::{DedupBackend, DedupBackendError, SignedEpochEntry};
-use fp_state::dedup::{ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord};
+use fp_state::dedup::{
+    ClaimCheck, ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord,
+};
+use fp_state::fs::FsRejection;
 use futures::future::BoxFuture;
 
 /// A [`DedupBackend`] backed by this node's [`FsMailbox`]. `[dedup] enabled = false` gates the
@@ -32,8 +35,9 @@ impl FsBackendAdapter {
 }
 
 /// Map the consensus layer's typed [`FsSubmitError`] to the gRPC seam's
-/// [`DedupBackendError`] — overload stays typed (`Busy` → `ResourceExhausted` upstream);
-/// rejections/closure stringify here, at the transport boundary.
+/// [`DedupBackendError`] — overload stays typed (`Busy` → `ResourceExhausted` upstream), and so
+/// does a claim refused for its epoch (`ClaimRefused`, which the front door answers per
+/// record); every other rejection, and closure, stringifies here, at the transport boundary.
 ///
 /// The catch-all arm is deliberate: EVERY deterministic `FsRejection` — the `PL-255`
 /// `SealCountMismatch` and the Phase-7 seal sum binding's `SealSumMismatch` /
@@ -45,6 +49,12 @@ impl FsBackendAdapter {
 fn to_backend_error(e: FsSubmitError) -> DedupBackendError {
     match e {
         FsSubmitError::Busy => DedupBackendError::Busy,
+        // `FsSubmitError::Rejected` and `FsRejection::Dedup` display transparently, so the
+        // stringified arm reads exactly as the catch-all below would.
+        FsSubmitError::Rejected(FsRejection::Dedup(d)) => match d.claim_refusal() {
+            Some((fs_epoch, refusal)) => DedupBackendError::ClaimRefused { fs_epoch, refusal },
+            None => DedupBackendError::Failed(d.to_string()),
+        },
         other => DedupBackendError::Failed(other.to_string()),
     }
 }
@@ -62,6 +72,13 @@ impl DedupBackend for FsBackendAdapter {
             .claim(fs_epoch, entries)
             .await
             .map_err(to_backend_error)
+    }
+
+    async fn claim_refusal(&self, fs_epoch: u32) -> Result<ClaimCheck, DedupBackendError> {
+        if !self.enabled {
+            return Err(DedupBackendError::NotConfigured);
+        }
+        Ok(self.handle.claim_refusal(fs_epoch).await)
     }
 
     async fn seal(
@@ -90,7 +107,6 @@ impl DedupBackend for FsBackendAdapter {
         ctx: LoaderContext,
         pool_epoch: u32,
         seal_id: [u8; 32],
-        fs_epoch: u32,
         group_key: [u8; 96],
         signature: [u8; 48],
     ) -> Result<SealHandle, DedupBackendError> {
@@ -98,7 +114,7 @@ impl DedupBackend for FsBackendAdapter {
             return Err(DedupBackendError::NotConfigured);
         }
         self.handle
-            .certify(ctx, pool_epoch, seal_id, fs_epoch, group_key, signature)
+            .certify(ctx, pool_epoch, seal_id, group_key, signature)
             .await
             .map_err(to_backend_error)
     }
@@ -128,9 +144,11 @@ impl DedupBackend for FsBackendAdapter {
         };
         Ok(record.map(|r| SignedEpochEntry {
             entry: r.entry,
-            sig_prev: r
-                .sig_prev
-                .map(|s| PsoFpV1::compress(&s).try_into().expect("a compressed G1 is 48 bytes")),
+            sig_prev: r.sig_prev.map(|s| {
+                PsoFpV1::compress(&s)
+                    .try_into()
+                    .expect("a compressed G1 is 48 bytes")
+            }),
         }))
     }
 }
@@ -165,5 +183,66 @@ impl fp_p2p::SealLookup for SealReader {
 
     fn entry_digest(&self, epoch: u32) -> BoxFuture<'_, Option<[u8; 32]>> {
         Box::pin(async move { self.0.epoch_entry(epoch).await?.map(|r| r.entry.digest()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fp_state::dedup::{ClaimRefusal, DedupError};
+
+    fn rejected(d: DedupError) -> FsSubmitError {
+        FsSubmitError::Rejected(FsRejection::Dedup(d))
+    }
+
+    // The claim rule's two refusals stay typed through the adapter: the front door answers them
+    // per record, so a refusal that became `Failed` here would fail the whole page instead.
+    #[test]
+    fn a_claim_refusal_stays_typed() {
+        let expired = rejected(DedupError::ClaimEpochExpired {
+            fs_epoch: 3,
+            current_day: 60,
+        });
+        assert!(matches!(
+            to_backend_error(expired),
+            DedupBackendError::ClaimRefused {
+                fs_epoch: 3,
+                refusal: ClaimRefusal::EpochExpired
+            }
+        ));
+        let ahead = rejected(DedupError::ClaimEpochFuture {
+            fs_epoch: 9,
+            max_epoch: 5,
+            current_day: 28,
+        });
+        assert!(matches!(
+            to_backend_error(ahead),
+            DedupBackendError::ClaimRefused {
+                fs_epoch: 9,
+                refusal: ClaimRefusal::EpochAhead
+            }
+        ));
+    }
+
+    // Every other dedup rejection stringifies exactly as the catch-all would.
+    #[test]
+    fn any_other_rejection_is_failed_with_its_message() {
+        let d = DedupError::SealEpochExpired {
+            fs_epoch: 2,
+            current_day: 60,
+        };
+        let message = d.to_string();
+        match to_backend_error(rejected(d)) {
+            DedupBackendError::Failed(m) => assert_eq!(m, message),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(matches!(
+            to_backend_error(FsSubmitError::Busy),
+            DedupBackendError::Busy
+        ));
+        assert!(matches!(
+            to_backend_error(FsSubmitError::Closed),
+            DedupBackendError::Failed(_)
+        ));
     }
 }

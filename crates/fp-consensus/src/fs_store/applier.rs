@@ -16,7 +16,9 @@ use commonware_utils::channel::{mpsc, oneshot};
 use commonware_utils::Acknowledgement;
 
 use fp_core::{EpochStatus, FpSuite};
-use fp_state::dedup::{DedupValue, LoaderContext, PoolSum, SealRecord, StoreContext};
+use fp_state::dedup::{
+    claim_check, ClaimCheck, DedupValue, LoaderContext, PoolSum, SealRecord, StoreContext,
+};
 use fp_state::fs::BlockClock;
 use fp_state::fs::{FsApplyError, FsOutcome, FsRejection, FsState};
 use fp_state::management::{EpochDirectory, EpochEntryRecord, QualifiedLogs};
@@ -82,6 +84,13 @@ pub(crate) enum ApplierMessage<S: FpSuite> {
         seal_id: Option<[u8; 32]>,
         response: oneshot::Sender<Option<SealRecord>>,
     },
+    /// The claim rule's verdict on `fs_epoch` at the last applied block's day, or that no
+    /// block has applied yet. See
+    /// [`FsMailbox::claim_refusal`](super::ingress::FsMailbox::claim_refusal).
+    ClaimRefusal {
+        fs_epoch: u32,
+        response: oneshot::Sender<ClaimCheck>,
+    },
 }
 
 /// The applier's report to the front actor once a finalized block is durably applied: the new
@@ -124,6 +133,11 @@ impl<S: FpSuite> ApplierMailbox<S> {
             block: Box::new(block),
             ack,
         });
+    }
+    /// Route the claim-refusal query.
+    pub(crate) fn claim_refusal(&self, fs_epoch: u32, response: oneshot::Sender<ClaimCheck>) {
+        self.sender
+            .send_lossy(ApplierMessage::ClaimRefusal { fs_epoch, response });
     }
     /// Route the committed state-root query.
     pub(crate) fn committed_root(&self, response: oneshot::Sender<[u8; 32]>) {
@@ -247,6 +261,10 @@ pub struct FsApplier<S: FpSuite, E: StoreContext + Spawner> {
     /// The deployment calendar — the one place a block's `timestamp_secs` becomes the
     /// consensus day the state fold and eviction run on (`docs/consensus-time.md` §5).
     calendar: fp_canonical::Calendar,
+    /// The consensus day of the last block this applier applied — what the claim-refusal read
+    /// judges an epoch on. `None` until the first block applies after boot, which the read
+    /// reports as [`ClaimCheck::NoAppliedDay`] rather than as claimable.
+    applied_day: Option<u64>,
     mailbox: mpsc::UnboundedReceiver<ApplierMessage<S>>,
     to_front: mpsc::UnboundedSender<ApplyDone>,
     /// Blocks applied since boot, and the commands in them — the counters behind the periodic
@@ -271,6 +289,7 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
             context: ContextCell::new(context),
             state: Some(state),
             calendar,
+            applied_day: None,
             mailbox,
             to_front,
             applied: 0,
@@ -344,6 +363,9 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
                         let v = self.state().is_claimed(fs_epoch, &f).await.ok().flatten();
                         response.send_lossy(v);
                     }
+                    ApplierMessage::ClaimRefusal { fs_epoch, response } => {
+                        response.send_lossy(claim_check(fs_epoch, self.applied_day));
+                    }
                     ApplierMessage::SealOf { ctx, fs_epoch, seal_id, response } => {
                         let v = match seal_id {
                             Some(id) => self.state().attempt_of(&ctx, fs_epoch, &id).await,
@@ -392,14 +414,7 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
             FsApplyError::Storage("applier state lost to an earlier fault".into())
         })?;
         let (state, results) = state
-            .apply_block(
-                cmds,
-                height,
-                BlockClock {
-                    day,
-                    secs: timestamp_secs,
-                },
-            )
+            .apply_block(cmds, height, BlockClock { day })
             .await
             .map_err(FsApplyError::from)?;
         let outcomes: Vec<_> = ids.into_iter().zip(results).collect();
@@ -425,6 +440,7 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsApplier<S, E> {
         // commit — the management snapshot is written on change, never per block.)
         let sync_t0 = Instant::now();
         self.state = Some(state.sync().await.map_err(FsApplyError::from)?);
+        self.applied_day = Some(day);
         let sync_ms = sync_t0.elapsed().as_millis() as u64;
         let total_ms = apply_start.elapsed().as_millis() as u64;
         // Per block, so `debug` either way; the two messages stay distinct because command
