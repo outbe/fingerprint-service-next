@@ -154,7 +154,7 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
         Self::from_arc(Arc::new(oprf), dedup)
     }
 
-    /// Build over an already-shared OPRF backend (so v1 and v2 can share one committee).
+    /// Build over an already-shared OPRF backend.
     /// The calendar defaults to production days at genesis 0; production wiring sets the
     /// deployment calendar via [`Self::with_calendar`].
     pub fn from_arc(oprf: Arc<B>, dedup: D) -> Self {
@@ -189,7 +189,7 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
 
     /// Accept the given financial-institution identifier schemes instead of the default set — the
     /// configured (`fingerprint.financial_institution_id_schemes`) policy. Must match every other node
-    /// on the network, and the v1 service sharing this committee.
+    /// on the network.
     pub fn with_scheme_policy(mut self, schemes: SchemePolicy) -> Self {
         self.schemes = Arc::new(schemes);
         self
@@ -197,7 +197,7 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
 
     /// Use the deployment calendar (`dedup.genesis_secs` + `dedup.epoch_len_secs`) —
     /// epochs are genesis-relative, so every node (and every client picking a `PK_e`)
-    /// must use the same calendar, and the v1 service sharing this committee must too.
+    /// must use the same calendar.
     pub fn with_calendar(mut self, calendar: Calendar) -> Self {
         self.calendar = calendar;
         self
@@ -3108,7 +3108,7 @@ mod tests {
         assert_eq!(status.code(), Code::InvalidArgument);
     }
 
-    // On a compute-only deployment (NoDedup) GetSealedBatch is not configured →
+    // Without dedup (NoDedup) GetSealedBatch is not configured →
     // FailedPrecondition (so a regression that reads FS state on a dedup-disabled node
     // would be caught).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

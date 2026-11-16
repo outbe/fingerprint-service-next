@@ -1,8 +1,6 @@
-//! Wire ↔ OPRF conversions shared by the v1 (compute-only) and v2 (dedup+seal)
-//! services. The two proto packages generate *distinct* `TransactionFingerprintData`
-//! / `Direction` / `Fingerprint` types, so these helpers work on the primitive
-//! fields (and the shared `common.v1.Money`) to stay version-agnostic. Errors are
-//! [`FpError`] — the transport boundary maps them to a `Status` (see `crate::error`).
+//! Wire ↔ OPRF conversions for the v2 handlers, on the primitive fields and the shared
+//! `common.v1.Money`. Errors are [`FpError`] — the transport boundary maps them to a `Status`
+//! (see `crate::error`).
 
 use pilota::{Bytes, FastStr};
 

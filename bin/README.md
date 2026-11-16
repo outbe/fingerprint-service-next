@@ -13,7 +13,7 @@ This crate (package `fp-bin`, lib `fp_bin`) holds the FS's runnable entry points
 | Binary | Role |
 |---|---|
 | `node-full` | One full FS committee node per OS process (the deployment target), on **ONE p2p identity**: authenticated p2p peer, distributed-DKG participant, always-on unified FS consensus + disk-resident dedup store, and the merged `Evaluate` actor (its own share + the aggregation for this host's rounds) behind the gRPC `FingerprintService` front door. `N` such processes form the FS. |
-| `cli` | A thin gRPC client for the `FingerprintService`: `cli compute <addr> <units>` (one compute-only fingerprint) / `cli batch <addr> <units> [ctx-hex]` (a one-item claim; with a 32-byte context cursor it records/deduplicates `F`). Plus `cli keygen --out <key-file> --address <host:port> [--egress <ip>]`, which mints a host's p2p identity for an explicit `mesh { }` deployment: it writes the private key `0600` (refusing to overwrite) and prints the peer line to publish. |
+| `cli` | A thin gRPC client for the fingerprint service, driving the blinded path (the demo transaction is canonicalized, blinded and unblinded in the client): `cli compute <addr> <units> [fs-epoch]` (one fingerprint, nothing recorded) / `cli batch <addr> <units> <ctx-hex> [fs-epoch]` (the same fingerprint, then a one-item claim that records/deduplicates `F` under the 32-byte context cursor). Both send unsigned requests, so they need a node running `enclaves { authenticate = false }` with `dedup.enabled = true`. Plus `cli keygen --out <key-file> --address <host:port> [--egress <ip>]`, which mints a host's p2p identity for an explicit `mesh { }` deployment: it writes the private key `0600` (refusing to overwrite) and prints the peer line to publish. |
 
 ## Boot flow (node-full)
 

@@ -85,16 +85,18 @@ finalized, `ready — serving FingerprintService`. Once ready, drive any node's
 gRPC front door with the bundled client:
 
 ```bash
-./target/debug/cli compute 127.0.0.1:18000 100    # compute-only fingerprint
+./target/debug/cli compute 127.0.0.1:18000 100    # one fingerprint, nothing recorded
 ./target/debug/cli batch   127.0.0.1:18000 100 $(openssl rand -hex 32)   # + dedup claim
 ```
 
-`compute` returns `F` and nothing else. `batch` additionally records `F` under a
-32-byte `loader_context` through consensus, so a second call with the same
-amount under a *different* context reports `DUPLICATE`. A claim is normally
-signed by a bank-data-provider enclave and checked against L2 (see *Who may
-claim and seal* below); the bundled client is no enclave, which is why this
-devnet runs with `enclaves { authenticate = false }`.
+The client blinds the demo transaction itself, so the node evaluates a blinded
+point and never sees the transaction. `compute` returns `F` and nothing else.
+`batch` additionally records `F` under a 32-byte `loader_context` through
+consensus, so a second call with the same amount under a *different* context
+reports `DUPLICATE`. An evaluation and a claim are normally signed by a
+bank-data-provider enclave and checked against L2 (see *Who may claim and seal*
+below); the bundled client is no enclave, which is why this devnet runs with
+`enclaves { authenticate = false }`.
 
 The configs above are **seed mode**: one box, every identity and address derived
 from the shared `seed`. To run a committee **across hosts**, mint one key per
@@ -126,7 +128,7 @@ is a startup error, never a silently defaulted one.
 | `committee` | `combine_timeout_ms`, DKG/reshare phase and agreement deadlines (no mesh-warmup knob: gen-0 boot DKGs are height-anchored, fail-safe keyring-driver rounds) |
 | `dedup` | `enabled`, `genesis_secs`, `block_interval_secs`, `blocks_per_epoch`, `reshare_interval_blocks` (`0` disables proactive resharing), `rollover_lead_days` (days of DKG lead before each new week opens; default `2`, `0` = **kill switch** back to single-epoch behavior), `active_generations` |
 | `fingerprint` | `financial_institution_id_schemes` — the accepted `{scheme}:{value}` identifier schemes, default `["dbc", "aba"]` |
-| `enclaves` | `authenticate` (true) — `false` switches the claim and seal check off entirely, dev only, and is rejected next to `l2 { }` |
+| `enclaves` | `authenticate` (true) — `false` switches the evaluation, claim and seal check off entirely, dev only, and is rejected next to `l2 { }` |
 | `l2` | `rpc_url` (required when present), `enclave_registry` (the PSO L2 predeploy), `cache_secs` (5), `max_stale_secs` (600), `boot_wait_secs` (30) — the enclave check's read of the co-located L2 node. **Presence selects it**; without it an authenticating node accepts no claim or seal |
 | `grpc` | `listen` |
 | `log` | `level` (`RUST_LOG` overrides) |
@@ -181,7 +183,7 @@ replicates carries the attester the admitting node established.
 | `fp-state` | The replicated state machines the log applies into: committee/directory/DKG management, the disk-resident dedup claim and seal store, and the unified state composing both |
 | `fp-consensus` | The always-on unified log: Simplex plus marshal, the DKG-agreement seam, and the proactive-reshare driver |
 | `fp-p2p` | Authenticated transport, one p2p identity per host: the merged Evaluate actor (answers peers' shard requests, routes replies, serves a remote combine, and gathers its own rounds — contributing its own shard in-process), and DKG and reshare |
-| `fp-grpc` / `fp-client` | The client-facing service (v1 compute-only, v2 dedup and seal) and a typed client for it |
+| `fp-grpc` / `fp-client` | The client-facing service (blinded evaluation, dedup and seal) and a typed client for it, which blinds and unblinds on the caller's side |
 | `fp-l2` | The L2 read behind the service's enclave seam: per-key `eth_call` lookups in the co-located node's finalized `EnclaveRegistry`, cached and fail-closed |
 | `fp-config` / `fp-types` | HOCON config types; shared p2p namespaces, channel IDs, and suite aliases |
 | `bin/` | The `node-full` and `cli` binaries plus their boot wiring |

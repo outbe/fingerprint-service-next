@@ -18,7 +18,7 @@ use fp_state::fs::FsRejection;
 use futures::future::BoxFuture;
 
 /// A [`DedupBackend`] backed by this node's [`FsMailbox`]. `[dedup] enabled = false` gates the
-/// client-facing claim/seal calls here (mirroring [`fp_grpc::NoDedup`]'s compute-only behavior)
+/// client-facing claim/seal calls here
 /// — the FS engine itself always runs, since it also carries the management plane.
 #[derive(Clone)]
 pub struct FsBackendAdapter {

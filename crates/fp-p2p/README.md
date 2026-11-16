@@ -47,7 +47,7 @@ epoch key without ever assembling `k_e`.
 ## Dependencies & consumers
 
 - **Depends on:** `fp-core` (OPRF suite `PsoFpV1`, `oprf_pool`, group types), `fp-node` (`FpNode` node-side evaluation), `fp-state` (the management-plane `DkgAgreement` / `LocalAgreement` seam), `commonware-p2p` / `-runtime` / `-cryptography` / `-codec` / `-math` / `-parallel` / `-utils`, plus `ark-bn254`, `futures`, `bytes`, `thiserror`, `tracing`.
-- **Used by:** `fp-grpc` (drives `OprfBackend` — `DirectGateway` / `GatewayClient` — as the front door's OPRF path), `fp-consensus` (reshare rounds invoke `dkg_run` and roll generations through `EvalMailbox`), and the FS node binary (which wires `eval_spawn` onto real p2p channels).
+- **Used by:** the gRPC front door (the binary adapts `DirectGateway` onto `fp-grpc`'s `OprfBackend` as its OPRF path), `fp-consensus` (reshare rounds invoke `dkg_run` and roll generations through `EvalMailbox`), and the FS node binary (which wires `eval_spawn` onto real p2p channels).
 
 ## Testing
 

@@ -12,7 +12,6 @@ lint:
     # The errors.proto import is deliberate although nothing references it: volo.yml's
     # touch_all generates the trailer error-detail types from it (see fp-grpc/volo.yml).
     IMPORT_USED:
-      - crates/fp-grpc/proto/net/pso/transaction_fingerprinting/fingerprint/v1/external_service.proto
       - crates/fp-grpc/proto/net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto
 breaking:
   use:

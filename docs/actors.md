@@ -160,7 +160,7 @@ Written down so a future contributor does not "fix" them:
   `DedupBackend` — both defined in fp-grpc beside their consumers, so the
   transport crate depends only on type crates) is the correct edge shape; the
   serialization points are the actors behind the seams
-  (`fp_grpc::serve`/`serve_compute`, `crates/fp-grpc/src/server.rs:35,49`;
+  (`fp_grpc::serve`/`serve_mtls`, `crates/fp-grpc/src/server.rs:33,50`;
   adapters `bin/src/fs_adapter.rs` over `FsMailbox` and
   `bin/src/oprf_adapter.rs` over `DirectGateway`'s inherent
   `fingerprint_batch`).

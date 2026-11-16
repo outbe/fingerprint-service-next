@@ -5,12 +5,9 @@ package net.pso.transaction_fingerprinting.fingerprint.v2;
 import "net/pso/transaction_fingerprinting/common/v1/money.proto";
 import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
 
-// v2 — the **trust surface** on top of v1's compute-only fingerprinting: in-context
-// dedup storage (`loader_context`), the two-step seal (`SealBatch`), and the enclave
-// signatures that authenticate both.
-//
-// The compute half is identical to v1 (blind → threshold OPRF → F); v2 adds the
-// consensus-backed dedup claim on every batch and the sealed-batch finalization.
+// v2 — the fingerprint service: the threshold OPRF, in-context dedup storage
+// (`loader_context`), the two-step seal (`SealBatch`), and the enclave signatures that
+// authenticate them.
 //
 // **Every write and every evaluation is authenticated.** A claim page
 // (`ComputeBatchFingerprint`), an evaluate page (`EvaluateBlinded`), a fingerprint claim
