@@ -1745,6 +1745,8 @@ dependencies = [
 name = "fp-client"
 version = "0.21.0"
 dependencies = [
+ "fp-canonical",
+ "fp-core",
  "fp-grpc",
  "pilota",
  "tokio",

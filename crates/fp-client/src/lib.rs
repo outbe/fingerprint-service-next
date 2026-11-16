@@ -24,6 +24,11 @@
 
 use std::net::SocketAddr;
 
+/// The canonical transaction preimage and the epoch calendar.
+pub use fp_canonical as canonical;
+/// The client half of the OPRF: blind a batch, then unblind + finalize the evaluation.
+pub use fp_core::oprf::{blind_batch, unblind_finalize};
+
 /// Shared message types (`Money`, `Currency`, `Timestamp`, and the typed error details).
 pub use fp_grpc::net::pso::transaction_fingerprinting::common::v1 as common;
 /// The v1 (compute-only) messages, service trait, and generated client.

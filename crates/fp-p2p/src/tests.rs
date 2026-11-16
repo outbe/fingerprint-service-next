@@ -659,7 +659,7 @@ fn bench_oprf_pipeline_stages() {
             let biters = 20u64;
             let t = Instant::now();
             for _ in 0..biters {
-                std::hint::black_box(crate::oprf::blind_batch(&pres));
+                std::hint::black_box(fp_core::oprf::blind_batch(&pres));
             }
             let per = t.elapsed().as_secs_f64() * 1e6 / (biters * m as u64) as f64;
             eprintln!(
@@ -669,7 +669,7 @@ fn bench_oprf_pipeline_stages() {
             );
             let t = Instant::now();
             for _ in 0..biters {
-                std::hint::black_box(crate::oprf::unblind_finalize(&combined, &rhos).unwrap());
+                std::hint::black_box(fp_core::oprf::unblind_finalize(&combined, &rhos).unwrap());
             }
             let per = t.elapsed().as_secs_f64() * 1e6 / (biters * m as u64) as f64;
             eprintln!(

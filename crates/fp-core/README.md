@@ -19,6 +19,7 @@ Every other `fp-*` crate is written against `S: FpSuite` and drives these formul
 | `epoch::EpochStatus` | Epoch lifecycle enum (`Pending`/`Live`/`Expired`) |
 | `error::Error` | `Recover` / `Hash` failures (hot path is infallible) |
 | `oprf_pool` / `OPRF_PARALLEL_THRESHOLD` | Shared rayon pool + serial cutoff for batches |
+| `oprf::blind_batch` / `oprf::unblind_finalize` | The client half over a batch: preimages → blinded points + blinds; evaluated points + blinds → `F` |
 | re-exports | `Scalar`, `Share`, `Sharing`, `MinSig`, `Variant`, `ed25519`, `N3f1` |
 
 ## Design notes

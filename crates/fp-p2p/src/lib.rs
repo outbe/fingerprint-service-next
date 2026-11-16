@@ -37,7 +37,7 @@
 //! `finalize`) is unchanged; only the fan-out is network I/O.
 //!
 //! The pieces live in the named submodules (`frame`, `eval`, `gather`, `frontdoor`,
-//! `directory`, `dkg`, `client`, `oprf`); everything above is re-exported here at the crate
+//! `directory`, `dkg`, `client`); everything above is re-exported here at the crate
 //! root.
 
 use thiserror::Error;
@@ -48,7 +48,6 @@ mod client;
 mod frame;
 mod frontdoor;
 mod gather;
-mod oprf;
 
 pub mod directory;
 pub use directory::{
@@ -58,8 +57,8 @@ pub use directory::{
 
 pub mod dkg;
 pub use dkg::{
-    decode_fetch_request, encode_fetch_response, Ceremony, DkgError, DkgOutput, DkgShare,
-    KeyLane, ShareStore,
+    decode_fetch_request, encode_fetch_response, Ceremony, DkgError, DkgOutput, DkgShare, KeyLane,
+    ShareStore,
 };
 
 pub mod eval;

@@ -9,10 +9,10 @@ use ark_bn254::Fr;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::Sender;
 use commonware_runtime::{Clock, Spawner};
+use fp_core::oprf::{blind_batch, unblind_finalize};
 use fp_core::{csprng, FpSuite, GroupKey, Point};
 
 use crate::eval::CombineHandle;
-use crate::oprf::{blind_batch, unblind_finalize};
 use crate::{OprfError, Suite};
 
 /// The gRPC front door's **in-process** OPRF backend: blind → gather+combine → **verify σ vs
@@ -92,7 +92,8 @@ where
         if !verified {
             return Err(OprfError::VerificationFailed);
         }
-        let out = unblind_finalize(&combined, &rhos);
+        let out =
+            unblind_finalize(&combined, &rhos).map_err(|e| OprfError::Finalize(format!("{e:?}")));
         // The client-side OPRF cost split for one epoch's fan-out: blind + gather(=combine) +
         // the final combined-σ MSM verify. `combine_ms` here should ≈ the gather round's
         // `total_ms`; the gap is p2p/scheduling around the gather.

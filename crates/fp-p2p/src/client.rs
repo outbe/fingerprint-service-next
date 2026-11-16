@@ -12,12 +12,12 @@ use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{Clock, Spawner};
+use fp_core::oprf::{blind_batch, unblind_finalize};
 use fp_core::{csprng, FpSuite, GroupKey, Point};
 use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt};
 
 use crate::frame::Frame;
-use crate::oprf::{blind_batch, unblind_finalize};
 use crate::{OprfError, Suite};
 
 /// A request to the [`GatewayClient`]'s actor. Callers use
@@ -215,6 +215,6 @@ impl GatewayClient {
         let combined = rx
             .await
             .map_err(|_| OprfError::Transport("gateway client actor closed".into()))??;
-        unblind_finalize(&combined, &rhos)
+        unblind_finalize(&combined, &rhos).map_err(|e| OprfError::Finalize(format!("{e:?}")))
     }
 }
