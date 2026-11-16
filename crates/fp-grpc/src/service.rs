@@ -771,6 +771,10 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
                 .map_err(fp_error_to_status)?;
         }
         debug!(epoch, items = fps.len(), "gRPC v2 ClaimBatch");
+        // Nothing to record: no consensus command for an empty claim.
+        if fps.is_empty() {
+            return Ok(Response::new(pb::ClaimBatchResponse::default()));
+        }
 
         // `claim` returns exactly one outcome per entry in entry order — map POSITIONALLY,
         // never by F: two items may share an F and the store reports them distinctly.
@@ -1048,6 +1052,10 @@ impl<B: OprfBackend, D: DedupBackend> pb::EvaluationService for FingerprintServi
             invalid_argument("blinded: a point is malformed, outside the subgroup or the identity")
         })?;
         debug!(epoch, points = blinded.len(), "gRPC v2 EvaluateBlinded");
+        // Nothing to evaluate: no committee round for an empty page.
+        if blinded.is_empty() {
+            return Ok(Response::new(pb::EvaluateBlindedResponse::default()));
+        }
 
         // The claim rule, before any committee work: an expired epoch's key may be erased
         // already, and its verdict is final (the clock only moves forward).
@@ -1307,6 +1315,8 @@ mod tests {
         refused_on_claim: HashMap<u32, ClaimRefusal>,
         /// Epochs a claim was submitted for, in order.
         claimed: Arc<Mutex<Vec<u32>>>,
+        /// Every entry a claim submitted, in order.
+        claimed_entries: Arc<Mutex<Vec<ClaimEntry>>>,
         /// The claim-refusal read answers that no block has applied since the node started.
         no_applied_day: bool,
     }
@@ -1322,6 +1332,7 @@ mod tests {
                 refused_on_read: HashMap::new(),
                 refused_on_claim: HashMap::new(),
                 claimed: Arc::new(Mutex::new(Vec::new())),
+                claimed_entries: Arc::new(Mutex::new(Vec::new())),
                 no_applied_day: false,
             }
         }
@@ -1376,6 +1387,7 @@ mod tests {
             entries: Vec<ClaimEntry>,
         ) -> Result<Vec<ClaimOutcome>, DedupBackendError> {
             self.claimed.lock().unwrap().push(fs_epoch);
+            self.claimed_entries.lock().unwrap().extend(&entries);
             if let Some(&refusal) = self.refused_on_claim.get(&fs_epoch) {
                 return Err(DedupBackendError::ClaimRefused { fs_epoch, refusal });
             }
@@ -3209,11 +3221,13 @@ mod tests {
     }
 
     // The load-bearing equivalence: a fingerprint the client computes through the blinded
-    // path is the fingerprint the raw path computes for the same transaction, so the two
-    // paths dedup against each other.
+    // path is the fingerprint the raw path computes for the same transaction, and both paths
+    // submit the SAME claim entry for it — which is what makes them dedup against each other.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_blinded_path_yields_the_raw_paths_fingerprint_and_claims_it() {
-        let svc = claiming_service(MockDedup::new([ClaimStatus::Claimed, ClaimStatus::Claimed]));
+    async fn the_blinded_path_submits_the_raw_paths_claim() {
+        let dedup = MockDedup::new([ClaimStatus::Claimed, ClaimStatus::Idempotent]);
+        let submitted = dedup.claimed_entries.clone();
+        let svc = claiming_service(dedup);
         let raw = svc
             .compute_batch_fingerprint(Request::new(honest_page(vec![item("a", 11)])))
             .await
@@ -3243,7 +3257,140 @@ mod tests {
         assert_eq!(resp.results[0].item_id, "a");
         assert_eq!(
             resp.results[0].dedup_status,
+            pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT
+        );
+        let submitted = submitted.lock().unwrap();
+        assert_eq!(submitted.len(), 2);
+        assert_eq!(
+            submitted[0], submitted[1],
+            "one entry, whichever path claimed it"
+        );
+        assert_eq!(
+            submitted[1],
+            ClaimEntry::new(fps[0], LoaderContext::new(CTX))
+        );
+    }
+
+    // Every field that decides the outcome is under the signature: altering any one of them
+    // after signing is refused, on both requests.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_blinded_requests_bind_every_field() {
+        let dedup = MockDedup::new([]);
+        let submitted = dedup.claimed_entries.clone();
+        let svc = claiming_service(dedup);
+        let good: [u8; 48] = PsoFpV1::compress(&PsoFpV1::h1(b"x")).try_into().unwrap();
+        let f = fr_to_be32(&fr_from_be32(&[0x11; 32]));
+
+        let evaluations: [fn(&mut pb::EvaluateBlindedRequest); 4] = [
+            |r| r.l2_chain_id += 1,
+            |r| r.fs_epoch += 1,
+            |r| r.attester = Bytes::copy_from_slice(&OTHER_ATTESTER),
+            |r| r.blinded.push(r.blinded[0].clone()),
+        ];
+        for alter in evaluations {
+            let mut req = signed_evaluation(&ENCLAVE_SEED, EPOCH_V1, &[good]);
+            alter(&mut req);
+            let status = svc.evaluate_blinded(Request::new(req)).await.unwrap_err();
+            assert_eq!(status.code(), Code::PermissionDenied);
+        }
+
+        let claims: [fn(&mut pb::ClaimBatchRequest); 7] = [
+            |r| r.l2_chain_id += 1,
+            |r| r.fs_epoch += 1,
+            |r| r.attester = Bytes::copy_from_slice(&OTHER_ATTESTER),
+            |r| r.loader_context = Bytes::copy_from_slice(&[0x34; 32]),
+            |r| r.items[0].item_id = FastStr::new("c"),
+            |r| r.items.swap(0, 1),
+            |r| {
+                r.items.pop();
+            },
+        ];
+        let other = fr_to_be32(&fr_from_be32(&[0x12; 32]));
+        for alter in claims {
+            let mut req = signed_claim(EPOCH_V1, &[("a", f), ("b", other)]);
+            alter(&mut req);
+            let status = svc.claim_batch(Request::new(req)).await.unwrap_err();
+            assert_eq!(status.code(), Code::PermissionDenied);
+        }
+
+        // An evaluate-page signature is not a claim signature.
+        let page = signed_evaluation(&ENCLAVE_SEED, EPOCH_V1, &[good]);
+        let mut replayed = signed_claim(EPOCH_V1, &[("a", f)]);
+        replayed.claim_sig = page.page_sig;
+        let status = svc.claim_batch(Request::new(replayed)).await.unwrap_err();
+        assert_eq!(status.code(), Code::PermissionDenied);
+
+        assert!(
+            submitted.lock().unwrap().is_empty(),
+            "nothing was submitted"
+        );
+    }
+
+    // An empty page or claim is answered empty, without a committee round or a consensus
+    // command; and a node that does not authenticate still validates what it is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_blinded_requests_handle_empty_and_unauthenticated_input() {
+        let dedup = MockDedup::new([ClaimStatus::Claimed]).before_the_first_block();
+        let claimed = dedup.claimed.clone();
+        let svc = claiming_service(dedup);
+        // `before_the_first_block` would answer UNAVAILABLE if the claim rule were consulted.
+        let resp = svc
+            .evaluate_blinded(Request::new(signed_evaluation(
+                &ENCLAVE_SEED,
+                EPOCH_V1,
+                &[],
+            )))
+            .await
+            .expect("empty page")
+            .into_inner();
+        assert!(resp.evaluated.is_empty());
+        let resp = svc
+            .claim_batch(Request::new(signed_claim(EPOCH_V1, &[])))
+            .await
+            .expect("empty claim")
+            .into_inner();
+        assert!(resp.results.is_empty());
+        assert!(claimed.lock().unwrap().is_empty(), "no consensus command");
+
+        let open = FingerprintService::new(oprf(), MockDedup::new([ClaimStatus::Claimed]))
+            .without_enclave_authentication();
+        let f = fr_to_be32(&fr_from_be32(&[0x11; 32]));
+        let unsigned = |items: Vec<pb::claim_batch_request::Item>| pb::ClaimBatchRequest {
+            loader_context: Bytes::copy_from_slice(&CTX),
+            fs_epoch: EPOCH_V1,
+            items,
+            ..Default::default()
+        };
+        let item = |f: &[u8]| pb::claim_batch_request::Item {
+            item_id: FastStr::new("a"),
+            fingerprint: Bytes::copy_from_slice(f),
+        };
+        let resp = open
+            .claim_batch(Request::new(unsigned(vec![item(&f)])))
+            .await;
+        assert_eq!(
+            resp.expect("unsigned claim").into_inner().results[0].dedup_status,
             pb::DedupStatus::DEDUP_STATUS_FIRST
+        );
+        let status = open
+            .claim_batch(Request::new(unsigned(vec![item(&f[..31])])))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument, "a short fingerprint");
+        let mut identity = [0u8; 48];
+        identity[0] = 0xC0;
+        let status = open
+            .evaluate_blinded(Request::new(pb::EvaluateBlindedRequest {
+                fs_epoch: EPOCH_V1,
+                blinded: vec![Bytes::copy_from_slice(&identity)],
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status.code(),
+            Code::InvalidArgument,
+            "the identity, unauthenticated"
         );
     }
 
@@ -3385,5 +3532,15 @@ mod tests {
             .into_inner();
         assert_eq!(resp.refusal, pb::EpochRefusal::EPOCH_REFUSAL_EXPIRED);
         assert!(resp.results.is_empty());
+
+        let svc = claiming_service(
+            MockDedup::new([]).refusing_on_claim(EPOCH_V1, ClaimRefusal::EpochAhead),
+        );
+        let resp = svc
+            .claim_batch(Request::new(signed_claim(EPOCH_V1, &[("a", f)])))
+            .await
+            .expect("answered, not failed")
+            .into_inner();
+        assert_eq!(resp.refusal, pb::EpochRefusal::EPOCH_REFUSAL_AHEAD);
     }
 }

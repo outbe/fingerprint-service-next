@@ -65,10 +65,11 @@ impl OprfBackend for P2pOprf {
         epoch: u32,
         blinded: Vec<fp_core::Point<fp_core::PsoFpV1>>,
     ) -> Result<Vec<fp_core::Point<fp_core::PsoFpV1>>, OprfBackendError> {
-        self.0
-            .evaluate(epoch, blinded)
-            .await
-            .map_err(|e| OprfBackendError::Failed(e.to_string()))
+        self.0.evaluate(epoch, blinded).await.map_err(|e| match e {
+            fp_p2p::OprfError::UnknownEpoch(epoch) => OprfBackendError::UnknownEpoch { epoch },
+            fp_p2p::OprfError::Transport(msg) => OprfBackendError::Unavailable(msg),
+            other => OprfBackendError::Failed(other.to_string()),
+        })
     }
 
     /// The remote-`"C"` client is compute-only: a front door with no committee share of its

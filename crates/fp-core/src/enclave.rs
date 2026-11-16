@@ -1,4 +1,4 @@
-//! The **enclave identity** — who signs the two writes on the v2 surface, and the exact bytes
+//! The **enclave identity** — who signs the requests on the v2 surface, and the exact bytes
 //! it signs.
 //!
 //! A claim page (`ComputeBatchFingerprint`) and a seal (`SealBatch`) are each signed by the
@@ -226,7 +226,7 @@ pub fn fingerprint_claim_message<'a>(
     let count = u32::try_from(items.len()).expect("fewer than 2^32 items in a claim");
     let mut out = tagged(
         TAG_FINGERPRINT_CLAIM,
-        8 + 20 + 32 + 4 + 4 + items.len() * 48,
+        8 + 20 + 32 + 4 + 4 + items.len() * 64,
     );
     out.extend_from_slice(&l2_chain_id.to_le_bytes());
     out.extend_from_slice(attester);
@@ -378,6 +378,8 @@ mod tests {
         assert_eq!(&msg[87..93], b"item-1");
         assert_eq!(&msg[93..125], &[0xF1; 32]);
         assert_eq!(&msg[125..129], &3u32.to_le_bytes());
+        assert_eq!(&msg[129..132], b"it2");
+        assert_eq!(&msg[132..164], &[0xF2; 32]);
     }
 
     /// The blunt cross-repo pin of the claim-page bytes. The BDP pins the identical hex for

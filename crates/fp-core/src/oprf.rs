@@ -48,8 +48,15 @@ pub fn blind_batch(preimages: &[Vec<u8>]) -> (Vec<Point<Suite>>, Vec<Scalar>) {
 
 /// Parallel per-point **unblind + finalize**: (`σ_j`, `ρ_j`) → `F_j`, order-preserving so
 /// the output aligns with the request. The lowest-index finalize error wins (matches the
-/// serial short-circuit). Small batches stay serial.
+/// serial short-circuit). Small batches stay serial. A `combined` of another length than `rhos`
+/// is an error, never a shorter answer.
 pub fn unblind_finalize(combined: &[Point<Suite>], rhos: &[Scalar]) -> Result<Vec<Fr>, Error> {
+    if combined.len() != rhos.len() {
+        return Err(Error::LengthMismatch {
+            evaluated: combined.len(),
+            blinded: rhos.len(),
+        });
+    }
     let fin_one = |(sigma, rho): (&Point<Suite>, &Scalar)| -> Result<Fr, Error> {
         Suite::finalize(&Suite::unblind(sigma, rho))
     };
@@ -100,5 +107,9 @@ mod tests {
         let evaluated: Vec<Point<Suite>> = blinded.iter().map(|b| *b * &k).collect();
         let f = unblind_finalize(&evaluated, &rhos).unwrap();
         assert_eq!(f[0], Suite::finalize(&(Suite::h1(b"tx") * &k)).unwrap());
+        assert!(
+            unblind_finalize(&[], &rhos).is_err(),
+            "a short answer is refused"
+        );
     }
 }

@@ -12,9 +12,11 @@ import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
 // The compute half is identical to v1 (blind → threshold OPRF → F); v2 adds the
 // consensus-backed dedup claim on every batch and the sealed-batch finalization.
 //
-// **Both writes are authenticated.** A claim page (`ComputeBatchFingerprint`) and a seal
-// (`SealBatch`) each carry `attester`, `enclave_pk` and an Ed25519 signature that are
-// REQUIRED and VERIFIED before anything is submitted to consensus; a request that fails is
+// **Every write and every evaluation is authenticated.** A claim page
+// (`ComputeBatchFingerprint`), an evaluate page (`EvaluateBlinded`), a fingerprint claim
+// (`ClaimBatch`) and a seal (`SealBatch`) each carry `attester`, `enclave_pk` and an Ed25519
+// signature that are REQUIRED and VERIFIED before anything is evaluated or submitted to
+// consensus; a request that fails is
 // `PERMISSION_DENIED` (`EnclaveRejectedError`) and changes nothing. A request the service
 // cannot check because its view of L2 is unavailable or stale is `UNAVAILABLE`
 // (`EnclaveRegistryUnavailableError`) — retryable, never a verdict. Empty ⇒ absent.
@@ -28,9 +30,10 @@ import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
 // secp256k1 attester key signs nothing here: it registers the enclave on L2, and that
 // registration is what the service relies on.
 //
-// Both signatures share the BDP's enclave signing domain — `"bdp-enclave-v1" ‖ tag ‖
-// body`, tag `0x16` for a claim page and `0x17` for a seal — so neither can be mistaken
-// for any other statement the enclave key makes. This is the cross-repo contract agreed
+// The signatures share the BDP's enclave signing domain — `"bdp-enclave-v1" ‖ tag ‖
+// body`, tag `0x16` for a claim page, `0x17` for a seal, `0x18` for an evaluate page and
+// `0x19` for a fingerprint claim — so none can be mistaken for another, or for any other
+// statement the enclave key makes. This is the cross-repo contract agreed
 // with the BDP (`bank-data-provider`, `docs/rfc/0015-batch-seal.md`).
 //
 // **What the seal returns.** The BDP configures no committee — no group key, no
@@ -604,8 +607,9 @@ message EvaluateBlindedRequest {
   uint64 l2_chain_id = 1;
   // The key epoch to evaluate under.
   uint32 fs_epoch = 2;
-  // The blinded points, each a 48-byte compressed BLS12-381 G1 point. A point that is
-  // malformed, outside the prime-order subgroup or the identity ⇒ `INVALID_ARGUMENT`.
+  // The blinded points, each a 48-byte compressed BLS12-381 G1 point. On an authenticated
+  // page, a point that is malformed, outside the prime-order subgroup or the identity ⇒
+  // `INVALID_ARGUMENT`. Empty ⇒ an empty answer.
   repeated bytes blinded = 3;
   // REQUIRED. The 20-byte attester address the request speaks for.
   bytes attester = 4;
@@ -698,7 +702,12 @@ service FingerprintService {
   // enclave that signed the claim. A refused `fs_epoch` is answered in
   // `ClaimBatchResponse.refusal`, not as an error.
   //
+  // INVALID_ARGUMENT - a malformed cursor, identity field or fingerprint
   // PERMISSION_DENIED - the claim signature does not authenticate an active enclave of `attester`
+  // UNAVAILABLE - the service cannot currently check the enclave against L2
+  // RESOURCE_EXHAUSTED - the dedup plane is overloaded; retry
+  // FAILED_PRECONDITION - dedup is not enabled on this node
+  // ABORTED (DedupRejectedError) - the claim was rejected in the apply
   rpc ClaimBatch(ClaimBatchRequest) returns (ClaimBatchResponse);
 
   // Finalize a sealed batch (BDP-attested aggregates) in the replicated store, after
@@ -727,6 +736,8 @@ service FingerprintService {
  * PERMISSION_DENIED - the page signature does not authenticate an active enclave of `attester`
  * UNAVAILABLE - the service cannot currently check an enclave against L2, has applied no
  *   block since it started, or cannot reach the committee
+ * FAILED_PRECONDITION - the committee holds no key for the epoch (`KeyUnavailableError`), or
+ *   dedup is not enabled on this node
  * ABORTED - the evaluation could not complete
  */
 service EvaluationService {
