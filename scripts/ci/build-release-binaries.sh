@@ -34,11 +34,9 @@ echo "::endgroup::"
 echo "::group::smoke test (exec + dynamic linkage)"
 # Redirect to a file rather than piping into grep: under `pipefail` a `grep -q` that exits on
 # the first match can SIGPIPE the writer and fail the step.
-for bin in node-full; do
-  "${release}/${bin}" --print-default-config > "${tmp}/${bin}.conf"
-  grep -q '^node {' "${tmp}/${bin}.conf" \
-    || { echo "::error::${bin} --print-default-config did not print the reference config"; exit 1; }
-done
+"${release}/node-full" --print-default-config > "${tmp}/node-full.conf"
+grep -q '^node {' "${tmp}/node-full.conf" \
+  || { echo "::error::node-full --print-default-config did not print the reference config"; exit 1; }
 rc=0
 out="$("${release}/cli" 2>&1)" || rc=$?
 [ "$rc" -eq 2 ] || { echo "::error::cli with no subcommand: expected exit 2, got ${rc}"; exit 1; }
