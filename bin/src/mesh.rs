@@ -820,8 +820,10 @@ mod tests {
         sorted.sort();
         assert_eq!(m.node_set.iter().cloned().collect::<Vec<_>>(), sorted);
 
-        // Golden for SEED = 42.
+        // Goldens for SEED = 42: the first and the last draw, so an extra draw per host
+        // cannot slip in between.
         assert_eq!(hex::encode(m.node_pks[0].as_ref()), NODE0_PK_SEED42);
+        assert_eq!(hex::encode(m.node_pks[N - 1].as_ref()), NODE3_PK_SEED42);
     }
 
     /// `resolve_seed` must be a pure re-projection of `derive_mesh` — it is the seam every
@@ -890,6 +892,8 @@ mod tests {
 
     const NODE0_PK_SEED42: &str =
         "9bdb607f02802cdd126290cfa1e025e4c13bbdbb347a70edeace584159303454";
+    const NODE3_PK_SEED42: &str =
+        "c59b7e01840352a3e491559c212a509e5a394f76932979de0e2d7061cd8c5802";
 
     // ================================ mesh mode =================================
 

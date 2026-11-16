@@ -237,9 +237,9 @@ mod tests {
         );
 
         // The compute-only registry never carries v2 — SERVICE_UNKNOWN, not a false NOT_SERVING.
-        let light = HealthReporter::compute_only();
+        let compute = HealthReporter::compute_only();
         assert_eq!(
-            check_status(&light, V2_FINGERPRINT).await,
+            check_status(&compute, V2_FINGERPRINT).await,
             ServingStatus::SERVICE_UNKNOWN
         );
     }

@@ -202,7 +202,7 @@ where
         // Erased-share feed — UNBOUNDED by contract: it carries at most ONE event per
         // (epoch, node) per process life (a share is erased exactly once), so depth is bounded
         // by the number of epochs the process ever holds. The receiver may be dropped (tests, a
-        // light host with no `DestructionAck` submitter) — sends into a closed channel are
+        // host with no `DestructionAck` submitter) — sends into a closed channel are
         // ignored; the forward in the actor loop is fire-and-forget.
         let (erased_tx, erased_rx) = mpsc::unbounded();
         // Control mailbox — UNBOUNDED by contract, for all five [`EvalMessage`] kinds:
@@ -257,8 +257,8 @@ where
     /// round table; routes every frame on the channel by tag.
     ///
     /// Each `(epoch, node_id)` whose share a verdict ERASED is forwarded on `erased_tx` — the
-    /// feed the `DestructionAck` submitter drains (S4 §5.4). A caller that doesn't ack (tests,
-    /// a light host) may simply drop the receiver; the forward is fire-and-forget.
+    /// feed the `DestructionAck` submitter drains (S4 §5.4). A caller that doesn't ack (tests)
+    /// may simply drop the receiver; the forward is fire-and-forget.
     async fn run(self) {
         // Unpack the packed state into the loop's locals (the former `eval_serve` parameter
         // list, verbatim) — single-owner throughout, exactly as before the packing.

@@ -193,7 +193,7 @@ fn test_seal_record() -> fp_state::dedup::SealRecord {
 }
 
 /// Register `me`'s ONE Evaluate channel and start its merged actor on it. `node` carries the
-/// host's share ring — `FpNode::new()` for a share-less (light) host, which then answers no
+/// host's share ring — `FpNode::new()` for a share-less host, which then answers no
 /// `"Q"` at all but still gathers normally. `epoch` seeds the actor's generation-0 view (the
 /// erased-share feed is unused here — receiver dropped, sends ignored).
 #[allow(clippy::too_many_arguments)]
@@ -4302,7 +4302,7 @@ fn merged_actors_serve_q_while_their_own_rounds_are_in_flight() {
     });
 }
 
-/// A share-less (light) host runs the SAME merged actor with an empty `FpNode`. It must
+/// A share-less host runs the SAME merged actor with an empty `FpNode`. It must
 /// (a) gather and combine correctly — it is not a committee member, so it owes no shard —
 /// and (b) answer an inbound `"Q"` with NOTHING: not an error frame, not a malformed shard.
 /// A reply of any kind would risk a share-less peer being counted toward another host's
@@ -4321,10 +4321,10 @@ fn share_less_merged_actor_gathers_but_answers_no_evaluate() {
         let pks: Vec<ed25519::PublicKey> = (0..n)
             .map(|_| ed25519::PrivateKey::random(&mut context).public_key())
             .collect();
-        let light_pk = ed25519::PrivateKey::random(&mut context).public_key();
+        let shareless_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let probe_pk = ed25519::PrivateKey::random(&mut context).public_key();
         let mut peers = pks.clone();
-        peers.push(light_pk.clone());
+        peers.push(shareless_pk.clone());
         peers.push(probe_pk.clone());
         let oracle = sim_network(&mut context, &peers).await;
         let mem = members(&pks, &dealt);
@@ -4344,11 +4344,11 @@ fn share_less_merged_actor_gathers_but_answers_no_evaluate() {
             )
             .await;
         }
-        // The light host: no epoch installed at all, and not a committee member.
-        let (_lm, light) = start_merged(
+        // The share-less host: no epoch installed at all, and not a committee member.
+        let (_lm, shareless) = start_merged(
             &mut context,
             &oracle,
-            light_pk.clone(),
+            shareless_pk.clone(),
             fp_node::FpNode::<Suite>::new(),
             epoch,
             &dealt,
@@ -4366,21 +4366,21 @@ fn share_less_merged_actor_gathers_but_answers_no_evaluate() {
         link_all(&oracle, &peers).await;
 
         // (a) it gathers.
-        let backend = crate::DirectGateway::new(light);
-        let pre = vec![b"PSO-FP-v1 light host".to_vec()];
+        let backend = crate::DirectGateway::new(shareless);
+        let pre = vec![b"PSO-FP-v1 share-less host".to_vec()];
         let got = backend
             .fingerprint_batch(epoch, pre.clone())
             .await
-            .expect("light host gathers");
+            .expect("share-less host gathers");
         assert_eq!(
             got[0],
             reference_f(&dealt, need, &pre[0]),
-            "light-host F wrong"
+            "share-less-host F wrong"
         );
 
         // (b) it answers no `"Q"`. Ask a share holder first, to prove the probe's own
-        // send/receive path works, then ask the light host and assert silence.
-        let point = crate::frame::compress_point(&Suite::h1(b"PSO-FP-v1 light probe"));
+        // send/receive path works, then ask the share-less host and assert silence.
+        let point = crate::frame::compress_point(&Suite::h1(b"PSO-FP-v1 share-less probe"));
         let ask = |rid: u64| {
             Frame::Evaluate {
                 rid,
@@ -4400,7 +4400,7 @@ fn share_less_merged_actor_gathers_but_answers_no_evaluate() {
             "expected shards"
         );
 
-        probe_tx.send(Recipients::One(light_pk.clone()), ask(2), false);
+        probe_tx.send(Recipients::One(shareless_pk.clone()), ask(2), false);
         let silence = futures::select_biased! {
             got = probe_rx.recv().fuse() => Some(got),
             _ = context.sleep(Duration::from_secs(2)).fuse() => None,

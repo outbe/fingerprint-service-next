@@ -459,7 +459,7 @@ fn spawn_node(
     storage: Option<&Path>,
     append_log: bool,
 ) -> Child {
-    // Both binaries' tracing goes to stdout.
+    // The node's tracing goes to stdout.
     let (stdout, stderr) = if opts.log_to_files {
         let path = dir.join(format!("{name}.log"));
         let log = if append_log {

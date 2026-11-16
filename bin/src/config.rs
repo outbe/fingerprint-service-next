@@ -23,7 +23,7 @@
 //!
 //! DECISION (Phase 6, settled): the top-level [`Config`] stays bin-side. Its mode dispatch
 //! (`mesh { }` presence, `node { }` identity, committee peers) is binary-specific assembly
-//! policy with no consumer outside the two binaries; `fp-config` owns the shared sections
+//! policy with no consumer outside the node binary; `fp-config` owns the shared sections
 //! (`dedup`/`fingerprint`/`grpc`/`log`, re-exported above) plus the HOCON loader.
 
 use std::path::PathBuf;
@@ -326,14 +326,14 @@ impl Default for CommitteeConfig {
 
 /// The complete effective default configuration — the embedded reference defaults layered
 /// UNDER the operator's config file by [`Config::parse`] (user values win). Printed
-/// verbatim by both binaries' `--print-default-config`; the tests below pin its written
+/// verbatim by `node-full --print-default-config`; the tests below pin its written
 /// values to the serde-level defaults, so the reference cannot drift from the code.
 pub const DEFAULT_CONFIG: &str = include_str!("../resources/default.conf");
 
 impl Config {
     /// Parse the HOCON config at `path` with the embedded [`DEFAULT_CONFIG`] layered
     /// underneath — **no validation**.
-    pub fn parse(path: &str) -> anyhow::Result<Self> {
+    fn parse(path: &str) -> anyhow::Result<Self> {
         fp_config::load_with_defaults(path, DEFAULT_CONFIG)
     }
 

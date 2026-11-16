@@ -10,7 +10,7 @@
 //! in [`fp_bin::engine`] ([`Engine::run_full`]) — §6.1 ordering: p2p peer → the always-on
 //! FS engine (FIRST, before any ceremony) → Evaluate plane → keyring driver (which owns
 //! the gen-0 boot rounds: height-anchored, retryable, fail-safe) → wait-for-boot gate →
-//! directory server → gRPC serve.
+//! gRPC serve.
 //!
 //! **One host, one identity.** This process runs exactly ONE p2p peer. Its single
 //! `Evaluate` channel is owned by the merged actor, which answers peers' `"Q"`, routes
