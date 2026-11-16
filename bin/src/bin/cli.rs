@@ -32,8 +32,8 @@ use commonware_math::algebra::Random as _;
 use fp_client::{canonical, v2, BlindedClient};
 use fp_core::ed25519::PrivateKey;
 
-/// The e2e harness genesis instant; a settlement at it lands in epoch 0 (genesis-relative), so a demo tx lands in
-/// the same key epoch the reference test cluster serves.
+/// The demo transaction's settlement instant. `[fs-epoch]` must be the key epoch this instant
+/// falls in on the node's calendar: `0` for a network whose genesis is at or after it.
 const SECS: u64 = 1_758_628_800;
 
 /// The fingerprint of the demo `dbc:GB:NWBK` GBP debit of `units` whole units, under `epoch`.

@@ -72,7 +72,7 @@ mod tests {
 
     use fp_canonical::{canonical, Direction};
     use fp_core::fr_to_be32;
-    use fp_core::{FpSuite, PsoFpV1};
+    use fp_core::PsoFpV1;
     use fp_state::management::dkg::LocalCommittee;
 
     use crate::oprf::InProcessOprf;
@@ -90,18 +90,17 @@ mod tests {
             .port()
     }
 
-    /// The node's socket end to end: a blinded point sent over TCP comes back evaluated under
-    /// the epoch key, and `grpc.health.v1` on the same socket reports the caller-held
+    /// The node's socket end to end, through the real client signing as an enclave: a
+    /// transaction is fingerprinted and claimed over TCP, and `grpc.health.v1` on the same socket reports the caller-held
     /// reporter's flips.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn evaluation_and_health_round_trip_over_tcp() {
         use crate::grpc::health::v1::health_check_response::ServingStatus;
         use crate::grpc::health::v1::{HealthCheckRequest, HealthClientBuilder};
         use crate::health::OVERALL;
-        use crate::net::pso::transaction_fingerprinting::fingerprint::v2 as pb2;
         use fp_types::dedup::{ClaimCheck, ClaimEntry, ClaimOutcome, LoaderContext};
 
-        /// A dedup backend whose claim rule accepts every epoch; nothing else is called.
+        /// A dedup backend whose claim rule accepts every epoch and every claim.
         struct OpenClock;
         impl DedupBackend for OpenClock {
             async fn claim_refusal(
@@ -113,9 +112,15 @@ mod tests {
             async fn claim(
                 &self,
                 _: u32,
-                _: Vec<ClaimEntry>,
+                entries: Vec<ClaimEntry>,
             ) -> Result<Vec<ClaimOutcome>, crate::dedup::DedupBackendError> {
-                unreachable!()
+                Ok(entries
+                    .iter()
+                    .map(|e| ClaimOutcome {
+                        f: e.f,
+                        status: fp_types::dedup::ClaimStatus::Claimed,
+                    })
+                    .collect())
             }
             async fn seal(
                 &self,
@@ -160,10 +165,27 @@ mod tests {
         let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7)
             .unwrap()
             .dealt_key();
+        const SEED: [u8; 32] = [0x5A; 32];
+        const ATTESTER: [u8; 20] = [0xA7; 20];
+        /// A registry that knows exactly the test enclave.
+        struct OneEnclave;
+        impl crate::EnclaveRegistry for OneEnclave {
+            fn lookup<'a>(&'a self, enclave_pk: &'a [u8; 32]) -> crate::LookupFuture<'a> {
+                let known = *enclave_pk == fp_core::enclave::enclave_public_key(&SEED);
+                Box::pin(async move {
+                    Ok(if known {
+                        crate::EnclaveStatus::Active { attester: ATTESTER }
+                    } else {
+                        crate::EnclaveStatus::Unknown
+                    })
+                })
+            }
+        }
+
         let backend = std::sync::Arc::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
         let reference = backend.clone();
         let fingerprint =
-            FingerprintService::from_arc(backend, OpenClock).without_enclave_authentication();
+            FingerprintService::from_arc(backend, OpenClock).with_enclave_registry(OneEnclave);
         let addr: SocketAddr = ([127, 0, 0, 1], free_port()).into();
         let health = HealthReporter::full();
         let serve_health = health.clone();
@@ -173,22 +195,32 @@ mod tests {
                 .expect("server run")
         });
 
-        let pre = canonical("dbc:GB:NWBK", 826, 12, 0, Direction::Debit, SECS_V1).unwrap();
-        let (blinded, rhos) = fp_core::oprf::blind_batch(std::slice::from_ref(&pre));
-        let client = pb2::EvaluationServiceClientBuilder::new("fp-eval")
-            .address(addr)
-            .build();
+        // The real client, signing as the registered enclave: blind → EvaluateBlinded →
+        // unblind, with the epoch derived from the calendar, then ClaimBatch.
+        let client = fp_client::BlindedClient::connect(
+            "fp-test",
+            addr,
+            Some(fp_client::Signer {
+                l2_chain_id: 7,
+                attester: ATTESTER,
+                seed: SEED,
+            }),
+        );
+        let calendar = fp_canonical::Calendar::production(0);
+        let tx = fp_client::Transaction {
+            bank_identifier: "dbc:GB:NWBK",
+            currency: 826,
+            units: 12,
+            atto: 0,
+            direction: Direction::Debit,
+            settlement_secs: SECS_V1,
+        };
         let mut answer = None;
         let mut last_err = None;
         for _ in 0..50 {
-            let req = pb2::EvaluateBlindedRequest {
-                fs_epoch: EPOCH_V1,
-                blinded: vec![pilota::Bytes::from(PsoFpV1::compress(&blinded[0]))],
-                ..Default::default()
-            };
-            match client.evaluate_blinded(req).await {
-                Ok(resp) => {
-                    answer = Some(resp.into_inner());
+            match client.fingerprint_transactions(&calendar, &[tx]).await {
+                Ok(fps) => {
+                    answer = Some(fps);
                     break;
                 }
                 Err(e) => {
@@ -197,14 +229,30 @@ mod tests {
                 }
             }
         }
-        let resp = answer.unwrap_or_else(|| panic!("server never answered: {last_err:?}"));
-        let evaluated = fp_core::oprf::decode_points(&resp.evaluated).expect("points");
-        let f = fp_core::oprf::unblind_finalize(&evaluated, &rhos).unwrap();
+        let fps = answer.unwrap_or_else(|| panic!("server never answered: {last_err:?}"));
+        let (epoch, f) = (fps[0].0, fps[0].1.expect("not refused"));
+        assert_eq!(epoch, EPOCH_V1, "the calendar selects the key epoch");
+        let pre = canonical("dbc:GB:NWBK", 826, 12, 0, Direction::Debit, SECS_V1).unwrap();
         let want = reference
             .fingerprint_batch(EPOCH_V1, vec![pre])
             .await
             .unwrap();
-        assert_eq!(fr_to_be32(&f[0]), fr_to_be32(&want[0]));
+        assert_eq!(f, fr_to_be32(&want[0]));
+
+        let claimed = client
+            .claim([0x33; 32], epoch, &[("a", f)])
+            .await
+            .expect("claim");
+        assert_eq!(claimed.results.len(), 1);
+        assert_eq!(claimed.results[0].item_id, "a");
+
+        // An unsigned client is refused by an authenticating node.
+        let unsigned = fp_client::BlindedClient::connect("fp-test", addr, None);
+        let status = unsigned
+            .fingerprint_transactions(&calendar, &[tx])
+            .await
+            .expect_err("unsigned");
+        assert_eq!(status.code(), volo_grpc::Code::InvalidArgument);
 
         let probe = HealthClientBuilder::new("fp-health").address(addr).build();
         let check = |service: &str| HealthCheckRequest {

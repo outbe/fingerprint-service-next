@@ -36,7 +36,7 @@ pub struct SignedEpochEntry {
 /// the claim path answers it per record instead of failing the page.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum DedupBackendError {
-    /// This deployment does not expose dedup (compute-only): permanent for this node.
+    /// This deployment does not expose dedup: permanent for this node.
     #[error("dedup not configured on this service")]
     NotConfigured,
     /// The node is overloaded (consensus mempool at capacity): retryable.

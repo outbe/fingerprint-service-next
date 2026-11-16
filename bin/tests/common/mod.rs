@@ -823,19 +823,23 @@ impl Client {
         atto: u64,
         settlement_date: u64,
     ) -> Result<Vec<u8>, String> {
-        let preimage = fp_canonical::canonical(
-            "dbc:GB:NWBK",
-            826,
+        let tx = fp_client::Transaction {
+            bank_identifier: "dbc:GB:NWBK",
+            currency: 826,
             units,
             atto,
-            fp_canonical::Direction::Debit,
-            settlement_date,
-        )
-        .expect("the test transaction is canonical");
-        let epoch = self.calendar.epoch_of(settlement_date);
-        match self.blinded.fingerprint(epoch, &[preimage]).await {
-            Ok(Ok(fps)) => Ok(fps[0].to_vec()),
-            Ok(Err(refusal)) => Err(format!("epoch {epoch} refused: {refusal:?}")),
+            direction: fp_canonical::Direction::Debit,
+            settlement_secs: settlement_date,
+        };
+        match self
+            .blinded
+            .fingerprint_transactions(&self.calendar, &[tx])
+            .await
+        {
+            Ok(answers) => match answers[0] {
+                (_, Ok(f)) => Ok(f.to_vec()),
+                (epoch, Err(refusal)) => Err(format!("epoch {epoch} refused: {refusal:?}")),
+            },
             Err(status) => Err(format!("rpc error: {status}")),
         }
     }

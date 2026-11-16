@@ -1,8 +1,8 @@
 //! The OPRF seam the front door drives — co-located with the dedup seam
 //! ([`crate::dedup`], refactoring plan §3.5) so this transport crate depends only
 //! on type crates. The trait lives beside its consumers (the v2 handlers);
-//! the binary adapts whichever committee backend it assembled (fp-p2p's
-//! `DirectGateway` on a full node, `GatewayClient` on a remote front door) to
+//! the binary adapts the committee backend it assembled (fp-p2p's
+//! `DirectGateway`) to
 //! this trait at wiring time, the same move the binary already makes for
 //! [`DedupBackend`](crate::dedup::DedupBackend) over an `FsHandle`.
 //!

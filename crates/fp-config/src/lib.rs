@@ -18,9 +18,9 @@ use fp_canonical::{SchemePolicy, DEFAULT_SCHEMES};
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DedupConfig {
-    /// Expose the dedup gRPC surface (Claim / Seal). The unified FS engine runs regardless
+    /// Serve evaluations, claims and seals. The unified FS engine runs regardless
     /// (it carries the DKG agreement + epoch lifecycle); this only gates the client-facing
-    /// dedup calls. Defaults **off** — a node is compute-only until dedup is opted in.
+    /// calls. Defaults **off** — they answer `FAILED_PRECONDITION` until it is set.
     #[serde(default)]
     pub enabled: bool,
     /// UTC seconds at consensus genesis — epoch 0 / day 0 open here. **Consensus-binding**:
@@ -105,8 +105,8 @@ impl Default for DedupConfig {
     }
 }
 
-/// The SRA-facing canonicalization policy (`fingerprint { … }`), applied by both the
-/// v1 compute and v2 dedup/seal services.
+/// The SRA-facing canonicalization policy (`fingerprint { … }`), applied to the raw
+/// `ComputeBatchFingerprint` page.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FingerprintConfig {

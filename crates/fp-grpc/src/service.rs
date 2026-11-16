@@ -3543,4 +3543,41 @@ mod tests {
             .into_inner();
         assert_eq!(resp.refusal, pb::EpochRefusal::EPOCH_REFUSAL_AHEAD);
     }
+
+    // The configured scheme policy and calendar reach the raw page: a policy that does not
+    // list the item's scheme refuses it, and a calendar whose genesis is one epoch later
+    // selects the previous key epoch (which this committee does not hold).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_configured_scheme_policy_and_calendar_reach_the_raw_page() {
+        let page = || Request::new(honest_page(vec![item("a", 11)]));
+
+        let bic_only = claiming_service(MockDedup::new([]))
+            .with_scheme_policy(SchemePolicy::new(["bic"]).unwrap());
+        let status = bic_only
+            .compute_batch_fingerprint(page())
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+
+        let dedup = MockDedup::new([ClaimStatus::Claimed]);
+        let claimed = dedup.claimed.clone();
+        let default_calendar = claiming_service(dedup);
+        default_calendar
+            .compute_batch_fingerprint(page())
+            .await
+            .expect("claims");
+        assert_eq!(*claimed.lock().unwrap(), vec![EPOCH_V1]);
+
+        let later_genesis = claiming_service(MockDedup::new([]))
+            .with_calendar(Calendar::production(fp_canonical::EPOCH_LEN_SECS));
+        let status = later_genesis
+            .compute_batch_fingerprint(page())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status.code(),
+            Code::FailedPrecondition,
+            "epoch EPOCH_V1 - 1: no key"
+        );
+    }
 }

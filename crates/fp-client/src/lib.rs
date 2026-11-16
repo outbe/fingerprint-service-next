@@ -10,15 +10,16 @@
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
 //! let addr: SocketAddr = "127.0.0.1:53000".parse()?;
 //! let client = fp_client::BlindedClient::connect("my-tool", addr, None);
-//! let preimage = fp_client::canonical::canonical(
-//!     "dbc:GB:NWBK",
-//!     826,
-//!     12,
-//!     0,
-//!     fp_client::canonical::Direction::Debit,
-//!     1_758_628_800,
-//! )?;
-//! let fingerprints = client.fingerprint(0, &[preimage]).await?;
+//! let calendar = fp_client::canonical::Calendar::production(1_758_628_800);
+//! let tx = fp_client::Transaction {
+//!     bank_identifier: "dbc:GB:NWBK",
+//!     currency: 826,
+//!     units: 12,
+//!     atto: 0,
+//!     direction: fp_client::canonical::Direction::Debit,
+//!     settlement_secs: 1_758_700_000,
+//! };
+//! let fingerprints = client.fingerprint_transactions(&calendar, &[tx]).await?;
 //! # let _ = fingerprints;
 //! # Ok(()) }
 //! ```
@@ -26,6 +27,7 @@
 // `volo_grpc::Status` is the transport's error type and is large by design.
 #![allow(clippy::result_large_err)]
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use fp_core::{FpSuite as _, PsoFpV1};
@@ -77,6 +79,23 @@ pub struct Signer {
     pub seed: [u8; 32],
 }
 
+/// One transaction, as its canonical preimage reads it (see [`canonical::canonical`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Transaction<'a> {
+    /// The scheme-prefixed financial-institution identifier, e.g. `dbc:GB:NWBK`.
+    pub bank_identifier: &'a str,
+    /// ISO 4217 numeric currency code.
+    pub currency: u16,
+    /// Whole units of the amount.
+    pub units: u64,
+    /// The fractional part of the amount, in 10⁻¹⁸ units.
+    pub atto: u64,
+    /// Debit or credit.
+    pub direction: canonical::Direction,
+    /// The settlement instant, UTC Unix seconds.
+    pub settlement_secs: u64,
+}
+
 /// The client half of the blinded path over one node: the transaction never leaves this
 /// process, and neither does the unblinded point. Unsigned (`signer = None`) requests are
 /// accepted only by a node running `enclaves { authenticate = false }`.
@@ -121,9 +140,54 @@ impl BlindedClient {
         }
     }
 
+    /// Fingerprint transactions on the network `calendar`: each is canonicalized and
+    /// evaluated under the key epoch its own settlement instant selects, one request per
+    /// epoch. Returns, in input order, each transaction's `fs_epoch` and its fingerprint or
+    /// the epoch's refusal.
+    ///
+    /// This is the entry point a producer uses: the epoch is derived, never chosen. A
+    /// fingerprint computed under another epoch's key is a different value and deduplicates
+    /// against nothing.
+    pub async fn fingerprint_transactions(
+        &self,
+        calendar: &canonical::Calendar,
+        transactions: &[Transaction<'_>],
+    ) -> Result<Vec<(u32, Result<[u8; 32], v2::EpochRefusal>)>, Status> {
+        let mut by_epoch: BTreeMap<u32, (Vec<usize>, Vec<Vec<u8>>)> = BTreeMap::new();
+        for (i, tx) in transactions.iter().enumerate() {
+            let preimage = canonical::canonical(
+                tx.bank_identifier,
+                tx.currency,
+                tx.units,
+                tx.atto,
+                tx.direction,
+                tx.settlement_secs,
+            )
+            .map_err(|e| Status::invalid_argument(format!("transaction {i}: {e}")))?;
+            let group = by_epoch
+                .entry(calendar.epoch_of(tx.settlement_secs))
+                .or_default();
+            group.0.push(i);
+            group.1.push(preimage);
+        }
+        let mut out =
+            vec![(0, Err(v2::EpochRefusal::EPOCH_REFUSAL_UNSPECIFIED)); transactions.len()];
+        for (epoch, (indices, preimages)) in by_epoch {
+            let answer = self.fingerprint(epoch, &preimages).await?;
+            for (j, i) in indices.into_iter().enumerate() {
+                out[i] = (epoch, answer.as_ref().map(|fps| fps[j]).map_err(|r| *r));
+            }
+        }
+        Ok(out)
+    }
+
     /// Fingerprint canonical `preimages` (see [`canonical`]) under key epoch `fs_epoch`:
     /// blind → `EvaluateBlinded` → unblind → finalize. `Ok(Err(_))` when the service refuses
     /// the epoch.
+    ///
+    /// `fs_epoch` MUST be the epoch every preimage's settlement instant selects on the
+    /// network calendar; the service cannot check it. Prefer
+    /// [`Self::fingerprint_transactions`], which derives it.
     pub async fn fingerprint(
         &self,
         fs_epoch: u32,

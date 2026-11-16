@@ -27,8 +27,8 @@ pub struct FsBackendAdapter {
 }
 
 impl FsBackendAdapter {
-    /// Wrap a node's FS mailbox as a gRPC dedup backend; `enabled = false` rejects claim/seal
-    /// (compute-only service) without touching the consensus log.
+    /// Wrap a node's FS mailbox as a gRPC dedup backend; `enabled = false` rejects the
+    /// claim-rule read, claims and seals without touching the consensus log.
     pub fn new(handle: FsMailbox<PsoFpV1>, enabled: bool) -> Self {
         Self { handle, enabled }
     }
@@ -136,8 +136,8 @@ impl DedupBackend for FsBackendAdapter {
     }
 
     /// Deliberately NOT gated on `dedup.enabled`: the directory exists on every full node
-    /// (the FS engine always carries the management plane), and a compute-only deployment
-    /// still has a chain worth reading.
+    /// (the FS engine always carries the management plane), and a node with dedup
+    /// off still has a chain worth reading.
     async fn get_epoch(&self, epoch: u32) -> Result<Option<SignedEpochEntry>, DedupBackendError> {
         let Some(record) = self.handle.epoch_entry(epoch).await else {
             return Err(DedupBackendError::Failed("FS state closed".into()));

@@ -445,6 +445,7 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         .claim([0xCC_u8; 32], epoch_a, &[("x", f_blind)])
         .await
         .expect("ClaimBatch");
+    assert_eq!(claimed.results.len(), 1, "refused: {:?}", claimed.refusal);
     assert_eq!(
         claimed.results[0].dedup_status,
         pbv2::DedupStatus::DEDUP_STATUS_DUPLICATE,
@@ -765,8 +766,8 @@ async fn multiprocess_epoch_rollover() {
     let _cluster = common::spawn_cluster(&dir, &opts);
 
     let c0 = opts.client(0);
-    // Settlement instants in COMPRESSED units — the server-side settlement→epoch mapping
-    // uses the deployment calendar, which this cluster runs at 12-s days.
+    // Settlement instants in COMPRESSED units — the client maps a settlement to its epoch on
+    // the deployment calendar, which this cluster runs at 12-s days.
     let settle_cur = genesis; // at genesis → epoch 0
     let settle_old = genesis - 20 * RO_DAY; // 20 compressed days pre-genesis → saturates into epoch 0
     let settle_next = genesis + RO_EPOCH_LEN; // one compressed epoch on → epoch 1 (the rollover target)
@@ -815,8 +816,8 @@ async fn multiprocess_epoch_rollover() {
     );
 
     // …and once its window closes (expires_day 27 → dropped from day 28 = 336 s past
-    // genesis), epoch 0 expires: shares erased (S4), gateway retired → the compute is rejected. Poll
-    // until the lifecycle bridge has swept it; require THREE consecutive rejections so a
+    // genesis), epoch 0 expires: the claim rule refuses it, so the evaluation is refused. Poll
+    // until the consensus clock has crossed the bound; require THREE consecutive rejections so a
     // transient combine hiccup can't fake an expiry.
     let mut consecutive_rejects = 0;
     for _ in 0..800 {

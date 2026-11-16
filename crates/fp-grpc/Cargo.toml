@@ -35,6 +35,8 @@ futures = "0.3" # the Watch stream (unfold over a watch::Receiver)
 commonware-utils.workspace = true # Participant, for the folded in-process reference gateway (tests)
 # In-process committee tests (`oprf.rs`) + `#[tokio::test]` servers. fp-state is dev-only:
 # the tests deal keys with `fp_state::management::dkg::LocalCommittee`.
+# The real client, driven against `serve` over TCP (`server.rs` tests).
+fp-client = { path = "../fp-client" }
 fp-node = { path = "../fp-node" }
 fp-state = { path = "../fp-state" }
 commonware-math.workspace = true

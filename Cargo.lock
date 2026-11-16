@@ -1749,8 +1749,6 @@ dependencies = [
  "fp-core",
  "fp-grpc",
  "pilota",
- "tokio",
- "volo",
  "volo-grpc",
 ]
 
@@ -1837,6 +1835,7 @@ dependencies = [
  "commonware-math",
  "commonware-utils",
  "fp-canonical",
+ "fp-client",
  "fp-core",
  "fp-node",
  "fp-state",
