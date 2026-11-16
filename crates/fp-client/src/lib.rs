@@ -27,7 +27,9 @@ use std::net::SocketAddr;
 /// The canonical transaction preimage and the epoch calendar.
 pub use fp_canonical as canonical;
 /// The client half of the OPRF: blind a batch, then unblind + finalize the evaluation.
-pub use fp_core::oprf::{blind_batch, unblind_finalize};
+pub use fp_core::oprf::{blind_batch, decode_points, unblind_finalize};
+/// The bytes an enclave signs for an evaluate page and a fingerprint claim.
+pub use fp_core::{evaluate_page_message, fingerprint_claim_message};
 
 /// Shared message types (`Money`, `Currency`, `Timestamp`, and the typed error details).
 pub use fp_grpc::net::pso::transaction_fingerprinting::common::v1 as common;

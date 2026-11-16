@@ -195,7 +195,7 @@ const FROZEN: &[(&str, &str)] = &[
     //     messages. Signed under enclave-domain tags `0x18` and `0x19`. Additive.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "952a0eaf17109365e46d0ed67a0f05728a40b2edd2cacc7b63da61a5b1e10cdf",
+        "4f5b9644cf0a1e828ca393f6d145a7edf2b54fc3d61e98268a666966117a462d",
     ),
 ];
 
