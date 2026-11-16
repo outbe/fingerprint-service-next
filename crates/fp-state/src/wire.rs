@@ -1,11 +1,11 @@
 //! Shared wire-codec bounds + the committee-members codec — the **single source of truth**
 //! for values that MUST stay identical across every codec that speaks the FS wire.
 //!
-//! Three codecs encode committee membership / sharings: the mgmt [`Command`] codec
-//! (`management`), the unified [`FsCommand`] codec (`fs` — byte-compatible with the mgmt one
-//! by design), and `fp-p2p`'s directory `GetEpoch` frame. Before this module each hand-copied
-//! its decode bounds (and the first two the whole members codec); nothing but comments kept
-//! them in lockstep. Now they all import from here, so divergence is unrepresentable.
+//! Two codecs encode committee membership / sharings: the mgmt [`Command`] codec
+//! (`management`) and the unified [`FsCommand`] codec (`fs` — byte-compatible with the mgmt one
+//! by design). Before this module each hand-copied
+//! its decode bounds and the whole members codec; nothing but comments kept
+//! them in lockstep. Now both import from here, so divergence is unrepresentable.
 //!
 //! [`Command`]: crate::management::Command
 //! [`FsCommand`]: crate::fs::FsCommand

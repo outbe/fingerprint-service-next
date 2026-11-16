@@ -246,7 +246,7 @@ The one class that survives startup is a **shared block that differs between hos
 verbatim; do not hand-edit per host. Symptom: an incomplete DKG that never completes, visible at
 `info` as `dkg phase 2 (ack) done dealers_processed=3 of 4`, with the gRPC port never opening.
 Nothing signs the peer table, so this cannot be rejected — but it is diagnosable in one line:
-each host logs `resolved peer table committee_fp=… mesh_fp=…` at `info` during startup, a hash
+each host logs `resolved peer table committee_fp=…` at `info` during startup, a hash
 of its **resolved** committee table (sorted by key, addresses normalised — the declared order
 and per-host fields such as `listen` are not in it). Every host in one cluster must print the
 same `committee_fp`; a host that differs is the one with the divergent list.

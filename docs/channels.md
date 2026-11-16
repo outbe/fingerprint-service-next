@@ -106,9 +106,7 @@ The behaviour at the limits is unchanged:
 - **Unregistered channel**: `Error::InvalidChannel` tears down the **whole
   connection**. This is why every node registers every channel
   (`NodeChannels::register_all`, `bin/src/engine/channels.rs`): Simplex/marshal emit to
-  `Recipients::All`, and a single stray vote
-  frame would otherwise take the Evaluate link down at the vote rate,
-  forever.
+  `Recipients::All`.
 
 ## 2. Internal mailboxes
 

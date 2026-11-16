@@ -67,7 +67,7 @@ pub struct EvalConfig<S, R> {
     /// This host's single p2p identity, used for self-exclusion from the fan-out and to
     /// authenticate its own in-process shard.
     pub me: PublicKey,
-    /// The share ring. `FpNode::new()` (empty) on a share-less light host, which then
+    /// The share ring. `FpNode::new()` (empty) on a share-less host, which then
     /// answers no `"Q"` at all but still gathers normally.
     pub node: FpNode<Suite>,
     /// The SEED epoch — further epochs arrive via [`EvalMailbox::install_view`].
