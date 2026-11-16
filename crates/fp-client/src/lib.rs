@@ -40,11 +40,20 @@ pub use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2;
 pub type ComputeClient = v1::FingerprintServiceClient;
 /// The generated v2 client type (dedup + seal).
 pub type FingerprintClient = v2::FingerprintServiceClient;
+/// The generated v2 client type for the blinded evaluation.
+pub type EvaluationClient = v2::EvaluationServiceClient;
 
 /// Connect a **v1** (compute-only) client to `addr`. `caller` is the volo caller name
 /// used for tracing/routing (e.g. your service name).
 pub fn connect_v1(caller: &'static str, addr: SocketAddr) -> ComputeClient {
     v1::FingerprintServiceClientBuilder::new(caller)
+        .address(addr)
+        .build()
+}
+
+/// Connect a **v2** blinded-evaluation client to `addr`.
+pub fn connect_evaluation(caller: &'static str, addr: SocketAddr) -> EvaluationClient {
+    v2::EvaluationServiceClientBuilder::new(caller)
         .address(addr)
         .build()
 }

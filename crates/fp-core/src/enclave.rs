@@ -30,6 +30,11 @@
 //!                                   ‖ u8(direction)
 //! TAG_SEAL_REQUEST 0x17  body = attester(20) ‖ loader_context(32) ‖ seal_id(32)
 //!                               ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch)
+//! TAG_EVALUATE_PAGE 0x18 body = u64le(l2_chain_id) ‖ attester(20) ‖ u32le(fs_epoch)
+//!                               ‖ u32le(n) ‖ n × blinded(48)
+//! TAG_FINGERPRINT_CLAIM 0x19 body = u64le(l2_chain_id) ‖ attester(20) ‖ loader_context(32)
+//!                               ‖ u32le(fs_epoch) ‖ u32le(n)
+//!                               ‖ n × ( lp(item_id) ‖ fingerprint(32) )
 //!
 //! lp(x) = u32le(len(x)) ‖ x
 //! ```
@@ -72,6 +77,15 @@ pub const TAG_CLAIM_PAGE: u8 = 0x16;
 
 /// Tag of a seal-request signature (`SealBatchRequest.enclave_sig`).
 pub const TAG_SEAL_REQUEST: u8 = 0x17;
+
+/// The domain tag of an evaluate page (`EvaluateBlinded`): blinded points to evaluate.
+pub const TAG_EVALUATE_PAGE: u8 = 0x18;
+
+/// The domain tag of a fingerprint claim (`ClaimBatch`): fingerprints the enclave computed.
+pub const TAG_FINGERPRINT_CLAIM: u8 = 0x19;
+
+/// The compressed length of a blinded or evaluated point (G1).
+pub const BLINDED_POINT_LEN: usize = 48;
 
 /// Length of an enclave public key (`enclave_pk`): a compressed Ed25519 point.
 pub const ENCLAVE_PK_LEN: usize = 32;
@@ -162,6 +176,66 @@ pub fn claim_page_message<'a>(
         out.extend_from_slice(&item.atto.to_le_bytes());
         out.extend_from_slice(&item.settlement_date.to_le_bytes());
         out.push(item.direction);
+    }
+    out
+}
+
+/// The bytes the enclave signs for an evaluate page (tag [`TAG_EVALUATE_PAGE`]; layout in the
+/// module docs). The points are covered so a page altered in flight does not verify.
+///
+/// # Panics
+///
+/// If the page holds more than `u32::MAX` points — unreachable for any request a gRPC frame
+/// can carry.
+pub fn evaluate_page_message<'a>(
+    l2_chain_id: u64,
+    attester: &[u8; ATTESTER_ADDRESS_LEN],
+    fs_epoch: u32,
+    blinded: impl ExactSizeIterator<Item = &'a [u8; BLINDED_POINT_LEN]>,
+) -> Vec<u8> {
+    let count = u32::try_from(blinded.len()).expect("fewer than 2^32 points on a page");
+    let mut out = tagged(
+        TAG_EVALUATE_PAGE,
+        8 + 20 + 4 + 4 + blinded.len() * BLINDED_POINT_LEN,
+    );
+    out.extend_from_slice(&l2_chain_id.to_le_bytes());
+    out.extend_from_slice(attester);
+    out.extend_from_slice(&fs_epoch.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    for point in blinded {
+        out.extend_from_slice(point);
+    }
+    out
+}
+
+/// The bytes the enclave signs for a fingerprint claim (tag [`TAG_FINGERPRINT_CLAIM`]; layout
+/// in the module docs): the cursor, the pool epoch and each `(item_id, fingerprint)` in
+/// request order.
+///
+/// # Panics
+///
+/// If the claim holds more than `u32::MAX` items, or an `item_id` is longer than `u32::MAX`
+/// bytes — unreachable for any request a gRPC frame can carry.
+pub fn fingerprint_claim_message<'a>(
+    l2_chain_id: u64,
+    attester: &[u8; ATTESTER_ADDRESS_LEN],
+    loader_context: &[u8; 32],
+    fs_epoch: u32,
+    items: impl ExactSizeIterator<Item = (&'a str, &'a [u8; 32])>,
+) -> Vec<u8> {
+    let count = u32::try_from(items.len()).expect("fewer than 2^32 items in a claim");
+    let mut out = tagged(
+        TAG_FINGERPRINT_CLAIM,
+        8 + 20 + 32 + 4 + 4 + items.len() * 48,
+    );
+    out.extend_from_slice(&l2_chain_id.to_le_bytes());
+    out.extend_from_slice(attester);
+    out.extend_from_slice(loader_context);
+    out.extend_from_slice(&fs_epoch.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    for (item_id, fingerprint) in items {
+        put_lp(&mut out, item_id.as_bytes());
+        out.extend_from_slice(fingerprint);
     }
     out
 }
@@ -261,6 +335,49 @@ mod tests {
 
     fn pinned_seal() -> Vec<u8> {
         seal_request_message(&ATTESTER, &CTX, &[0x51; 32], 42, &[0xF0; 32], 9)
+    }
+
+    /// The evaluate-page layout, field by field.
+    #[test]
+    fn evaluate_page_message_layout_is_pinned() {
+        let points = [[0xB1; 48], [0xB2; 48]];
+        let msg = evaluate_page_message(0x0102, &ATTESTER, 9, points.iter());
+        assert_eq!(msg.len(), 14 + 1 + 8 + 20 + 4 + 4 + 96);
+        assert_eq!(&msg[..14], b"bdp-enclave-v1");
+        assert_eq!(msg[14], 0x18, "tag");
+        assert_eq!(&msg[15..23], &0x0102u64.to_le_bytes(), "u64le l2_chain_id");
+        assert_eq!(&msg[23..43], &ATTESTER, "attester");
+        assert_eq!(&msg[43..47], &9u32.to_le_bytes(), "u32le fs_epoch");
+        assert_eq!(&msg[47..51], &2u32.to_le_bytes(), "u32le point count");
+        assert_eq!(&msg[51..99], &[0xB1; 48]);
+        assert_eq!(&msg[99..147], &[0xB2; 48]);
+    }
+
+    /// The fingerprint-claim layout, field by field.
+    #[test]
+    fn fingerprint_claim_message_layout_is_pinned() {
+        let items = [("item-1", [0xF1; 32]), ("it2", [0xF2; 32])];
+        let msg = fingerprint_claim_message(
+            0x0102,
+            &ATTESTER,
+            &CTX,
+            9,
+            items.iter().map(|(id, f)| (*id, f)),
+        );
+        assert_eq!(
+            msg.len(),
+            14 + 1 + 8 + 20 + 32 + 4 + 4 + (4 + 6 + 32) + (4 + 3 + 32)
+        );
+        assert_eq!(msg[14], 0x19, "tag");
+        assert_eq!(&msg[15..23], &0x0102u64.to_le_bytes(), "u64le l2_chain_id");
+        assert_eq!(&msg[23..43], &ATTESTER, "attester");
+        assert_eq!(&msg[43..75], &CTX, "loader_context");
+        assert_eq!(&msg[75..79], &9u32.to_le_bytes(), "u32le fs_epoch");
+        assert_eq!(&msg[79..83], &2u32.to_le_bytes(), "u32le item count");
+        assert_eq!(&msg[83..87], &6u32.to_le_bytes(), "lp(item_id)");
+        assert_eq!(&msg[87..93], b"item-1");
+        assert_eq!(&msg[93..125], &[0xF1; 32]);
+        assert_eq!(&msg[125..129], &3u32.to_le_bytes());
     }
 
     /// The blunt cross-repo pin of the claim-page bytes. The BDP pins the identical hex for

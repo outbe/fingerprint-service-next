@@ -5,6 +5,7 @@
 //! public `PK_e`.
 
 use ark_bn254::Fr;
+use commonware_codec::DecodeExt as _;
 use commonware_math::algebra::Random as _;
 use commonware_parallel::Strategy;
 
@@ -59,5 +60,45 @@ pub fn unblind_finalize(combined: &[Point<Suite>], rhos: &[Scalar]) -> Result<Ve
             .map_collect_vec(combined.iter().zip(rhos.iter()), fin_one)
             .into_iter()
             .collect()
+    }
+}
+
+/// Decode compressed points, in parallel and order-preserving. `None` if ANY point is
+/// malformed: not on the curve, outside the prime-order subgroup, or the identity. This is the
+/// check that keeps a small-subgroup point away from a key share.
+pub fn decode_points<B: AsRef<[u8]> + Sync>(raw: &[B]) -> Option<Vec<Point<Suite>>> {
+    let decode_one = |b: &B| <Point<Suite>>::decode(b.as_ref()).ok();
+    let decoded: Vec<Option<Point<Suite>>> = if raw.len() < crate::OPRF_PARALLEL_THRESHOLD {
+        raw.iter().map(decode_one).collect()
+    } else {
+        crate::oprf_pool().map_collect_vec(raw.iter(), decode_one)
+    };
+    decoded.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_points_rejects_the_identity_and_garbage() {
+        let good = Suite::compress(&Suite::h1(b"x"));
+        assert!(decode_points(std::slice::from_ref(&good)).is_some());
+        // Compressed infinity: the compression and infinity bits set, the rest zero.
+        let mut identity = vec![0u8; 48];
+        identity[0] = 0xC0;
+        assert!(decode_points(&[good.clone(), identity]).is_none());
+        assert!(decode_points(&[vec![0xFFu8; 48]]).is_none());
+        assert!(decode_points(&[good[..47].to_vec()]).is_none());
+    }
+
+    #[test]
+    fn blind_then_unblind_is_the_unblinded_evaluation() {
+        let k = Scalar::random(csprng());
+        let pre = vec![b"tx".to_vec()];
+        let (blinded, rhos) = blind_batch(&pre);
+        let evaluated: Vec<Point<Suite>> = blinded.iter().map(|b| *b * &k).collect();
+        let f = unblind_finalize(&evaluated, &rhos).unwrap();
+        assert_eq!(f[0], Suite::finalize(&(Suite::h1(b"tx") * &k)).unwrap());
     }
 }

@@ -1558,14 +1558,15 @@ impl Serving {
         };
         // Day-1 health (§4, resolved decision 3): SERVING on entering `Serving` — flipped
         // before the listener binds, so the first Check a probe can land already answers
-        // truthfully. v2 is MOUNTED either way (one socket, both services), but only answers
-        // dedup when it is enabled, so its health name stays NOT_SERVING otherwise.
+        // truthfully. v2 is MOUNTED either way (one socket), but only answers
+        // when dedup is enabled, so its health names stay NOT_SERVING otherwise.
         let health = fp_grpc::HealthReporter::full();
         health.set(fp_grpc::health::OVERALL, true);
         core.serving.set(1);
         health.set(fp_grpc::health::V1_COMPUTE, true);
         if core.cfg.dedup.enabled {
             health.set(fp_grpc::health::V2_FINGERPRINT, true);
+            health.set(fp_grpc::health::V2_EVALUATION, true);
         }
         let server = fp_grpc::serve(core.cfg.grpc.listen, compute, fingerprint, health.clone());
         // The plane-closed watch: swallow every applied-block ping; only the stream ENDING —

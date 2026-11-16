@@ -60,6 +60,17 @@ impl OprfBackend for P2pOprf {
             })
     }
 
+    async fn evaluate_blinded(
+        &self,
+        epoch: u32,
+        blinded: Vec<fp_core::Point<fp_core::PsoFpV1>>,
+    ) -> Result<Vec<fp_core::Point<fp_core::PsoFpV1>>, OprfBackendError> {
+        self.0
+            .evaluate(epoch, blinded)
+            .await
+            .map_err(|e| OprfBackendError::Failed(e.to_string()))
+    }
+
     /// The remote-`"C"` client is compute-only: a front door with no committee share of its
     /// own gathers OPRF rounds through a serving host but has no seal path (sealing needs the
     /// FS engine, which such a host does not run). This test adapter says so rather than

@@ -30,6 +30,9 @@ pub const V1_COMPUTE: &str = "net.pso.transaction_fingerprinting.fingerprint.v1.
 /// The v2 trust-surface (dedup + seal) service's full name.
 pub const V2_FINGERPRINT: &str =
     "net.pso.transaction_fingerprinting.fingerprint.v2.FingerprintService";
+/// The v2 blinded-evaluation service's health name.
+pub const V2_EVALUATION: &str =
+    "net.pso.transaction_fingerprinting.fingerprint.v2.EvaluationService";
 
 /// The health registry: the writer handle the engine lifecycle flips AND the served
 /// `grpc.health.v1.Health` implementation.
@@ -52,7 +55,7 @@ impl HealthReporter {
     /// The full-node registry: overall (`""`) + the v1 and v2 fingerprint services — everything
     /// [`serve`](crate::serve) mounts.
     pub fn full() -> Self {
-        Self::with_services([OVERALL, V1_COMPUTE, V2_FINGERPRINT])
+        Self::with_services([OVERALL, V1_COMPUTE, V2_FINGERPRINT, V2_EVALUATION])
     }
 
     /// The light-node registry: overall (`""`) + v1 only — everything
@@ -189,6 +192,7 @@ mod tests {
 
         use crate::grpc::health::v1::HealthServer;
         use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceServer as V1Server;
+        use crate::net::pso::transaction_fingerprinting::fingerprint::v2::EvaluationServiceServer as V2EvalServer;
         use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceServer as V2Server;
 
         assert_eq!(
@@ -198,6 +202,10 @@ mod tests {
         assert_eq!(
             V2_FINGERPRINT,
             <V2Server<crate::FingerprintService<crate::oprf::InProcessOprf, crate::NoDedup>>>::NAME
+        );
+        assert_eq!(
+            V2_EVALUATION,
+            <V2EvalServer<crate::FingerprintService<crate::oprf::InProcessOprf, crate::NoDedup>>>::NAME
         );
         assert_eq!(
             "grpc.health.v1.Health",
@@ -210,7 +218,7 @@ mod tests {
     #[tokio::test]
     async fn check_answers_current_value_and_service_unknown() {
         let h = HealthReporter::full();
-        for name in [OVERALL, V1_COMPUTE, V2_FINGERPRINT] {
+        for name in [OVERALL, V1_COMPUTE, V2_FINGERPRINT, V2_EVALUATION] {
             assert_eq!(
                 check_status(&h, name).await,
                 ServingStatus::NOT_SERVING,

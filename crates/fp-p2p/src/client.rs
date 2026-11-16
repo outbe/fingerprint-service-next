@@ -199,22 +199,26 @@ impl GatewayClient {
         epoch: u32,
         preimages: Vec<Vec<u8>>,
     ) -> Result<Vec<Fr>, OprfError> {
+        let (blinded, rhos) = blind_batch(&preimages);
+        let combined = self.evaluate(epoch, blinded).await?;
+        unblind_finalize(&combined, &rhos).map_err(|e| OprfError::Finalize(format!("{e:?}")))
+    }
+
+    /// Evaluate already-blinded points through the configured gateway's `Combine`; the actor
+    /// verifies the result against `PK_e`.
+    pub async fn evaluate(
+        &self,
+        epoch: u32,
+        blinded: Vec<Point<Suite>>,
+    ) -> Result<Vec<Point<Suite>>, OprfError> {
         if epoch != self.epoch {
             return Err(OprfError::UnknownEpoch(epoch));
         }
-        // Client-side blind (the front door is the OPRF client) — parallel across cores.
-        let (blinded, rhos) = blind_batch(&preimages);
-        // gateway Combine (via the actor) → [k_e]B per point (verified vs PK_e) → unblind → finalize.
         let (tx, rx) = futures::channel::oneshot::channel();
         self.requests
-            .unbounded_send(FrontdoorMessage::Combine {
-                blinded: blinded.clone(),
-                reply: tx,
-            })
+            .unbounded_send(FrontdoorMessage::Combine { blinded, reply: tx })
             .map_err(|_| OprfError::Transport("gateway client actor closed".into()))?;
-        let combined = rx
-            .await
-            .map_err(|_| OprfError::Transport("gateway client actor closed".into()))??;
-        unblind_finalize(&combined, &rhos).map_err(|e| OprfError::Finalize(format!("{e:?}")))
+        rx.await
+            .map_err(|_| OprfError::Transport("gateway client actor closed".into()))?
     }
 }

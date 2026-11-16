@@ -2,8 +2,8 @@
 //!
 //! Two deployment shapes:
 //! - [`serve`] mounts **both** the v1 compute-only [`ComputeService`] and the v2
-//!   trust-surface [`FingerprintService`] (dedup + seal) on one socket — the full
-//!   node. They dispatch on distinct proto packages (`fingerprint.v1` /
+//!   trust-surface [`FingerprintService`] (dedup + seal, and the v2 `EvaluationService`
+//!   over the same value) on one socket — the full node. They dispatch on distinct proto packages (`fingerprint.v1` /
 //!   `fingerprint.v2`), so both coexist behind one address.
 //! - [`serve_compute`] mounts **only** the v1 compute-only service — a light node
 //!   with no dedup/consensus.
@@ -29,6 +29,7 @@ use crate::dedup::DedupBackend;
 use crate::grpc::health::v1::HealthServer;
 use crate::health::HealthReporter;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceServer as ComputeServer;
+use crate::net::pso::transaction_fingerprinting::fingerprint::v2::EvaluationServiceServer as EvaluationServer;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceServer as FingerprintServer;
 use crate::oprf_backend::OprfBackend;
 use crate::{ComputeService, FingerprintService};
@@ -48,6 +49,7 @@ pub async fn serve<B: OprfBackend, D: DedupBackend>(
 ) -> Result<(), BoxError> {
     Server::new()
         .add_service(ServiceBuilder::new(ComputeServer::new(compute)).build())
+        .add_service(ServiceBuilder::new(EvaluationServer::new(fingerprint.clone())).build())
         .add_service(ServiceBuilder::new(FingerprintServer::new(fingerprint)).build())
         .add_service(ServiceBuilder::new(HealthServer::new(health)).build())
         .run(Address::from(addr))
@@ -83,6 +85,7 @@ pub async fn serve_mtls<B: OprfBackend, D: DedupBackend>(
     Server::new()
         .tls_config(tls)
         .add_service(ServiceBuilder::new(ComputeServer::new(compute)).build())
+        .add_service(ServiceBuilder::new(EvaluationServer::new(fingerprint.clone())).build())
         .add_service(ServiceBuilder::new(FingerprintServer::new(fingerprint)).build())
         .add_service(ServiceBuilder::new(HealthServer::new(health)).build())
         .run(Address::from(addr))
@@ -434,5 +437,117 @@ mod tests {
             .expect("server up")
             .into_inner();
         assert_eq!(unknown.status, ServingStatus::SERVICE_UNKNOWN);
+    }
+
+    /// The full node's socket routes the v2 `EvaluationService`: a blinded point sent over TCP
+    /// comes back evaluated under the epoch key. Without the mount this is `UNIMPLEMENTED`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evaluate_blinded_round_trip_over_tcp() {
+        use crate::net::pso::transaction_fingerprinting::fingerprint::v2 as pb2;
+        use fp_types::dedup::{ClaimCheck, ClaimEntry, ClaimOutcome, LoaderContext};
+
+        /// A dedup backend whose claim rule accepts every epoch; nothing else is called.
+        struct OpenClock;
+        impl DedupBackend for OpenClock {
+            async fn claim_refusal(
+                &self,
+                _: u32,
+            ) -> Result<ClaimCheck, crate::dedup::DedupBackendError> {
+                Ok(ClaimCheck::Claimable)
+            }
+            async fn claim(
+                &self,
+                _: u32,
+                _: Vec<ClaimEntry>,
+            ) -> Result<Vec<ClaimOutcome>, crate::dedup::DedupBackendError> {
+                unreachable!()
+            }
+            async fn seal(
+                &self,
+                _: LoaderContext,
+                _: u32,
+                _: u64,
+                _: [u8; 32],
+                _: [u8; 20],
+                _: [u8; 32],
+            ) -> Result<fp_types::dedup::SealHandle, crate::dedup::DedupBackendError> {
+                unreachable!()
+            }
+            async fn certify(
+                &self,
+                _: LoaderContext,
+                _: u32,
+                _: [u8; 32],
+                _: [u8; 96],
+                _: [u8; 48],
+            ) -> Result<fp_types::dedup::SealHandle, crate::dedup::DedupBackendError> {
+                unreachable!()
+            }
+            async fn get_sealed_batch(
+                &self,
+                _: LoaderContext,
+                _: u32,
+                _: Option<[u8; 32]>,
+            ) -> Result<Option<fp_types::dedup::SealRecord>, crate::dedup::DedupBackendError>
+            {
+                unreachable!()
+            }
+            async fn get_epoch(
+                &self,
+                _: u32,
+            ) -> Result<Option<crate::dedup::SignedEpochEntry>, crate::dedup::DedupBackendError>
+            {
+                unreachable!()
+            }
+        }
+
+        let mut rng = StdRng::seed_from_u64(0x5e);
+        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7)
+            .unwrap()
+            .dealt_key();
+        let backend = std::sync::Arc::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
+        let reference = backend.clone();
+        let compute = ComputeService::from_arc(backend.clone());
+        let fingerprint =
+            FingerprintService::from_arc(backend, OpenClock).without_enclave_authentication();
+        let addr: SocketAddr = ([127, 0, 0, 1], free_port()).into();
+        tokio::spawn(async move {
+            serve(addr, compute, fingerprint, HealthReporter::full())
+                .await
+                .expect("server run")
+        });
+
+        let pre = canonical("dbc:GB:NWBK", 826, 12, 0, Direction::Debit, SECS_V1).unwrap();
+        let (blinded, rhos) = fp_core::oprf::blind_batch(std::slice::from_ref(&pre));
+        let client = pb2::EvaluationServiceClientBuilder::new("fp-eval")
+            .address(addr)
+            .build();
+        let mut answer = None;
+        let mut last_err = None;
+        for _ in 0..50 {
+            let req = pb2::EvaluateBlindedRequest {
+                fs_epoch: EPOCH_V1,
+                blinded: vec![pilota::Bytes::from(PsoFpV1::compress(&blinded[0]))],
+                ..Default::default()
+            };
+            match client.evaluate_blinded(req).await {
+                Ok(resp) => {
+                    answer = Some(resp.into_inner());
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+        let resp = answer.unwrap_or_else(|| panic!("server never answered: {last_err:?}"));
+        let evaluated = fp_core::oprf::decode_points(&resp.evaluated).expect("points");
+        let f = fp_core::oprf::unblind_finalize(&evaluated, &rhos).unwrap();
+        let want = reference
+            .fingerprint_batch(EPOCH_V1, vec![pre])
+            .await
+            .unwrap();
+        assert_eq!(fr_to_be32(&f[0]), fr_to_be32(&want[0]));
     }
 }
