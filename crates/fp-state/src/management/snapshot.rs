@@ -3,7 +3,7 @@
 //!
 //! The dedup half is rebuilt from its freezer checkpoints; the management half has no log to
 //! replay (marshal never re-delivers an acked block), so without this it comes back EMPTY: no
-//! `GetEpoch` for light nodes, no Pending→Live promotion, no `PK_e`/members for this host's own
+//! `GetEpoch`, no Pending→Live promotion, no `PK_e`/members for this host's own
 //! gather. That is not a fork — the consensus digest is the dedup root alone — it is a node that
 //! cannot do its job until a fresh `Finalize` happens to arrive.
 //!

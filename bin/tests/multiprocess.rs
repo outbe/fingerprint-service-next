@@ -40,7 +40,7 @@ use fp_types::Suite;
 
 const N: usize = 4;
 const SEED: u64 = 7;
-const BASE_PORT: u16 = 29_000; // ONE identity per host: node i → +i (light slot i would be +N+i)
+const BASE_PORT: u16 = 29_000; // ONE identity per host: node i → +i
 const GRPC_BASE: u16 = 53_000; // node i's gRPC → +i
 /// The port this gate's stand-in L2 node binds — every node of THIS cluster authenticates
 /// claims and seals against its `EnclaveRegistry` (`l2 { rpc_url = "http://127.0.0.1:47546" }`),
@@ -50,7 +50,6 @@ const METRICS_BASE: u16 = 57_000; // node i's `/metrics` → +i
 
 const OPTS: ClusterOpts = ClusterOpts {
     n: N,
-    light_nodes: 0,
     seed: SEED,
     genesis_secs: 0, // the gate sets the spawn instant (`common::now_secs`) per cluster
     base_port: BASE_PORT,
@@ -692,7 +691,6 @@ const RO_EPOCH_LEN: u64 = 7 * RO_DAY;
 
 const RO_OPTS: ClusterOpts = ClusterOpts {
     n: N,
-    light_nodes: 0,
     seed: 8,         // a different committee than the dedup gate (its own storage partitions)
     genesis_secs: 0, // the gate sets the spawn instant (`common::now_secs`) per cluster
     base_port: RO_BASE_PORT,

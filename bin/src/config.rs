@@ -1,10 +1,10 @@
 //! Per-process node config: this process's identity (`node { … }`) plus the shared FS knobs
-//! ([`fp_config`]), parsed from HOCON. Used by both `node-full` and `node-light`.
+//! ([`fp_config`]), parsed from HOCON.
 //!
 //! # Two addressing modes, selected by the PRESENCE of `mesh { }`
 //!
 //! * **Seed mode** (`mesh { }` absent — the default, and what every existing config uses):
-//!   every identity and address in the deployment is derived from `(seed, size, light_nodes,
+//!   every identity and address in the deployment is derived from `(seed, size,
 //!   base_port)` onto loopback. One box only. See [`crate::mesh::derive_mesh`].
 //! * **Mesh mode** (`mesh { }` present): identities and addresses are declared. Each host holds
 //!   one private key on disk and every host holds the same peer list, so the deployment can
@@ -82,8 +82,8 @@ pub struct Config {
 pub struct NodeConfig {
     /// This process's index.
     ///
-    /// In **seed mode** it is this process's position in `0..size` (`node-full`) or in
-    /// `0..light_nodes` (`node-light`), and so it also selects the identity.
+    /// In **seed mode** it is this process's position in `0..size`, and so it also selects the
+    /// identity.
     ///
     /// In **mesh mode** it is **storage identity only**: it names `$FP_STORAGE_DIR/node{index}`
     /// and the FS partitions `fs-{index}` / `fs-st-{index}`. It is NOT this host's share index —
@@ -114,13 +114,6 @@ pub struct NodeConfig {
     /// declares its own `mesh.listen`.
     #[serde(default)]
     pub base_port: Option<u16>,
-    /// **Seed mode only.** How many storage-less **light nodes** (`node-light`) the deployment
-    /// reserves p2p mesh slots for (identities drawn `n..n+light_nodes`, ports
-    /// `base_port + n + i`). Defaults to `0` — a committee with no light nodes has a mesh
-    /// identical to before this field existed (so it never perturbs the committee's consensus).
-    /// In mesh mode light hosts are declared in `mesh.light_peers`.
-    #[serde(default)]
-    pub light_nodes: Option<usize>,
 }
 
 /// One host in the explicit peer list — the `(public key, address)` pair every other host needs
@@ -152,7 +145,7 @@ pub struct PeerConfig {
 /// The explicit peer mesh (`mesh { … }`) — present ⇒ mesh mode.
 ///
 /// `listen` and `private_key_file` are per-host; **everything else is cluster-wide and must be
-/// byte-identical on every host, full and light.** Two independent reasons: every full node
+/// byte-identical on every host.** Two independent reasons: every full node
 /// stringifies each member's `address` into the generation-0 `Finalize` command and the N
 /// submissions dedup to one only if those bytes agree; and a p2p link forms only if BOTH sides
 /// hold the other's `(public_key, address)` pair.
@@ -161,28 +154,16 @@ pub struct PeerConfig {
 pub struct MeshConfig {
     /// **Per-host.** Where this host's p2p listener BINDS — bind-only. `authenticated::lookup`
     /// has no self-advertisement mechanism: this address is never signed, advertised or
-    /// compared. What peers dial is this host's own entry in `committee_peers` /
-    /// `light_peers`, so `"0.0.0.0:PORT"` is correct and normal here.
+    /// compared. What peers dial is this host's own entry in `committee_peers`, so `"0.0.0.0:PORT"` is correct and normal here.
     pub listen: String,
     /// **Per-host.** Path to the ONE secret this host holds: 64 hex characters (a 32-byte
     /// ed25519 seed), owner-readable only. Produced by `cli keygen`. Its public half must
-    /// appear exactly once in the peer list for this host's role.
+    /// appear exactly once in `committee_peers`.
     pub private_key_file: String,
     /// **Cluster-wide.** The FS committee: the Simplex participant set, the DKG dealer/player
     /// set, and the share-index basis (share index = a key's sorted position here). At least 4
     /// (`3f+1`).
     pub committee_peers: Vec<PeerConfig>,
-    /// **Cluster-wide.** Storage-less `node-light` hosts. A separate list, not a flag on the
-    /// committee list: a light key inside `committee_peers` would be dealt a share it cannot
-    /// hold. Both lists nevertheless feed ONE tracked p2p map — a light peer must be tracked by
-    /// the committee or it cannot connect in either direction.
-    #[serde(default)]
-    pub light_peers: Vec<PeerConfig>,
-    /// **Cluster-wide.** Which committee member a light node fetches the epoch directory from,
-    /// as a 64-hex public key. Defaults to the first entry of `committee_peers` (deterministic,
-    /// because that list is byte-identical everywhere).
-    #[serde(default)]
-    pub directory_server: Option<String>,
     /// **Cluster-wide.** The base p2p timing/limits profile: `"recommended"` (the default —
     /// upstream's production profile) or `"local"` (upstream's demo profile; **dev/test only**).
     #[serde(default = "MeshConfig::default_profile")]
@@ -255,8 +236,6 @@ pub struct SeedParams {
     pub size: usize,
     /// `node.base_port`.
     pub base_port: u16,
-    /// `node.light_nodes` (absent ⇒ `0`).
-    pub light_nodes: usize,
 }
 
 impl NodeConfig {
@@ -313,17 +292,6 @@ pub struct CommitteeConfig {
     /// rollover forever. Margin over one real agreement round, padded for a slow box.
     #[serde(default = "CommitteeConfig::default_reshare_agreement_timeout_secs")]
     pub reshare_agreement_timeout_secs: u64,
-    /// How many times a light node retries the initial `GetEpoch` directory fetch (spaced
-    /// 500 ms apart) before giving up. Full nodes ignore this.
-    #[serde(default = "CommitteeConfig::default_directory_fetch_attempts")]
-    pub directory_fetch_attempts: usize,
-    /// Per-lookup deadline of a light node's directory fetch. Full nodes ignore this.
-    #[serde(default = "CommitteeConfig::default_directory_fetch_timeout_secs")]
-    pub directory_fetch_timeout_secs: u64,
-    /// How often a light node's directory-sync actor re-probes the committee for reshares
-    /// (newer generations) and rollovers (new epochs). Full nodes ignore this.
-    #[serde(default = "CommitteeConfig::default_directory_refresh_secs")]
-    pub directory_refresh_secs: u64,
 }
 
 impl CommitteeConfig {
@@ -343,18 +311,6 @@ impl CommitteeConfig {
     fn default_reshare_agreement_timeout_secs() -> u64 {
         30
     }
-    /// Default light-node directory-fetch attempts (`120`).
-    fn default_directory_fetch_attempts() -> usize {
-        120
-    }
-    /// Default light-node directory-fetch per-lookup deadline (`10`s).
-    fn default_directory_fetch_timeout_secs() -> u64 {
-        10
-    }
-    /// Default light-node directory-sync period (`30`s).
-    fn default_directory_refresh_secs() -> u64 {
-        30
-    }
 }
 
 impl Default for CommitteeConfig {
@@ -364,9 +320,6 @@ impl Default for CommitteeConfig {
             dkg_phase_timeout_secs: Self::default_dkg_phase_timeout_secs(),
             boot_agreement_timeout_secs: Self::default_boot_agreement_timeout_secs(),
             reshare_agreement_timeout_secs: Self::default_reshare_agreement_timeout_secs(),
-            directory_fetch_attempts: Self::default_directory_fetch_attempts(),
-            directory_fetch_timeout_secs: Self::default_directory_fetch_timeout_secs(),
-            directory_refresh_secs: Self::default_directory_refresh_secs(),
         }
     }
 }
@@ -379,10 +332,7 @@ pub const DEFAULT_CONFIG: &str = include_str!("../resources/default.conf");
 
 impl Config {
     /// Parse the HOCON config at `path` with the embedded [`DEFAULT_CONFIG`] layered
-    /// underneath — **no validation**. The one load seam both binaries share:
-    /// `node-full` goes through [`Config::load`]; `node-light` calls this directly
-    /// because seed mode reads `node.index` as a light-slot index, which
-    /// [`Config::load`]'s committee-index check would reject.
+    /// underneath — **no validation**.
     pub fn parse(path: &str) -> anyhow::Result<Self> {
         fp_config::load_with_defaults(path, DEFAULT_CONFIG)
     }
@@ -439,7 +389,7 @@ impl Config {
     /// cluster ends up in two mutually-unauthenticated halves with nothing but `debug!` logs to
     /// show for it.
     ///
-    /// Cheap and side-effect-free, so both binaries can call it before opening a socket.
+    /// Cheap and side-effect-free, so it can be called before opening a socket.
     pub fn mode(&self) -> anyhow::Result<IdentityMode<'_>> {
         match &self.mesh {
             Some(mesh) => {
@@ -447,7 +397,6 @@ impl Config {
                     ("node.seed", self.node.seed.is_some()),
                     ("node.size", self.node.size.is_some()),
                     ("node.base_port", self.node.base_port.is_some()),
-                    ("node.light_nodes", self.node.light_nodes.is_some()),
                 ] {
                     if present {
                         anyhow::bail!(
@@ -478,7 +427,6 @@ impl Config {
                         .node
                         .base_port
                         .ok_or_else(|| missing("node.base_port"))?,
-                    light_nodes: self.node.light_nodes.unwrap_or(0),
                 }))
             }
         }
@@ -524,16 +472,16 @@ impl Config {
     /// checked when the mesh is resolved) and `node.index` is storage identity, not a position
     /// in the committee.
     /// `node.max_peers_per_set` must be non-zero and at least this deployment's declared peer
-    /// count (committee + light hosts). Both modes: the tracked p2p map is one set.
+    /// count.
     fn validate_max_peers_per_set(&self) -> anyhow::Result<()> {
         let cap = self.node.max_peers_per_set;
         if cap == 0 {
             anyhow::bail!("node.max_peers_per_set must be >= 1");
         }
         let declared = match self.mesh.as_ref() {
-            Some(mesh) => mesh.committee_peers.len() + mesh.light_peers.len(),
+            Some(mesh) => mesh.committee_peers.len(),
             None => match self.mode()? {
-                IdentityMode::Seed(seed) => seed.size + seed.light_nodes,
+                IdentityMode::Seed(seed) => seed.size,
                 IdentityMode::Mesh(_) => 0,
             },
         };
@@ -587,7 +535,6 @@ mod tests {
                 seed: 7,
                 size: 4,
                 base_port: 29000,
-                light_nodes: 0
             }),
         );
         assert_eq!(cfg.committee.combine_timeout_ms, 5000);
@@ -599,7 +546,6 @@ mod tests {
             "rollover defaults ON with a 2-day lead"
         );
         assert_eq!(cfg.dedup.active_generations, 3);
-        assert_eq!(cfg.committee.directory_refresh_secs, 30);
         assert_eq!(cfg.grpc.listen.port(), 53000);
         assert_eq!(cfg.log.level, "warn");
     }
@@ -634,9 +580,6 @@ mod tests {
         assert_eq!(c.dkg_phase_timeout_secs, 5);
         assert_eq!(c.boot_agreement_timeout_secs, 300);
         assert_eq!(c.reshare_agreement_timeout_secs, 30);
-        assert_eq!(c.directory_fetch_attempts, 120);
-        assert_eq!(c.directory_fetch_timeout_secs, 10);
-        assert_eq!(c.directory_refresh_secs, 30);
     }
 
     /// The `fingerprint { … }` section is optional (defaults to `dbc` + `aba`) and overrides
@@ -686,10 +629,6 @@ mod tests {
           { public_key = "d914e73b06a5c8f2d1049b3e7c5a2f80d914e73b06a5c8f2d1049b3e7c5a2f807",
             address    = "203.0.113.13:18100" },
         ]
-        light_peers = [
-          { public_key = "3c88b1f5079e2d4a6c8e0b3d5f7192a4c6e8003c88b1f5079e2d4a6c8e0b3d5f",
-            address = "203.0.113.90:18100" },
-        ]
     "#;
 
     /// A mesh-mode document: `node { }` without any seed scalar, plus a `mesh { }` block.
@@ -708,7 +647,6 @@ mod tests {
         let cfg: Config = fp_config::load_str(&mesh_doc("", "")).expect("mesh config");
         let mesh = cfg.mesh.as_ref().expect("mesh section");
         assert_eq!(mesh.committee_peers.len(), 4);
-        assert_eq!(mesh.light_peers.len(), 1);
         assert_eq!(mesh.committee_peers[0].address, "fp0.example.net:18100");
         assert_eq!(
             mesh.committee_peers[0].egress.as_deref(),
@@ -725,7 +663,6 @@ mod tests {
         );
         assert!(!mesh.allow_private_ips);
         assert!(!mesh.bypass_ip_check);
-        assert_eq!(mesh.directory_server, None);
         // The p2p tuning defaults are the one set of values `P2pTuning` owns — pinned here so
         // the serde attributes cannot drift from the constants (or from `default.conf`'s text).
         assert_eq!(
@@ -771,7 +708,6 @@ mod tests {
             ("node.seed", ", seed = 7"),
             ("node.size", ", size = 4"),
             ("node.base_port", ", base_port = 29000"),
-            ("node.light_nodes", ", light_nodes = 1"),
         ] {
             let cfg: Config = fp_config::load_str(&mesh_doc("", text)).expect("parses");
             let Err(e) = cfg.mode() else {
@@ -815,15 +751,6 @@ mod tests {
         }
     }
 
-    /// `light_nodes` is the one seed scalar that is genuinely optional (default `0`).
-    #[test]
-    fn seed_mode_light_nodes_defaults_to_zero() {
-        let src = "node { seed = 7, size = 4, index = 0, base_port = 29000 }\n\
-                   grpc { listen = \"127.0.0.1:53000\" }\n";
-        let cfg: Config = fp_config::load_str(src).expect("parses");
-        assert_eq!(cfg.seed_params().expect("seed mode").light_nodes, 0);
-    }
-
     /// A typo inside a peer entry must be a path-qualified parse error, not a silent default —
     /// a silently-dropped `egress` is a peer that cannot connect inbound, with `debug!` logs as
     /// the only symptom.
@@ -847,39 +774,48 @@ mod tests {
     /// oversized peer set. The default admits a normal committee without being set at all.
     #[test]
     fn max_peers_per_set_must_cover_the_declared_peers() {
-        let with_cap = |cap: &str, extra: &str| {
+        let with_cap = |cap: &str| {
             format!(
-                "node {{ seed = 7, size = 4, index = 0, base_port = 29000{cap}{extra} }}\n\
+                "node {{ seed = 7, size = 4, index = 0, base_port = 29000{cap} }}\n\
                  grpc {{ listen = \"127.0.0.1:53000\" }}\n"
             )
         };
 
-        // Defaulted: a 4-node committee plus 2 light slots is well inside 64.
-        let cfg: Config =
-            fp_config::load_str(&with_cap("", ", light_nodes = 2")).expect("parses");
-        assert_eq!(cfg.node.max_peers_per_set, crate::mesh::DEFAULT_MAX_PEERS_PER_SET);
-        cfg.validate_max_peers_per_set().expect("the default covers a small committee");
+        // Defaulted: a 4-node committee is well inside 64.
+        let cfg: Config = fp_config::load_str(&with_cap("")).expect("parses");
+        assert_eq!(
+            cfg.node.max_peers_per_set,
+            crate::mesh::DEFAULT_MAX_PEERS_PER_SET
+        );
+        cfg.validate_max_peers_per_set()
+            .expect("the default covers a small committee");
 
-        // Below the declared peer count (4 committee + 2 light = 6) ⇒ rejected by name.
+        // Below the declared peer count (4) ⇒ rejected by name.
         let cfg: Config =
-            fp_config::load_str(&with_cap(", max_peers_per_set = 5", ", light_nodes = 2"))
-                .expect("parses");
+            fp_config::load_str(&with_cap(", max_peers_per_set = 3")).expect("parses");
         let Err(e) = cfg.validate_max_peers_per_set() else {
             panic!("a cap below the declared peers must be rejected")
         };
         let msg = e.to_string();
         assert!(msg.contains("max_peers_per_set"), "got: {msg}");
-        assert!(msg.contains('6'), "the error must name the declared count, got: {msg}");
+        assert!(
+            msg.contains('4'),
+            "the error must name the declared count, got: {msg}"
+        );
 
         // Zero is rejected outright — it cannot become a `NonZeroUsize` for the transport.
         let cfg: Config =
-            fp_config::load_str(&with_cap(", max_peers_per_set = 0", "")).expect("parses");
-        assert!(cfg.validate_max_peers_per_set().is_err(), "zero must be rejected");
+            fp_config::load_str(&with_cap(", max_peers_per_set = 0")).expect("parses");
+        assert!(
+            cfg.validate_max_peers_per_set().is_err(),
+            "zero must be rejected"
+        );
 
         // Raising it is allowed: that is the knob a bigger mesh with the RAM turns.
         let cfg: Config =
-            fp_config::load_str(&with_cap(", max_peers_per_set = 1024", "")).expect("parses");
-        cfg.validate_max_peers_per_set().expect("a raised cap is accepted");
+            fp_config::load_str(&with_cap(", max_peers_per_set = 1024")).expect("parses");
+        cfg.validate_max_peers_per_set()
+            .expect("a raised cap is accepted");
         assert_eq!(cfg.node.max_peers_per_set, 1024);
     }
 
@@ -1084,13 +1020,10 @@ mod tests {
             "seed",
             "size",
             "base_port",
-            "light_nodes",
             // mesh { … } (+ peer entries) — documentation-only, commented out
             "listen",
             "private_key_file",
             "committee_peers",
-            "light_peers",
-            "directory_server",
             "profile",
             "allow_private_ips",
             "bypass_ip_check",
@@ -1105,9 +1038,6 @@ mod tests {
             "dkg_phase_timeout_secs",
             "boot_agreement_timeout_secs",
             "reshare_agreement_timeout_secs",
-            "directory_fetch_attempts",
-            "directory_fetch_timeout_secs",
-            "directory_refresh_secs",
             // dedup { … }
             "enabled",
             "genesis_secs",

@@ -76,12 +76,12 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
 use fp_bin::config::Config;
-use fp_bin::mesh::{resolve, MeshProfile, P2pPolicy, Role};
+use fp_bin::mesh::{resolve, MeshProfile, P2pPolicy};
 
 use common::{ClusterOpts, MeshOpts};
 
 const N: usize = 4;
-// Clear of multiprocess.rs (29_000), light_multiprocess.rs (29_100), mesh_mode.rs (29_200) and
+// Clear of multiprocess.rs (29_000), mesh_mode.rs (29_200) and
 // mesh_dns.rs (29_400).
 const BASE_PORT: u16 = 29_500;
 const GRPC_BASE: u16 = 53_500;
@@ -115,7 +115,6 @@ const RECOMMENDED_MESH: MeshOpts = MeshOpts {
 
 const OPTS: ClusterOpts = ClusterOpts {
     n: N,
-    light_nodes: 0,
     seed: 0,
     genesis_secs: 0, // the gate sets the spawn instant (`common::now_secs`) per cluster
     base_port: BASE_PORT,
@@ -303,7 +302,7 @@ async fn the_production_handshake_profile_converges_on_shared_loopback() {
         let path = dir.join(format!("node{i}.conf"));
         let cfg = Config::load(path.to_str().unwrap()).expect("the node's own config");
         assert_eq!(
-            resolve(&cfg, Role::Full).expect("resolution").p2p,
+            resolve(&cfg).expect("resolution").p2p,
             P2pPolicy::Mesh {
                 profile: MeshProfile::Recommended,
                 allow_private_ips: true,

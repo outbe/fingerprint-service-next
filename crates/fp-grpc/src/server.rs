@@ -5,8 +5,8 @@
 //!   trust-surface [`FingerprintService`] (dedup + seal) on one socket — the full
 //!   node. They dispatch on distinct proto packages (`fingerprint.v1` /
 //!   `fingerprint.v2`), so both coexist behind one address.
-//! - [`serve_compute`] mounts **only** the v1 compute-only service — a light node
-//!   with no dedup/consensus.
+//! - [`serve_compute`] mounts **only** the v1 compute-only service, with no
+//!   dedup/consensus.
 //!
 //! Both shapes additionally mount the standard `grpc.health.v1.Health` (see
 //! [`crate::health`]) on the same socket, fed by the [`HealthReporter`] the caller
@@ -54,8 +54,8 @@ pub async fn serve<B: OprfBackend, D: DedupBackend>(
         .await
 }
 
-/// Serve only the v1 compute-only [`ComputeService`] on `addr` (plaintext h2c) — the
-/// light-node shape (no dedup/consensus) — plus the standard `grpc.health.v1.Health`
+/// Serve only the v1 compute-only [`ComputeService`] on `addr` (plaintext h2c) — no
+/// dedup/consensus — plus the standard `grpc.health.v1.Health`
 /// fed by `health` (typically [`HealthReporter::compute_only`]'s registry).
 pub async fn serve_compute<B: OprfBackend>(
     addr: SocketAddr,
