@@ -55,7 +55,7 @@ Every transition is a pure function of the totally-ordered log: the single FS Si
 ## Dependencies & consumers
 
 - **Depends on:** `fp-core` (suite, `FpSuite`, `Sharing`, field/hash), `fp-canonical` (epoch/window constants); `commonware-codec` / `-cryptography` (BLS12-381 DKG, ed25519) / `-math` / `-parallel` / `-runtime` / `-storage` (freezer) / `-utils`; `ark-bn254` + `ark-ff`; `sha2`, `bytes`, `thiserror`.
-- **Used by:** `fp-consensus` (all three modules — the applier + reshare driver); `fp-grpc` (dedup + management types); `fp-p2p` (management: directory + `DkgAgreement`); `fp-node` (dev wiring); the `bin/` binaries (`node-full` / `node-light` / `cli` via `fp-bin`).
+- **Used by:** `fp-consensus` (all three modules — the applier + reshare driver); `fp-grpc` (dedup + management types); `fp-p2p` (management: `DkgAgreement`); `fp-node` (dev wiring); the `bin/` binaries (`node-full` / `cli` via `fp-bin`).
 
 ## Testing
 

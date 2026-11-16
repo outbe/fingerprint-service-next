@@ -1,30 +1,26 @@
-//! The p2p channel registry's usage side: quotas + registration, shared by both binaries.
+//! The p2p channel registry's usage side: quotas + registration.
 //!
 //! The ids, quota values and `MAX_MSG` live in `fp-types` (the single source of
 //! truth — see `docs/channels.md` §1); this module is the ONE place they are turned into
-//! registered channels, so `node-full` and `node-light` can never diverge on them. The
-//! full-node set is [`NodeChannels::register_all`]; the light-node set is
-//! [`LightChannels::register`] plus the [`drain_fs_plane`] sinks.
+//! registered channels: [`NodeChannels::register_all`].
 
 use commonware_p2p::authenticated::lookup;
-use commonware_p2p::Receiver as _;
-use commonware_runtime::{Quota, Spawner, Supervisor};
+use commonware_runtime::Quota;
 
 use fp_core::ed25519::{PrivateKey, PublicKey};
 use fp_types::{
-    DIRECTORY_CHANNEL, DKG_CHANNEL, EVAL_CHANNEL, FS_BACKFILL_CHANNEL, FS_BROADCAST_CHANNEL,
-    FS_CERT_CHANNEL, FS_RESOLVER_CHANNEL, FS_VOTE_CHANNEL,
+    DKG_CHANNEL, EVAL_CHANNEL, FS_BACKFILL_CHANNEL, FS_BROADCAST_CHANNEL, FS_CERT_CHANNEL,
+    FS_RESOLVER_CHANNEL, FS_VOTE_CHANNEL,
 };
 
 /// The binaries' runtime context — every actor the engine spawns is a child of it.
 pub type Ctx = commonware_runtime::tokio::Context;
 /// One registered p2p channel: the `(sender, receiver)` pair `Network::register` returns.
 pub type P2pChannel = (lookup::Sender<PublicKey, Ctx>, lookup::Receiver<PublicKey>);
-/// The authenticated-lookup network both binaries run their ONE peer on.
+/// The authenticated-lookup network the node runs its ONE peer on.
 pub type Net = lookup::Network<Ctx, PrivateKey>;
 
-/// Differentiated per-channel quotas — the shared `fp_types::*_QUOTA_PER_S` values (single
-/// source of truth for both binaries), alto validator/main.rs style: the request-driven DKG
+/// Differentiated per-channel quotas — the shared `fp_types::*_QUOTA_PER_S` values, alto validator/main.rs style: the request-driven DKG
 /// and the hot OPRF Evaluate path stay high; the always-on FS-consensus channels get lower
 /// steady quotas so a flood on one channel can't starve the Simplex timers.
 pub struct ChannelQuotas {
@@ -32,8 +28,6 @@ pub struct ChannelQuotas {
     pub dkg: Quota,
     /// The hot OPRF Evaluate path (node + gateway sides).
     pub eval: Quota,
-    /// GetEpoch directory serving.
-    pub directory: Quota,
     /// Simplex votes (always-on FS consensus).
     pub vote: Quota,
     /// Simplex certificates.
@@ -52,7 +46,6 @@ impl ChannelQuotas {
         Self {
             dkg: Quota::per_second(fp_types::DKG_QUOTA_PER_S),
             eval: Quota::per_second(fp_types::EVAL_QUOTA_PER_S),
-            directory: Quota::per_second(fp_types::DIRECTORY_QUOTA_PER_S),
             vote: Quota::per_second(fp_types::VOTE_QUOTA_PER_S),
             cert: Quota::per_second(fp_types::CERT_QUOTA_PER_S),
             resolver: Quota::per_second(fp_types::RESOLVER_QUOTA_PER_S),
@@ -83,8 +76,8 @@ pub struct DedupChannels {
     pub broadcast: P2pChannel,
 }
 
-/// Every channel a FULL node's one p2p peer owns — the whole 8-id registry (DKG 0 /
-/// Evaluate 1 / directory 2 / FS plane 3–7 — see `docs/channels.md`).
+/// Every channel a FULL node's one p2p peer owns — the whole registry (DKG 0 /
+/// Evaluate 1 / FS plane 3–7 — see `docs/channels.md`).
 pub struct NodeChannels {
     /// THE DKG channel (0) — owned by the keyring driver for the process lifetime; carries
     /// EVERY ceremony (gen-0 boot, rollover, reshare) with per-round `key_round` frame
@@ -92,8 +85,6 @@ pub struct NodeChannels {
     pub dkg: P2pChannel,
     /// OPRF Evaluate channel (1) — the merged actor's ONE channel (`"Q"`, `"S"` and `"C"`).
     pub eval: P2pChannel,
-    /// GetEpoch directory channel (2).
-    pub directory: P2pChannel,
     /// The FS-plane channels (3–7) for the unified FS engine.
     pub dedup: DedupChannels,
 }
@@ -109,7 +100,6 @@ impl NodeChannels {
         Self {
             dkg: net.register(DKG_CHANNEL, quotas.dkg),
             eval: net.register(EVAL_CHANNEL, quotas.eval),
-            directory: net.register(DIRECTORY_CHANNEL, quotas.directory),
             dedup: DedupChannels {
                 vote: net.register(FS_VOTE_CHANNEL, quotas.vote),
                 cert: net.register(FS_CERT_CHANNEL, quotas.cert),
@@ -121,82 +111,23 @@ impl NodeChannels {
     }
 }
 
-/// The two channels a LIGHT node actively uses: Evaluate (fan-out to the committee) and
-/// directory (GetEpoch fetch). The FS-plane channels it must merely *survive* are handled
-/// by [`drain_fs_plane`].
-pub struct LightChannels {
-    /// OPRF Evaluate channel (1).
-    pub eval: P2pChannel,
-    /// GetEpoch directory channel (2).
-    pub directory: P2pChannel,
-}
-
-impl LightChannels {
-    /// Register a light node's two active channels with the SAME ids + quotas a full node
-    /// uses (compile-time shared via `fp-types` and [`ChannelQuotas`]).
-    pub fn register(net: &mut Net, quotas: &ChannelQuotas) -> Self {
-        Self {
-            eval: net.register(EVAL_CHANNEL, quotas.eval),
-            directory: net.register(DIRECTORY_CHANNEL, quotas.directory),
-        }
-    }
-}
-
-/// Register the five FS-plane channels (3–7) as no-op DRAIN sinks on a light node's peer.
-///
-/// A light node is a full member of the committee's ONE tracked mesh — that is the only way
-/// it can dial or be dialed — so every full node's always-on FS plane reaches it: Simplex
-/// emits votes (3) and certificates (4) and the marshal proposes blocks (7) with
-/// `Recipients::All`, which the router fans out to every *connected* peer with no
-/// primary/secondary filter, and the marshal's resolver (5) / backfill (6) address peers
-/// drawn from the same `Provider` (the p2p oracle), which knows the light node too.
-/// A receiving peer builds its rate-limiter map ONLY from the channels it registered, so an
-/// unregistered channel is `Error::InvalidChannel` and tears down the WHOLE connection —
-/// taking the Evaluate link with it, at the Simplex vote rate, forever. Registering the five
-/// FS-plane channels as no-op drain sinks lets a stray frame be discarded instead. The
-/// quotas mirror the full node's so a burst is throttled identically rather than dropped.
-/// (DKG 0 / directory 2 are addressed with `Recipients::One`/`Some` to committee members
-/// only, so they never reach a light node and need no drain.)
-pub fn drain_fs_plane(ctx: &Ctx, net: &mut Net, quotas: &ChannelQuotas) {
-    for (label, channel, quota) in [
-        ("drain_vote", FS_VOTE_CHANNEL, quotas.vote),
-        ("drain_cert", FS_CERT_CHANNEL, quotas.cert),
-        ("drain_resolver", FS_RESOLVER_CHANNEL, quotas.resolver),
-        ("drain_backfill", FS_BACKFILL_CHANNEL, quotas.backfill),
-        ("drain_broadcast", FS_BROADCAST_CHANNEL, quotas.broadcast),
-    ] {
-        let (_drain_tx, mut drain_rx) = net.register(channel, quota);
-        ctx.child(label)
-            .spawn(move |_| async move { while drain_rx.recv().await.is_ok() {} });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The §10.1 **no-new-channels** artifact: the registered set is EXACTLY the literal
-    /// ids `{0, 1, 2, 3, 4, 5, 6, 7}` — 8 contiguous ids, constantinople-style, one DKG
-    /// channel (the Phase 6 0+10 merge; renumbered under the fresh-genesis freedom).
-    ///
-    /// The literals are deliberate: this test is the drift gate between the three copies of
-    /// the registry — the `fp-types` constant block, this module's registration calls
-    /// (`NodeChannels::register_all` registers each constant exactly once, enforced by the
-    /// compiler + this set equality), and the `docs/channels.md` rows (keyed by these ids).
-    /// Adding a p2p channel is a hard-rule violation: a new wire payload is a new frame
-    /// kind on an existing channel. If this assertion is in your diff, the design is wrong.
+    /// The no-new-channels gate: the registered set is exactly these ids. Id 2 (the
+    /// retired p2p directory) stays unused so the remaining ids never move.
     #[test]
-    fn registry_is_exactly_ids_zero_through_seven() {
+    fn registry_ids_are_frozen() {
         let registered = [
             DKG_CHANNEL,
             EVAL_CHANNEL,
-            DIRECTORY_CHANNEL,
             FS_VOTE_CHANNEL,
             FS_CERT_CHANNEL,
             FS_RESOLVER_CHANNEL,
             FS_BACKFILL_CHANNEL,
             FS_BROADCAST_CHANNEL,
         ];
-        assert_eq!(registered, [0, 1, 2, 3, 4, 5, 6, 7], "the p2p channel registry is frozen at ids 0-7 (§10.1: no new channels; ids live only in fp-types)");
+        assert_eq!(registered, [0, 1, 3, 4, 5, 6, 7]);
     }
 }

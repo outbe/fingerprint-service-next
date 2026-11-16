@@ -101,7 +101,7 @@ The generated wire code lives under `src/net/**` and is not documented here.
   produce distinct `F`s (v1 replaces the deployed `is_spending` bool).
 - **Two seams keep gRPC decoupled.** `OprfBackend` abstracts the transport (in-process vs
   distributed committee) and `DedupBackend` abstracts consensus, so the same service struct
-  serves a compute-only light node and a full consensus node unchanged.
+  serves a compute-only deployment and a full consensus node unchanged.
 - **volo / pilota / buf, no `protoc`.** Bindings are generated at build time by `volo-build`
   from the vendored `.proto`; `F` is emitted both as raw 32 bytes and as a Base58 compact
   form matching the deployed service.
@@ -118,9 +118,9 @@ The generated wire code lives under `src/net/**` and is not documented here.
   time. Dev-only: `fp-p2p` (`GatewayClient` / `EvalActor`, adapted onto `OprfBackend` by a
   test adapter), `fp-state` (`LocalCommittee` test DKG), `fp-node` (`FpNode`, for the
   in-process reference gateway), `tokio`.
-- **Used by:** the FS node binaries — `node-full` wires a distributed/co-located
+- **Used by:** the FS node binary — `node-full` wires a distributed/co-located
   `OprfBackend` + the `FsBackendAdapter` (an `FsHandle` → `DedupBackend` adapter) and calls
-  `serve`; `node-light` wires an `OprfBackend` + `NoDedup` for the compute-only deployment.
+  `serve`.
   The binary supplies the concrete backends.
 
 ## Testing

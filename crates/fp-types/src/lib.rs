@@ -1,6 +1,6 @@
 //! # fp-types — shared FS constants, type aliases + the dedup outcome vocabulary
 //!
-//! The single source of truth for what the FS binaries (`node-full`, `node-light`)
+//! The single source of truth for what the FS binaries
 //! previously duplicated with "must match" comments: the p2p **namespaces**, the multiplexed
 //! **channel ids**, and the shared **suite** type alias. Centralizing them here
 //! mirrors alto's `types/` crate (`NAMESPACE` + channel/epoch consts + aliases) and
@@ -16,8 +16,8 @@
 
 pub mod dedup;
 
-/// The authenticated-p2p handshake namespace for the whole FS mesh (DKG, Evaluate,
-/// directory, and the unified FS consensus data plane). Every peer — full or light — must
+/// The authenticated-p2p handshake namespace for the whole FS mesh (DKG, Evaluate
+/// and the unified FS consensus data plane). Every peer must
 /// use the identical value to authenticate into the mesh.
 pub const P2P_NAMESPACE: &[u8] = b"pso-fp-fs-p2p-v1";
 
@@ -28,9 +28,9 @@ pub const P2P_NAMESPACE: &[u8] = b"pso-fp-fs-p2p-v1";
 /// no-fleet freedom; the value is frozen at first production deployment.
 pub const FS_NAMESPACE: &[u8] = b"pso-fp-fs-v1";
 
-// ----- Multiplexed p2p channel ids (shared across the binaries; MUST match) -----
+// ----- Multiplexed p2p channel ids (MUST match on every node) -----
 //
-// The full registry: 8 contiguous ids, 0–7, constantinople-style. One DKG channel (the
+// The full registry: 7 ids, 0, 1 and 3–7. One DKG channel (the
 // boot/reshare split and its historical id gaps were erased in the Phase 6 fresh-genesis
 // renumber). Adding a channel is a hard-rule violation (§10.1): a new wire payload is a
 // new frame kind on an existing channel.
@@ -49,9 +49,7 @@ pub const FS_NAMESPACE: &[u8] = b"pso-fp-fs-v1";
 pub const DKG_CHANNEL: u64 = 0;
 /// OPRF `Evaluate` (gateway → nodes; the hot data-plane path).
 pub const EVAL_CHANNEL: u64 = 1;
-/// `GetEpoch` directory service — a light node fetches the finalized
-/// `(PK_e, committee incl. ed25519 keys, window, sharing)` record here.
-pub const DIRECTORY_CHANNEL: u64 = 2;
+// Id 2 is retired (the p2p directory); it stays unused so the ids below never move.
 /// Unified FS Simplex vote channel.
 pub const FS_VOTE_CHANNEL: u64 = 3;
 /// Unified FS Simplex certificate channel.
@@ -88,8 +86,6 @@ use std::num::NonZeroU32;
 pub const DKG_QUOTA_PER_S: NonZeroU32 = NonZeroU32::new(1_024).unwrap();
 /// OPRF `Evaluate` — the hot data plane.
 pub const EVAL_QUOTA_PER_S: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
-/// Occasional `GetEpoch` directory fetch.
-pub const DIRECTORY_QUOTA_PER_S: NonZeroU32 = NonZeroU32::new(128).unwrap();
 /// Simplex vote channel.
 pub const VOTE_QUOTA_PER_S: NonZeroU32 = NonZeroU32::new(128).unwrap();
 /// Simplex certificate channel.
@@ -145,8 +141,7 @@ pub type Suite = fp_core::PsoFpV1;
 // commonware storage/runtime subtree into this crate's cone, defeating the leaf-crate
 // purpose of hosting [`dedup`] here.
 
-/// Cooperative tokio worker threads for the FS binaries (shared by `node-full` and
-/// `node-light`). 4 (not the default 2): the always-on FS consensus engine's ~8 async loops
+/// Cooperative tokio worker threads for `node-full`. 4 (not the default 2): the always-on FS consensus engine's ~8 async loops
 /// must not starve the latency-sensitive OPRF gather + gRPC handler sharing this pool. NOT
 /// `available_parallelism` — that would oversubscribe against the process-wide rayon OPRF
 /// pool and the tokio blocking pool (where the CPU-bound BLS verifies run).

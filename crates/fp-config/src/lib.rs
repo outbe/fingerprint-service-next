@@ -1,11 +1,11 @@
 //! Shared, HOCON-parsed configuration for the FS binaries.
 //!
-//! Both binaries — `node-full` and `node-light` — share the bin crate's single
+//! `node-full` reads the bin crate's single
 //! top-level `Config` (`node { }` identity, `committee { }` timing, plus the sections
 //! defined here: `dedup { }`, `fingerprint { }`, `grpc { }`, `log { }`). Everything
 //! reusable (the dedup / FS-consensus knobs, the accepted financial-institution identifier schemes, the
 //! enclave check — `enclaves { }` and `l2 { }` — the gRPC listener, the log level) lives in this
-//! crate, and both binaries load via [`load`] (HOCON, not TOML).
+//! crate, and the node loads via [`load`] (HOCON, not TOML).
 
 use std::net::SocketAddr;
 
@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use fp_canonical::{SchemePolicy, DEFAULT_SCHEMES};
 
-/// The dedup + FS-consensus plane knobs (shared by both binaries).
+/// The dedup + FS-consensus plane knobs (shared cluster-wide).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DedupConfig {

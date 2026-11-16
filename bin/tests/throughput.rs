@@ -56,7 +56,6 @@ const TARGET_TX_PER_S: u64 = 100_000; // the goal: 100 batches/s × 1000 tx
 
 const OPTS: ClusterOpts = ClusterOpts {
     n: N,
-    light_nodes: 0,
     seed: SEED,
     genesis_secs: 0, // the gate sets the spawn instant (`common::now_secs`) per cluster
     base_port: BASE_PORT,

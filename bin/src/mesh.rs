@@ -1,17 +1,14 @@
-//! Deterministic identity + address + mesh derivation — the **single implementation** both
-//! binaries boot from.
+//! Deterministic identity + address + mesh derivation.
 //!
-//! Every process (each `node-full`, each `node-light`) derives the identical picture of the
-//! deployment from `(seed, n, light_nodes, base_port)` alone: the ed25519 identities (RNG
-//! draws `0..n` = node keys, `n..n+light` = light-node slots), the loopback addresses (node
-//! `i` → `base_port + i`, light `i` → `base_port + n + i`), and the full static mesh every
-//! peer tracks. Under `authenticated::lookup` a peer must be known on BOTH sides to
-//! authenticate, so the two binaries deriving this identically is a **correctness invariant** —
-//! which is why it is one function here rather than a hand-synced copy in each binary.
+//! Every `node-full` process derives the identical picture of the deployment from
+//! `(seed, n, base_port)` alone: the ed25519 identities (RNG draws `0..n`), the loopback
+//! addresses (node `i` → `base_port + i`), and the full static mesh every peer tracks. Under
+//! `authenticated::lookup` a peer must be known on BOTH sides to authenticate, so every
+//! process deriving this identically is a **correctness invariant**.
 //!
 //! **One host, one identity.** There is exactly one key and one address per host: a committee
 //! node's `Evaluate` plane and its gRPC front door are the same peer (see `fp_p2p::EvalActor`),
-//! so the port budget is `n + light`, not `2n + light`.
+//! so the port budget is `n`, not `2n`.
 //!
 //! # Two modes, one [`Resolved`]
 //!
@@ -65,74 +62,45 @@ use crate::keyfile;
 pub struct Mesh {
     /// Committee node private keys (RNG draws `0..n`) — `node-full` index `i` signs with `[i]`.
     pub node_keys: Vec<ed25519::PrivateKey>,
-    /// Light-node private keys (draws `n..n+light`) — `node-light` slot `i` signs with `[i]`.
-    pub light_keys: Vec<ed25519::PrivateKey>,
     /// Node public keys, index-aligned with `node_keys`.
     pub node_pks: Vec<PublicKey>,
-    /// Light-node public keys, index-aligned with `light_keys`.
-    pub light_pks: Vec<PublicKey>,
     /// Node p2p addresses (`base_port + i`).
     pub node_addrs: Vec<SocketAddr>,
-    /// Light-node p2p addresses (`base_port + n + i`).
-    pub light_addrs: Vec<SocketAddr>,
-    /// The full static mesh every peer tracks (nodes + light slots) — one entry per host.
+    /// The full static mesh every peer tracks — one entry per host.
     pub mesh: Map<PublicKey, Address>,
     /// The committee node set (sorted, deduped) — DKG participants / share-index order.
     pub node_set: Set<PublicKey>,
 }
 
 /// Derive the deployment [`Mesh`] from the shared config scalars. Deterministic: same inputs
-/// ⇒ byte-identical identities/mesh in every process (`light = 0` draws no light identities,
-/// so a committee with no light nodes has a mesh identical to before light slots existed).
-pub fn derive_mesh(seed: u64, n: usize, light: usize, base_port: u16) -> anyhow::Result<Mesh> {
+/// ⇒ byte-identical identities/mesh in every process.
+pub fn derive_mesh(seed: u64, n: usize, base_port: u16) -> anyhow::Result<Mesh> {
     let mut id_rng = StdRng::seed_from_u64(seed);
     let node_keys: Vec<ed25519::PrivateKey> = (0..n)
         .map(|_| ed25519::PrivateKey::random(&mut id_rng))
         .collect();
-    let light_keys: Vec<ed25519::PrivateKey> = (0..light)
-        .map(|_| ed25519::PrivateKey::random(&mut id_rng))
-        .collect();
     let node_pks: Vec<PublicKey> = node_keys.iter().map(|k| k.public_key()).collect();
-    let light_pks: Vec<PublicKey> = light_keys.iter().map(|k| k.public_key()).collect();
 
     let host = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let node_addrs: Vec<SocketAddr> = (0..n)
         .map(|i| SocketAddr::new(host, base_port + i as u16))
         .collect();
-    let light_addrs: Vec<SocketAddr> = (0..light)
-        .map(|i| SocketAddr::new(host, base_port + (n + i) as u16))
-        .collect();
 
-    let mut mesh: Vec<(PublicKey, Address)> = Vec::with_capacity(n + light);
-    for i in 0..n {
-        mesh.push((node_pks[i].clone(), Address::Symmetric(node_addrs[i])));
-    }
-    for i in 0..light {
-        mesh.push((light_pks[i].clone(), Address::Symmetric(light_addrs[i])));
-    }
+    let mesh: Vec<(PublicKey, Address)> = node_pks
+        .iter()
+        .cloned()
+        .zip(node_addrs.iter().map(|a| Address::Symmetric(*a)))
+        .collect();
     let mesh = Map::try_from(mesh).map_err(|e| anyhow::anyhow!("building peer mesh: {e:?}"))?;
     let node_set: Set<PublicKey> = Set::from_iter_dedup(node_pks.iter().cloned());
 
     Ok(Mesh {
         node_keys,
-        light_keys,
         node_pks,
-        light_pks,
         node_addrs,
-        light_addrs,
         mesh,
         node_set,
     })
-}
-
-/// Which binary this process is. It selects which of the derived identities is *this* host's,
-/// so the two binaries share one derivation and one resolver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    /// `node-full`: a committee member — signs the FS Simplex, holds a DKG share.
-    Full,
-    /// `node-light`: a storage-less host — in the mesh, but never in the committee.
-    Light,
 }
 
 /// The base timing/limits profile a host's p2p peer is built from.
@@ -206,8 +174,8 @@ impl Default for P2pTuning {
 /// How this host builds its `lookup::Config` — the p2p timing profile and IP posture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum P2pPolicy {
-    /// Seed mode: `lookup::Config::local` **verbatim**, exactly as both binaries have always
-    /// called it. The only policy [`resolve_seed`] produces.
+    /// Seed mode: `lookup::Config::local` **verbatim**, exactly as it has always been
+    /// called. The only policy [`resolve_seed`] produces.
     Local,
     /// Explicit mesh mode: a base profile plus the two IP-posture flags an operator sets,
     /// plus the config-governed [`P2pTuning`] values.
@@ -227,7 +195,7 @@ pub enum P2pPolicy {
 
 impl P2pPolicy {
     /// Build this host's `lookup::Config`. The [`P2pPolicy::Local`] arm is literally the call
-    /// both binaries made before this type existed, so seed mode is byte-identical.
+    /// made before this type existed, so seed mode is byte-identical.
     pub fn lookup_config(
         self,
         key: ed25519::PrivateKey,
@@ -288,8 +256,7 @@ pub struct Resolved {
     pub my_pk: PublicKey,
     /// Where this host's p2p listener binds.
     pub listen: SocketAddr,
-    /// The single tracked peer map: committee ∪ light. A peer must be tracked on BOTH sides to
-    /// authenticate, so a light host is in here too.
+    /// The single tracked peer map: the committee.
     pub mesh: Map<PublicKey, Address>,
     /// The committee, sorted — the FS Simplex participant set, the DKG dealer/player set, and
     /// the **share-index basis** (share index = a key's position in this set).
@@ -298,20 +265,18 @@ pub struct Resolved {
     /// Advisory (nothing dials it) but it must agree cluster-wide, because the N identical
     /// submissions dedup to one only if these bytes agree.
     pub endpoint_of: HashMap<PublicKey, String>,
-    /// Which committee member a light node fetches the epoch directory from.
-    pub directory_server: PublicKey,
     /// The p2p timing/IP posture this host's peer is built with.
     pub p2p: P2pPolicy,
 }
 
-/// **The one entry point both binaries boot from.** Turn a loaded [`Config`] into this host's
+/// **The one entry point the node boots from.** Turn a loaded [`Config`] into this host's
 /// [`Resolved`] picture, dispatching on [`Config::mode`] — the presence of `mesh { }` and nothing
 /// else.
 ///
 /// Every rejection happens here, at startup, before a socket is opened:
 /// [`Config::mode`] rejects a half-configured *document* (a
 /// seed-mode scalar beside a `mesh { }` block, or a missing one without it) and [`resolve_mesh`]
-/// rejects a half-configured *mesh* (a key that is not in this role's peer list, a duplicate peer,
+/// rejects a half-configured *mesh* (a key that is not in the peer list, a duplicate peer,
 /// an unparseable address). Nothing downstream can tell the two modes apart, so the share index,
 /// the tracked peer map and the published endpoint text mean exactly the same thing in both.
 ///
@@ -319,68 +284,37 @@ pub struct Resolved {
 /// a fingerprint of the resolved committee table ([`Resolved::committee_fingerprint`]). Nothing
 /// signs that table, so hosts that disagree still boot and then stall in a DKG that never
 /// completes; comparing this one field across two nodes' logs settles whether they agree.
-pub fn resolve(cfg: &Config, role: Role) -> anyhow::Result<Resolved> {
+pub fn resolve(cfg: &Config) -> anyhow::Result<Resolved> {
     let resolved = match cfg.mode()? {
-        // `node.index` is the seed-mode identity selector: this process's position in `0..size`
-        // (full) or `0..light_nodes` (light).
-        IdentityMode::Seed(s) => resolve_seed(
-            s.seed,
-            s.size,
-            s.light_nodes,
-            s.base_port,
-            cfg.node.index,
-            role,
-        )?,
+        // `node.index` is the seed-mode identity selector: this process's position in `0..size`.
+        IdentityMode::Seed(s) => resolve_seed(s.seed, s.size, s.base_port, cfg.node.index)?,
         // In mesh mode `node.index` is storage identity only — the identity comes from the key
         // file, and the share index from the sorted committee.
-        IdentityMode::Mesh(m) => resolve_mesh(m, role)?,
+        IdentityMode::Mesh(m) => resolve_mesh(m)?,
     };
     tracing::info!(
         committee_fp = %resolved.committee_fingerprint(),
         committee_n = resolved.node_set.len(),
-        mesh_fp = %resolved.mesh_fingerprint(),
-        mesh_n = resolved.mesh.len(),
         "resolved peer table — every host in one cluster MUST print the same committee_fp; a \
          differing one is a divergent peer list, which presents as a DKG that never completes",
     );
     Ok(resolved)
 }
 
-/// Resolve **seed mode**: derive the whole deployment from `(seed, n, light, base_port)` and
-/// pick out this host by `index` and `role`. A thin wrapper over the untouched [`derive_mesh`] —
+/// Resolve **seed mode**: derive the whole deployment from `(seed, n, base_port)` and
+/// pick out this host by `index`. A thin wrapper over the untouched [`derive_mesh`] —
 /// it adds no derivation of its own, so the seed-mode identity/port contract is exactly what
 /// `derive_mesh`'s golden test pins.
-pub fn resolve_seed(
-    seed: u64,
-    n: usize,
-    light: usize,
-    base_port: u16,
-    index: usize,
-    role: Role,
-) -> anyhow::Result<Resolved> {
-    let m = derive_mesh(seed, n, light, base_port)?;
-    let (my_key, my_pk, listen) = match role {
-        Role::Full => {
-            if index >= n {
-                anyhow::bail!("node.index {index} out of range for size {n}");
-            }
-            (
-                m.node_keys[index].clone(),
-                m.node_pks[index].clone(),
-                m.node_addrs[index],
-            )
-        }
-        Role::Light => {
-            if index >= light {
-                anyhow::bail!("node.index {index} out of range for light_nodes {light}");
-            }
-            (
-                m.light_keys[index].clone(),
-                m.light_pks[index].clone(),
-                m.light_addrs[index],
-            )
-        }
-    };
+pub fn resolve_seed(seed: u64, n: usize, base_port: u16, index: usize) -> anyhow::Result<Resolved> {
+    let m = derive_mesh(seed, n, base_port)?;
+    if index >= n {
+        anyhow::bail!("node.index {index} out of range for size {n}");
+    }
+    let (my_key, my_pk, listen) = (
+        m.node_keys[index].clone(),
+        m.node_pks[index].clone(),
+        m.node_addrs[index],
+    );
     // Committee members only — the `Finalize` directory is the committee. `addr.to_string()` is
     // the text seed mode has always published.
     let endpoint_of: HashMap<PublicKey, String> = m
@@ -389,11 +323,6 @@ pub fn resolve_seed(
         .cloned()
         .zip(m.node_addrs.iter().map(|a| a.to_string()))
         .collect();
-    let directory_server = m
-        .node_pks
-        .first()
-        .cloned()
-        .context("a committee needs at least one node")?;
     Ok(Resolved {
         my_key,
         my_pk,
@@ -401,35 +330,8 @@ pub fn resolve_seed(
         mesh: m.mesh,
         node_set: m.node_set,
         endpoint_of,
-        directory_server,
         p2p: P2pPolicy::Local,
     })
-}
-
-impl Role {
-    /// The peer list a host of this role must appear in.
-    const fn list_key(self) -> &'static str {
-        match self {
-            Self::Full => "mesh.committee_peers",
-            Self::Light => "mesh.light_peers",
-        }
-    }
-
-    /// The other role's peer list — named when a host is provisioned with the wrong key.
-    const fn other_list_key(self) -> &'static str {
-        match self {
-            Self::Full => "mesh.light_peers",
-            Self::Light => "mesh.committee_peers",
-        }
-    }
-
-    /// The binary that runs this role.
-    const fn binary(self) -> &'static str {
-        match self {
-            Self::Full => "node-full",
-            Self::Light => "node-light",
-        }
-    }
 }
 
 impl MeshProfile {
@@ -451,7 +353,7 @@ impl MeshProfile {
 /// One peer entry after parsing — the pieces the rest of the resolution needs, each still
 /// carrying the config path it came from so every later rejection can name it.
 struct ParsedPeer {
-    /// `mesh.committee_peers[i]` / `mesh.light_peers[i]`.
+    /// `mesh.committee_peers[i]`.
     field: String,
     /// The declared p2p identity.
     pk: PublicKey,
@@ -646,12 +548,11 @@ fn parse_peer(
 ///
 /// What it rejects, all naming the offending key: a committee smaller than `3f+1`; an
 /// unparseable key, address, egress or profile; a key that is well-formed hex but not a curve
-/// point; a duplicate public key or duplicate dial address anywhere across both lists; a DNS peer
+/// point; a duplicate public key or duplicate dial address; a DNS peer
 /// with no `egress` (unless `bypass_ip_check`); a non-global address under
-/// `allow_private_ips = false`; a `directory_server` that is not a committee member; a key file
-/// that is missing, group/other-readable or malformed; and — the load-bearing one — a key whose
-/// public half is absent from this role's peer list, or present in the other role's.
-pub fn resolve_mesh(cfg: &MeshConfig, role: Role) -> anyhow::Result<Resolved> {
+/// `allow_private_ips = false`; a key file that is missing, group/other-readable or malformed;
+/// and — the load-bearing one — a key whose public half is absent from the peer list.
+pub fn resolve_mesh(cfg: &MeshConfig) -> anyhow::Result<Resolved> {
     // --- shape and policy, before anything expensive ---
     if cfg.committee_peers.len() < 4 {
         anyhow::bail!(
@@ -684,13 +585,12 @@ pub fn resolve_mesh(cfg: &MeshConfig, role: Role) -> anyhow::Result<Resolved> {
     let listen: SocketAddr = cfg.listen.parse().map_err(|_| {
         anyhow::anyhow!(
             "mesh.listen = {:?} is not a socket address. It is BIND-only (`0.0.0.0:18100` is \
-             normal); what peers dial is this host's own entry in {}.",
+             normal); what peers dial is this host's own entry in mesh.committee_peers.",
             cfg.listen,
-            role.list_key()
         )
     })?;
 
-    // --- every peer, both lists ---
+    // --- every peer ---
     let parse_list = |peers: &[PeerConfig], key: &str| -> anyhow::Result<Vec<ParsedPeer>> {
         peers
             .iter()
@@ -706,20 +606,18 @@ pub fn resolve_mesh(cfg: &MeshConfig, role: Role) -> anyhow::Result<Resolved> {
             .collect()
     };
     let committee = parse_list(&cfg.committee_peers, "mesh.committee_peers")?;
-    let light = parse_list(&cfg.light_peers, "mesh.light_peers")?;
-    let all: Vec<&ParsedPeer> = committee.iter().chain(light.iter()).collect();
 
     // --- one host, one identity, one address ---
     // A duplicate key would make two hosts indistinguishable; `Map::try_from` below would catch
     // it, but only as "duplicate key" with no idea which. Upstream additionally names asserting
     // uniqueness of the ingress socket at registration as THE application-side mitigation for the
     // documented IP-poisoning class, so a duplicate ADDRESS is rejected too.
-    for (i, a) in all.iter().enumerate() {
-        for b in &all[..i] {
+    for (i, a) in committee.iter().enumerate() {
+        for b in &committee[..i] {
             if a.pk == b.pk {
                 anyhow::bail!(
                     "{}.public_key {} is already listed at {}.public_key — every host appears \
-                     exactly once across mesh.committee_peers and mesh.light_peers",
+                     exactly once in mesh.committee_peers",
                     a.field,
                     a.pk,
                     b.field,
@@ -738,57 +636,25 @@ pub fn resolve_mesh(cfg: &MeshConfig, role: Role) -> anyhow::Result<Resolved> {
         }
     }
 
-    // --- the directory server (a committee member, by public key) ---
-    let directory_server = match &cfg.directory_server {
-        Some(text) => {
-            let pk = parse_public_key(text, "mesh.directory_server")?;
-            if !committee.iter().any(|p| p.pk == pk) {
-                anyhow::bail!(
-                    "mesh.directory_server {pk} is not in mesh.committee_peers — a light node \
-                     fetches the epoch directory from a committee member"
-                );
-            }
-            pk
-        }
-        // Deterministic everywhere, because the list is byte-identical everywhere.
-        None => committee[0].pk.clone(),
-    };
-
     // --- THIS host: the one secret it holds, and where it must appear ---
     let key_path = Path::new(&cfg.private_key_file);
     let my_key = keyfile::read_private_key(key_path)
         .with_context(|| format!("mesh.private_key_file = {:?}", cfg.private_key_file))?;
     let my_pk = my_key.public_key();
-    let (mine, theirs) = match role {
-        Role::Full => (&committee, &light),
-        Role::Light => (&light, &committee),
-    };
-    if !mine.iter().any(|p| p.pk == my_pk) {
+    if !committee.iter().any(|p| p.pk == my_pk) {
         // Safe to print the public half: `PrivateKey`'s Debug/Display are `[REDACTED]`, and this
         // is exactly the value the operator needs in order to fix the config.
-        if theirs.iter().any(|p| p.pk == my_pk) {
-            anyhow::bail!(
-                "the key in {} has public key {my_pk}, which is listed in {}, not {} — {} needs a \
-                 {} key. Run the other binary with this config, or provision the right key.",
-                cfg.private_key_file,
-                role.other_list_key(),
-                role.list_key(),
-                role.binary(),
-                role.list_key(),
-            );
-        }
         anyhow::bail!(
-            "the key in {} has public key {my_pk}, which is not in {}. Every host's own entry \
-             must be listed there, with its externally reachable address (not mesh.listen) — \
-             peers dial that entry, and the gen-0 epoch directory publishes it.",
+            "the key in {} has public key {my_pk}, which is not in mesh.committee_peers. Every \
+             host's own entry must be listed there, with its externally reachable address (not \
+             mesh.listen) — peers dial that entry, and the gen-0 epoch directory publishes it.",
             cfg.private_key_file,
-            role.list_key(),
         );
     }
 
     // A loopback bind with routable peers is legal (a reverse proxy or an SSH tunnel could sit in
     // front) but it is far more often a copy-paste of the devnet template, so say so once.
-    if listen.ip().is_loopback() && all.iter().any(|p| !is_loopback_ingress(&p.ingress)) {
+    if listen.ip().is_loopback() && committee.iter().any(|p| !is_loopback_ingress(&p.ingress)) {
         tracing::warn!(
             listen = %listen,
             "mesh.listen is a loopback address while peers are declared at non-loopback \
@@ -797,10 +663,9 @@ pub fn resolve_mesh(cfg: &MeshConfig, role: Role) -> anyhow::Result<Resolved> {
     }
 
     // --- the two collections every consumer downstream reads ---
-    // Committee ∪ light: one tracked map, because a peer that is not tracked can neither dial
-    // nor be dialed. This host's own entry is in it and is inert — upstream pre-inserts a
+    // One tracked map. This host's own entry is in it and is inert — upstream pre-inserts a
     // `Record::myself()` that is never dialed, accepted or blocked.
-    let mesh: Vec<(PublicKey, Address)> = all
+    let mesh: Vec<(PublicKey, Address)> = committee
         .iter()
         .map(|p| (p.pk.clone(), p.address.clone()))
         .collect();
@@ -822,7 +687,6 @@ pub fn resolve_mesh(cfg: &MeshConfig, role: Role) -> anyhow::Result<Resolved> {
         mesh,
         node_set,
         endpoint_of,
-        directory_server,
         p2p: P2pPolicy::Mesh {
             profile,
             allow_private_ips: cfg.allow_private_ips,
@@ -847,14 +711,6 @@ impl Resolved {
                 .iter()
                 .filter_map(|pk| self.mesh.get_value(pk).map(|a| (pk, a))),
         )
-    }
-
-    /// The same fingerprint over the WHOLE tracked mesh (committee ∪ light). A light host that
-    /// is mis-declared authenticates with nobody in exactly the same silent way; it just does
-    /// not stall the DKG, so it is reported separately rather than folded into the committee
-    /// value.
-    pub fn mesh_fingerprint(&self) -> String {
-        peer_table_fingerprint(self.mesh.iter_pairs())
     }
 }
 
@@ -928,25 +784,20 @@ mod tests {
     fn derive_mesh_pins_the_identity_and_port_contract() {
         const SEED: u64 = 42;
         const N: usize = 4;
-        const LIGHT: usize = 2;
         const BASE: u16 = 30000;
-        let m = derive_mesh(SEED, N, LIGHT, BASE).expect("derive");
+        let m = derive_mesh(SEED, N, BASE).expect("derive");
 
         // One identity per host, and nothing else in the mesh.
         assert_eq!(m.node_keys.len(), N);
-        assert_eq!(m.light_keys.len(), LIGHT);
         assert_eq!(
             m.mesh.len(),
-            N + LIGHT,
+            N,
             "the mesh must hold exactly one entry per host"
         );
 
-        // Ports: node i → base+i, light slot i → base+n+i. Contiguous, no 2n gap.
+        // Ports: node i → base+i.
         for i in 0..N {
             assert_eq!(m.node_addrs[i].port(), BASE + i as u16);
-        }
-        for i in 0..LIGHT {
-            assert_eq!(m.light_addrs[i].port(), BASE + (N + i) as u16);
         }
 
         // Every host is in the mesh at exactly its derived address.
@@ -956,18 +807,12 @@ mod tests {
                 Some(&Address::Symmetric(m.node_addrs[i]))
             );
         }
-        for i in 0..LIGHT {
-            assert_eq!(
-                m.mesh.get_value(&m.light_pks[i]),
-                Some(&Address::Symmetric(m.light_addrs[i]))
-            );
-        }
 
         // All identities distinct (a collision would make two hosts unaddressable).
-        let mut all: Vec<&PublicKey> = m.node_pks.iter().chain(m.light_pks.iter()).collect();
+        let mut all: Vec<&PublicKey> = m.node_pks.iter().collect();
         all.sort();
         all.dedup();
-        assert_eq!(all.len(), N + LIGHT, "derived pubkeys are not all distinct");
+        assert_eq!(all.len(), N, "derived pubkeys are not all distinct");
 
         // `node_set` is the committee in sorted order — share index i is a node's position in
         // it, so this ordering is what every process's `members` list agrees on.
@@ -975,40 +820,26 @@ mod tests {
         sorted.sort();
         assert_eq!(m.node_set.iter().cloned().collect::<Vec<_>>(), sorted);
 
-        // Goldens for SEED = 42. `light_pks[0]` is drawn at index N (immediately after the node
-        // keys): if a second per-host identity ever creeps back into the draw order, this is
-        // the assertion that catches it.
+        // Goldens for SEED = 42: the first and the last draw, so an extra draw per host
+        // cannot slip in between.
         assert_eq!(hex::encode(m.node_pks[0].as_ref()), NODE0_PK_SEED42);
-        assert_eq!(hex::encode(m.light_pks[0].as_ref()), LIGHT0_PK_SEED42);
-    }
-
-    /// `light = 0` derives no light identities, so the mesh is exactly the committee.
-    #[test]
-    fn derive_mesh_without_light_nodes_is_the_committee_alone() {
-        let m = derive_mesh(42, 4, 0, 30000).expect("derive");
-        assert!(m.light_keys.is_empty());
-        assert!(m.light_addrs.is_empty());
-        assert_eq!(m.mesh.len(), 4);
-        // The node identities are unaffected by `light` — the node draws come first.
-        let with_light = derive_mesh(42, 4, 2, 30000).expect("derive");
-        assert_eq!(m.node_pks, with_light.node_pks);
+        assert_eq!(hex::encode(m.node_pks[N - 1].as_ref()), NODE3_PK_SEED42);
     }
 
     /// `resolve_seed` must be a pure re-projection of `derive_mesh` — it is the seam every
     /// later addressing mode plugs into, so if it ever drifts from the derivation the golden
-    /// test above pins, seed mode has silently changed. Checks BOTH roles' identity selection,
+    /// test above pins, seed mode has silently changed. Checks the identity selection,
     /// the shared cluster-wide fields, and that the published endpoint text is still
     /// `addr.to_string()` (the bytes the N gen-0 `Finalize` submissions dedup on).
     #[test]
     fn resolve_seed_reprojects_derive_mesh_exactly() {
         const SEED: u64 = 42;
         const N: usize = 4;
-        const LIGHT: usize = 2;
         const BASE: u16 = 30000;
-        let m = derive_mesh(SEED, N, LIGHT, BASE).expect("derive");
+        let m = derive_mesh(SEED, N, BASE).expect("derive");
 
         for i in 0..N {
-            let r = resolve_seed(SEED, N, LIGHT, BASE, i, Role::Full).expect("resolve full");
+            let r = resolve_seed(SEED, N, BASE, i).expect("resolve full");
             assert_eq!(
                 r.my_pk, m.node_pks[i],
                 "node {i} resolved the wrong identity"
@@ -1025,10 +856,6 @@ mod tests {
             // Cluster-wide fields are identical for every host.
             assert_eq!(r.mesh, m.mesh);
             assert_eq!(r.node_set, m.node_set);
-            assert_eq!(
-                r.directory_server, m.node_pks[0],
-                "seed mode's directory server is node 0"
-            );
             assert_eq!(
                 r.p2p,
                 P2pPolicy::Local,
@@ -1048,45 +875,25 @@ mod tests {
                 );
             }
         }
-        for i in 0..LIGHT {
-            let r = resolve_seed(SEED, N, LIGHT, BASE, i, Role::Light).expect("resolve light");
-            assert_eq!(
-                r.my_pk, m.light_pks[i],
-                "light slot {i} resolved the wrong identity"
-            );
-            assert_eq!(
-                r.listen, m.light_addrs[i],
-                "light slot {i} resolved the wrong address"
-            );
-            assert_eq!(r.mesh, m.mesh, "a light host tracks the same one mesh");
-            assert_eq!(r.directory_server, m.node_pks[0]);
-        }
     }
 
     /// An out-of-range index is an error naming the offending config key, never a panic on a
     /// slice index.
     #[test]
     fn resolve_seed_rejects_an_out_of_range_index() {
-        let Err(full) = resolve_seed(42, 4, 2, 30000, 4, Role::Full) else {
+        let Err(full) = resolve_seed(42, 4, 30000, 4) else {
             panic!("index 4 is out of range for a committee of 4");
         };
         assert!(
             full.to_string().contains("node.index"),
             "error should name the key, got: {full}"
         );
-        let Err(light) = resolve_seed(42, 4, 2, 30000, 2, Role::Light) else {
-            panic!("light slot 2 is out of range for light_nodes = 2");
-        };
-        assert!(
-            light.to_string().contains("light_nodes"),
-            "error should name the bound, got: {light}"
-        );
     }
 
     const NODE0_PK_SEED42: &str =
         "9bdb607f02802cdd126290cfa1e025e4c13bbdbb347a70edeace584159303454";
-    const LIGHT0_PK_SEED42: &str =
-        "15af09cb0da1f3d47f9993db45102e1f8ea2d93d90c4ca33efe255ed28f9abc2";
+    const NODE3_PK_SEED42: &str =
+        "c59b7e01840352a3e491559c212a509e5a394f76932979de0e2d7061cd8c5802";
 
     // ================================ mesh mode =================================
 
@@ -1133,10 +940,6 @@ mod tests {
             committee_peers: (0..m.node_pks.len())
                 .map(|i| peer(&m.node_pks[i], &m.node_addrs[i].to_string()))
                 .collect(),
-            light_peers: (0..m.light_pks.len())
-                .map(|i| peer(&m.light_pks[i], &m.light_addrs[i].to_string()))
-                .collect(),
-            directory_server: None,
             profile: "local".into(),
             allow_private_ips: true,
             bypass_ip_check: false,
@@ -1149,21 +952,20 @@ mod tests {
     /// **The equivalence proof.** An explicit peer list that declares exactly what seed mode
     /// derives must resolve to exactly what seed mode resolves: same tracked mesh, same committee
     /// set in the same sorted order (so no share index is renumbered), same published endpoint
-    /// text (the bytes the N gen-0 `Finalize` submissions dedup on), same directory server. Only
+    /// text (the bytes the N gen-0 `Finalize` submissions dedup on). Only
     /// the p2p policy differs, because that is the one thing mesh mode exists to let an operator
     /// choose.
     #[test]
     fn an_explicit_mesh_resolves_to_the_same_shape_as_seed_mode() {
         const SEED: u64 = 42;
         const N: usize = 4;
-        const LIGHT: usize = 2;
         const BASE: u16 = 30000;
-        let m = derive_mesh(SEED, N, LIGHT, BASE).expect("derive");
+        let m = derive_mesh(SEED, N, BASE).expect("derive");
         let dir = scratch("equivalence");
         let cfg = loopback_mesh(&m, key_file(&dir, &m.node_keys[1]));
 
-        let seed = resolve_seed(SEED, N, LIGHT, BASE, 1, Role::Full).expect("seed");
-        let mesh = resolve_mesh(&cfg, Role::Full).expect("mesh");
+        let seed = resolve_seed(SEED, N, BASE, 1).expect("seed");
+        let mesh = resolve_mesh(&cfg).expect("mesh");
 
         assert_eq!(
             mesh.my_pk, seed.my_pk,
@@ -1175,11 +977,7 @@ mod tests {
             mesh.mesh, seed.mesh,
             "same tracked peer map, entry for entry"
         );
-        assert_eq!(
-            mesh.mesh.len(),
-            N + LIGHT,
-            "one entry per host, committee ∪ light"
-        );
+        assert_eq!(mesh.mesh.len(), N, "one entry per host");
         assert_eq!(
             mesh.node_set, seed.node_set,
             "same committee, same SORTED share-index order"
@@ -1188,7 +986,6 @@ mod tests {
             mesh.endpoint_of, seed.endpoint_of,
             "same published endpoint bytes"
         );
-        assert_eq!(mesh.directory_server, seed.directory_server);
         assert_eq!(
             mesh.p2p,
             P2pPolicy::Mesh {
@@ -1199,23 +996,7 @@ mod tests {
             },
         );
 
-        // The light host resolves the same cluster-wide picture from the same block.
-        let light_dir = scratch("equivalence-light");
-        let mut light_cfg = cfg.clone();
-        light_cfg.private_key_file = key_file(&light_dir, &m.light_keys[0]);
-        light_cfg.listen = m.light_addrs[0].to_string();
-        let light = resolve_mesh(&light_cfg, Role::Light).expect("mesh light");
-        let light_seed = resolve_seed(SEED, N, LIGHT, BASE, 0, Role::Light).expect("seed light");
-        assert_eq!(light.my_pk, light_seed.my_pk);
-        assert_eq!(light.listen, light_seed.listen);
-        assert_eq!(
-            light.mesh, light_seed.mesh,
-            "a light host tracks the same one mesh"
-        );
-        assert_eq!(light.directory_server, light_seed.directory_server);
-
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&light_dir);
     }
 
     /// The whole chain an operator actually exercises: HOCON text → [`crate::config::Config`] →
@@ -1226,7 +1007,7 @@ mod tests {
     fn a_hocon_document_resolves_end_to_end() {
         use crate::config::{Config, IdentityMode};
 
-        let m = derive_mesh(42, 4, 1, 30000).expect("derive");
+        let m = derive_mesh(42, 4, 30000).expect("derive");
         let dir = scratch("hocon");
         let key_file = key_file(&dir, &m.node_keys[2]);
         let peers = |pks: &[PublicKey], addrs: &[SocketAddr]| -> String {
@@ -1242,7 +1023,6 @@ mod tests {
                listen = \"{}\"\n  \
                private_key_file = \"{key_file}\"\n  \
                committee_peers = [\n    {}\n  ]\n  \
-               light_peers = [\n    {}\n  ]\n  \
                profile = \"local\"\n  \
                allow_private_ips = true\n  \
                handshakes_per_ip_per_sec = 16\n  \
@@ -1252,14 +1032,13 @@ mod tests {
              grpc {{ listen = \"127.0.0.1:53000\" }}\n",
             m.node_addrs[2],
             peers(&m.node_pks, &m.node_addrs),
-            peers(&m.light_pks, &m.light_addrs),
         );
 
         let cfg: Config = fp_config::load_str(&src).expect("the document parses");
         let IdentityMode::Mesh(mesh_cfg) = cfg.mode().expect("mode") else {
             panic!("a `mesh {{ }}` section selects mesh mode");
         };
-        let r = resolve_mesh(mesh_cfg, Role::Full).expect("resolve");
+        let r = resolve_mesh(mesh_cfg).expect("resolve");
         assert_eq!(
             r.my_pk, m.node_pks[2],
             "the key file, not node.index, chose the identity"
@@ -1270,7 +1049,6 @@ mod tests {
             "the tracked map matches the derivation it transcribes"
         );
         assert_eq!(r.node_set, m.node_set);
-        assert_eq!(r.directory_server, m.node_pks[0]);
         // The tuning keys spelled in HOCON above landed as the resolved overrides.
         assert_eq!(
             r.p2p,
@@ -1288,7 +1066,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// [`resolve`] is what both binaries call, so the dispatch itself needs pinning: a document
+    /// [`resolve`] is what the node calls, so the dispatch itself needs pinning: a document
     /// with no `mesh { }` must reach `resolve_seed` with `node.index` as the identity selector,
     /// one with `mesh { }` must reach `resolve_mesh` with the KEY FILE as the identity selector,
     /// and a half-configured document must be rejected on this path too (a binary that only ever
@@ -1298,12 +1076,11 @@ mod tests {
         use crate::config::Config;
 
         // --- seed mode: no `mesh { }`, identity selected by `node.index`. ---
-        let seed_src = "node { seed = 42, size = 4, index = 1, base_port = 30000, \
-                        light_nodes = 2 }\n\
+        let seed_src = "node { seed = 42, size = 4, index = 1, base_port = 30000 }\n\
                         grpc { listen = \"127.0.0.1:53000\" }\n";
         let cfg: Config = fp_config::load_str(seed_src).expect("seed document parses");
-        let got = resolve(&cfg, Role::Full).expect("seed dispatch");
-        let want = resolve_seed(42, 4, 2, 30000, 1, Role::Full).expect("resolve_seed");
+        let got = resolve(&cfg).expect("seed dispatch");
+        let want = resolve_seed(42, 4, 30000, 1).expect("resolve_seed");
         assert_eq!(
             got.my_pk, want.my_pk,
             "seed mode still selects the identity by node.index"
@@ -1317,14 +1094,9 @@ mod tests {
             P2pPolicy::Local,
             "seed mode keeps upstream's local profile"
         );
-        // The light role goes through the same dispatch and picks the light SLOT `node.index`.
-        let light = resolve(&cfg, Role::Light).expect("seed dispatch, light");
-        let want_light = resolve_seed(42, 4, 2, 30000, 1, Role::Light).expect("resolve_seed light");
-        assert_eq!(light.my_pk, want_light.my_pk);
-        assert_eq!(light.listen, want_light.listen);
 
         // --- mesh mode: `mesh { }` present, identity selected by the KEY FILE, not node.index. ---
-        let m = derive_mesh(42, 4, 0, 30000).expect("derive");
+        let m = derive_mesh(42, 4, 30000).expect("derive");
         let dir = scratch("dispatch");
         let key_file = key_file(&dir, &m.node_keys[2]);
         let peer_lines = (0..4)
@@ -1347,7 +1119,7 @@ mod tests {
             m.node_addrs[2],
         );
         let cfg: Config = fp_config::load_str(&mesh_src).expect("mesh document parses");
-        let got = resolve(&cfg, Role::Full).expect("mesh dispatch");
+        let got = resolve(&cfg).expect("mesh dispatch");
         assert_eq!(
             got.my_pk, m.node_pks[2],
             "the key file, not node.index, chose the identity"
@@ -1371,7 +1143,7 @@ mod tests {
         let half: Config =
             fp_config::load_str(&mesh_src.replace("index = 0", "index = 0, seed = 42"))
                 .expect("it still parses — serde cannot express the exclusion");
-        let Err(e) = resolve(&half, Role::Full) else {
+        let Err(e) = resolve(&half) else {
             panic!("a seed scalar beside `mesh {{ }}` must be rejected on the resolve path too")
         };
         assert!(
@@ -1385,23 +1157,20 @@ mod tests {
     /// position of a key, so reversing the list renumbers nothing.
     #[test]
     fn the_declared_peer_order_does_not_renumber_the_committee() {
-        let m = derive_mesh(42, 4, 0, 30000).expect("derive");
+        let m = derive_mesh(42, 4, 30000).expect("derive");
         let dir = scratch("order");
         let cfg = loopback_mesh(&m, key_file(&dir, &m.node_keys[1]));
         let mut reversed = cfg.clone();
         reversed.committee_peers.reverse();
 
-        let a = resolve_mesh(&cfg, Role::Full).expect("declared order");
-        let b = resolve_mesh(&reversed, Role::Full).expect("reversed order");
+        let a = resolve_mesh(&cfg).expect("declared order");
+        let b = resolve_mesh(&reversed).expect("reversed order");
         assert_eq!(
             a.node_set, b.node_set,
             "share-index order is sorted, not declared"
         );
         assert_eq!(a.mesh, b.mesh);
         assert_eq!(a.endpoint_of, b.endpoint_of);
-        // The directory server DOES follow the list, which is why the list must be byte-identical
-        // cluster-wide (or `mesh.directory_server` set explicitly).
-        assert_ne!(a.directory_server, b.directory_server);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1413,7 +1182,7 @@ mod tests {
     /// changes it.
     #[test]
     fn the_fingerprint_is_stable_and_sensitive() {
-        let m = derive_mesh(42, 4, 2, 30000).expect("derive");
+        let m = derive_mesh(42, 4, 30000).expect("derive");
         let dir_a = scratch("fp-a");
         let dir_b = scratch("fp-b");
 
@@ -1422,20 +1191,18 @@ mod tests {
         let a_cfg = loopback_mesh(&m, key_file(&dir_a, &m.node_keys[1]));
         let mut b_cfg = loopback_mesh(&m, key_file(&dir_b, &m.node_keys[3]));
         b_cfg.committee_peers.reverse();
-        b_cfg.light_peers.reverse();
         b_cfg.listen = m.node_addrs[3].to_string();
-        let a = resolve_mesh(&a_cfg, Role::Full).expect("host a");
-        let b = resolve_mesh(&b_cfg, Role::Full).expect("host b");
+        let a = resolve_mesh(&a_cfg).expect("host a");
+        let b = resolve_mesh(&b_cfg).expect("host b");
         assert_eq!(
             a.committee_fingerprint(),
             b.committee_fingerprint(),
             "one committee declared in two orders on two hosts is ONE table"
         );
-        assert_eq!(a.mesh_fingerprint(), b.mesh_fingerprint());
 
         // A seed-mode process derives that same committee, so it prints the same value: the
         // fingerprint describes the resolved table, not the file it came from.
-        let seeded = resolve_seed(42, 4, 2, 30000, 0, Role::Full).expect("seed");
+        let seeded = resolve_seed(42, 4, 30000, 0).expect("seed");
         assert_eq!(seeded.committee_fingerprint(), a.committee_fingerprint());
 
         // Normalisation, both cases that are the same table written two ways: an explicit
@@ -1443,7 +1210,7 @@ mod tests {
         // resolution is case-insensitive.
         let mut written_differently = a_cfg.clone();
         written_differently.committee_peers[0].egress = Some("127.0.0.1".into());
-        let r = resolve_mesh(&written_differently, Role::Full).expect("resolve");
+        let r = resolve_mesh(&written_differently).expect("resolve");
         assert_eq!(
             r.committee_fingerprint(),
             a.committee_fingerprint(),
@@ -1454,19 +1221,13 @@ mod tests {
         let mut upper = lower.clone();
         upper.committee_peers[2] = peer_with_egress(&m.node_pks[2], "FP-NODE-2:30002", "127.0.0.1");
         assert_eq!(
-            resolve_mesh(&lower, Role::Full)
-                .expect("lower")
-                .committee_fingerprint(),
-            resolve_mesh(&upper, Role::Full)
-                .expect("upper")
-                .committee_fingerprint(),
+            resolve_mesh(&lower).expect("lower").committee_fingerprint(),
+            resolve_mesh(&upper).expect("upper").committee_fingerprint(),
             "hostname case is not a difference DNS can see"
         );
         // …and that DNS table is genuinely a different one from the all-IP table.
         assert_ne!(
-            resolve_mesh(&lower, Role::Full)
-                .expect("lower")
-                .committee_fingerprint(),
+            resolve_mesh(&lower).expect("lower").committee_fingerprint(),
             a.committee_fingerprint(),
         );
 
@@ -1474,16 +1235,16 @@ mod tests {
         let mut moved = a_cfg.clone(); // a peer dialed at the wrong address
         moved.committee_peers[2].address = m.node_addrs[2].to_string().replace(":30002", ":30099");
         assert_ne!(
-            resolve_mesh(&moved, Role::Full)
+            resolve_mesh(&moved)
                 .expect("resolve")
                 .committee_fingerprint(),
             a.committee_fingerprint(),
         );
         let mut wrong_key = a_cfg.clone(); // a peer with a stale/other identity
         wrong_key.committee_peers[2].public_key =
-            hex::encode(derive_mesh(7, 4, 0, 30000).unwrap().node_pks[0].as_ref());
+            hex::encode(derive_mesh(7, 4, 30000).unwrap().node_pks[0].as_ref());
         assert_ne!(
-            resolve_mesh(&wrong_key, Role::Full)
+            resolve_mesh(&wrong_key)
                 .expect("resolve")
                 .committee_fingerprint(),
             a.committee_fingerprint(),
@@ -1491,7 +1252,7 @@ mod tests {
         let mut wrong_egress = a_cfg.clone(); // inbound filtered on the wrong source IP
         wrong_egress.committee_peers[2].egress = Some("127.0.0.2".into());
         assert_ne!(
-            resolve_mesh(&wrong_egress, Role::Full)
+            resolve_mesh(&wrong_egress)
                 .expect("resolve")
                 .committee_fingerprint(),
             a.committee_fingerprint(),
@@ -1499,24 +1260,16 @@ mod tests {
         let mut short = a_cfg.clone(); // a host missing from one node's list entirely
         short.committee_peers.remove(2);
         // (still 4 hosts, so the `3f+1` floor does not reject it first)
-        short
-            .committee_peers
-            .push(peer(&m.light_pks[0], &m.light_addrs[0].to_string()));
-        short.light_peers.remove(0);
+        short.committee_peers.push(peer(
+            &derive_mesh(7, 4, 30000).unwrap().node_pks[1],
+            "127.0.0.1:30004",
+        ));
         assert_ne!(
-            resolve_mesh(&short, Role::Full)
+            resolve_mesh(&short)
                 .expect("resolve")
                 .committee_fingerprint(),
             a.committee_fingerprint(),
         );
-
-        // The light half is tracked separately: it cannot stall a DKG, so it moves `mesh_fp`
-        // without moving `committee_fp`.
-        let mut no_light = a_cfg.clone();
-        no_light.light_peers.clear();
-        let r = resolve_mesh(&no_light, Role::Full).expect("resolve");
-        assert_eq!(r.committee_fingerprint(), a.committee_fingerprint());
-        assert_ne!(r.mesh_fingerprint(), a.mesh_fingerprint());
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
@@ -1525,7 +1278,7 @@ mod tests {
     /// All four `Address` cases, and why each is the only representable one.
     #[test]
     fn the_four_address_cases_map_as_documented() {
-        let m = derive_mesh(7, 4, 0, 30000).expect("derive");
+        let m = derive_mesh(7, 4, 30000).expect("derive");
         let pks = &m.node_pks;
         let dir = scratch("addresses");
         let cfg = MeshConfig {
@@ -1540,8 +1293,6 @@ mod tests {
                 peer_with_egress(&pks[2], "fp2.example.net:18100", "8.8.8.12"),
                 peer(&pks[3], "8.8.8.13:18100"),
             ],
-            light_peers: vec![],
-            directory_server: None,
             profile: "recommended".into(),
             allow_private_ips: false,
             bypass_ip_check: false,
@@ -1549,7 +1300,7 @@ mod tests {
             handshakes_per_subnet_per_sec: P2pTuning::DEFAULT_HANDSHAKES_PER_SUBNET_PER_SEC,
             peer_connection_cooldown_secs: P2pTuning::DEFAULT_PEER_CONNECTION_COOLDOWN_SECS,
         };
-        let r = resolve_mesh(&cfg, Role::Full).expect("resolve");
+        let r = resolve_mesh(&cfg).expect("resolve");
 
         assert_eq!(
             r.mesh.get_value(&pks[0]),
@@ -1593,7 +1344,7 @@ mod tests {
         // the never-read egress is synthesised.
         let mut no_egress = cfg.clone();
         no_egress.committee_peers[2].egress = None;
-        let Err(e) = resolve_mesh(&no_egress, Role::Full) else {
+        let Err(e) = resolve_mesh(&no_egress) else {
             panic!("a DNS peer with no egress must be rejected")
         };
         let msg = e.to_string();
@@ -1602,7 +1353,7 @@ mod tests {
 
         let mut bypass = no_egress.clone();
         bypass.bypass_ip_check = true;
-        let r = resolve_mesh(&bypass, Role::Full).expect("bypass allows a DNS peer with no egress");
+        let r = resolve_mesh(&bypass).expect("bypass allows a DNS peer with no egress");
         assert_eq!(
             r.mesh.get_value(&pks[2]),
             Some(&Address::Asymmetric {
@@ -1622,7 +1373,7 @@ mod tests {
     /// while every non-governed profile value stays the profile's own.
     #[test]
     fn p2p_tuning_governs_exactly_its_three_values() {
-        let m = derive_mesh(7, 1, 0, 30000).expect("derive");
+        let m = derive_mesh(7, 1, 30000).expect("derive");
         let key = || m.node_keys[0].clone();
         let listen: SocketAddr = "0.0.0.0:18100".parse().unwrap();
         let build = |profile: MeshProfile, tuning: P2pTuning| {
@@ -1684,7 +1435,7 @@ mod tests {
     /// the key, instead of surfacing as a silently-dead mesh.
     #[test]
     fn a_zero_handshake_rate_is_rejected_by_name() {
-        let m = derive_mesh(42, 4, 0, 30000).expect("derive");
+        let m = derive_mesh(42, 4, 30000).expect("derive");
         let dir = scratch("zero-rate");
         let cfg = loopback_mesh(&m, key_file(&dir, &m.node_keys[1]));
         for key in ["handshakes_per_ip_per_sec", "handshakes_per_subnet_per_sec"] {
@@ -1693,7 +1444,7 @@ mod tests {
                 "handshakes_per_ip_per_sec" => zeroed.handshakes_per_ip_per_sec = 0,
                 _ => zeroed.handshakes_per_subnet_per_sec = 0,
             }
-            let Err(e) = resolve_mesh(&zeroed, Role::Full) else {
+            let Err(e) = resolve_mesh(&zeroed) else {
                 panic!("mesh.{key} = 0 must be rejected")
             };
             let msg = e.to_string();
@@ -1721,7 +1472,7 @@ mod tests {
     /// case asserts the rejection names the offending key.
     #[test]
     fn every_half_configured_mesh_is_rejected_by_name() {
-        let m = derive_mesh(42, 4, 1, 30000).expect("derive");
+        let m = derive_mesh(42, 4, 30000).expect("derive");
         let dir = scratch("matrix");
         let base = loopback_mesh(&m, key_file(&dir, &m.node_keys[1]));
 
@@ -1771,13 +1522,6 @@ mod tests {
                 ],
             ),
             (
-                "a key listed in BOTH the committee and the light list",
-                Box::new(|c: &mut MeshConfig| {
-                    c.light_peers[0].public_key = c.committee_peers[0].public_key.clone();
-                }),
-                vec!["mesh.light_peers[0].public_key", "mesh.committee_peers[0]"],
-            ),
-            (
                 "two hosts sharing one dial address",
                 Box::new(|c: &mut MeshConfig| {
                     c.committee_peers[3].address = c.committee_peers[0].address.clone();
@@ -1825,13 +1569,6 @@ mod tests {
                 vec!["mesh.listen"],
             ),
             (
-                "a directory server that is not a committee member",
-                Box::new(|c: &mut MeshConfig| {
-                    c.directory_server = Some(c.light_peers[0].public_key.clone());
-                }),
-                vec!["mesh.directory_server", "mesh.committee_peers"],
-            ),
-            (
                 "loopback peers with allow_private_ips off",
                 Box::new(|c: &mut MeshConfig| c.allow_private_ips = false),
                 vec!["mesh.allow_private_ips", "mesh.committee_peers[0].address"],
@@ -1846,7 +1583,7 @@ mod tests {
         for (label, mutate, wants) in cases {
             let mut cfg = base.clone();
             mutate(&mut cfg);
-            let Err(e) = resolve_mesh(&cfg, Role::Full) else {
+            let Err(e) = resolve_mesh(&cfg) else {
                 panic!("{label}: must be rejected")
             };
             let msg = format!("{e:#}");
@@ -1860,13 +1597,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The load-bearing self-identity check: a key whose public half is absent from this role's
-    /// list, or present in the OTHER role's list, must fail at startup rather than boot a host
+    /// The load-bearing self-identity check: a key whose public half is absent from the
+    /// peer list must fail at startup rather than boot a host
     /// that no peer will ever authenticate. The message carries the public key, which is safe —
     /// `PrivateKey`'s Debug/Display are `[REDACTED]` — and is exactly what the operator needs.
     #[test]
-    fn a_key_that_is_not_in_this_roles_peer_list_is_a_startup_failure() {
-        let m = derive_mesh(42, 4, 1, 30000).expect("derive");
+    fn a_key_that_is_not_in_the_peer_list_is_a_startup_failure() {
+        let m = derive_mesh(42, 4, 30000).expect("derive");
         let dir = scratch("identity");
         let cfg = loopback_mesh(&m, key_file(&dir, &m.node_keys[1]));
 
@@ -1875,7 +1612,7 @@ mod tests {
         let stranger = ed25519::PrivateKey::random(StdRng::seed_from_u64(99));
         let mut absent = cfg.clone();
         absent.private_key_file = key_file(&stranger_dir, &stranger);
-        let Err(e) = resolve_mesh(&absent, Role::Full) else {
+        let Err(e) = resolve_mesh(&absent) else {
             panic!("an unlisted key must fail")
         };
         let msg = e.to_string();
@@ -1892,41 +1629,7 @@ mod tests {
             "must name the list, got: {msg}"
         );
 
-        // A LIGHT key handed to node-full (and the mirror image).
-        let light_dir = scratch("identity-light");
-        let mut crossed = cfg.clone();
-        crossed.private_key_file = key_file(&light_dir, &m.light_keys[0]);
-        let Err(e) = resolve_mesh(&crossed, Role::Full) else {
-            panic!("a light key must fail")
-        };
-        let msg = e.to_string();
-        assert!(
-            msg.contains("mesh.light_peers"),
-            "must name where it IS listed, got: {msg}"
-        );
-        assert!(
-            msg.contains("mesh.committee_peers"),
-            "must name where it should be: {msg}"
-        );
-        assert!(
-            msg.contains("node-full"),
-            "must name the binary, got: {msg}"
-        );
-
-        let Err(e) = resolve_mesh(&cfg, Role::Light) else {
-            panic!("a committee key must fail")
-        };
-        let msg = e.to_string();
-        assert!(
-            msg.contains("mesh.committee_peers"),
-            "must name where it IS listed: {msg}"
-        );
-        assert!(
-            msg.contains("node-light"),
-            "must name the binary, got: {msg}"
-        );
-
-        for d in [&dir, &stranger_dir, &light_dir] {
+        for d in [&dir, &stranger_dir] {
             let _ = std::fs::remove_dir_all(d);
         }
     }
@@ -1937,7 +1640,7 @@ mod tests {
     #[cfg(unix)]
     fn a_group_readable_key_file_stops_the_boot() {
         use std::os::unix::fs::PermissionsExt as _;
-        let m = derive_mesh(42, 4, 0, 30000).expect("derive");
+        let m = derive_mesh(42, 4, 30000).expect("derive");
         let dir = scratch("perms");
         let cfg = loopback_mesh(&m, key_file(&dir, &m.node_keys[1]));
         std::fs::set_permissions(
@@ -1945,7 +1648,7 @@ mod tests {
             std::fs::Permissions::from_mode(0o644),
         )
         .expect("chmod");
-        let Err(e) = resolve_mesh(&cfg, Role::Full) else {
+        let Err(e) = resolve_mesh(&cfg) else {
             panic!("0644 must be refused")
         };
         let msg = format!("{e:#}");

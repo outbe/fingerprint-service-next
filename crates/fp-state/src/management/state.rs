@@ -70,8 +70,7 @@ pub enum Command<S: FpSuite> {
         /// The finalized public attestation sharing (`PK_att` + each `Y_att_{e,i}`), dealt in
         /// the same ceremony and resharded with it.
         att_sharing: Sharing<S::Variant>,
-        /// Committee members `(node_id, endpoint, ed25519 p2p public key)`. The p2p key is
-        /// published so a storage-less light node can gateway to the committee.
+        /// Committee members `(node_id, endpoint, ed25519 p2p public key)`.
         members: Vec<(u32, String, IdentityPublic<S>)>,
     },
     /// A committee node confirms it erased its share of `epoch` (S4, §5.4). When

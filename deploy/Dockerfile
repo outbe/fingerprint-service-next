@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# Phase-0 FS deployment image: builds node-full / node-light / cli. Self-contained — the
+# Phase-0 FS deployment image: builds node-full / cli. Self-contained — the
 # cross-repo `pso-poseidon` dep is a git dependency (pinned in Cargo.lock), so `cargo
 # build` fetches it; no clone step needed. Base images match the org convention
 # (rust:1.99.1-bookworm builder -> debian:bookworm-slim runtime, cf. pso-chain-next).
@@ -21,7 +21,7 @@ WORKDIR /build
 COPY . .
 # pso-poseidon (and any other git dep) resolves from the committed Cargo.lock; --locked
 # keeps the image build byte-reproducible.
-RUN cargo build --release --locked --bin node-full --bin node-light --bin cli
+RUN cargo build --release --locked --bin node-full --bin cli
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
@@ -31,7 +31,6 @@ RUN apt-get update \
  && mkdir -p /data && chown fs:fs /data
 COPY --from=builder \
      /build/target/release/node-full \
-     /build/target/release/node-light \
      /build/target/release/cli \
      /usr/local/bin/
 USER fs

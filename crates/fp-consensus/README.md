@@ -29,7 +29,7 @@ The plane is *always on*: an idle cluster paces at most one empty heartbeat bloc
 ## Dependencies & consumers
 
 - **Depends on:** `fp-core` (suite/epoch types), `fp-state` (all state machines: mgmt + dedup + `fs`), `fp-types` (`MAX_MSG`, the single source of truth for the block-size cap), `fp-p2p` (`dkg_run` reshare mode and `EvalMailbox`, consumed only by `reshare`); `commonware-consensus` (Simplex + `marshal`), `commonware-broadcast` (`buffered` gossip), `commonware-resolver` (block backfill), `commonware-storage` (`immutable::Archive` freezer for finalizations + blocks), plus `commonware-cryptography`/`codec`/`runtime`/`p2p`/`parallel`/`actor`/`macros`/`utils`.
-- **Used by:** the `node-full` binary in `bin/` (assembles `FsEngine`, spawns `run_reshare_driver`, and wraps `FsHandle` as a `DedupBackend` via `fs_adapter`); the crate's own live tests. (`node-light` is storage-less and reaches the committee through the directory client, so it does not run this engine.)
+- **Used by:** the `node-full` binary in `bin/` (assembles `FsEngine`, spawns `run_reshare_driver`, and wraps `FsHandle` as a `DedupBackend` via `fs_adapter`); the crate's own live tests.
 
 ## Testing
 

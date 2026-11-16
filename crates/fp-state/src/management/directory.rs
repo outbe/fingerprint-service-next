@@ -109,9 +109,8 @@ pub struct Member<S: FpSuite> {
     /// `Y_att_{e,i}` — the per-shard verification key of the attestation sharing, what a
     /// node's handle / epoch-entry partial signature is checked against.
     pub att_verification_key: GroupKey<S>,
-    /// The node's ed25519 p2p public key — how a gateway / storage-less light node
-    /// authenticates and routes to it over the mesh. Published so a light node can
-    /// gateway to the committee without running its own DKG/consensus. Public data.
+    /// The node's ed25519 p2p public key — how a gateway
+    /// authenticates and routes to it over the mesh. Public data.
     pub p2p_key: IdentityPublic<S>,
 }
 
@@ -148,7 +147,7 @@ pub struct EpochInfo<S: FpSuite> {
     /// Last valid day (`e_end + W`).
     pub expires_day: u64,
     /// The finalized public sharing (`PK_e` + the commitment polynomial). Carried so a
-    /// storage-less light node can reconstruct a gateway (Lagrange combine) from the
+    /// gateway (Lagrange combine) can be reconstructed from the
     /// directory alone — `commonware`'s `Sharing` has no public reconstruction API, so the
     /// only way a non-DKG participant obtains one is to receive it. Public data (no secret).
     pub sharing: Sharing<S::Variant>,
@@ -572,9 +571,7 @@ impl<S: FpSuite> EpochDirectory<S> {
             .collect()
     }
 
-    /// The newest finalized generation of EVERY epoch — the change-detection snapshot the
-    /// directory server's refresh feed compares between height pings (any new epoch OR a
-    /// generation bump on any epoch must push a fresh snapshot to light nodes).
+    /// The newest finalized generation of EVERY epoch.
     pub fn latest_generations(&self) -> BTreeMap<u32, u32> {
         self.epochs
             .iter()
@@ -1017,9 +1014,8 @@ mod tests {
         );
     }
 
-    /// `latest_generations` — the directory server's refresh-feed change-detection
-    /// snapshot — returns the NEWEST generation per epoch, and changes on exactly the two
-    /// events a light node must see: a reshare bumping a held epoch's generation, and a
+    /// `latest_generations` returns the NEWEST generation per epoch, and changes on exactly
+    /// two events: a reshare bumping a held epoch's generation, and a
     /// rollover finalizing a brand-new epoch.
     #[test]
     fn latest_generations_tracks_reshare_bumps_and_new_epochs() {
