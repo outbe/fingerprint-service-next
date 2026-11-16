@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build the three release binaries (node-full, node-light, cli) and prove each one runs.
+# Build the two release binaries (node-full, cli) and prove each one runs.
 #
 # One copy shared by the two callers that must not drift:
 #   * ci.yml's `build` stage — the pre-tag proof that the release profile compiles and the
@@ -23,18 +23,18 @@ tmp="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 release="${CARGO_TARGET_DIR:-target}/release"
 
 echo "::group::cargo build --release"
-cargo build --release --locked -p fp-bin --bin node-full --bin node-light --bin cli
+cargo build --release --locked -p fp-bin --bin node-full --bin cli
 echo "::endgroup::"
 
 # Proves each binary execs and dynamically links before it becomes a release asset.
-# None of the three has `--version`/`--help`: the nodes take a HOCON config path and answer
-# `--print-default-config` (the one no-config, exit-0 mode they have), and `cli` prints usage
+# Neither has `--version`/`--help`: the node takes a HOCON config path and answers
+# `--print-default-config` (the one no-config, exit-0 mode it has), and `cli` prints usage
 # and exits 2 when given no subcommand. Both run the full dynamic-link step, which is what
 # this gate is for.
 echo "::group::smoke test (exec + dynamic linkage)"
 # Redirect to a file rather than piping into grep: under `pipefail` a `grep -q` that exits on
 # the first match can SIGPIPE the writer and fail the step.
-for bin in node-full node-light; do
+for bin in node-full; do
   "${release}/${bin}" --print-default-config > "${tmp}/${bin}.conf"
   grep -q '^node {' "${tmp}/${bin}.conf" \
     || { echo "::error::${bin} --print-default-config did not print the reference config"; exit 1; }
@@ -46,5 +46,5 @@ case "$out" in
   usage:*) ;;
   *) echo "::error::cli with no subcommand did not print usage"; exit 1 ;;
 esac
-echo "all three binaries exec"
+echo "both binaries exec"
 echo "::endgroup::"

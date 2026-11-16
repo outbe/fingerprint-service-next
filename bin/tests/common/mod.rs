@@ -1,12 +1,10 @@
-//! Shared scaffolding for the multi-process e2e tests (`multiprocess.rs`, `throughput.rs`,
-//! `light_multiprocess.rs`): spawn a cluster of `node-full` (and optionally `node-light`) OS
-//! processes from per-node HOCON configs, kill it on drop, and build gRPC clients /
+//! Shared scaffolding for the multi-process e2e tests (`multiprocess.rs`, `throughput.rs`):
+//! spawn a cluster of `node-full` OS processes from per-node HOCON configs, kill it on drop, and build gRPC clients /
 //! transaction payloads against it. Each test states its own numbers via [`ClusterOpts`];
 //! nothing here decides ports, sizes, or timeouts.
 
 // `mod common;` compiles this file separately into EVERY test binary, so anything one of them
-// does not use (the v2 dedup client in the light-node test, the light client in the
-// committee-only tests) reads as dead code there. The scaffolding is shared on purpose.
+// does not use reads as dead code there. The scaffolding is shared on purpose.
 #![allow(dead_code)]
 
 use std::net::SocketAddr;
@@ -340,15 +338,11 @@ pub fn read_log(dir: &Path, name: &str) -> String {
 /// HOCON configs + `node-full` processes.
 ///
 /// [`spawn_mesh_cluster`] reuses the same shape for an explicit-`mesh { }` cluster and simply
-/// ignores the seed-mode-only fields (`seed`, `light_nodes`): in mesh mode identities come from
+/// ignores the seed-mode-only field (`seed`): in mesh mode identities come from
 /// key files and the committee is the declared peer list.
 pub struct ClusterOpts {
     /// Committee size (one `node-full` process per index `0..n`).
     pub n: usize,
-    /// How many storage-less `node-light` processes to spawn alongside (slots `0..light_nodes`).
-    /// `0` (the default shape for the committee-only tests) writes no `node.light_nodes` key at
-    /// all, so those configs stay byte-identical to what they were before light slots existed.
-    pub light_nodes: usize,
     /// Deterministic identity seed shared by every node.
     pub seed: u64,
     /// Dedup-plane genesis instant (`dedup.genesis_secs`) — the origin the key epochs AND
@@ -358,8 +352,7 @@ pub struct ClusterOpts {
     /// of days past genesis with every boot epoch already expired. `0` in a `const` base
     /// template means "the gate overrides it at spawn".
     pub genesis_secs: u64,
-    /// P2p base port. ONE identity per host: node `i` listens on `+i`, and light slot `i` (if
-    /// any) on `+n+i`. Port budget `n + light`, contiguous.
+    /// P2p base port. ONE identity per host: node `i` listens on `+i`.
     pub base_port: u16,
     /// gRPC base port: node `i` serves on `+i`.
     pub grpc_base: u16,
@@ -380,7 +373,7 @@ pub struct ClusterOpts {
     /// gates pass `Some(0)` (the kill switch) so no rollover DKG can interleave with the
     /// behavior under test, whatever the calendar.
     pub rollover_lead_days: Option<u64>,
-    /// `true` → each node's stdout/stderr goes to `dir/node{i}.log` / `dir/light{i}.log`;
+    /// `true` → each node's stdout/stderr goes to `dir/node{i}.log`;
     /// `false` → discarded.
     pub log_to_files: bool,
     /// `RUST_LOG` for every spawned child (`init_tracing` prefers it over `log.level`). `None`
@@ -395,7 +388,7 @@ pub struct ClusterOpts {
     /// unsigned claims and seals are accepted as-is.
     pub l2_rpc_port: Option<u16>,
     /// `Some(base)` ⇒ every process serves `metrics { }` on the gRPC port layout re-based at
-    /// `base` (node `i` → `+i`, light slot `i` → `+n+i`). `None` writes no `metrics` block.
+    /// `base` (node `i` → `+i`). `None` writes no `metrics` block.
     pub metrics_base: Option<u16>,
 }
 
@@ -413,9 +406,9 @@ impl ClusterOpts {
             .unwrap_or_default()
     }
 
-    /// The line that decides whether a FULL node authenticates claims and seals: the L2 read
+    /// The line that decides whether a node authenticates claims and seals: the L2 read
     /// against the gate's stub registry when [`Self::l2_rpc_port`] is set, authentication off
-    /// otherwise. Light nodes get neither: they serve neither.
+    /// otherwise.
     fn enclave_block(&self) -> String {
         match self.l2_rpc_port {
             // `cache_secs = 1` so a revocation is visible to the assertion a second later;
@@ -441,15 +434,6 @@ impl ClusterOpts {
     pub fn client_v2(&self, i: usize) -> FingerprintServiceClientV2 {
         let addr: SocketAddr = ([127, 0, 0, 1], self.grpc_base + i as u16).into();
         FingerprintServiceClientBuilderV2::new(self.client_name)
-            .address(addr)
-            .build()
-    }
-
-    /// v1 (compute-only — the only surface a light node serves) gRPC client for light slot `i`,
-    /// which serves on `grpc_base + n + i` (the same `+n+i` re-basing the p2p ports use).
-    pub fn light_client(&self, i: usize) -> FingerprintServiceClient {
-        let addr: SocketAddr = ([127, 0, 0, 1], self.grpc_base + (self.n + i) as u16).into();
-        FingerprintServiceClientBuilder::new(self.client_name)
             .address(addr)
             .build()
     }
@@ -534,8 +518,7 @@ pub fn spawn_cluster(dir: &Path, opts: &ClusterOpts) -> KillAll {
     spawn_cluster_in(dir, opts, None)
 }
 
-/// Spawn `opts.n` `node-full` processes (indices `0..n`) plus `opts.light_nodes` `node-light`
-/// processes (light slots `0..light_nodes`), one config each — with `storage` (if given)
+/// Spawn `opts.n` `node-full` processes (indices `0..n`), one config each — with `storage` (if given)
 /// exported to every child as `FP_STORAGE_DIR`, the durable root the share-persistence tests
 /// `GET /metrics` on a local node; `None` while nothing listens yet.
 pub async fn scrape(port: u16) -> Option<String> {
@@ -563,14 +546,7 @@ pub fn now_secs() -> u64 {
 
 /// restart against.
 pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) -> KillAll {
-    // Only emitted when there really are light nodes, so a committee-only cluster's config is
-    // byte-identical to what it was before this field existed.
-    let light_key = if opts.light_nodes > 0 {
-        format!(", light_nodes = {}", opts.light_nodes)
-    } else {
-        String::new()
-    };
-    let mut kids = Vec::with_capacity(opts.n + opts.light_nodes);
+    let mut kids = Vec::with_capacity(opts.n);
     for i in 0..opts.n {
         let mut dedup = format!(
             "enabled = true, genesis_secs = {}, epoch_len_secs = {}",
@@ -592,7 +568,7 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
         std::fs::write(
             &cfg_path,
             format!(
-                "node {{ seed = {}, size = {}, index = {i}, base_port = {}{light_key} }}\n\
+                "node {{ seed = {}, size = {}, index = {i}, base_port = {} }}\n\
                  committee {{ combine_timeout_ms = {} }}\n\
                  dedup {{ {dedup} }}\n\
                  {enclave_source}\
@@ -615,46 +591,6 @@ pub fn spawn_cluster_in(dir: &Path, opts: &ClusterOpts, storage: Option<&Path>) 
             &cfg_path,
             opts,
             storage,
-            false,
-        ));
-    }
-    // Light slots: `node.index` selects the light slot (p2p `base_port + n + i`), and the gRPC
-    // front door mirrors that re-basing at `grpc_base + n + i` so it never collides with a
-    // committee node's.
-    for i in 0..opts.light_nodes {
-        let cfg_path = dir.join(format!("light{i}.conf"));
-        let metrics = opts.metrics_block(opts.n + i);
-        std::fs::write(
-            &cfg_path,
-            format!(
-                "node {{ seed = {}, size = {}, index = {i}, base_port = {}{light_key} }}\n\
-                 committee {{ combine_timeout_ms = {} }}\n\
-                 dedup {{ genesis_secs = {}, epoch_len_secs = {} }}\n\
-                 grpc {{ listen = \"127.0.0.1:{}\" }}\n\
-                 {metrics}\
-                 log {{ level = \"{}\" }}\n",
-                opts.seed,
-                opts.n,
-                opts.base_port,
-                opts.combine_timeout_ms,
-                // Epochs are genesis-relative, so even a compute-only light node needs the
-                // network's calendar to map settlement timestamps to key epochs.
-                opts.genesis_secs,
-                opts.epoch_len_secs.unwrap_or(604_800),
-                opts.grpc_base + (opts.n + i) as u16,
-                opts.log_level,
-            ),
-        )
-        .unwrap();
-        kids.push(spawn_node(
-            env!("CARGO_BIN_EXE_node-light"),
-            dir,
-            &format!("light{i}"),
-            &cfg_path,
-            opts,
-            // A light node holds no durable state — no key material, no store — so it never
-            // gets the durable root even when the committee does.
-            None,
             false,
         ));
     }

@@ -7,8 +7,8 @@ deployment topology, which are environment-specific).
 
 | File | Purpose |
 |---|---|
-| `Dockerfile` | Multi-stage build of `node-full` / `node-light` / `cli` (entrypoint `node-full`). The `pso-poseidon` dep is a git dependency pinned in `Cargo.lock`, so `cargo` fetches it — self-contained. |
-| `../.github/workflows/release.yml` | On a `vX.Y.Z` tag (cut automatically by `version.yml` on merge to `main`), builds the image multi-arch (amd64 + arm64, native runners) and publishes it to GHCR, builds the `x86-64-v3` Linux binaries (`node-full`, `node-light`, `cli`) with a `SHA256SUMS`, and creates the GitHub release with the changelog section, the assets and the image tags. |
+| `Dockerfile` | Multi-stage build of `node-full` / `cli` (entrypoint `node-full`). The `pso-poseidon` dep is a git dependency pinned in `Cargo.lock`, so `cargo` fetches it — self-contained. |
+| `../.github/workflows/release.yml` | On a `vX.Y.Z` tag (cut automatically by `version.yml` on merge to `main`), builds the image multi-arch (amd64 + arm64, native runners) and publishes it to GHCR, builds the `x86-64-v3` Linux binaries (`node-full`, `cli`) with a `SHA256SUMS`, and creates the GitHub release with the changelog section, the assets and the image tags. |
 
 ## The published image
 
@@ -18,7 +18,7 @@ Released on each `vX.Y.Z` tag to:
 ghcr.io/psonet/fingerprint-service-next:X.Y.Z    # also :X.Y and :latest
 ```
 
-It bundles all three binaries; `node-full` is the entrypoint (override for the others).
+It bundles both binaries; `node-full` is the entrypoint (override for `cli`).
 
 ## Running a node (operator supplies the config)
 
@@ -30,12 +30,6 @@ is baked in.
 docker run -d --name fp-node0 \
   -v /etc/fp/node0.conf:/etc/fp/node.conf:ro \
   -v fp-node0-data:/data \
-  ghcr.io/psonet/fingerprint-service-next:latest \
-  /etc/fp/node.conf
-
-# A client-facing light node (compute-only):
-docker run -d --name fp-light0 --entrypoint node-light \
-  -v /etc/fp/light0.conf:/etc/fp/node.conf:ro \
   ghcr.io/psonet/fingerprint-service-next:latest \
   /etc/fp/node.conf
 
@@ -58,9 +52,9 @@ HOCON, parsed with `deny_unknown_fields`. Fields (see `bin/src/config.rs` / `fp-
 ```hocon
 node      { index }                                             # both modes
 mesh      { listen, private_key_file, committee_peers, ... }    # MESH mode (multi-host)
-node      { seed, size, base_port, light_nodes }                # SEED mode (devnet, one box)
+node      { seed, size, base_port }                             # SEED mode (devnet, one box)
 committee { combine_timeout_ms, ... }
-dedup     { enabled, genesis_secs, block_interval_secs, ... }   # genesis_secs: EVERY node (epochs count from it); the rest node-full only
+dedup     { enabled, genesis_secs, block_interval_secs, ... }   # genesis_secs: EVERY node (epochs count from it)
 fingerprint { financial_institution_id_schemes = ["dbc", "aba"] }
 grpc      { listen = "0.0.0.0:PORT" }
 metrics   { listen = "127.0.0.1:PORT" }                         # optional: Prometheus GET /metrics, unauthenticated
@@ -68,7 +62,7 @@ log       { level = "info" }
 ```
 
 **There are exactly two addressing modes, selected by the presence of `mesh { }` and nothing
-else.** There is no precedence and no partial override: `seed`/`size`/`base_port`/`light_nodes`
+else.** There is no precedence and no partial override: `seed`/`size`/`base_port`
 next to a `mesh { }` block is a hard load error naming the key, not a silently ignored leftover.
 A config that half-derives and half-declares its identities is precisely how a committee ends up
 in two mutually-unauthenticated halves whose only symptom is a `debug!` log.
@@ -81,12 +75,10 @@ splits one institution across dedup buckets instead of failing loudly.
 
 ### Seed mode — a single-box devnet, and the default
 
-`mesh { }` absent. Every identity and address is derived from `(seed, size, light_nodes,
-base_port)` onto loopback: `derive_mesh` draws `size` node keys (`0..n`) then `light_nodes` light
-keys (`n..n+light_nodes`), and binds node `i` at `127.0.0.1:base_port + i` and light slot `i` at
-`127.0.0.1:base_port + n + i`. All nodes MUST share `seed`/`size`/`base_port`/
-`genesis_secs`; only `index` and the gRPC port differ. `node-light` needs `light_nodes >= 1` and
-its `index` selects a light slot. The p2p port budget is `size + light_nodes` contiguous ports
+`mesh { }` absent. Every identity and address is derived from `(seed, size,
+base_port)` onto loopback: `derive_mesh` draws `size` node keys (`0..n`) and binds node `i` at
+`127.0.0.1:base_port + i`. All nodes MUST share `seed`/`size`/`base_port`/
+`genesis_secs`; only `index` and the gRPC port differ. The p2p port budget is `size` contiguous ports
 from `base_port` — reserve that range and nothing beyond it.
 
 > ⚠️ **Seed mode is not a security boundary.** The `seed` is a `u64` sitting in plaintext in
@@ -105,7 +97,7 @@ same peer list, so the deployment spans hosts. **One host, one identity, one add
 committee node's `Evaluate` plane and its gRPC front door are the same p2p peer.
 
 `listen` and `private_key_file` are **per-host**. Everything else in `mesh { }` is
-**cluster-wide and must be byte-identical on every host, full and light**, for two independent
+**cluster-wide and must be byte-identical on every host**, for two independent
 reasons: every full node stringifies each member's `address` into the generation-0 `Finalize`
 command and the N submissions dedup to one command only if those bytes agree; and a p2p link
 forms only if *both* sides hold the other's `(public_key, address)` pair.
@@ -141,7 +133,7 @@ operator still holds (`PrivateKey`'s `Debug`/`Display` are `[REDACTED]`), so kee
 line. `--address` and `--egress` are validated by exactly the code that will later load them.
 
 **2. Collect the four printed lines into one cluster-wide block** and put a byte-identical copy
-in every host's config — including the light nodes'.
+in every host's config.
 
 **3. Give each host its own `listen` and `private_key_file`.** `/etc/fp/node.conf` on `fp0`:
 
@@ -153,17 +145,13 @@ mesh {
   listen           = "0.0.0.0:18100"    # BIND only — never advertised, never compared
   private_key_file = "/etc/fp/node.key" # 0600, readable by uid 10001 (`fs`)
 
-  # ---- cluster-wide: copy verbatim to every host, full and light ----
+  # ---- cluster-wide: copy verbatim to every host ----
   committee_peers = [
     { public_key = "1f0a…3f5a", address = "fp0.example.net:18100", egress = "198.51.100.10" },
     { public_key = "6b31…93ea", address = "fp1.example.net:18100", egress = "198.51.100.11" },
     { public_key = "a70d…e952", address = "198.51.100.12:18100" },   # egress defaults to the address IP
     { public_key = "d914…f807", address = "198.51.100.13:18100" },
   ]
-  light_peers = [
-    { public_key = "3c88…d5f0", address = "198.51.100.90:18100" },   # node-light hosts
-  ]
-  # directory_server = "1f0a…3f5a"     # optional; defaults to committee_peers[0]
 
   profile           = "recommended"     # or "local" — DEV/TEST ONLY, see below
   allow_private_ips = false             # true for ANY VPC / VPN / Tailscale / loopback deployment
@@ -188,10 +176,6 @@ log       { level = "info" }
 > would be undialable, and the node says so at load, naming both `mesh.committee_peers[i].address`
 > and `mesh.allow_private_ips`. Substitute your real routable addresses, or set
 > `allow_private_ips = true` if your hosts talk over a VPC, VPN or Tailscale.
-
-A `node-light` host's config is the same file with `private_key_file` pointing at a key whose
-public half is in `light_peers` (not `committee_peers` — running the wrong binary for the key
-you hold is a load error naming both lists), no `dedup { }`, and its own `grpc.listen`.
 
 **4. Run it**, mounting the key read-only for the image's non-root user:
 
@@ -232,7 +216,7 @@ survivable; a mistake in the shared block is not.
 - **Clock.** Run NTP on every host. `block_interval_secs` defines the genesis-relative
   height→day mapping (day 0 = genesis) that gates an epoch Pending→Live→Expired; `genesis_secs` anchors the settlement-timestamp→epoch mapping and MUST match network-wide.
 - **Firewall.** The p2p port must be open **both directions** between every pair of committee
-  and light hosts — the mesh is all-to-all, not a hub.
+  hosts — the mesh is all-to-all, not a hub.
 - **Mesh formation time.** Under `profile = "recommended"` a cold full-mesh sweep costs roughly
   `n × 1 s`, and one bad address puts that peer on a 60 s retry loop. There is no warmup knob to
   tune (the old `committee.mesh_warmup_secs` is deleted): the gen-0 boot DKGs are height-anchored
@@ -253,11 +237,9 @@ survivable; a mistake in the shared block is not.
 `fp_bin::mesh::resolve` runs before any socket is opened and before the warmup sleep, and every
 rejection names the offending key: a committee smaller than `3f+1`; an unparseable key, address,
 egress, `listen` or `profile`; a key that is well-formed hex but not a curve point; a duplicate
-public key or duplicate dial address anywhere across both lists; a hostname peer with no
-`egress`; a non-global address with `allow_private_ips = false`; a `directory_server` that is
-not a committee member; a key file that is missing, group-readable or malformed; and — the
-load-bearing one — a key whose public half is absent from this role's peer list, or present in
-the other role's. A mesh mismatch is otherwise invisible: each process builds its peer map
+public key or duplicate dial address anywhere in the list; a hostname peer with no
+`egress`; a non-global address with `allow_private_ips = false`; a key file that is missing, group-readable or malformed; and — the
+load-bearing one — a key whose public half is absent from the peer list. A mesh mismatch is otherwise invisible: each process builds its peer map
 locally, nothing is gossiped, and a link that never authenticates is logged at `debug!`.
 
 The one class that survives startup is a **shared block that differs between hosts**. Copy it

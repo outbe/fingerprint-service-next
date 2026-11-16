@@ -15,13 +15,13 @@ name: Release
 #            +-> push-protos (BSR, independent of the artifact paths)
 #
 # What a release publishes (PL-251 + the binaries/notes half):
-#   * the FS node image on GHCR — bundles node-full / node-light / cli (entrypoint
+#   * the FS node image on GHCR — bundles node-full / cli (entrypoint
 #     node-full); an operator supplies the config + genesis at run time, none of that
 #     lives in this repo. Multi-arch, built natively per arch (amd64 on ubuntu-latest,
 #     arm64 on the org's ubuntu-24.04-arm hosted runner — no QEMU), pushed by digest,
 #     then merged into semver tags. Mirrors psonet/pso-chain-next's image flow.
 #     Tags for `vX.Y.Z`: ghcr.io/psonet/fingerprint-service-next:{X.Y.Z, X.Y, latest}.
-#   * the three Linux `x86-64-v3` release binaries + `SHA256SUMS`.
+#   * the two Linux `x86-64-v3` release binaries + `SHA256SUMS`.
 #   * the GitHub release: this version's CHANGELOG section, the asset table, the image
 #     tags, and how to run it — with the binaries attached.
 #   * the gRPC IDL on the Buf Schema Registry (buf.build/psonet/fingerprint-service-next),
@@ -178,7 +178,7 @@ jobs:
           set -euo pipefail
           version="${RELEASE_TAG#v}"
           mkdir -p dist
-          for bin in node-full node-light cli; do
+          for bin in node-full cli; do
             cp "target/release/${bin}" "dist/fingerprint-${bin}-${version}-linux-x86_64-v3"
           done
           # `*` is expanded before the redirection creates SHA256SUMS, so the file does
@@ -396,9 +396,8 @@ jobs:
             cat <<'EOF'
           ## fingerprint-service-next @@TAG@@
 
-          The Fingerprint Service node — `node-full` (committee member), `node-light`
-          (client-facing, compute-only) and `cli` (operator tool) — as Linux binaries and
-          as a multi-arch container image.
+          The Fingerprint Service node — `node-full` (committee member) and `cli` (operator tool) —
+          as Linux binaries and as a multi-arch container image.
 
           ### Changes
 
@@ -414,7 +413,6 @@ jobs:
           | file | what |
           | --- | --- |
           | `fingerprint-node-full-@@VERSION@@-linux-x86_64-v3` | full node — committee member: DKG, consensus, the dedup/seal plane, and the gRPC front door |
-          | `fingerprint-node-light-@@VERSION@@-linux-x86_64-v3` | light node — client-facing compute-only front end (serves fingerprints, not a committee member) |
           | `fingerprint-cli-@@VERSION@@-linux-x86_64-v3` | operator CLI — `compute` / `batch` probes and `keygen` for a declared mesh |
           | `SHA256SUMS` | sha256 of each file above |
 
@@ -424,8 +422,8 @@ jobs:
 
           ### Container image — GHCR, multi-arch (amd64 + arm64)
 
-          Bundles all three binaries; `node-full` is the entrypoint (override it for the
-          others). The operator supplies the config at run time — nothing is baked in.
+          Bundles both binaries; `node-full` is the entrypoint (override it for
+          `cli`). The operator supplies the config at run time — nothing is baked in.
 
           ```bash
           docker pull @@IMAGE@@:@@VERSION@@

@@ -662,7 +662,6 @@ jobs:
           name: release-binaries-${{ github.sha }}
           path: |
             ${{ env.CARGO_TARGET_DIR }}/release/node-full
-            ${{ env.CARGO_TARGET_DIR }}/release/node-light
             ${{ env.CARGO_TARGET_DIR }}/release/cli
           if-no-files-found: error
           retention-days: 7

@@ -55,7 +55,7 @@ impl HealthReporter {
         Self::with_services([OVERALL, V1_COMPUTE, V2_FINGERPRINT])
     }
 
-    /// The light-node registry: overall (`""`) + v1 only — everything
+    /// The compute-only registry: overall (`""`) + v1 only — everything
     /// [`serve_compute`](crate::serve_compute) mounts. v2 stays unregistered, so probing it
     /// answers `SERVICE_UNKNOWN` instead of a false `NOT_SERVING`.
     pub fn compute_only() -> Self {
@@ -236,7 +236,7 @@ mod tests {
             ServingStatus::NOT_SERVING
         );
 
-        // The light registry never carries v2 — SERVICE_UNKNOWN, not a false NOT_SERVING.
+        // The compute-only registry never carries v2 — SERVICE_UNKNOWN, not a false NOT_SERVING.
         let light = HealthReporter::compute_only();
         assert_eq!(
             check_status(&light, V2_FINGERPRINT).await,

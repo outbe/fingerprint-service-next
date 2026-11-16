@@ -59,12 +59,12 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
 use fp_bin::config::Config;
-use fp_bin::mesh::{parse_ingress, resolve, Role};
+use fp_bin::mesh::{parse_ingress, resolve};
 
 use common::{ClusterOpts, MeshOpts};
 
 const N: usize = 4;
-// Clear of mesh_mode.rs (29_200), multiprocess.rs (29_000), light_multiprocess.rs (29_100) and
+// Clear of mesh_mode.rs (29_200), multiprocess.rs (29_000) and
 // mesh_recommended.rs (29_500): three cases here, 4 ports each.
 const BASE_PORT: u16 = 29_400;
 const GRPC_BASE: u16 = 53_400;
@@ -95,7 +95,6 @@ const DNS_MESH: MeshOpts = MeshOpts {
 
 const OPTS: ClusterOpts = ClusterOpts {
     n: N,
-    light_nodes: 0,
     seed: 0,
     genesis_secs: 0, // each gate sets the spawn instant (`common::now_secs`) per cluster
     base_port: BASE_PORT,
@@ -206,7 +205,7 @@ async fn claim_until(
 /// through `Config::load` + `resolve`, the same two calls the binary boots from.
 fn resolved(cfg_path: &Path) -> fp_bin::mesh::Resolved {
     let cfg = Config::load(cfg_path.to_str().expect("utf8 path")).expect("the node's own config");
-    resolve(&cfg, Role::Full).expect("the node's own resolution")
+    resolve(&cfg).expect("the node's own resolution")
 }
 
 /// **The load-time half of the proof.** Every host must track every peer as an `Ingress::Dns`
@@ -247,8 +246,8 @@ fn assert_dns_peer_table(dir: &Path) {
                 "node {i}: a DNS peer must be Asymmetric with the declared egress source IP"
             );
         }
-        // The published gen-0 endpoint text keeps the NAME, so the epoch directory a light node
-        // reads describes the deployment the operator wrote.
+        // The published gen-0 endpoint text keeps the NAME, so the epoch directory
+        // describes the deployment the operator wrote.
         for endpoint in r.endpoint_of.values() {
             assert!(
                 endpoint.starts_with("localhost:"),

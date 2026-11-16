@@ -34,7 +34,7 @@ Every other `fp-*` crate is written against `S: FpSuite` and drives these formul
 ## Dependencies & consumers
 
 - **Depends on:** `commonware-cryptography` (BLS12-381 threshold + ed25519), `commonware-math`, `commonware-utils` (`N3f1`), `commonware-parallel` (`Rayon`), `commonware-codec`, `pso-poseidon` (BN254 Poseidon2), `ark-bn254`/`ark-ff` (the `Fr` field), `sha2`, `thiserror`.
-- **Used by:** `fp-types`, `fp-consensus`, `fp-p2p`, `fp-grpc`, `fp-state`, `fp-node`, and the `bin/` binaries (`node-full`/`node-light`/`cli`) — it re-exports the commonware spine types on the OPRF surface so consumers need not depend on commonware paths directly.
+- **Used by:** `fp-types`, `fp-consensus`, `fp-p2p`, `fp-grpc`, `fp-state`, `fp-node`, and the `bin/` binaries (`node-full`/`cli`) — it re-exports the commonware spine types on the OPRF surface so consumers need not depend on commonware paths directly.
 
 ## Testing
 

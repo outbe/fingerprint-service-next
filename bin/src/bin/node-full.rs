@@ -25,7 +25,7 @@
 //! ahead of each new week of network time.
 //!
 //! Identities are derived deterministically from the shared `seed` (draws `0..n` are the
-//! node keys, `n..n+light` the light-node slots); each process selects its own by
+//! node keys); each process selects its own by
 //! `index`. Share indices are the sorted position of a node's pubkey in the participant
 //! set, so every process builds the committee `members` list identically with no
 //! cross-node exchange.

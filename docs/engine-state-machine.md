@@ -55,7 +55,7 @@ stateDiagram-v2
     BootDecided --> EvalPlaneUp : eval actor + bridges
     EvalPlaneUp --> KeyringDriving : rejoin installs + driver spawn
     KeyringDriving --> BootComplete : wait-for-boot gate\n\(every gen-0 Finalize applied\)
-    BootComplete --> Serving : views installed,\ndirectory server, gRPC
+    BootComplete --> Serving : views installed,\ngRPC
     Serving --> [*] : server returned \(ordered teardown\)
 ```
 
@@ -74,9 +74,6 @@ struct BootDecided{ fs: FsRecovered, boot_epochs, decision: BootDecision }
 // … each `impl` has ONE async transition method returning the next state.
 ```
 
-The light node is the same shape with its own (shorter) chain:
-`Configured → Resolved → PeerUp → DirectoryFetched → EvalPlaneUp → Serving`.
-
 ### 2.2 Exits — one typed error, every variant an operator story
 
 ```rust
@@ -88,7 +85,6 @@ enum BootError {
     BootHalt(..),           // BootPlan Halt arms (P∧¬D, ¬P∧D, P∩D=∅, cross-checks)
     PlaneClosed(..),        // FS actor closed mid-boot (cascade)
     InvariantViolated(..),  // boot epoch passed the gate but no directory record
-    DirectoryUnavailable(..), // light: fetch budget exhausted
     RegistryUnavailable(..),  // `l2 { }`: the enclave-registry probe got no answer within boot_wait_secs
 }
 ```
@@ -158,8 +154,8 @@ doctrine finally reaching the process boundary.
 
 ### 2.4 What does NOT change
 
-- Every actor (FS engine five, eval actor, the three bridges, the driver,
-  light sync) keeps its mailbox, ownership, and behavior — the refactor is
+- Every actor (FS engine five, eval actor, the two bridges, the driver)
+  keeps its mailbox, ownership, and behavior — the refactor is
   confined to the **sequential spine** and to *naming* the states the actors
   already traverse.
 - The boot semantics: engine-before-ceremonies, fail-safe boot rounds, the
@@ -168,14 +164,12 @@ doctrine finally reaching the process boundary.
   equivalence (`FP_STORAGE_DIR` unset).
 - The four separate `fs_handle.directory()` reads collapse where the chain
   makes it natural (the boot-decision read is passed forward instead of
-  re-fetched), but the `DirectoryServerBridge`'s own poll stays — its
-  publication contract is deliberate. It gains a `BootComplete` token
-  argument so the duplication is at least typed.
+  re-fetched).
 
 ## 3. Migration steps
 
 1. `bin/src/engine/lifecycle.rs`: the state structs + `BootError`; `full()`
-   / `light()` become `Configured::resolve()?.peer_up()?…` chains — pure
+   becomes a `Configured::resolve()?.peer_up()?…` chain — pure
    mechanical moves of the existing phase bodies, one phase per commit.
 2. Ordered teardown in one place; every `BootError` path runs it.
 3. `DriverPhase` inside the keyring driver (no behavior change).

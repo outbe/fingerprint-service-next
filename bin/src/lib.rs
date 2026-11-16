@@ -1,16 +1,13 @@
 //! # fp-bin — the consolidated FS-node + CLI crate.
 //!
-//! Shared library half for the three binaries:
+//! Shared library half for the two binaries:
 //! - `node-full` (`src/bin/node-full.rs`): one FS committee node per process
 //!   (the deployment target — real p2p mesh, distributed DKG, always-on FS engine,
 //!   co-located gateway, gRPC `FingerprintService`).
-//! - `node-light` (`src/bin/node-light.rs`): a storage-less light node — joins the mesh,
-//!   fetches the epoch directory from a full node, and serves compute-only fingerprints
-//!   through a co-located gateway (no key material, no dedup store).
 //! - `cli` (`src/bin/cli.rs`): a thin gRPC client for the `FingerprintService`.
 //!
-//! Both binaries are thin — CLI/config parsing plus one call into [`engine`] (the
-//! assembly layer, plan §6: `Engine::run_full` / `Engine::run_light`). This library
+//! `node-full` is thin — CLI/config parsing plus one call into [`engine`] (the
+//! assembly layer, plan §6: `Engine::run_full`). This library
 //! exposes what the binaries and the e2e tests build against: [`engine`] (channel
 //! registration + the `Engine` composition type + the named bridge actors), [`config`]
 //! (per-process HOCON config), the three seam adapters — [`fs_adapter`] (FS handle → gRPC
@@ -19,8 +16,7 @@
 //! `GenerationSink`/`DkgRound`) — [`keyfile`] (an ed25519 private key on disk), [`sharefile`]
 //! (this host's durable DKG shares, one file per `(epoch, generation)`), [`boot`] (the pure
 //! share-vs-directory boot decision + the S4 disk-before-memory expiry ordering), [`mesh`]
-//! (identity/address derivation and resolution), [`light_sync`] (`node-light`'s boot
-//! fetch/probe + directory-sync actor + decision rules), [`telemetry`] (the Prometheus
+//! (identity/address derivation and resolution), [`telemetry`] (the Prometheus
 //! `/metrics` endpoint), and [`init_tracing`].
 
 pub mod boot;
@@ -29,13 +25,12 @@ pub mod engine;
 pub mod fs_adapter;
 pub mod keyfile;
 pub mod keyring_adapter;
-pub mod light_sync;
 pub mod mesh;
 pub mod oprf_adapter;
 pub mod sharefile;
 pub mod telemetry;
 
-/// Install the tracing subscriber both binaries boot with. `RUST_LOG` wins when set (so a
+/// Install the tracing subscriber the node boots with. `RUST_LOG` wins when set (so a
 /// traced benchmark can dial in per-component targets like
 /// `fp_p2p=debug,fp_consensus=debug,commonware_consensus=info` without touching the config);
 /// otherwise fall back to the config `level` with `commonware_consensus` and `volo`'s

@@ -1,8 +1,8 @@
 # fp-config
 
-> Shared, HOCON-parsed configuration for the FS node binaries.
+> Shared, HOCON-parsed configuration for the FS node binary.
 
-Holds the config types both FS binaries (`node-full`, `node-light`) share — the dedup / FS-consensus knobs, the gRPC listener, and the log level — plus the `load` / `load_str` helpers. Files are HOCON, not TOML: `key = value` and `section { … }` blocks (HOCON reads TOML's `[section]` headers as arrays). The thin top-level `Config` (per-process `[node]` vs all-in-one `[committee]`) stays in each binary; only the shared pieces live here.
+Holds the config types the FS node binary (`node-full`) uses — the dedup / FS-consensus knobs, the gRPC listener, and the log level — plus the `load` / `load_str` helpers. Files are HOCON, not TOML: `key = value` and `section { … }` blocks (HOCON reads TOML's `[section]` headers as arrays). The thin top-level `Config` (per-process `[node]` vs all-in-one `[committee]`) stays in the binary; only the shared pieces live here.
 
 ## Key items
 
@@ -23,7 +23,7 @@ Holds the config types both FS binaries (`node-full`, `node-light`) share — th
 ## Dependencies & consumers
 
 - **Depends on:** `serde`, `hocon` (serde-support), `anyhow`.
-- **Used by:** the `fp-bin` crate at `bin/` (the `node-full` and `node-light` binaries).
+- **Used by:** the `fp-bin` crate at `bin/` (the `node-full` binary).
 
 ## Testing
 

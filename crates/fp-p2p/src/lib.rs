@@ -24,9 +24,6 @@
 //!   unblinds, finalizes. Its `fingerprint_batch` mirrors [`DirectGateway`]'s, so the gRPC
 //!   front door's `OprfBackend` seam (which lives with the front door, beside `DedupBackend`)
 //!   wraps either one identically.
-//! - [`DirectoryServer`] / [`DirectoryClient`] — the `GetEpoch` directory surface over p2p:
-//!   peers read the canonical `(epoch → PK_e, committee, window)` record that bootstraps the
-//!   committee endpoints and the front door's `PK_e`.
 //! - [`Ceremony`] — the initial DKG and each proactive reshare (no-dealer Feldman–Desmedt),
 //!   over the same identity.
 //!
@@ -37,7 +34,7 @@
 //! `finalize`) is unchanged; only the fan-out is network I/O.
 //!
 //! The pieces live in the named submodules (`frame`, `eval`, `gather`, `frontdoor`,
-//! `directory`, `dkg`, `client`, `oprf`); everything above is re-exported here at the crate
+//! `dkg`, `client`, `oprf`); everything above is re-exported here at the crate
 //! root.
 
 use thiserror::Error;
@@ -50,16 +47,10 @@ mod frontdoor;
 mod gather;
 mod oprf;
 
-pub mod directory;
-pub use directory::{
-    directory_refresh_channel, DirMember, DirectoryClient, DirectoryMessage, DirectoryRefresher,
-    DirectoryServer, FetchedEpoch,
-};
-
 pub mod dkg;
 pub use dkg::{
-    decode_fetch_request, encode_fetch_response, Ceremony, DkgError, DkgOutput, DkgShare,
-    KeyLane, ShareStore,
+    decode_fetch_request, encode_fetch_response, Ceremony, DkgError, DkgOutput, DkgShare, KeyLane,
+    ShareStore,
 };
 
 pub mod eval;
