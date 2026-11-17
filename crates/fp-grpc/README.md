@@ -22,7 +22,7 @@ decoupled from both transport and consensus behind two backend traits.
 ## API (proto)
 
 Package `net.pso.transaction_fingerprinting.fingerprint.v2`
-(`proto/…/fingerprint/v2/external_service.proto`), two services on one socket.
+(`fp-proto`'s `proto/…/fingerprint/v2/external_service.proto`), two services on one socket.
 
 `EvaluationService`:
 
@@ -139,17 +139,16 @@ The generated wire code lives under `src/net/**` and is not documented here.
   distributed committee) and `DedupBackend` abstracts consensus, so the same service struct
   runs over an in-process test committee and a full consensus node unchanged.
 - **volo / pilota / buf, no `protoc`.** Bindings are generated at build time by `volo-build`
-  from the vendored `.proto`; `F` is emitted both as raw 32 bytes and as a Base58 compact
+  in `fp-proto` and re-exported here; `F` is emitted both as raw 32 bytes and as a Base58 compact
   form matching the deployed service.
 
 ## Dependencies & consumers
 
-- **Depends on:** type crates only (plan §3.5) — `fp-core` (`PsoFpV1` suite, `fr_to_be32`,
+- **Depends on:** type crates only (plan §3.5) — `fp-proto` (the generated bindings), `fp-core` (`PsoFpV1` suite, `fr_to_be32`,
   group types), `fp-canonical` (`canonical_with_policy` / `SchemePolicy` / `epoch_of` /
   `Direction`), `fp-types` (dedup vocabulary: `ClaimEntry` / `ClaimStatus` /
   `LoaderContext` / `SealHandle` / `SealRecord`), `ark-bn254` (`Fr`),
-  `volo` / `volo-grpc` / `pilota` (transport), `bs58`, `thiserror`; `volo-build` at build
-  time. Dev-only: `fp-state` (`LocalCommittee` test DKG), `fp-node` (`FpNode`, for the
+  `volo` / `volo-grpc` / `pilota` (transport), `bs58`, `thiserror`. Dev-only: `fp-state` (`LocalCommittee` test DKG), `fp-node` (`FpNode`, for the
   in-process reference gateway), `tokio`.
 - **Used by:** the FS node binary — `node-full` wires a distributed/co-located
   `OprfBackend` + the `FsBackendAdapter` (an `FsHandle` → `DedupBackend` adapter) and calls

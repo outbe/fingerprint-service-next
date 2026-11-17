@@ -308,6 +308,10 @@ jobs:
       - name: cargo test --doc
         run: cargo test --doc --workspace --locked
 
+      # The build an outside client takes: no committee crypto.
+      - name: fp-client without default features
+        run: cargo test -p fp-client --no-default-features --locked
+
   # ------------------------------------------------------------------ #
   # Stage 3 — gates. The cluster e2e gates, gated on `test`. The two
   # automatic ones run side by side: they are independent ~6-minute jobs

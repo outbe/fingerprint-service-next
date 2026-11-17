@@ -12,8 +12,8 @@ use crate::{canonical, connect_evaluation, connect_v2, v2, EvaluationClient, Fin
 
 /// The identity a request is signed with: an enclave key and the attester it is deployed
 /// for. Tooling and tests hold a seed; the BDP enclave signs inside its attested code with the
-/// same message builders ([`fp_core::evaluate_page_message`],
-/// [`fp_core::fingerprint_claim_message`]).
+/// same message builders ([`crate::evaluate_page_message`],
+/// [`crate::fingerprint_claim_message`]).
 #[derive(Clone)]
 pub struct Signer {
     /// The L2 the enclave is deployed on.
@@ -44,6 +44,25 @@ pub struct Transaction<'a> {
 /// The client half of the blinded path over one node: the transaction never leaves this
 /// process, and neither does the unblinded point. Unsigned (`signer = None`) requests are
 /// accepted only by a node running `enclaves { authenticate = false }`.
+///
+/// ```no_run
+/// use std::net::SocketAddr;
+/// # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+/// let addr: SocketAddr = "127.0.0.1:53000".parse()?;
+/// let client = fp_client::BlindedClient::connect("my-tool", addr, None);
+/// let calendar = fp_client::canonical::Calendar::production(1_758_628_800);
+/// let tx = fp_client::Transaction {
+///     bank_identifier: "dbc:GB:NWBK",
+///     currency: 826,
+///     units: 12,
+///     atto: 0,
+///     direction: fp_client::canonical::Direction::Debit,
+///     settlement_secs: 1_758_700_000,
+/// };
+/// let fingerprints = client.fingerprint_transactions(&calendar, &[tx]).await?;
+/// # let _ = fingerprints;
+/// # Ok(()) }
+/// ```
 #[derive(Clone)]
 pub struct BlindedClient {
     evaluation: EvaluationClient,
