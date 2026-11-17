@@ -1,21 +1,14 @@
 //! Production gRPC front door: bind the volo fingerprint services on a TCP socket.
 //!
-//! Two deployment shapes:
-//! - [`serve`] mounts **both** the v1 compute-only [`ComputeService`] and the v2
-//!   trust-surface [`FingerprintService`] (dedup + seal, and the v2 `EvaluationService`
-//!   over the same value) on one socket — the full node. They dispatch on distinct proto packages (`fingerprint.v1` /
-//!   `fingerprint.v2`), so both coexist behind one address.
-//! - [`serve_compute`] mounts **only** the v1 compute-only service, with no
-//!   dedup/consensus.
-//!
-//! Both shapes additionally mount the standard `grpc.health.v1.Health` (see
-//! [`crate::health`]) on the same socket, fed by the [`HealthReporter`] the caller
-//! passes in (and keeps a clone of to flip from its lifecycle).
+//! [`serve`] mounts the two v2 services — `EvaluationService` and `FingerprintService`, both
+//! implemented by one [`FingerprintService`] value — and the standard `grpc.health.v1.Health`
+//! (see [`crate::health`]) on one socket. The health service is fed by the [`HealthReporter`]
+//! the caller passes in (and keeps a clone of to flip from its lifecycle).
 //!
 //! ## mTLS
 //!
 //! The public edge should be mutually authenticated. volo-grpc gates TLS behind its
-//! `rustls` feature; enable this crate's `tls` feature and call the `_mtls` variants
+//! `rustls` feature; enable this crate's `tls` feature and call [`serve_mtls`]
 //! with a `ServerTlsConfig`. Cert provisioning (the SRA ↔ front-door PKI) is a
 //! deployment concern outside this crate.
 
@@ -28,27 +21,21 @@ use volo_grpc::BoxError;
 use crate::dedup::DedupBackend;
 use crate::grpc::health::v1::HealthServer;
 use crate::health::HealthReporter;
-use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceServer as ComputeServer;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2::EvaluationServiceServer as EvaluationServer;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceServer as FingerprintServer;
 use crate::oprf_backend::OprfBackend;
-use crate::{ComputeService, FingerprintService};
+use crate::FingerprintService;
 
-/// Serve both v1 (compute-only) and v2 (dedup + seal) on `addr` (plaintext h2c) until
-/// the process exits, plus the standard `grpc.health.v1.Health` fed by `health` —
-/// three services, one socket. Both fingerprint services wrap the same
-/// [`OprfBackend`]; v2 also wraps a [`DedupBackend`]. The caller keeps a clone of the
-/// [`HealthReporter`] and flips it from its lifecycle (typically
-/// [`HealthReporter::full`]'s registry). For the mutually-authenticated public edge use
-/// [`serve_mtls`] (requires the `tls` feature).
+/// Serve the v2 services on `addr` (plaintext h2c) until the process exits, plus the
+/// standard `grpc.health.v1.Health` fed by `health`. The caller keeps a clone of the
+/// [`HealthReporter`] and flips it from its lifecycle. For the mutually-authenticated public
+/// edge use [`serve_mtls`] (requires the `tls` feature).
 pub async fn serve<B: OprfBackend, D: DedupBackend>(
     addr: SocketAddr,
-    compute: ComputeService<B>,
     fingerprint: FingerprintService<B, D>,
     health: HealthReporter,
 ) -> Result<(), BoxError> {
     Server::new()
-        .add_service(ServiceBuilder::new(ComputeServer::new(compute)).build())
         .add_service(ServiceBuilder::new(EvaluationServer::new(fingerprint.clone())).build())
         .add_service(ServiceBuilder::new(FingerprintServer::new(fingerprint)).build())
         .add_service(ServiceBuilder::new(HealthServer::new(health)).build())
@@ -56,53 +43,20 @@ pub async fn serve<B: OprfBackend, D: DedupBackend>(
         .await
 }
 
-/// Serve only the v1 compute-only [`ComputeService`] on `addr` (plaintext h2c) — no
-/// dedup/consensus — plus the standard `grpc.health.v1.Health`
-/// fed by `health` (typically [`HealthReporter::compute_only`]'s registry).
-pub async fn serve_compute<B: OprfBackend>(
-    addr: SocketAddr,
-    compute: ComputeService<B>,
-    health: HealthReporter,
-) -> Result<(), BoxError> {
-    Server::new()
-        .add_service(ServiceBuilder::new(ComputeServer::new(compute)).build())
-        .add_service(ServiceBuilder::new(HealthServer::new(health)).build())
-        .run(Address::from(addr))
-        .await
-}
-
-/// Serve both services (plus health) over (m)TLS on `addr`. Pass a `ServerTlsConfig`
+/// Serve the v2 services (plus health) over (m)TLS on `addr`. Pass a `ServerTlsConfig`
 /// holding the server cert/key and — for mutual auth — the client-CA roots. Only with
 /// the `tls` feature (which enables `volo-grpc/rustls`).
 #[cfg(feature = "tls")]
 pub async fn serve_mtls<B: OprfBackend, D: DedupBackend>(
     addr: SocketAddr,
-    compute: ComputeService<B>,
     fingerprint: FingerprintService<B, D>,
     health: HealthReporter,
     tls: volo::net::tls::ServerTlsConfig,
 ) -> Result<(), BoxError> {
     Server::new()
         .tls_config(tls)
-        .add_service(ServiceBuilder::new(ComputeServer::new(compute)).build())
         .add_service(ServiceBuilder::new(EvaluationServer::new(fingerprint.clone())).build())
         .add_service(ServiceBuilder::new(FingerprintServer::new(fingerprint)).build())
-        .add_service(ServiceBuilder::new(HealthServer::new(health)).build())
-        .run(Address::from(addr))
-        .await
-}
-
-/// Serve only the v1 compute-only service (plus health) over (m)TLS on `addr`.
-#[cfg(feature = "tls")]
-pub async fn serve_compute_mtls<B: OprfBackend>(
-    addr: SocketAddr,
-    compute: ComputeService<B>,
-    health: HealthReporter,
-    tls: volo::net::tls::ServerTlsConfig,
-) -> Result<(), BoxError> {
-    Server::new()
-        .tls_config(tls)
-        .add_service(ServiceBuilder::new(ComputeServer::new(compute)).build())
         .add_service(ServiceBuilder::new(HealthServer::new(health)).build())
         .run(Address::from(addr))
         .await
@@ -116,14 +70,11 @@ mod tests {
     use pilota::FastStr;
     use rand::{rngs::StdRng, SeedableRng};
 
-    use fp_canonical::{canonical, Direction, SchemePolicy};
+    use fp_canonical::{canonical, Direction};
     use fp_core::fr_to_be32;
-    use fp_core::{FpSuite, PsoFpV1};
+    use fp_core::PsoFpV1;
     use fp_state::management::dkg::LocalCommittee;
 
-    use crate::net::pso::transaction_fingerprinting::common::v1 as common;
-    use crate::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
-    use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceClientBuilder;
     use crate::oprf::InProcessOprf;
 
     // A V1-style settlement instant: 2025-09-23 00:00:00 UTC ⇒ key epoch 2907.
@@ -139,314 +90,17 @@ mod tests {
             .port()
     }
 
-    /// The v1 compute-only edge end to end: bind the volo server, call it with a volo
-    /// client, and confirm the returned `F` equals the reference OPRF.
+    /// The node's socket end to end, through the real client signing as an enclave: a
+    /// transaction is fingerprinted and claimed over TCP, and `grpc.health.v1` on the same socket reports the caller-held
+    /// reporter's flips.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn compute_round_trip_over_tcp() {
-        let mut rng = StdRng::seed_from_u64(0x5e);
-        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7)
-            .unwrap()
-            .dealt_key();
-
-        let pre = canonical(
-            "dbc:GB:NWBK",
-            826,
-            12,
-            340_000_000_000_000_000,
-            Direction::Debit,
-            SECS_V1,
-        )
-        .unwrap();
-        let t = dealt.sharing.required() as usize;
-        let parts: Vec<_> = dealt
-            .shares
-            .iter()
-            .take(t)
-            .map(|s| PsoFpV1::node_eval(s, &PsoFpV1::h1(&pre)))
-            .collect();
-        let f_ref = fr_to_be32(
-            &PsoFpV1::finalize(&PsoFpV1::combine(&dealt.sharing, &parts).unwrap()).unwrap(),
-        );
-
-        let compute = ComputeService::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
-        let addr: SocketAddr = ([127, 0, 0, 1], free_port()).into();
-        let health = HealthReporter::compute_only();
-        tokio::spawn(async move {
-            serve_compute(addr, compute, health)
-                .await
-                .expect("server run")
-        });
-
-        let client = FingerprintServiceClientBuilder::new("fp-front-door")
-            .address(addr)
-            .build();
-        let data = pb::TransactionFingerprintData {
-            bank_identifier: FastStr::new("dbc:GB:NWBK"),
-            amount: Some(common::Money {
-                currency: common::Currency::CURRENCY_GBP,
-                units: 12,
-                atto: 340_000_000_000_000_000,
-                _unknown_fields: Default::default(),
-            }),
-            settlement_date: SECS_V1,
-            direction: pb::Direction::DIRECTION_DEBIT,
-            _unknown_fields: Default::default(),
-        };
-
-        let mut last_err = None;
-        let mut answer = None;
-        for _ in 0..50 {
-            let req = pb::ComputeSingleFingerprintRequest {
-                transaction_data: Some(data.clone()),
-                _unknown_fields: Default::default(),
-            };
-            match client.compute_single_fingerprint(req).await {
-                Ok(resp) => {
-                    answer = Some(resp.into_inner());
-                    break;
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-        }
-        let resp = answer.unwrap_or_else(|| panic!("server never answered: {last_err:?}"));
-        let fp = resp.fingerprint.expect("fingerprint present");
-        assert_eq!(
-            fp.fingerprint.as_ref(),
-            &f_ref[..],
-            "TCP round-trip F != reference OPRF"
-        );
-    }
-
-    /// The TP's compute path end to end: bind the v1 compute-only server, drive a
-    /// multi-item `ComputeBatchFingerprint` (unary batch-in/batch-out) over TCP, and
-    /// confirm every returned `F` matches the reference OPRF — one endpoint, no dedup.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn compute_batch_round_trip_over_tcp() {
-        let mut rng = StdRng::seed_from_u64(0x5e);
-        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7)
-            .unwrap()
-            .dealt_key();
-
-        // Reference F for a given unit amount (all in EPOCH_V1).
-        let t = dealt.sharing.required() as usize;
-        let f_ref = |units: u64| -> [u8; 32] {
-            let pre = canonical("dbc:GB:NWBK", 826, units, 0, Direction::Debit, SECS_V1).unwrap();
-            let parts: Vec<_> = dealt
-                .shares
-                .iter()
-                .take(t)
-                .map(|s| PsoFpV1::node_eval(s, &PsoFpV1::h1(&pre)))
-                .collect();
-            fr_to_be32(
-                &PsoFpV1::finalize(&PsoFpV1::combine(&dealt.sharing, &parts).unwrap()).unwrap(),
-            )
-        };
-
-        let compute = ComputeService::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
-        let addr: SocketAddr = ([127, 0, 0, 1], free_port()).into();
-        let health = HealthReporter::compute_only();
-        tokio::spawn(async move {
-            serve_compute(addr, compute, health)
-                .await
-                .expect("server run")
-        });
-
-        let client = FingerprintServiceClientBuilder::new("fp-front-door")
-            .address(addr)
-            .build();
-        let mk_item = |id: &str, units: u64| pb::compute_batch_fingerprint_request::Item {
-            item_id: FastStr::new(id),
-            transaction_data: Some(pb::TransactionFingerprintData {
-                bank_identifier: FastStr::new("dbc:GB:NWBK"),
-                amount: Some(common::Money {
-                    currency: common::Currency::CURRENCY_GBP,
-                    units,
-                    atto: 0,
-                    _unknown_fields: Default::default(),
-                }),
-                settlement_date: SECS_V1,
-                direction: pb::Direction::DIRECTION_DEBIT,
-                _unknown_fields: Default::default(),
-            }),
-        };
-        let batch = vec![mk_item("a", 11), mk_item("b", 22), mk_item("c", 33)];
-
-        let mut answer = None;
-        let mut last_err = None;
-        for _ in 0..50 {
-            let req = pb::ComputeBatchFingerprintRequest {
-                transaction_batch: batch.clone(),
-                _unknown_fields: Default::default(),
-            };
-            match client.compute_batch_fingerprint(req).await {
-                Ok(resp) => {
-                    answer = Some(resp.into_inner());
-                    break;
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-        }
-        let resp = answer.unwrap_or_else(|| panic!("server never answered: {last_err:?}"));
-        assert_eq!(resp.results.len(), 3, "one result per item");
-        let by_id: std::collections::HashMap<_, _> = resp
-            .results
-            .into_iter()
-            .map(|r| (r.item_id.to_string(), r.fingerprint.unwrap().fingerprint))
-            .collect();
-        assert_eq!(by_id["a"].as_ref(), &f_ref(11)[..], "item a");
-        assert_eq!(by_id["b"].as_ref(), &f_ref(22)[..], "item b");
-        assert_eq!(by_id["c"].as_ref(), &f_ref(33)[..], "item c");
-    }
-
-    /// The service enforces its configured scheme set: the default (`dbc` + `aba`)
-    /// serves both and rejects `bic` with `INVALID_ARGUMENT`; a `bic`-only policy
-    /// flips exactly that. Confirms the config actually reaches the request path.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn service_enforces_configured_schemes() {
-        use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintService as _;
-        use volo_grpc::{Code, Request};
-
-        let mut rng = StdRng::seed_from_u64(0x5e);
-        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7)
-            .unwrap()
-            .dealt_key();
-        let backend = std::sync::Arc::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
-
-        let req = |bank: &str| {
-            Request::new(pb::ComputeSingleFingerprintRequest {
-                transaction_data: Some(pb::TransactionFingerprintData {
-                    bank_identifier: FastStr::new(bank),
-                    amount: Some(common::Money {
-                        currency: common::Currency::CURRENCY_GBP,
-                        units: 12,
-                        atto: 0,
-                        _unknown_fields: Default::default(),
-                    }),
-                    settlement_date: SECS_V1,
-                    direction: pb::Direction::DIRECTION_DEBIT,
-                    _unknown_fields: Default::default(),
-                }),
-                _unknown_fields: Default::default(),
-            })
-        };
-
-        let default_policy = ComputeService::from_arc(backend.clone());
-        assert!(default_policy
-            .compute_single_fingerprint(req("dbc:GB:NWBK"))
-            .await
-            .is_ok());
-        assert!(default_policy
-            .compute_single_fingerprint(req("aba:021000021"))
-            .await
-            .is_ok());
-        let err = default_policy
-            .compute_single_fingerprint(req("bic:NWBKGB2L"))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), Code::InvalidArgument);
-        assert!(
-            err.message().contains("unsupported scheme 'bic'"),
-            "got: {}",
-            err.message()
-        );
-
-        let bic_only = ComputeService::from_arc(backend)
-            .with_scheme_policy(SchemePolicy::new(["bic"]).unwrap());
-        assert!(bic_only
-            .compute_single_fingerprint(req("bic:NWBKGB2L"))
-            .await
-            .is_ok());
-        let err = bic_only
-            .compute_single_fingerprint(req("dbc:GB:NWBK"))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), Code::InvalidArgument);
-        assert!(
-            err.message().contains("unsupported scheme 'dbc'"),
-            "got: {}",
-            err.message()
-        );
-    }
-
-    /// The standard health service rides the SAME socket as the fingerprint services: a stock
-    /// `grpc.health.v1` client Checks the overall name over TCP, sees the caller-held reporter's
-    /// flip, and an unregistered name answers SERVICE_UNKNOWN.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn health_served_on_the_same_socket() {
+    async fn evaluation_and_health_round_trip_over_tcp() {
         use crate::grpc::health::v1::health_check_response::ServingStatus;
         use crate::grpc::health::v1::{HealthCheckRequest, HealthClientBuilder};
         use crate::health::OVERALL;
-
-        let mut rng = StdRng::seed_from_u64(0x5e);
-        let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7)
-            .unwrap()
-            .dealt_key();
-        let compute = ComputeService::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
-        let addr: SocketAddr = ([127, 0, 0, 1], free_port()).into();
-        let health = HealthReporter::compute_only();
-        let serve_health = health.clone();
-        tokio::spawn(async move {
-            serve_compute(addr, compute, serve_health)
-                .await
-                .expect("server run")
-        });
-
-        let client = HealthClientBuilder::new("fp-health").address(addr).build();
-        let check = |service: &str| HealthCheckRequest {
-            service: FastStr::new(service),
-        };
-
-        // Retry until the listener is up; the first answer must be the initial NOT_SERVING.
-        let mut status = None;
-        for _ in 0..50 {
-            match client.check(check(OVERALL)).await {
-                Ok(resp) => {
-                    status = Some(resp.into_inner().status);
-                    break;
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-            }
-        }
-        assert_eq!(
-            status,
-            Some(ServingStatus::NOT_SERVING),
-            "initial value before any flip"
-        );
-
-        health.set(OVERALL, true);
-        let flipped = client
-            .check(check(OVERALL))
-            .await
-            .expect("server up")
-            .into_inner();
-        assert_eq!(
-            flipped.status,
-            ServingStatus::SERVING,
-            "the caller-held reporter's flip"
-        );
-
-        let unknown = client
-            .check(check("no.such.Service"))
-            .await
-            .expect("server up")
-            .into_inner();
-        assert_eq!(unknown.status, ServingStatus::SERVICE_UNKNOWN);
-    }
-
-    /// The full node's socket routes the v2 `EvaluationService`: a blinded point sent over TCP
-    /// comes back evaluated under the epoch key. Without the mount this is `UNIMPLEMENTED`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn evaluate_blinded_round_trip_over_tcp() {
-        use crate::net::pso::transaction_fingerprinting::fingerprint::v2 as pb2;
         use fp_types::dedup::{ClaimCheck, ClaimEntry, ClaimOutcome, LoaderContext};
 
-        /// A dedup backend whose claim rule accepts every epoch; nothing else is called.
+        /// A dedup backend whose claim rule accepts every epoch and every claim.
         struct OpenClock;
         impl DedupBackend for OpenClock {
             async fn claim_refusal(
@@ -458,9 +112,15 @@ mod tests {
             async fn claim(
                 &self,
                 _: u32,
-                _: Vec<ClaimEntry>,
+                entries: Vec<ClaimEntry>,
             ) -> Result<Vec<ClaimOutcome>, crate::dedup::DedupBackendError> {
-                unreachable!()
+                Ok(entries
+                    .iter()
+                    .map(|e| ClaimOutcome {
+                        f: e.f,
+                        status: fp_types::dedup::ClaimStatus::Claimed,
+                    })
+                    .collect())
             }
             async fn seal(
                 &self,
@@ -505,34 +165,62 @@ mod tests {
         let dealt = LocalCommittee::<PsoFpV1>::generate(&mut rng, b"fp-grpc-dkg", 7)
             .unwrap()
             .dealt_key();
+        const SEED: [u8; 32] = [0x5A; 32];
+        const ATTESTER: [u8; 20] = [0xA7; 20];
+        /// A registry that knows exactly the test enclave.
+        struct OneEnclave;
+        impl crate::EnclaveRegistry for OneEnclave {
+            fn lookup<'a>(&'a self, enclave_pk: &'a [u8; 32]) -> crate::LookupFuture<'a> {
+                let known = *enclave_pk == fp_core::enclave::enclave_public_key(&SEED);
+                Box::pin(async move {
+                    Ok(if known {
+                        crate::EnclaveStatus::Active { attester: ATTESTER }
+                    } else {
+                        crate::EnclaveStatus::Unknown
+                    })
+                })
+            }
+        }
+
         let backend = std::sync::Arc::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
         let reference = backend.clone();
-        let compute = ComputeService::from_arc(backend.clone());
         let fingerprint =
-            FingerprintService::from_arc(backend, OpenClock).without_enclave_authentication();
+            FingerprintService::from_arc(backend, OpenClock).with_enclave_registry(OneEnclave);
         let addr: SocketAddr = ([127, 0, 0, 1], free_port()).into();
+        let health = HealthReporter::full();
+        let serve_health = health.clone();
         tokio::spawn(async move {
-            serve(addr, compute, fingerprint, HealthReporter::full())
+            serve(addr, fingerprint, serve_health)
                 .await
                 .expect("server run")
         });
 
-        let pre = canonical("dbc:GB:NWBK", 826, 12, 0, Direction::Debit, SECS_V1).unwrap();
-        let (blinded, rhos) = fp_core::oprf::blind_batch(std::slice::from_ref(&pre));
-        let client = pb2::EvaluationServiceClientBuilder::new("fp-eval")
-            .address(addr)
-            .build();
+        // The real client, signing as the registered enclave: blind → EvaluateBlinded →
+        // unblind, with the epoch derived from the calendar, then ClaimBatch.
+        let client = fp_client::BlindedClient::connect(
+            "fp-test",
+            addr,
+            Some(fp_client::Signer {
+                l2_chain_id: 7,
+                attester: ATTESTER,
+                seed: SEED,
+            }),
+        );
+        let calendar = fp_canonical::Calendar::production(0);
+        let tx = fp_client::Transaction {
+            bank_identifier: "dbc:GB:NWBK",
+            currency: 826,
+            units: 12,
+            atto: 0,
+            direction: Direction::Debit,
+            settlement_secs: SECS_V1,
+        };
         let mut answer = None;
         let mut last_err = None;
         for _ in 0..50 {
-            let req = pb2::EvaluateBlindedRequest {
-                fs_epoch: EPOCH_V1,
-                blinded: vec![pilota::Bytes::from(PsoFpV1::compress(&blinded[0]))],
-                ..Default::default()
-            };
-            match client.evaluate_blinded(req).await {
-                Ok(resp) => {
-                    answer = Some(resp.into_inner());
+            match client.fingerprint_transactions(&calendar, &[tx]).await {
+                Ok(fps) => {
+                    answer = Some(fps);
                     break;
                 }
                 Err(e) => {
@@ -541,13 +229,60 @@ mod tests {
                 }
             }
         }
-        let resp = answer.unwrap_or_else(|| panic!("server never answered: {last_err:?}"));
-        let evaluated = fp_core::oprf::decode_points(&resp.evaluated).expect("points");
-        let f = fp_core::oprf::unblind_finalize(&evaluated, &rhos).unwrap();
+        let fps = answer.unwrap_or_else(|| panic!("server never answered: {last_err:?}"));
+        let (epoch, f) = (fps[0].0, fps[0].1.expect("not refused"));
+        assert_eq!(epoch, EPOCH_V1, "the calendar selects the key epoch");
+        let pre = canonical("dbc:GB:NWBK", 826, 12, 0, Direction::Debit, SECS_V1).unwrap();
         let want = reference
             .fingerprint_batch(EPOCH_V1, vec![pre])
             .await
             .unwrap();
-        assert_eq!(fr_to_be32(&f[0]), fr_to_be32(&want[0]));
+        assert_eq!(f, fr_to_be32(&want[0]));
+
+        let claimed = client
+            .claim([0x33; 32], epoch, &[("a", f)])
+            .await
+            .expect("claim");
+        assert_eq!(claimed.results.len(), 1);
+        assert_eq!(claimed.results[0].item_id, "a");
+
+        // An unsigned client is refused by an authenticating node.
+        let unsigned = fp_client::BlindedClient::connect("fp-test", addr, None);
+        let status = unsigned
+            .fingerprint_transactions(&calendar, &[tx])
+            .await
+            .expect_err("unsigned");
+        assert_eq!(status.code(), volo_grpc::Code::InvalidArgument);
+
+        let probe = HealthClientBuilder::new("fp-health").address(addr).build();
+        let check = |service: &str| HealthCheckRequest {
+            service: FastStr::new(service),
+        };
+        let status = |service: &'static str| {
+            let probe = probe.clone();
+            async move {
+                probe
+                    .check(check(service))
+                    .await
+                    .expect("server up")
+                    .into_inner()
+                    .status
+            }
+        };
+        assert_eq!(
+            status(OVERALL).await,
+            ServingStatus::NOT_SERVING,
+            "before any flip"
+        );
+        health.set(OVERALL, true);
+        assert_eq!(
+            status(OVERALL).await,
+            ServingStatus::SERVING,
+            "the caller's flip"
+        );
+        assert_eq!(
+            status("no.such.Service").await,
+            ServingStatus::SERVICE_UNKNOWN
+        );
     }
 }

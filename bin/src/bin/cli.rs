@@ -1,23 +1,26 @@
 //! # cli — a thin gRPC client for the fingerprint service.
 //!
-//! Points a client at a running `node-full` (or any node serving the fingerprint
-//! service) and drives it from the command line. Compute paths use the **v1**
-//! compute-only service; the dedup path (`batch` with a cursor) uses the **v2**
-//! trust-surface service.
+//! Points a client at a running `node-full` and drives the blinded path from the command
+//! line: the demo transaction is canonicalized and blinded here, the node evaluates the
+//! blinded point, and the fingerprint is unblinded here.
 //!
 //! It also carries the one operator-side command that is not a gRPC call: `keygen`, which mints
 //! a host's p2p identity for an explicit `mesh { }` deployment.
 //!
 //! Usage:
-//!   cli compute <grpc-addr> <units>
-//!   cli batch   <grpc-addr> <units> [ctx-hex-32-bytes]
+//!   cli compute <grpc-addr> <units> [fs-epoch]
+//!   cli batch   <grpc-addr> <units> <ctx-hex-32-bytes> [fs-epoch]
 //!   cli keygen  --out <key-file> --address <host:port> [--egress <ip>]
 //!
 //! `<grpc-addr>` is a socket address, e.g. `127.0.0.1:53000`. `<units>` is the whole-unit
-//! amount of the demo `dbc:GB:NWBK` GBP debit that gets fingerprinted. `compute` runs a
-//! single compute-only fingerprint (v1); `batch` runs a one-item call — with a 32-byte
-//! `ctx-hex` cursor it records/deduplicates F via v2 (printing the dedup status + winning
-//! cursor), and without it, it is compute-only via v1.
+//! amount of the demo `dbc:GB:NWBK` GBP debit that gets fingerprinted. `fs-epoch` is the key
+//! epoch its settlement falls in on the node's calendar (default `0`). `compute` prints the
+//! fingerprint; `batch` also records it under the 32-byte `ctx-hex` cursor and prints the dedup
+//! status and winning cursor.
+//!
+//! Requests are sent **unsigned**: this tool is no enclave, so it only works against a node
+//! running `enclaves { authenticate = false }` (an authenticating node answers
+//! `INVALID_ARGUMENT`).
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -26,142 +29,69 @@ use anyhow::{bail, Context as _};
 use commonware_cryptography::Signer as _;
 use commonware_math::algebra::Random as _;
 
-use fp_client::{common, v1, v2};
+use fp_client::{canonical, v2, BlindedClient};
 use fp_core::ed25519::PrivateKey;
 
-/// The e2e harness genesis instant; a settlement at it lands in epoch 0 (genesis-relative), so a demo tx lands in
-/// the same key epoch the reference test cluster serves.
+/// The demo transaction's settlement instant. `[fs-epoch]` must be the key epoch this instant
+/// falls in on the node's calendar: `0` for a network whose genesis is at or after it.
 const SECS: u64 = 1_758_628_800;
 
-/// The demo `dbc:GB:NWBK` GBP debit of `units` whole units (v1 shape).
-fn tx_data_v1(units: u64) -> v1::TransactionFingerprintData {
-    v1::TransactionFingerprintData {
-        bank_identifier: "dbc:GB:NWBK".into(),
-        amount: Some(common::Money {
-            currency: common::Currency::CURRENCY_GBP,
-            units,
-            atto: 340_000_000_000_000_000,
-            _unknown_fields: Default::default(),
-        }),
-        settlement_date: SECS,
-        direction: v1::Direction::DIRECTION_DEBIT,
-        _unknown_fields: Default::default(),
-    }
-}
-
-/// The same demo debit in the v2 message shape (distinct generated type).
-fn tx_data_v2(units: u64) -> v2::TransactionFingerprintData {
-    v2::TransactionFingerprintData {
-        bank_identifier: "dbc:GB:NWBK".into(),
-        amount: Some(common::Money {
-            currency: common::Currency::CURRENCY_GBP,
-            units,
-            atto: 340_000_000_000_000_000,
-            _unknown_fields: Default::default(),
-        }),
-        settlement_date: SECS,
-        direction: v2::Direction::DIRECTION_DEBIT,
-        _unknown_fields: Default::default(),
-    }
-}
-
-/// `compute <grpc-addr> <units>`: one v1 compute-only fingerprint, printed as hex.
-async fn compute(addr: SocketAddr, units: u64) -> anyhow::Result<()> {
-    let client = fp_client::connect_v1("cli", addr);
-    let req = v1::ComputeSingleFingerprintRequest {
-        transaction_data: Some(tx_data_v1(units)),
-        _unknown_fields: Default::default(),
-    };
-    let resp = client
-        .compute_single_fingerprint(req)
+/// The fingerprint of the demo `dbc:GB:NWBK` GBP debit of `units` whole units, under `epoch`.
+async fn fingerprint(client: &BlindedClient, units: u64, epoch: u32) -> anyhow::Result<[u8; 32]> {
+    let preimage = canonical::canonical(
+        "dbc:GB:NWBK",
+        826,
+        units,
+        340_000_000_000_000_000,
+        canonical::Direction::Debit,
+        SECS,
+    )?;
+    let fps = client
+        .fingerprint(epoch, &[preimage])
         .await
-        .map_err(|e| anyhow::anyhow!("compute_single_fingerprint: {e:?}"))?;
-    let fp = resp
-        .into_inner()
-        .fingerprint
-        .context("response carried no fingerprint")?;
-    println!("{}", hex::encode(fp.fingerprint.as_ref()));
+        .map_err(|e| anyhow::anyhow!("evaluate_blinded: {e:?}"))?
+        .map_err(|refusal| anyhow::anyhow!("fs-epoch {epoch} refused: {refusal:?}"))?;
+    Ok(fps[0])
+}
+
+/// `compute <grpc-addr> <units> [fs-epoch]`: one fingerprint, printed as hex.
+async fn compute(addr: SocketAddr, units: u64, epoch: u32) -> anyhow::Result<()> {
+    let client = BlindedClient::connect("cli", addr, None);
+    println!("{}", hex::encode(fingerprint(&client, units, epoch).await?));
     Ok(())
 }
 
-/// `batch <grpc-addr> <units> [ctx-hex]`: a one-item call. With a 32-byte `ctx-hex`
-/// cursor it records/deduplicates F via v2 (printing dedup status + winning cursor);
-/// without it, a v1 compute-only batch.
-///
-/// The v2 page is sent **unsigned**: a claim must carry a BDP enclave's signature, and this
-/// tool is no enclave, so the v2 path only works against a node running
-/// `enclaves { authenticate = false }` (an authenticating node answers `INVALID_ARGUMENT`).
-async fn batch(addr: SocketAddr, units: u64, ctx_hex: Option<&str>) -> anyhow::Result<()> {
-    match ctx_hex {
-        // Dedup path → v2.
-        Some(h) => {
-            let bytes = hex::decode(h).context("ctx-hex is not valid hex")?;
-            if bytes.len() != 32 {
-                bail!(
-                    "ctx-hex must be exactly 32 bytes (64 hex chars), got {}",
-                    bytes.len()
-                );
-            }
-            let client = fp_client::connect_v2("cli", addr);
-            let req = v2::ComputeBatchFingerprintRequest {
-                transaction_batch: vec![v2::compute_batch_fingerprint_request::Item {
-                    item_id: "x".into(),
-                    transaction_data: Some(tx_data_v2(units)),
-                }],
-                loader_context: bytes.into(),
-                // No enclave identity: see the function docs.
-                page_sig: Default::default(),
-                attester: Default::default(),
-                enclave_pk: Default::default(),
-                _unknown_fields: Default::default(),
-            };
-            let resp = client
-                .compute_batch_fingerprint(req)
-                .await
-                .map_err(|e| anyhow::anyhow!("compute_batch_fingerprint (v2): {e:?}"))?;
-            let item = resp
-                .into_inner()
-                .results
-                .into_iter()
-                .next()
-                .context("batch response carried no results")?;
-            let fp = item
-                .fingerprint
-                .context("batch item carried no fingerprint")?;
-            println!("fingerprint: {}", hex::encode(fp.fingerprint.as_ref()));
-            println!("dedup_status: {:?}", item.dedup_status);
-            if !item.winning_context.is_empty() {
-                println!(
-                    "winning_context: {}",
-                    hex::encode(item.winning_context.as_ref())
-                );
-            }
-        }
-        // Compute-only path → v1.
-        None => {
-            let client = fp_client::connect_v1("cli", addr);
-            let req = v1::ComputeBatchFingerprintRequest {
-                transaction_batch: vec![v1::compute_batch_fingerprint_request::Item {
-                    item_id: "x".into(),
-                    transaction_data: Some(tx_data_v1(units)),
-                }],
-                _unknown_fields: Default::default(),
-            };
-            let resp = client
-                .compute_batch_fingerprint(req)
-                .await
-                .map_err(|e| anyhow::anyhow!("compute_batch_fingerprint (v1): {e:?}"))?;
-            let item = resp
-                .into_inner()
-                .results
-                .into_iter()
-                .next()
-                .context("batch response carried no results")?;
-            let fp = item
-                .fingerprint
-                .context("batch item carried no fingerprint")?;
-            println!("fingerprint: {}", hex::encode(fp.fingerprint.as_ref()));
-        }
+/// `batch <grpc-addr> <units> <ctx-hex> [fs-epoch]`: fingerprint one item and record it under
+/// the cursor, printing the dedup status and winning cursor.
+async fn batch(addr: SocketAddr, units: u64, ctx_hex: &str, epoch: u32) -> anyhow::Result<()> {
+    let bytes = hex::decode(ctx_hex).context("ctx-hex is not valid hex")?;
+    let Ok(ctx) = <[u8; 32]>::try_from(bytes.as_slice()) else {
+        bail!(
+            "ctx-hex must be exactly 32 bytes (64 hex chars), got {}",
+            bytes.len()
+        );
+    };
+    let client = BlindedClient::connect("cli", addr, None);
+    let f = fingerprint(&client, units, epoch).await?;
+    let resp = client
+        .claim(ctx, epoch, &[("x", f)])
+        .await
+        .map_err(|e| anyhow::anyhow!("claim_batch: {e:?}"))?;
+    if resp.refusal != v2::EpochRefusal::EPOCH_REFUSAL_UNSPECIFIED {
+        bail!("fs-epoch {epoch} refused: {:?}", resp.refusal);
+    }
+    let item = resp
+        .results
+        .into_iter()
+        .next()
+        .context("claim response carried no results")?;
+    println!("fingerprint: {}", hex::encode(f));
+    println!("dedup_status: {:?}", item.dedup_status);
+    if !item.winning_context.is_empty() {
+        println!(
+            "winning_context: {}",
+            hex::encode(item.winning_context.as_ref())
+        );
     }
     Ok(())
 }
@@ -209,11 +139,17 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.get(i + 1).map(String::as_str)
 }
 
+/// The optional `[fs-epoch]` at position `i` (default `0`).
+fn epoch_arg(args: &[String], i: usize) -> anyhow::Result<u32> {
+    args.get(i)
+        .map_or(Ok(0), |e| e.parse().context("bad [fs-epoch]"))
+}
+
 fn usage() -> ! {
     eprintln!(
         "usage:\n  \
-         cli compute <grpc-addr> <units>\n  \
-         cli batch   <grpc-addr> <units> [ctx-hex-32-bytes]\n  \
+         cli compute <grpc-addr> <units> [fs-epoch]\n  \
+         cli batch   <grpc-addr> <units> <ctx-hex-32-bytes> [fs-epoch]\n  \
          cli keygen  --out <key-file> --address <host:port> [--egress <ip>]\n\n\
          <grpc-addr> e.g. 127.0.0.1:53000\n\
          keygen writes this host's p2p private key (0600, never overwritten) and prints the\n\
@@ -237,7 +173,7 @@ async fn main() -> anyhow::Result<()> {
                 .context("missing <units>")?
                 .parse()
                 .context("bad <units>")?;
-            compute(addr, units).await
+            compute(addr, units, epoch_arg(&args, 4)?).await
         }
         Some("batch") => {
             let addr: SocketAddr = args
@@ -250,7 +186,8 @@ async fn main() -> anyhow::Result<()> {
                 .context("missing <units>")?
                 .parse()
                 .context("bad <units>")?;
-            batch(addr, units, args.get(4).map(String::as_str)).await
+            let ctx = args.get(4).context("missing <ctx-hex-32-bytes>")?;
+            batch(addr, units, ctx, epoch_arg(&args, 5)?).await
         }
         Some("keygen") => {
             let out = flag(&args, "--out").context("missing --out <key-file>")?;

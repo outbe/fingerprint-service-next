@@ -38,5 +38,5 @@ USER fs
 # mount a volume at /data in the deployment.
 ENV FP_STORAGE_DIR=/data
 # Overridden per service in compose; the config path is passed as the command argument.
-# Liveness is checked per-service in compose (a `cli compute` probe on that node's port).
+# Liveness is the node's `grpc.health.v1` service on its gRPC port.
 ENTRYPOINT ["node-full"]

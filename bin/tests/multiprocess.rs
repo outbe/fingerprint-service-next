@@ -27,8 +27,6 @@ use std::time::Duration;
 use pilota::{Bytes, FastStr};
 use volo_grpc::Code;
 
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceClient;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
@@ -74,28 +72,19 @@ const OPTS: ClusterOpts = ClusterOpts {
     metrics_base: Some(METRICS_BASE),
 };
 
-fn fp_data(units: u64, settle: u64) -> pb::TransactionFingerprintData {
-    common::tx_data(units, 340_000_000_000_000_000, settle)
-}
-
 fn fp_data_v2(units: u64, settle: u64) -> pbv2::TransactionFingerprintData {
     common::tx_data_v2(units, 340_000_000_000_000_000, settle)
 }
 
-/// Compute-only fingerprint of a tx settled at `settle`; `None` if the node isn't answering yet.
-async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> Option<Vec<u8>> {
-    let req = pb::ComputeSingleFingerprintRequest {
-        transaction_data: Some(fp_data(units, settle)),
-        _unknown_fields: Default::default(),
-    };
-    let resp = tokio::time::timeout(
+/// Blinded-path fingerprint of a tx settled at `settle`; `None` if the node isn't answering yet.
+async fn try_fp(client: &common::Client, units: u64, settle: u64) -> Option<Vec<u8>> {
+    tokio::time::timeout(
         Duration::from_secs(15),
-        client.compute_single_fingerprint(req),
+        client.fingerprint(units, 340_000_000_000_000_000, settle),
     )
     .await
     .ok()?
-    .ok()?;
-    Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
+    .ok()
 }
 
 /// Compute + claim a one-item batch under `ctx` (v2 dedup path): `(F, dedup_status,
@@ -436,6 +425,34 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "the winning cursor is node 0's first claim"
     );
 
+    // The blinded path lands on the same record: the fingerprint the client computes for this
+    // transaction, claimed through `ClaimBatch` under a third cursor, is a duplicate of node
+    // 0's raw-path claim.
+    let c1 = opts.client(1);
+    let f_blind: [u8; 32] = c1
+        .fingerprint(12, 340_000_000_000_000_000, genesis)
+        .await
+        .expect("blinded fingerprint")
+        .try_into()
+        .expect("F is 32 bytes");
+    assert_eq!(
+        f_blind.as_slice(),
+        f_a.as_slice(),
+        "both paths compute one F"
+    );
+    let claimed = c1
+        .blinded
+        .claim([0xCC_u8; 32], epoch_a, &[("x", f_blind)])
+        .await
+        .expect("ClaimBatch");
+    assert_eq!(claimed.results.len(), 1, "refused: {:?}", claimed.refusal);
+    assert_eq!(
+        claimed.results[0].dedup_status,
+        pbv2::DedupStatus::DEDUP_STATUS_DUPLICATE,
+        "a blinded claim of a raw-claimed transaction is a duplicate"
+    );
+    assert_eq!(claimed.results[0].winning_context.as_ref(), &ctx_a[..]);
+
     // Seal ctx_a on node 0, then RECOVER the sealed record via GetSealedBatch on a
     // DIFFERENT node (the read serves finalized state, so a lost SealBatch response is
     // recoverable from any replica). An unsealed cursor reads back sealed=false.
@@ -710,27 +727,17 @@ const RO_OPTS: ClusterOpts = ClusterOpts {
     metrics_base: None,
 };
 
-/// Fingerprint a settlement instant via v1 compute, retrying until it succeeds (`Some`) or
-/// the budget runs out (`None`) — the claim's epoch is derived from `settlement` server-side.
-async fn fp_until(
-    client: &FingerprintServiceClient,
-    settlement: u64,
-    tries: usize,
-) -> Option<Vec<u8>> {
+/// Fingerprint a settlement instant through the blinded path, retrying until it succeeds
+/// (`Some`) or the budget runs out (`None`).
+async fn fp_until(client: &common::Client, settlement: u64, tries: usize) -> Option<Vec<u8>> {
     for _ in 0..tries {
-        let req = pb::ComputeSingleFingerprintRequest {
-            transaction_data: Some(common::tx_data(12, 340_000_000_000_000_000, settlement)),
-            _unknown_fields: Default::default(),
-        };
-        if let Ok(Ok(resp)) = tokio::time::timeout(
+        if let Ok(Ok(f)) = tokio::time::timeout(
             Duration::from_secs(15),
-            client.compute_single_fingerprint(req),
+            client.fingerprint(12, 340_000_000_000_000_000, settlement),
         )
         .await
         {
-            if let Some(f) = resp.into_inner().fingerprint {
-                return Some(f.fingerprint.to_vec());
-            }
+            return Some(f);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -759,8 +766,8 @@ async fn multiprocess_epoch_rollover() {
     let _cluster = common::spawn_cluster(&dir, &opts);
 
     let c0 = opts.client(0);
-    // Settlement instants in COMPRESSED units — the server-side settlement→epoch mapping
-    // uses the deployment calendar, which this cluster runs at 12-s days.
+    // Settlement instants in COMPRESSED units — the client maps a settlement to its epoch on
+    // the deployment calendar, which this cluster runs at 12-s days.
     let settle_cur = genesis; // at genesis → epoch 0
     let settle_old = genesis - 20 * RO_DAY; // 20 compressed days pre-genesis → saturates into epoch 0
     let settle_next = genesis + RO_EPOCH_LEN; // one compressed epoch on → epoch 1 (the rollover target)
@@ -809,8 +816,8 @@ async fn multiprocess_epoch_rollover() {
     );
 
     // …and once its window closes (expires_day 27 → dropped from day 28 = 336 s past
-    // genesis), epoch 0 expires: shares erased (S4), gateway retired → the compute is rejected. Poll
-    // until the lifecycle bridge has swept it; require THREE consecutive rejections so a
+    // genesis), epoch 0 expires: the claim rule refuses it, so the evaluation is refused. Poll
+    // until the consensus clock has crossed the bound; require THREE consecutive rejections so a
     // transient combine hiccup can't fake an expiry.
     let mut consecutive_rejects = 0;
     for _ in 0..800 {

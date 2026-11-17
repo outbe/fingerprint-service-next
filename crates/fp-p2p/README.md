@@ -28,7 +28,7 @@ epoch key without ever assembling `k_e`.
 |---|---|
 | `eval_spawn` / `EvalMailbox` / `CombineHandle` | The host's ONE Evaluate actor and its two handles. The actor owns the `Evaluate` receiver, the `FpNode` share ring, the `generation → view` map, the `rid → inbox` routing table and the single `rid` counter — no lock and no `Arc<Mutex>` anywhere; everything else talks to it by mailbox. It never runs BLS itself: each `"Q"` is offloaded to the blocking pool (`.shared(true)`) and each round runs on its own task, so one slow round never blocks another round's routing. `EvalMailbox` is the lifecycle surface (status verdicts, reshared-share installs, generation rolls); `CombineHandle` is the front door's gather seam. |
 | `DirectGateway` | The front door's **in-process** OPRF backend over a `CombineHandle`: blind → gather+combine → verify σ vs `PK_e` → unblind → finalize. Implements `OprfBackend`. |
-| `GatewayClient` | The **remote** OPRF backend for a host that gathers nothing itself: blind → `"C"` to one serving host → verify σ vs `PK_e` → unblind → finalize. Also implements `OprfBackend`, so the gRPC front door is identical either way. |
+| `GatewayClient` | The **remote** OPRF backend for a host that gathers nothing itself: blind → `"C"` to one serving host → verify σ vs `PK_e` → unblind → finalize. Test support. |
 | `Membership` / `gather` (private) | One gather round: fan `"Q"` out to the committee (minus self), inject this host's own shard in-process, collect `need` **sender-authenticated, per-shard-verified** (`Y_i`) shards, Lagrange-combine. |
 | `dkg_run` | One distributed DKG / reshare round for **this** node: each member is Dealer+Player of commonware's no-dealer Feldman–Desmedt, exchanging deal/ack/log frames over p2p; `k_e` is never assembled. Runs the `DkgAgreement` seam (phase 4.5) to agree the canonical qualified-dealer-log set, with fetch-by-digest recovery, then finalizes to `(sharing, own share)`. |
 | `Frame` | OPRF wire frame (commonware Codec): `Evaluate` / `Shards` / `Combine` / `Combined` / `Failed`. |
@@ -47,7 +47,7 @@ epoch key without ever assembling `k_e`.
 ## Dependencies & consumers
 
 - **Depends on:** `fp-core` (OPRF suite `PsoFpV1`, `oprf_pool`, group types), `fp-node` (`FpNode` node-side evaluation), `fp-state` (the management-plane `DkgAgreement` / `LocalAgreement` seam), `commonware-p2p` / `-runtime` / `-cryptography` / `-codec` / `-math` / `-parallel` / `-utils`, plus `ark-bn254`, `futures`, `bytes`, `thiserror`, `tracing`.
-- **Used by:** `fp-grpc` (drives `OprfBackend` — `DirectGateway` / `GatewayClient` — as the front door's OPRF path), `fp-consensus` (reshare rounds invoke `dkg_run` and roll generations through `EvalMailbox`), and the FS node binary (which wires `eval_spawn` onto real p2p channels).
+- **Used by:** the gRPC front door (the binary adapts `DirectGateway` onto `fp-grpc`'s `OprfBackend` as its OPRF path), `fp-consensus` (reshare rounds invoke `dkg_run` and roll generations through `EvalMailbox`), and the FS node binary (which wires `eval_spawn` onto real p2p channels).
 
 ## Testing
 

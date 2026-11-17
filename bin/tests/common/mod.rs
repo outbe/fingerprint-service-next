@@ -17,10 +17,6 @@ use std::time::Duration;
 use pilota::FastStr;
 
 use fp_grpc::net::pso::transaction_fingerprinting::common::v1 as pbc;
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::{
-    FingerprintServiceClient, FingerprintServiceClientBuilder,
-};
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::{
     FingerprintServiceClient as FingerprintServiceClientV2,
@@ -36,6 +32,9 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::{
 /// (`multiprocess.rs`). The public key is derived, never written down, so the harness and the
 /// node cannot disagree about the derivation.
 pub const E2E_ENCLAVE_SEED: [u8; 32] = [0x5A; 32];
+
+/// The L2 chain id the e2e enclave signs for.
+pub const E2E_L2_CHAIN_ID: u64 = 54_211;
 
 /// The attester the stub registry records the e2e enclave under.
 pub const E2E_ATTESTER: [u8; 20] = [0xA7; 20];
@@ -422,12 +421,25 @@ impl ClusterOpts {
         }
     }
 
-    /// v1 (compute-only) gRPC client for node `i`.
-    pub fn client(&self, i: usize) -> FingerprintServiceClient {
+    /// The blinded-path client for node `i`, signing as the e2e enclave (which an
+    /// unauthenticated cluster ignores) on this cluster's calendar.
+    pub fn client(&self, i: usize) -> Client {
         let addr: SocketAddr = ([127, 0, 0, 1], self.grpc_base + i as u16).into();
-        FingerprintServiceClientBuilder::new(self.client_name)
-            .address(addr)
-            .build()
+        Client {
+            blinded: fp_client::BlindedClient::connect(
+                self.client_name,
+                addr,
+                Some(fp_client::Signer {
+                    l2_chain_id: E2E_L2_CHAIN_ID,
+                    attester: E2E_ATTESTER,
+                    seed: E2E_ENCLAVE_SEED,
+                }),
+            ),
+            calendar: fp_canonical::Calendar::new(
+                self.genesis_secs,
+                self.epoch_len_secs.unwrap_or(604_800) / fp_canonical::EPOCH_LEN_DAYS as u64,
+            ),
+        }
     }
 
     /// v2 (dedup + seal) gRPC client for node `i`.
@@ -794,25 +806,47 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
     KillAll(kids)
 }
 
-/// The canonical test transaction (a GBP debit at `dbc:GB:NWBK`), parameterized on the
-/// fields the tests vary: `units`, `atto`, and the settlement instant.
-pub fn tx_data(units: u64, atto: u64, settlement_date: u64) -> pb::TransactionFingerprintData {
-    pb::TransactionFingerprintData {
-        bank_identifier: FastStr::new("dbc:GB:NWBK"),
-        amount: Some(pbc::Money {
-            currency: pbc::Currency::CURRENCY_GBP,
+/// The blinded-path client of one node plus the cluster calendar that maps a settlement
+/// instant to its key epoch — what an enclave holds.
+#[derive(Clone)]
+pub struct Client {
+    pub blinded: fp_client::BlindedClient,
+    pub calendar: fp_canonical::Calendar,
+}
+
+impl Client {
+    /// Fingerprint the canonical test transaction (a GBP debit at `dbc:GB:NWBK`) through the
+    /// blinded path: blind here, evaluate on the node, unblind here. `Err` names why not.
+    pub async fn fingerprint(
+        &self,
+        units: u64,
+        atto: u64,
+        settlement_date: u64,
+    ) -> Result<Vec<u8>, String> {
+        let tx = fp_client::Transaction {
+            bank_identifier: "dbc:GB:NWBK",
+            currency: 826,
             units,
             atto,
-            _unknown_fields: Default::default(),
-        }),
-        settlement_date,
-        direction: pb::Direction::DIRECTION_DEBIT,
-        _unknown_fields: Default::default(),
+            direction: fp_canonical::Direction::Debit,
+            settlement_secs: settlement_date,
+        };
+        match self
+            .blinded
+            .fingerprint_transactions(&self.calendar, &[tx])
+            .await
+        {
+            Ok(answers) => match answers[0] {
+                (_, Ok(f)) => Ok(f.to_vec()),
+                (epoch, Err(refusal)) => Err(format!("epoch {epoch} refused: {refusal:?}")),
+            },
+            Err(status) => Err(format!("rpc error: {status}")),
+        }
     }
 }
 
-/// The same demo transaction in the v2 message shape (distinct generated type) — used by
-/// the dedup/seal path.
+/// The canonical test transaction (a GBP debit at `dbc:GB:NWBK`) in the v2 message shape,
+/// parameterized on the fields the tests vary — used by the raw claim path.
 pub fn tx_data_v2(
     units: u64,
     atto: u64,

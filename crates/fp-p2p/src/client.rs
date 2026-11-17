@@ -2,7 +2,7 @@
 //!
 //! **Test-support.** The remote-`"C"` topology this client drives (a share-less front door
 //! sending its blinded batch to one serving host's `Combine`) is exercised only by tests
-//! (`tests.rs` here, fp-grpc's `p2p_wiring`); production front doors gather in-process via
+//! (`tests.rs` here); production front doors gather in-process via
 //! [`DirectGateway`](crate::DirectGateway).
 
 use std::time::Duration;

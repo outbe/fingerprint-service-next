@@ -40,8 +40,6 @@ use std::time::{Duration, Instant};
 
 use pilota::{Bytes, FastStr};
 
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceClient;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
@@ -91,10 +89,6 @@ fn batch() -> u64 {
     env_u64("FP_TP_BATCH", 1_000)
 }
 
-fn tx_data(units: u64, settle: u64) -> pb::TransactionFingerprintData {
-    common::tx_data(units, 0, settle)
-}
-
 fn tx_data_v2(units: u64, settle: u64) -> pbv2::TransactionFingerprintData {
     common::tx_data_v2(units, 0, settle)
 }
@@ -118,20 +112,13 @@ fn batch_req(base: u64, settle: u64, ctx: [u8; 32]) -> pbv2::ComputeBatchFingerp
     }
 }
 
-/// A single compute-only fingerprint, surfacing the failure reason (so a boot that
+/// A single blinded-path fingerprint, surfacing the failure reason (so a boot that
 /// hangs tells us *why* — timeout vs rpc error vs empty fingerprint).
-async fn probe(c: &FingerprintServiceClient, settle: u64) -> Result<usize, String> {
-    let req = pb::ComputeSingleFingerprintRequest {
-        transaction_data: Some(tx_data(1, settle)),
-        _unknown_fields: Default::default(),
-    };
-    match tokio::time::timeout(Duration::from_secs(25), c.compute_single_fingerprint(req)).await {
+async fn probe(c: &common::Client, settle: u64) -> Result<usize, String> {
+    match tokio::time::timeout(Duration::from_secs(25), c.fingerprint(1, 0, settle)).await {
         Err(_) => Err("client timeout (25s)".into()),
-        Ok(Err(e)) => Err(format!("rpc error: {e}")),
-        Ok(Ok(r)) => match r.into_inner().fingerprint {
-            Some(f) => Ok(f.fingerprint.len()),
-            None => Err("response carried no fingerprint".into()),
-        },
+        Ok(Err(e)) => Err(e),
+        Ok(Ok(f)) => Ok(f.len()),
     }
 }
 

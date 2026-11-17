@@ -413,7 +413,7 @@ jobs:
           | file | what |
           | --- | --- |
           | `fingerprint-node-full-@@VERSION@@-linux-x86_64-v3` | full node — committee member: DKG, consensus, the dedup/seal plane, and the gRPC front door |
-          | `fingerprint-cli-@@VERSION@@-linux-x86_64-v3` | operator CLI — `compute` / `batch` probes and `keygen` for a declared mesh |
+          | `fingerprint-cli-@@VERSION@@-linux-x86_64-v3` | operator CLI — `keygen` for a declared mesh, and `compute` / `batch` against a development node |
           | `SHA256SUMS` | sha256 of each file above |
 
           ```bash

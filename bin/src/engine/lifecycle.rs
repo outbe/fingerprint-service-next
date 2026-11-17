@@ -37,7 +37,7 @@ use fp_consensus::keyring::{BootParams, KeyringDriver, KeyringParams};
 use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
 use fp_core::ed25519::{PrivateKey, PublicKey};
 use fp_core::{FpSuite, Sharing};
-use fp_grpc::{ComputeService, EnclaveRegistry, FingerprintService};
+use fp_grpc::{EnclaveRegistry, FingerprintService};
 use fp_node::FpNode;
 use fp_p2p::{DirectGateway, EvalActor, EvalConfig, EvalMailbox};
 use fp_state::dedup::DedupConfig as DedupStoreConfig;
@@ -1386,7 +1386,7 @@ impl Serving {
         "serving"
     }
 
-    /// Phase 8: the gRPC front door — v1 compute-only + v2 dedup/seal, one shared backend,
+    /// Phase 8: the gRPC front door — the v2 services over one backend,
     /// plus the standard `grpc.health.v1` health service the lifecycle feeds (§4, resolved
     /// decision 3) — served until it returns OR the FS plane closes, then the
     /// `ordered_teardown`.
@@ -1429,12 +1429,9 @@ impl Serving {
                 return Err(e.into());
             }
         };
-        tracing::info!(listen = %core.cfg.grpc.listen, dedup = core.cfg.dedup.enabled, financial_institution_id_schemes = %schemes, boot_ms = core.boot_ms(), "node-full ready — serving FingerprintService v1+v2");
-        let compute = ComputeService::new(OprfBackendAdapter::new(backend))
-            .with_scheme_policy(schemes.clone())
-            .with_calendar(core.calendar());
-        let fingerprint = FingerprintService::from_arc(
-            compute.oprf(),
+        tracing::info!(listen = %core.cfg.grpc.listen, dedup = core.cfg.dedup.enabled, financial_institution_id_schemes = %schemes, boot_ms = core.boot_ms(), "node-full ready — serving FingerprintService v2");
+        let fingerprint = FingerprintService::new(
+            OprfBackendAdapter::new(backend),
             FsBackendAdapter::new(fs_handle, core.cfg.dedup.enabled),
         )
         .with_scheme_policy(schemes)
@@ -1450,12 +1447,11 @@ impl Serving {
         let health = fp_grpc::HealthReporter::full();
         health.set(fp_grpc::health::OVERALL, true);
         core.serving.set(1);
-        health.set(fp_grpc::health::V1_COMPUTE, true);
         if core.cfg.dedup.enabled {
             health.set(fp_grpc::health::V2_FINGERPRINT, true);
             health.set(fp_grpc::health::V2_EVALUATION, true);
         }
-        let server = fp_grpc::serve(core.cfg.grpc.listen, compute, fingerprint, health.clone());
+        let server = fp_grpc::serve(core.cfg.grpc.listen, fingerprint, health.clone());
         // The plane-closed watch: swallow every applied-block ping; only the stream ENDING —
         // the FS actor dropping its subscribers on close — completes this future.
         let plane_closed = async move { while pings.recv().await.is_some() {} };

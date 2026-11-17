@@ -196,9 +196,10 @@ doctrine finally reaching the process boundary.
    telemetry metrics only), so the surface is the gRPC-standard
    `grpc.health.v1.Health` (Check + Watch) served beside the fingerprint
    services on the same socket, fed by the engine's lifecycle:
-   - `""` (overall) and the per-service names (v1 compute, v2 dedup):
-     `NOT_SERVING` through every boot phase, `SERVING` on entering `Serving`
-     (v2 additionally requires `dedup.enabled`), `NOT_SERVING` again on
+   - `""` (overall) and the per-service names (v2 `FingerprintService`, v2
+     `EvaluationService`): `NOT_SERVING` through every boot phase, `SERVING` on
+     entering `Serving` (the two v2 names additionally require `dedup.enabled`),
+     `NOT_SERVING` again on
      `Halted(PlaneClosed)` — published before the process exits, so a
      supervisor's watch sees the flip;
    - the per-epoch `EpochServing` map stays out of the standard protocol

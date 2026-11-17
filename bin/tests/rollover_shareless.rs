@@ -27,9 +27,6 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceClient;
-
 mod common;
 use common::ClusterOpts;
 
@@ -102,21 +99,16 @@ impl Scratch {
     }
 }
 
-/// One compute-only fingerprint of a tx settled at `settle`; `None` while the node is not
+/// One blinded-path fingerprint of a tx settled at `settle`; `None` while the node is not
 /// answering for that settlement's epoch.
-async fn try_fp(client: &FingerprintServiceClient, settle: u64) -> Option<Vec<u8>> {
-    let req = pb::ComputeSingleFingerprintRequest {
-        transaction_data: Some(common::tx_data(12, 340_000_000_000_000_000, settle)),
-        _unknown_fields: Default::default(),
-    };
-    let resp = tokio::time::timeout(
+async fn try_fp(client: &common::Client, settle: u64) -> Option<Vec<u8>> {
+    tokio::time::timeout(
         Duration::from_secs(15),
-        client.compute_single_fingerprint(req),
+        client.fingerprint(12, 340_000_000_000_000_000, settle),
     )
     .await
     .ok()?
-    .ok()?;
-    Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
+    .ok()
 }
 
 /// Poll node 0 until `settlement`'s epoch answers, or give up. Exits on first success, so a

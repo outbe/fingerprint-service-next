@@ -367,8 +367,8 @@ jobs:
       - run: rustup component add rustfmt
       # The cross-process e2e (`bin/tests/multiprocess.rs`, #[ignore]d by default): spawns
       # a real multi-node `node-full` committee, boots the distributed DKG, then drives the
-      # unchanged TP compute path (v1 ComputeSingle/Batch) AND the hardened dedup/seal path
-      # (v2 claim -> cross-node duplicate -> seal -> GetSealedBatch recovery). Built
+      # blinded evaluation path AND the dedup/seal path
+      # (claim -> cross-node duplicate -> seal -> GetSealedBatch recovery). Built
       # optimised so the OPRF + consensus have runtime headroom on the runner.
       # --test-threads=1: the two gates each spawn a full multi-node cluster; run
       # concurrently they contend for the runner's 2 cores (8 node-full processes,
