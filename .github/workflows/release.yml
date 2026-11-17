@@ -142,7 +142,7 @@ jobs:
           persist-credentials: false
 
       # Toolchain exactly as ci.yml installs it: pinned by mise.toml, plus rustfmt —
-      # fp-grpc's volo-build protobuf codegen shells out to it. (cmake + clang, which
+      # fp-proto's volo-build protobuf codegen shells out to it. (cmake + clang, which
       # aws-lc-sys needs, are preinstalled on ubuntu-latest; only the slim rust image in
       # deploy/Dockerfile has to apt-get them.)
       - uses: jdx/mise-action@v2

@@ -27,9 +27,10 @@ sha3.workspace = true
 # EIP-2537 coordinates for the epoch entry (`epoch_entry`): decompress through blst directly.
 blst.workspace = true
 thiserror.workspace = true
+# The enclave signed-message layouts (`enclave`), shared with clients.
+fp-canonical = { path = "../fp-canonical" }
 
 [dev-dependencies]
-fp-canonical = { path = "../fp-canonical" }
 serde_json.workspace = true # the vendored epoch-entry parity fixture (tests/epoch_entry_parity.rs)
 
 # Inherit [workspace.lints]. Without this the table at the workspace root

@@ -19,6 +19,7 @@ bs58 = "0.5"
 # (fp-p2p) and the state machine (fp-state) are adapted to this crate's seam traits
 # (`OprfBackend`, `DedupBackend`) by the binary at wiring time, keeping the
 # commonware storage/runtime and p2p subtrees out of this crate's normal cone.
+fp-proto = { path = "../fp-proto" }
 fp-core = { path = "../fp-core" }
 fp-canonical = { path = "../fp-canonical" }
 fp-types = { path = "../fp-types" }
@@ -46,10 +47,6 @@ commonware-codec.workspace = true
 rand.workspace = true
 futures = "0.3"
 tokio = { version = "1", features = ["full"] }
-sha2.workspace = true # proto-freeze check (tests/proto_freeze.rs)
-
-[build-dependencies]
-volo-build = "0.12"
 
 # Inherit [workspace.lints]. Without this the table at the workspace root
 # applies to nothing.

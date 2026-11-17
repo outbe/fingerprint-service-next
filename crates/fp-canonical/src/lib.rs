@@ -37,6 +37,8 @@ use std::fmt;
 
 use thiserror::Error;
 
+pub mod enclave;
+
 /// Domain-separation tag prefixing every preimage (distinct from the `H1`
 /// hash-to-curve DST). ASCII, no terminator.
 pub const DST: &[u8] = b"PSO-FP-v1";

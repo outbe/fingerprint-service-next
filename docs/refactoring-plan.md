@@ -722,7 +722,7 @@ fp-grpc Cargo.toml cruft (`ark-ff`, `rand_core`, `tokio-stream`; test-only deps
 → `[dev-dependencies]`), the `StateMailbox` decision (§3.3), stale `Var`/`Suite`
 alias duplicates in fp-p2p. Plus the §0.4 bench run on the cool host — the
 hot-path contract figure Phases 2/3/5/7 regress against — and the CI
-proto-freeze check (fail on any diff under `crates/fp-grpc/proto/`, §10.1).
+proto-freeze check (fail on any diff under `crates/fp-proto/proto/`, §10.1).
 
 **Phase 2 — naming + file convention (behavior-identical).**
 Code motion **plus the §3.4 struct packing for the actor subsystems** —
@@ -904,7 +904,7 @@ plan violation.
 | DKG sim stays doc-marked test-support, no feature flags | Phase 1 doc pass stamps the module headers; review checklist item | a deployment artifact audit requires the sim excluded from release binaries |
 | channel ids/quotas live only in fp-types | Phase 4 adds the assertion test: ids registered by `engine/channels.rs` == the fp-types table == `docs/channels.md` rows — three copies can't drift | per-deployment quota tuning becomes a real requirement (then quotas move to config *through* this same test) |
 | `BucketAccumulator::{remove, restore_from_bytes}` untouched | RETIRED with Phase 7: `restore_from_bytes` is live code (`DedupState::open_claim_bucket` restores the bucket accumulator from `BucketMeta.acc_root`; `DedupState::verified_pools` restores each pool entry for the recovery cross-check); `remove` got no caller — the sum-binding cross-check is union-side (`SumAccumulator::merge`) — and was deleted in the same phase | — (retired) |
-| **gRPC API untouched (v1 AND v2 protos) — hard rule, no re-open trigger** | existing CI drop-in gate (ci.yml TP-compute e2e) + a Phase 1 proto-freeze check (CI fails on any diff under `crates/fp-grpc/proto/`) | — (an API change is a product decision outside this plan; nothing in Phases 0–7 needs one) |
+| **gRPC API untouched (v1 AND v2 protos) — hard rule, no re-open trigger** | existing CI drop-in gate (ci.yml TP-compute e2e) + a Phase 1 proto-freeze check (CI fails on any diff under `crates/fp-proto/proto/`) | — (an API change is a product decision outside this plan; nothing in Phases 0–7 needs one) |
 | `fp_canonical` spec-0001 encoding | existing frozen-vector tests — already an artifact | spec-0002 is ratified cross-repo |
 | **no new p2p channels — hard rule, no re-open trigger** (PR #23's barrier rejected, §6.1) | the Phase 4 id-assertion test pins the registered set at exactly the registry's 8; CI fails on any addition | — (never. New payloads multiplex onto an existing channel behind a frame tag, the way `Frame`/`DirFrame` already do; if that seems impossible, the design is wrong, not the rule) |
 | crate set stays as-is | §2's extraction rule (dependency direction) recorded in `docs/actors.md` (Phase 1) | a second binary or external consumer appears (the pso-chain §2.1 trigger) |

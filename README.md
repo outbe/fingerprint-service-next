@@ -183,7 +183,8 @@ replicates carries the attester the admitting node established.
 | `fp-state` | The replicated state machines the log applies into: committee/directory/DKG management, the disk-resident dedup claim and seal store, and the unified state composing both |
 | `fp-consensus` | The always-on unified log: Simplex plus marshal, the DKG-agreement seam, and the proactive-reshare driver |
 | `fp-p2p` | Authenticated transport, one p2p identity per host: the merged Evaluate actor (answers peers' shard requests, routes replies, serves a remote combine, and gathers its own rounds — contributing its own shard in-process), and DKG and reshare |
-| `fp-grpc` / `fp-client` | The client-facing service (blinded evaluation, dedup and seal) and a typed client for it, which blinds and unblinds on the caller's side |
+| `fp-proto` | The gRPC contract: the proto files and the generated messages, service traits and clients |
+| `fp-grpc` / `fp-client` | The client-facing service (blinded evaluation, dedup and seal) and a typed client for it, which blinds and unblinds on the caller's side. With `default-features = false` the client is the contract, the canonical preimage and the signed-message layouts only, free of commonware and `blst` |
 | `fp-l2` | The L2 read behind the service's enclave seam: per-key `eth_call` lookups in the co-located node's finalized `EnclaveRegistry`, cached and fail-closed |
 | `fp-config` / `fp-types` | HOCON config types; shared p2p namespaces, channel IDs, and suite aliases |
 | `bin/` | The `node-full` and `cli` binaries plus their boot wiring |

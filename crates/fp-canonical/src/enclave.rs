@@ -44,7 +44,7 @@
 //! of them can be replayed as a claim or a seal. A message this module builds can never
 //! collide with another tag's, because the tag byte sits at a fixed offset.
 //!
-//! Little-endian integers, like the handle message ([`crate::seal`]): this is the producer's
+//! Little-endian integers, like the handle message (`fp-core`'s `seal`): this is the producer's
 //! format, not the repo-internal big-endian codec convention. `attester` is inside both bodies
 //! because Ed25519, unlike recoverable ECDSA, does not name its signer's organisation — the
 //! signature must say which attester the enclave is speaking for, or a request could be
