@@ -49,7 +49,7 @@ pub enum FpError {
     /// A non-transport OPRF failure — the computation could not complete.
     #[error("fingerprint computation aborted: {0}")]
     ComputationAborted(String),
-    /// Dedup/seal is not configured on this node (compute-only deployment).
+    /// Dedup is not enabled on this node: no evaluation, claim or seal.
     #[error("dedup not configured on this service")]
     DedupNotConfigured,
     /// The node is overloaded (consensus mempool at capacity); retryable.

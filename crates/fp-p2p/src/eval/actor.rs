@@ -529,8 +529,7 @@ where
                         //
                         // Test-support: only the remote [`GatewayClient`](crate::GatewayClient)
                         // sends `"C"` — production front doors gather in-process via
-                        // [`DirectGateway`](crate::DirectGateway). Coverage is kept by fp-grpc's
-                        // `p2p_wiring` test.
+                        // [`DirectGateway`](crate::DirectGateway).
                         Some((TAG_COMBINE, client_req_id)) => {
                             // Peek the epoch only (fixed offset, no allocation): decoding the point
                             // vector subgroup-checks every point serially and its length is chosen

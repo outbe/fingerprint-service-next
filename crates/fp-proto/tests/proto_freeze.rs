@@ -1,5 +1,5 @@
-//! Proto-freeze gate (refactoring plan §10.1): the gRPC API — v1 AND v2 protos — is a
-//! hard-frozen product surface. CI fails on ANY diff under `crates/fp-grpc/proto/`.
+//! Proto-freeze gate (refactoring plan §10.1): the gRPC API is a
+//! hard-frozen product surface. CI fails on ANY diff under `crates/fp-proto/proto/`.
 //!
 //! An API change is a product decision outside the refactor; nothing in the plan's
 //! phases needs one. If a change really is that product decision, update the pinned
@@ -46,10 +46,6 @@ const FROZEN: &[(&str, &str)] = &[
     (
         "net/pso/transaction_fingerprinting/common/v1/timestamp.proto",
         "cfadb240f08101983c003ed0da7db315274b92aa52c57ac857ad3ec06c15cd2f",
-    ),
-    (
-        "net/pso/transaction_fingerprinting/fingerprint/v1/external_service.proto",
-        "7d883641b2d0a6a2732f13d4f46b199ef3c3ddf8f2d82fc8350348a474fd0ca0",
     ),
     // Re-pinned (2) for the cross-repo seal contract agreed with the BDP
     // (`bank-data-provider/docs/rfc/0015-batch-seal.md`). Contract only — no verification or
@@ -189,9 +185,14 @@ const FROZEN: &[(&str, &str)] = &[
     //     claimed — instead of the whole page failing.
     //   * `ComputeBatchFingerprint` documents `UNAVAILABLE` (`ConsensusClockUnavailableError`)
     //     for a node that has applied no block since it started.
+    //   * NEW blinded path: `service EvaluationService { rpc EvaluateBlinded }` (the threshold
+    //     OPRF over client-blinded points) and `FingerprintService.ClaimBatch` (record the
+    //     fingerprints the client computed), with `EpochRefusal` and their request/response
+    //     messages. Signed under enclave-domain tags `0x18` and `0x19`. Additive.
+    //   * `fingerprint.v1` is removed; the header no longer describes v2 relative to it.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "48e53f0213e727481cbdaf616615cf7f1f651a67c8f51d3e01dcb15e322df5b6",
+        "37184f3da5eaa512022ac178748fa425952fa362af77ceb95a4ba244f4b5bcc0",
     ),
 ];
 
@@ -236,14 +237,14 @@ fn proto_dir_is_frozen() {
         .collect();
     assert_eq!(
         actual, expected,
-        "crates/fp-grpc/proto/ differs from the pinned hashes. The gRPC API (v1 AND v2) \
+        "crates/fp-proto/proto/ differs from the pinned hashes. The gRPC API \
          is FROZEN — refactoring plan §10.1, no re-open trigger: an API change is a \
          product decision outside the plan. If this IS that product decision, update \
          FROZEN in tests/proto_freeze.rs in the same commit."
     );
 }
 
-// `hex` is not an fp-grpc dependency; a 30-line encoder beats adding one for a test.
+// `hex` is not an fp-proto dependency; a 30-line encoder beats adding one for a test.
 mod hex {
     pub fn encode(bytes: impl AsRef<[u8]>) -> String {
         bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()

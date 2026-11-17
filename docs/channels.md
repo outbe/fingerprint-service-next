@@ -165,8 +165,8 @@ call inside one subsystem.
 
 ```mermaid
 flowchart LR
-  SRA["SRA client"] -->|"gRPC v1/v2 (one socket)"| SVC["ComputeService / FingerprintService"]
-  SVC -->|"fp_grpc::OprfBackend::fingerprint_batch (seam; bin's OprfBackendAdapter)"| FD["frontdoor (DirectGateway)"]
+  SRA["SRA client"] -->|"gRPC v2 (one socket)"| SVC["FingerprintService (EvaluateBlinded / ComputeBatchFingerprint)"]
+  SVC -->|"fp_grpc::OprfBackend::evaluate_blinded / fingerprint_batch (seam; bin's OprfBackendAdapter)"| FD["frontdoor (DirectGateway)"]
   FD -->|"EvalMessage::BeginRound (mailbox)"| EV["eval actor (rid table, share ring)"]
   EV -->|"ch1 EVAL: Q frames to committee"| PEERS(("committee peers"))
   PEERS -->|"ch1 EVAL: S shards"| EV

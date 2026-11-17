@@ -36,7 +36,7 @@ pub struct SignedEpochEntry {
 /// the claim path answers it per record instead of failing the page.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum DedupBackendError {
-    /// This deployment does not expose dedup (compute-only): permanent for this node.
+    /// This deployment does not expose dedup: permanent for this node.
     #[error("dedup not configured on this service")]
     NotConfigured,
     /// The node is overloaded (consensus mempool at capacity): retryable.
@@ -155,12 +155,13 @@ pub trait DedupBackend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<SignedEpochEntry>, DedupBackendError>> + Send;
 }
 
-/// A dedup backend that is not wired to a consensus instance: the compute-only
-/// path (empty `loader_context`) never calls it, and it errors if asked to. Used by
-/// tests and by a deployment that only exposes the fingerprint-compute API.
+/// A dedup backend that is not wired to a consensus instance: it errors if asked to do
+/// anything. Test double for the `NotConfigured` mapping.
+#[cfg(test)]
 #[derive(Clone, Copy, Default, Debug)]
-pub struct NoDedup;
+pub(crate) struct NoDedup;
 
+#[cfg(test)]
 impl DedupBackend for NoDedup {
     async fn claim(
         &self,

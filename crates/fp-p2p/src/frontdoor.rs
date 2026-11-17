@@ -53,22 +53,33 @@ where
     E: Spawner + Clock + Send + Sync + 'static,
 {
     /// Fingerprint a batch of canonical preimages keyed by `epoch` to their `F` values.
-    /// One OPRF round: blind → gather+combine → verify σ vs `PK_e` → unblind → finalize.
+    /// One OPRF round: blind → [`evaluate`](Self::evaluate) → unblind → finalize.
     pub async fn fingerprint_batch(
         &self,
         epoch: u32,
         preimages: Vec<Vec<u8>>,
     ) -> Result<Vec<Fr>, OprfError> {
-        let batch_start = Instant::now();
         let (blinded, rhos) = blind_batch(&preimages);
-        let blind_ms = batch_start.elapsed().as_millis() as u64;
+        let combined = self.evaluate(epoch, blinded).await?;
+        unblind_finalize(&combined, &rhos).map_err(|e| OprfError::Finalize(format!("{e:?}")))
+    }
+
+    /// Evaluate already-blinded points under `epoch`'s key: gather+combine → **verify σ vs
+    /// `PK_e`**. Returns `σ_j = [k_e]·B_j`, index-aligned with `blinded`. The caller holds the
+    /// blinds; this host learns neither the preimages nor the fingerprints.
+    pub async fn evaluate(
+        &self,
+        epoch: u32,
+        blinded: Vec<Point<Suite>>,
+    ) -> Result<Vec<Point<Suite>>, OprfError> {
+        let batch_start = Instant::now();
+        let points = blinded.len();
         // The gather round (fan-out + collect `t` verified shards + Lagrange) — its own detailed
         // breakdown is logged inside the gather round; here we bound the whole combine step. The
         // pinned view's `PK_e` rides back with the combined points (per-epoch keys, D3); an
         // unheld epoch fails UnknownEpoch here.
-        let combine_t0 = Instant::now();
         let (combined, pk_e) = self.gateway.combine(epoch, &blinded).await?;
-        let combine_ms = combine_t0.elapsed().as_millis() as u64;
+        let combine_ms = batch_start.elapsed().as_millis() as u64;
         // Trust anchor: every σ_j MUST verify e(σ_j,g₂)==e(B_j,PK_e) — batched into one
         // pairing. Preserved even though the aggregator is now co-resident with a share
         // holder: it is precisely what makes the aggregator untrusted, and one of the shards
@@ -88,25 +99,20 @@ where
             })
             .await
             .unwrap_or((false, Vec::new()));
-        let verify_ms = verify_t0.elapsed().as_millis() as u64;
         if !verified {
             return Err(OprfError::VerificationFailed);
         }
-        let out =
-            unblind_finalize(&combined, &rhos).map_err(|e| OprfError::Finalize(format!("{e:?}")));
-        // The client-side OPRF cost split for one epoch's fan-out: blind + gather(=combine) +
-        // the final combined-σ MSM verify. `combine_ms` here should ≈ the gather round's
-        // `total_ms`; the gap is p2p/scheduling around the gather.
+        // `combine_ms` should ≈ the gather round's `total_ms`; the gap is p2p/scheduling
+        // around the gather.
         tracing::debug!(
             epoch,
-            points = preimages.len(),
-            blind_ms,
+            points,
             combine_ms,
-            verify_ms,
+            verify_ms = verify_t0.elapsed().as_millis() as u64,
             total_ms = batch_start.elapsed().as_millis() as u64,
-            "DirectGateway fingerprint_batch complete"
+            "DirectGateway evaluate complete"
         );
-        out
+        Ok(combined)
     }
 
     /// Threshold-sign the **seal handle** of the cursor `ctx`'s `pool_epoch` pool over this

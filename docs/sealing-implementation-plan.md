@@ -305,7 +305,7 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    be read is `UNAVAILABLE` (`EnclaveRegistryUnavailableError`), never a denial — the BDP
    treats a denial as final, and an FS node's own L2 outage is no verdict on the batch.
 
-   **The bytes (frozen, cross-repo, `fp_core::enclave`).** The BDP's enclave signing domain,
+   **The bytes (frozen, cross-repo, `fp_canonical::enclave`).** The BDP's enclave signing domain,
    one tag per statement, little-endian integers, `lp(x) = u32le(len(x)) ‖ x`:
 
    ```text

@@ -33,7 +33,8 @@ docker run -d --name fp-node0 \
   ghcr.io/psonet/fingerprint-service-next:latest \
   /etc/fp/node.conf
 
-# A health/compute probe (the cli is in the image):
+# A fingerprint probe (the cli is in the image). It sends unsigned requests, so it is
+# answered only by a node running `enclaves { authenticate = false }`:
 docker run --rm --entrypoint cli \
   ghcr.io/psonet/fingerprint-service-next:latest \
   compute <grpc-host:port> 1

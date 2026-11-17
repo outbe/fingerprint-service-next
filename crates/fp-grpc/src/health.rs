@@ -3,7 +3,7 @@
 //! volo-grpc ships no built-in health implementation, so the standard `health.proto` is vendored
 //! into this crate's proto tree (`proto/grpc/health/v1/health.proto`) and generated through the
 //! same volo-build pipeline as the fingerprint services. The service is mounted on the SAME
-//! socket as v1/v2 by [`serve`](crate::serve) / [`serve_compute`](crate::serve_compute), so a
+//! socket as the fingerprint services by [`serve`](crate::serve), so a
 //! stock health client (grpcurl, a Kubernetes gRPC probe, a supervisor's watcher) needs no extra
 //! endpoint.
 //!
@@ -25,11 +25,12 @@ use crate::grpc::health::v1::{Health, HealthCheckRequest, HealthCheckResponse};
 
 /// The overall-server health name — the empty string, per the gRPC health-checking standard.
 pub const OVERALL: &str = "";
-/// The v1 compute-only service's full name (what its generated server registers as).
-pub const V1_COMPUTE: &str = "net.pso.transaction_fingerprinting.fingerprint.v1.FingerprintService";
 /// The v2 trust-surface (dedup + seal) service's full name.
 pub const V2_FINGERPRINT: &str =
     "net.pso.transaction_fingerprinting.fingerprint.v2.FingerprintService";
+/// The v2 blinded-evaluation service's health name.
+pub const V2_EVALUATION: &str =
+    "net.pso.transaction_fingerprinting.fingerprint.v2.EvaluationService";
 
 /// The health registry: the writer handle the engine lifecycle flips AND the served
 /// `grpc.health.v1.Health` implementation.
@@ -49,17 +50,10 @@ pub struct HealthReporter {
 }
 
 impl HealthReporter {
-    /// The full-node registry: overall (`""`) + the v1 and v2 fingerprint services — everything
+    /// The node's registry: overall (`""`) + the v2 services — everything
     /// [`serve`](crate::serve) mounts.
     pub fn full() -> Self {
-        Self::with_services([OVERALL, V1_COMPUTE, V2_FINGERPRINT])
-    }
-
-    /// The compute-only registry: overall (`""`) + v1 only — everything
-    /// [`serve_compute`](crate::serve_compute) mounts. v2 stays unregistered, so probing it
-    /// answers `SERVICE_UNKNOWN` instead of a false `NOT_SERVING`.
-    pub fn compute_only() -> Self {
-        Self::with_services([OVERALL, V1_COMPUTE])
+        Self::with_services([OVERALL, V2_FINGERPRINT, V2_EVALUATION])
     }
 
     /// Build a registry over exactly `names`, all initially `NOT_SERVING`.
@@ -188,16 +182,18 @@ mod tests {
         use volo_grpc::server::NamedService;
 
         use crate::grpc::health::v1::HealthServer;
-        use crate::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceServer as V1Server;
+        use crate::net::pso::transaction_fingerprinting::fingerprint::v2::EvaluationServiceServer as V2EvalServer;
         use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceServer as V2Server;
 
         assert_eq!(
-            V1_COMPUTE,
-            <V1Server<crate::ComputeService<crate::oprf::InProcessOprf>>>::NAME
+            V2_FINGERPRINT,
+            <V2Server<crate::FingerprintService<crate::oprf::InProcessOprf, crate::dedup::NoDedup>>>::NAME
         );
         assert_eq!(
-            V2_FINGERPRINT,
-            <V2Server<crate::FingerprintService<crate::oprf::InProcessOprf, crate::NoDedup>>>::NAME
+            V2_EVALUATION,
+            <V2EvalServer<
+                crate::FingerprintService<crate::oprf::InProcessOprf, crate::dedup::NoDedup>,
+            >>::NAME
         );
         assert_eq!(
             "grpc.health.v1.Health",
@@ -210,7 +206,7 @@ mod tests {
     #[tokio::test]
     async fn check_answers_current_value_and_service_unknown() {
         let h = HealthReporter::full();
-        for name in [OVERALL, V1_COMPUTE, V2_FINGERPRINT] {
+        for name in [OVERALL, V2_FINGERPRINT, V2_EVALUATION] {
             assert_eq!(
                 check_status(&h, name).await,
                 ServingStatus::NOT_SERVING,
@@ -222,8 +218,11 @@ mod tests {
             ServingStatus::SERVICE_UNKNOWN
         );
 
-        h.set(V1_COMPUTE, true);
-        assert_eq!(check_status(&h, V1_COMPUTE).await, ServingStatus::SERVING);
+        h.set(V2_EVALUATION, true);
+        assert_eq!(
+            check_status(&h, V2_EVALUATION).await,
+            ServingStatus::SERVING
+        );
         assert_eq!(
             check_status(&h, OVERALL).await,
             ServingStatus::NOT_SERVING,
@@ -232,15 +231,8 @@ mod tests {
 
         h.set_all(false);
         assert_eq!(
-            check_status(&h, V1_COMPUTE).await,
+            check_status(&h, V2_EVALUATION).await,
             ServingStatus::NOT_SERVING
-        );
-
-        // The compute-only registry never carries v2 — SERVICE_UNKNOWN, not a false NOT_SERVING.
-        let compute = HealthReporter::compute_only();
-        assert_eq!(
-            check_status(&compute, V2_FINGERPRINT).await,
-            ServingStatus::SERVICE_UNKNOWN
         );
     }
 
@@ -280,7 +272,7 @@ mod tests {
     /// Watch on an unregistered name: a single SERVICE_UNKNOWN, then the stream stays open.
     #[tokio::test]
     async fn watch_unregistered_answers_service_unknown_and_stays_open() {
-        let h = HealthReporter::compute_only();
+        let h = HealthReporter::full();
         let mut stream = h
             .watch(req("no.such.Service"))
             .await

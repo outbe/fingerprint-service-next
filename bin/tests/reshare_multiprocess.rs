@@ -53,8 +53,6 @@ use std::time::Duration;
 
 use pilota::{Bytes, FastStr};
 
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceClient;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
@@ -130,27 +128,18 @@ impl Scratch {
 
 // ----- gRPC helpers (the same shapes restart.rs / multiprocess.rs use) -----
 
-fn fp_data(units: u64, settle: u64) -> pb::TransactionFingerprintData {
-    common::tx_data(units, 340_000_000_000_000_000, settle)
-}
-
 fn fp_data_v2(units: u64, settle: u64) -> pbv2::TransactionFingerprintData {
     common::tx_data_v2(units, 340_000_000_000_000_000, settle)
 }
 
-async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> Option<Vec<u8>> {
-    let req = pb::ComputeSingleFingerprintRequest {
-        transaction_data: Some(fp_data(units, settle)),
-        _unknown_fields: Default::default(),
-    };
-    let resp = tokio::time::timeout(
+async fn try_fp(client: &common::Client, units: u64, settle: u64) -> Option<Vec<u8>> {
+    tokio::time::timeout(
         Duration::from_secs(15),
-        client.compute_single_fingerprint(req),
+        client.fingerprint(units, 340_000_000_000_000_000, settle),
     )
     .await
     .ok()?
-    .ok()?;
-    Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
+    .ok()
 }
 
 /// Poll node `i` until it answers. The settlement is the cluster's genesis, so the

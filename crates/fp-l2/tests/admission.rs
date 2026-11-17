@@ -55,6 +55,13 @@ impl OprfBackend for NoCommittee {
     ) -> Result<Vec<Fr>, OprfBackendError> {
         unreachable!("this test never computes a fingerprint")
     }
+    async fn evaluate_blinded(
+        &self,
+        epoch: u32,
+        _blinded: Vec<fp_core::Point<fp_core::PsoFpV1>>,
+    ) -> Result<Vec<fp_core::Point<fp_core::PsoFpV1>>, OprfBackendError> {
+        Err(OprfBackendError::UnknownEpoch { epoch })
+    }
     async fn sign_seal_handle(
         &self,
         _ctx: [u8; 32],

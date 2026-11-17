@@ -96,9 +96,11 @@ use volo_grpc::{Request, Response, Status};
 
 use fp_canonical::{Calendar, SchemePolicy};
 use fp_core::epoch_entry::g1_to_eip2537;
+use fp_core::oprf::decode_points;
 use fp_core::{
-    claim_page_message, fr_to_be32, handle_message, seal_request_message, verify_enclave_sig,
-    FpSuite, PageItem, PsoFpV1,
+    claim_page_message, evaluate_page_message, fingerprint_claim_message, fr_from_be32, fr_to_be32,
+    handle_message, seal_request_message, verify_enclave_sig, FpSuite, PageItem, PsoFpV1,
+    BLINDED_POINT_LEN,
 };
 use fp_types::dedup::{
     ClaimCheck, ClaimEntry, ClaimRefusal, ClaimStatus, LoaderContext, SealCertificate, SealRecord,
@@ -152,7 +154,7 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
         Self::from_arc(Arc::new(oprf), dedup)
     }
 
-    /// Build over an already-shared OPRF backend (so v1 and v2 can share one committee).
+    /// Build over an already-shared OPRF backend.
     /// The calendar defaults to production days at genesis 0; production wiring sets the
     /// deployment calendar via [`Self::with_calendar`].
     pub fn from_arc(oprf: Arc<B>, dedup: D) -> Self {
@@ -187,7 +189,7 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
 
     /// Accept the given financial-institution identifier schemes instead of the default set — the
     /// configured (`fingerprint.financial_institution_id_schemes`) policy. Must match every other node
-    /// on the network, and the v1 service sharing this committee.
+    /// on the network.
     pub fn with_scheme_policy(mut self, schemes: SchemePolicy) -> Self {
         self.schemes = Arc::new(schemes);
         self
@@ -195,7 +197,7 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
 
     /// Use the deployment calendar (`dedup.genesis_secs` + `dedup.epoch_len_secs`) —
     /// epochs are genesis-relative, so every node (and every client picking a `PK_e`)
-    /// must use the same calendar, and the v1 service sharing this committee must too.
+    /// must use the same calendar.
     pub fn with_calendar(mut self, calendar: Calendar) -> Self {
         self.calendar = calendar;
         self
@@ -388,6 +390,29 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
         }
     }
 
+    /// The claim rule's verdict on `epoch`, read on the day of the last block this node
+    /// applied: `None` when claimable, or the refusal. A node that has applied no block since
+    /// it started has no day to judge on and answers [`FpError::ConsensusClockUnavailable`]
+    /// (→ `UNAVAILABLE`, retried).
+    async fn epoch_read(
+        &self,
+        rpc: &'static str,
+        epoch: u32,
+    ) -> Result<Option<ClaimRefusal>, FpError> {
+        let check = self.dedup.claim_refusal(epoch).await.map_err(|e| {
+            warn!(rpc, epoch, error = %e, "claim-rule read failed");
+            FpError::from(e)
+        })?;
+        match check {
+            ClaimCheck::NoAppliedDay => {
+                warn!(rpc, epoch, "no block applied since start; retry later");
+                Err(FpError::ConsensusClockUnavailable)
+            }
+            ClaimCheck::Claimable => Ok(None),
+            ClaimCheck::Refused(refusal) => Ok(Some(refusal)),
+        }
+    }
+
     /// Authenticate a claim page (`ComputeBatchFingerprint`): the identity fields' shape, then
     /// [`Self::authenticate`] over the page bytes rebuilt from the request **as decoded** —
     /// before any normalisation, so the producer never has to reproduce it.
@@ -513,6 +538,23 @@ fn refused_item(
     }
 }
 
+/// The wire form of a whole-request epoch refusal.
+fn epoch_refusal(refusal: ClaimRefusal) -> pb::EpochRefusal {
+    match refusal {
+        ClaimRefusal::EpochExpired => pb::EpochRefusal::EPOCH_REFUSAL_EXPIRED,
+        ClaimRefusal::EpochAhead => pb::EpochRefusal::EPOCH_REFUSAL_AHEAD,
+    }
+}
+
+/// An `EvaluateBlinded` answer that evaluated nothing.
+fn evaluation_refused(refusal: ClaimRefusal) -> Response<pb::EvaluateBlindedResponse> {
+    Response::new(pb::EvaluateBlindedResponse {
+        evaluated: Vec::new(),
+        refusal: epoch_refusal(refusal),
+        _unknown_fields: Default::default(),
+    })
+}
+
 /// Map a dedup [`ClaimStatus`] to the wire `(DedupStatus, winning_context)` pair.
 fn dedup_status(status: &ClaimStatus) -> (pb::DedupStatus, Bytes) {
     match status {
@@ -581,21 +623,10 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
             // would answer `KeyUnavailable`, which a producer takes as final. It answers
             // `UNAVAILABLE` instead — the page is retried, and the node's next block gives it a
             // day.
-            let check = self.dedup.claim_refusal(epoch).await.map_err(|e| {
-                warn!(epoch, error = %e, "v2 ComputeBatchFingerprint dedup failed");
-                fp_error_to_status(FpError::from(e))
-            })?;
-            let read = match check {
-                ClaimCheck::NoAppliedDay => {
-                    warn!(
-                        epoch,
-                        "v2 ComputeBatchFingerprint: no block applied since start; retry later"
-                    );
-                    return Err(fp_error_to_status(FpError::ConsensusClockUnavailable));
-                }
-                ClaimCheck::Claimable => None,
-                ClaimCheck::Refused(refusal) => Some(refusal),
-            };
+            let read = self
+                .epoch_read("ComputeBatchFingerprint", epoch)
+                .await
+                .map_err(fp_error_to_status)?;
             if read == Some(ClaimRefusal::EpochExpired) {
                 debug!(
                     epoch,
@@ -687,6 +718,103 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         }
         Ok(Response::new(pb::ComputeBatchFingerprintResponse {
             results,
+            _unknown_fields: Default::default(),
+        }))
+    }
+
+    /// `ClaimBatch`: authenticate the enclave, then record the fingerprints it computed in the
+    /// `(loader_context, fs_epoch)` pool through consensus.
+    ///
+    /// The service cannot check that a fingerprint came from an evaluation it served: any value
+    /// that would link the two also reveals the transaction. What stands behind `F` is the
+    /// attested enclave code, as it stands behind the transaction itself.
+    async fn claim_batch(
+        &self,
+        req: Request<pb::ClaimBatchRequest>,
+    ) -> Result<Response<pb::ClaimBatchResponse>, Status> {
+        let inner = req.into_inner();
+        let epoch = inner.fs_epoch;
+        let ctx =
+            require_loader_context(inner.loader_context.as_ref()).map_err(fp_error_to_status)?;
+        let fps = inner
+            .items
+            .iter()
+            .map(|item| {
+                let f = fixed32(item.fingerprint.as_ref(), "fingerprint")?;
+                // One fingerprint, one key in the store: a non-canonical encoding of the same
+                // field element must not be a second key.
+                if fr_to_be32(&fr_from_be32(&f)) != f {
+                    return Err(FpError::InvalidArgument(
+                        "fingerprint is not a canonical field element".into(),
+                    ));
+                }
+                Ok(f)
+            })
+            .collect::<Result<Vec<[u8; 32]>, FpError>>()
+            .map_err(fp_error_to_status)?;
+        if self.authenticate {
+            let attester =
+                fixed::<20>(inner.attester.as_ref(), "attester").map_err(fp_error_to_status)?;
+            let enclave_pk =
+                fixed::<32>(inner.enclave_pk.as_ref(), "enclave_pk").map_err(fp_error_to_status)?;
+            let signature =
+                fixed::<64>(inner.claim_sig.as_ref(), "claim_sig").map_err(fp_error_to_status)?;
+            let message = fingerprint_claim_message(
+                inner.l2_chain_id,
+                &attester,
+                ctx.as_bytes(),
+                epoch,
+                inner.items.iter().map(|i| i.item_id.as_ref()).zip(&fps),
+            );
+            self.authenticate("ClaimBatch", &attester, &enclave_pk, &message, &signature)
+                .await
+                .map_err(fp_error_to_status)?;
+        }
+        debug!(epoch, items = fps.len(), "gRPC v2 ClaimBatch");
+        // Nothing to record: no consensus command for an empty claim.
+        if fps.is_empty() {
+            return Ok(Response::new(pb::ClaimBatchResponse::default()));
+        }
+
+        // `claim` returns exactly one outcome per entry in entry order — map POSITIONALLY,
+        // never by F: two items may share an F and the store reports them distinctly.
+        let entries: Vec<ClaimEntry> = fps.iter().map(|f| ClaimEntry::new(*f, ctx)).collect();
+        let applied = match self.dedup.claim(epoch, entries).await {
+            Ok(applied) => applied,
+            Err(DedupBackendError::ClaimRefused { refusal, .. }) => {
+                debug!(epoch, ?refusal, "v2 ClaimBatch: claim refused");
+                return Ok(Response::new(pb::ClaimBatchResponse {
+                    results: Vec::new(),
+                    refusal: epoch_refusal(refusal),
+                    _unknown_fields: Default::default(),
+                }));
+            }
+            Err(e) => {
+                warn!(epoch, error = %e, "v2 ClaimBatch dedup failed");
+                return Err(fp_error_to_status(FpError::from(e)));
+            }
+        };
+        debug_assert_eq!(
+            applied.len(),
+            fps.len(),
+            "dedup returns one outcome per entry"
+        );
+        let results = inner
+            .items
+            .into_iter()
+            .zip(applied)
+            .map(|(item, outcome)| {
+                let (dedup_status, winning_context) = dedup_status(&outcome.status);
+                pb::claim_batch_response::ItemResult {
+                    item_id: item.item_id,
+                    dedup_status,
+                    winning_context,
+                }
+            })
+            .collect();
+        Ok(Response::new(pb::ClaimBatchResponse {
+            results,
+            refusal: pb::EpochRefusal::EPOCH_REFUSAL_UNSPECIFIED,
             _unknown_fields: Default::default(),
         }))
     }
@@ -879,6 +1007,86 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
         };
         Ok(Response::new(pb::GetEpochResponse {
             entry: Some(epoch_entry(entry)),
+            _unknown_fields: Default::default(),
+        }))
+    }
+}
+
+impl<B: OprfBackend, D: DedupBackend> pb::EvaluationService for FingerprintService<B, D> {
+    /// `EvaluateBlinded`: authenticate the enclave, then run the committee round over the
+    /// points it blinded. This node learns neither the transactions nor the fingerprints.
+    async fn evaluate_blinded(
+        &self,
+        req: Request<pb::EvaluateBlindedRequest>,
+    ) -> Result<Response<pb::EvaluateBlindedResponse>, Status> {
+        let inner = req.into_inner();
+        let epoch = inner.fs_epoch;
+        let raw = inner
+            .blinded
+            .iter()
+            .map(|b| fixed::<BLINDED_POINT_LEN>(b.as_ref(), "blinded"))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(fp_error_to_status)?;
+        // The signature covers the raw points, so it is checked before a single subgroup
+        // check or committee round is spent on them.
+        if self.authenticate {
+            let attester =
+                fixed::<20>(inner.attester.as_ref(), "attester").map_err(fp_error_to_status)?;
+            let enclave_pk =
+                fixed::<32>(inner.enclave_pk.as_ref(), "enclave_pk").map_err(fp_error_to_status)?;
+            let signature =
+                fixed::<64>(inner.page_sig.as_ref(), "page_sig").map_err(fp_error_to_status)?;
+            let message = evaluate_page_message(inner.l2_chain_id, &attester, epoch, raw.iter());
+            self.authenticate(
+                "EvaluateBlinded",
+                &attester,
+                &enclave_pk,
+                &message,
+                &signature,
+            )
+            .await
+            .map_err(fp_error_to_status)?;
+        }
+        // A point outside the prime-order subgroup, or the identity, must never reach a share.
+        let blinded = decode_points(&raw).ok_or_else(|| {
+            invalid_argument("blinded: a point is malformed, outside the subgroup or the identity")
+        })?;
+        debug!(epoch, points = blinded.len(), "gRPC v2 EvaluateBlinded");
+        // Nothing to evaluate: no committee round for an empty page.
+        if blinded.is_empty() {
+            return Ok(Response::new(pb::EvaluateBlindedResponse::default()));
+        }
+
+        // The claim rule, before any committee work: an expired epoch's key may be erased
+        // already, and its verdict is final (the clock only moves forward).
+        let read = self
+            .epoch_read("EvaluateBlinded", epoch)
+            .await
+            .map_err(fp_error_to_status)?;
+        if read == Some(ClaimRefusal::EpochExpired) {
+            return Ok(evaluation_refused(ClaimRefusal::EpochExpired));
+        }
+        let evaluated = match self.oprf.evaluate_blinded(epoch, blinded).await {
+            Ok(evaluated) => evaluated,
+            // An *ahead* verdict from a lagging read is not final, so the round is attempted;
+            // only when the committee has no key for the epoch yet is the read's verdict the
+            // answer.
+            Err(OprfBackendError::UnknownEpoch { .. })
+                if read == Some(ClaimRefusal::EpochAhead) =>
+            {
+                return Ok(evaluation_refused(ClaimRefusal::EpochAhead));
+            }
+            Err(e) => {
+                warn!(epoch, error = %e, "v2 EvaluateBlinded OPRF failed");
+                return Err(fp_error_to_status(FpError::from(e)));
+            }
+        };
+        Ok(Response::new(pb::EvaluateBlindedResponse {
+            evaluated: evaluated
+                .iter()
+                .map(|p| Bytes::from(PsoFpV1::compress(p)))
+                .collect(),
+            refusal: pb::EpochRefusal::EPOCH_REFUSAL_UNSPECIFIED,
             _unknown_fields: Default::default(),
         }))
     }
@@ -1107,6 +1315,8 @@ mod tests {
         refused_on_claim: HashMap<u32, ClaimRefusal>,
         /// Epochs a claim was submitted for, in order.
         claimed: Arc<Mutex<Vec<u32>>>,
+        /// Every entry a claim submitted, in order.
+        claimed_entries: Arc<Mutex<Vec<ClaimEntry>>>,
         /// The claim-refusal read answers that no block has applied since the node started.
         no_applied_day: bool,
     }
@@ -1122,6 +1332,7 @@ mod tests {
                 refused_on_read: HashMap::new(),
                 refused_on_claim: HashMap::new(),
                 claimed: Arc::new(Mutex::new(Vec::new())),
+                claimed_entries: Arc::new(Mutex::new(Vec::new())),
                 no_applied_day: false,
             }
         }
@@ -1176,6 +1387,7 @@ mod tests {
             entries: Vec<ClaimEntry>,
         ) -> Result<Vec<ClaimOutcome>, DedupBackendError> {
             self.claimed.lock().unwrap().push(fs_epoch);
+            self.claimed_entries.lock().unwrap().extend(&entries);
             if let Some(&refusal) = self.refused_on_claim.get(&fs_epoch) {
                 return Err(DedupBackendError::ClaimRefused { fs_epoch, refusal });
             }
@@ -1466,6 +1678,13 @@ mod tests {
             epoch: u32,
             _preimages: Vec<Vec<u8>>,
         ) -> Result<Vec<ark_bn254::Fr>, crate::oprf_backend::OprfBackendError> {
+            Err(crate::oprf_backend::OprfBackendError::UnknownEpoch { epoch })
+        }
+        async fn evaluate_blinded(
+            &self,
+            epoch: u32,
+            _blinded: Vec<fp_core::Point<PsoFpV1>>,
+        ) -> Result<Vec<fp_core::Point<PsoFpV1>>, crate::oprf_backend::OprfBackendError> {
             Err(crate::oprf_backend::OprfBackendError::UnknownEpoch { epoch })
         }
         async fn sign_seal_handle(
@@ -2889,7 +3108,7 @@ mod tests {
         assert_eq!(status.code(), Code::InvalidArgument);
     }
 
-    // On a compute-only deployment (NoDedup) GetSealedBatch is not configured →
+    // Without dedup (NoDedup) GetSealedBatch is not configured →
     // FailedPrecondition (so a regression that reads FS state on a dedup-disabled node
     // would be caught).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2906,5 +3125,459 @@ mod tests {
             .await
             .expect_err("no dedup");
         assert_eq!(status.code(), Code::FailedPrecondition);
+    }
+
+    // ----- the blinded path: EvaluateBlinded + ClaimBatch -----
+
+    use crate::net::pso::transaction_fingerprinting::fingerprint::v2::EvaluationService as _;
+
+    const CHAIN_ID: u64 = 54_211;
+
+    /// An evaluate page signed by `seed`'s enclave over `points`.
+    fn signed_evaluation(
+        seed: &[u8; 32],
+        epoch: u32,
+        points: &[[u8; 48]],
+    ) -> pb::EvaluateBlindedRequest {
+        let message = evaluate_page_message(CHAIN_ID, &ATTESTER, epoch, points.iter());
+        pb::EvaluateBlindedRequest {
+            l2_chain_id: CHAIN_ID,
+            fs_epoch: epoch,
+            blinded: points.iter().map(|p| Bytes::copy_from_slice(p)).collect(),
+            attester: Bytes::copy_from_slice(&ATTESTER),
+            enclave_pk: Bytes::copy_from_slice(&enclave_public_key(seed)),
+            page_sig: Bytes::copy_from_slice(&sign_as_enclave(seed, &message)),
+            _unknown_fields: Default::default(),
+        }
+    }
+
+    /// A fingerprint claim signed by the test enclave over `items`, under `CTX`.
+    fn signed_claim(epoch: u32, items: &[(&str, [u8; 32])]) -> pb::ClaimBatchRequest {
+        let message = fingerprint_claim_message(
+            CHAIN_ID,
+            &ATTESTER,
+            &CTX,
+            epoch,
+            items.iter().map(|(id, f)| (*id, f)),
+        );
+        pb::ClaimBatchRequest {
+            l2_chain_id: CHAIN_ID,
+            loader_context: Bytes::copy_from_slice(&CTX),
+            fs_epoch: epoch,
+            items: items
+                .iter()
+                .map(|(id, f)| pb::claim_batch_request::Item {
+                    item_id: FastStr::new(*id),
+                    fingerprint: Bytes::copy_from_slice(f),
+                })
+                .collect(),
+            attester: Bytes::copy_from_slice(&ATTESTER),
+            enclave_pk: Bytes::copy_from_slice(&enclave_public_key(&ENCLAVE_SEED)),
+            claim_sig: Bytes::copy_from_slice(&sign_as_enclave(&ENCLAVE_SEED, &message)),
+            _unknown_fields: Default::default(),
+        }
+    }
+
+    /// The client half, as an enclave runs it: blind `preimages`, have `svc` evaluate them,
+    /// unblind and finalize.
+    async fn blinded_fingerprints(
+        svc: &FingerprintService<InProcessOprf, MockDedup>,
+        preimages: &[Vec<u8>],
+    ) -> Vec<[u8; 32]> {
+        let (blinded, rhos) = fp_core::oprf::blind_batch(preimages);
+        let points: Vec<[u8; 48]> = blinded
+            .iter()
+            .map(|b| PsoFpV1::compress(b).try_into().unwrap())
+            .collect();
+        let resp = svc
+            .evaluate_blinded(Request::new(signed_evaluation(
+                &ENCLAVE_SEED,
+                EPOCH_V1,
+                &points,
+            )))
+            .await
+            .expect("evaluate")
+            .into_inner();
+        assert_eq!(resp.refusal, pb::EpochRefusal::EPOCH_REFUSAL_UNSPECIFIED);
+        let evaluated = decode_points(&resp.evaluated).expect("evaluated points decode");
+        fp_core::oprf::unblind_finalize(&evaluated, &rhos)
+            .unwrap()
+            .iter()
+            .map(fr_to_be32)
+            .collect()
+    }
+
+    /// The canonical preimage of [`item`]`(_, units)`.
+    fn preimage(units: u64) -> Vec<u8> {
+        fp_canonical::canonical(
+            "dbc:GB:NWBK",
+            826,
+            units,
+            0,
+            fp_canonical::Direction::Debit,
+            SECS_V1,
+        )
+        .unwrap()
+    }
+
+    // The load-bearing equivalence: a fingerprint the client computes through the blinded
+    // path is the fingerprint the raw path computes for the same transaction, and both paths
+    // submit the SAME claim entry for it — which is what makes them dedup against each other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_blinded_path_submits_the_raw_paths_claim() {
+        let dedup = MockDedup::new([ClaimStatus::Claimed, ClaimStatus::Idempotent]);
+        let submitted = dedup.claimed_entries.clone();
+        let svc = claiming_service(dedup);
+        let raw = svc
+            .compute_batch_fingerprint(Request::new(honest_page(vec![item("a", 11)])))
+            .await
+            .expect("raw path")
+            .into_inner();
+        let raw_f = raw.results[0]
+            .fingerprint
+            .as_ref()
+            .unwrap()
+            .fingerprint
+            .clone();
+
+        let fps = blinded_fingerprints(&svc, &[preimage(11)]).await;
+        assert_eq!(
+            fps[0].as_slice(),
+            raw_f.as_ref(),
+            "same tx ⇒ same F on both paths"
+        );
+
+        let resp = svc
+            .claim_batch(Request::new(signed_claim(EPOCH_V1, &[("a", fps[0])])))
+            .await
+            .expect("claim")
+            .into_inner();
+        assert_eq!(resp.refusal, pb::EpochRefusal::EPOCH_REFUSAL_UNSPECIFIED);
+        assert_eq!(resp.results.len(), 1);
+        assert_eq!(resp.results[0].item_id, "a");
+        assert_eq!(
+            resp.results[0].dedup_status,
+            pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT
+        );
+        let submitted = submitted.lock().unwrap();
+        assert_eq!(submitted.len(), 2);
+        assert_eq!(
+            submitted[0], submitted[1],
+            "one entry, whichever path claimed it"
+        );
+        assert_eq!(
+            submitted[1],
+            ClaimEntry::new(fps[0], LoaderContext::new(CTX))
+        );
+    }
+
+    // Every field that decides the outcome is under the signature: altering any one of them
+    // after signing is refused, on both requests.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_blinded_requests_bind_every_field() {
+        let dedup = MockDedup::new([]);
+        let submitted = dedup.claimed_entries.clone();
+        let svc = claiming_service(dedup);
+        let good: [u8; 48] = PsoFpV1::compress(&PsoFpV1::h1(b"x")).try_into().unwrap();
+        let f = fr_to_be32(&fr_from_be32(&[0x11; 32]));
+
+        let evaluations: [fn(&mut pb::EvaluateBlindedRequest); 4] = [
+            |r| r.l2_chain_id += 1,
+            |r| r.fs_epoch += 1,
+            |r| r.attester = Bytes::copy_from_slice(&OTHER_ATTESTER),
+            |r| r.blinded.push(r.blinded[0].clone()),
+        ];
+        for alter in evaluations {
+            let mut req = signed_evaluation(&ENCLAVE_SEED, EPOCH_V1, &[good]);
+            alter(&mut req);
+            let status = svc.evaluate_blinded(Request::new(req)).await.unwrap_err();
+            assert_eq!(status.code(), Code::PermissionDenied);
+        }
+
+        let claims: [fn(&mut pb::ClaimBatchRequest); 7] = [
+            |r| r.l2_chain_id += 1,
+            |r| r.fs_epoch += 1,
+            |r| r.attester = Bytes::copy_from_slice(&OTHER_ATTESTER),
+            |r| r.loader_context = Bytes::copy_from_slice(&[0x34; 32]),
+            |r| r.items[0].item_id = FastStr::new("c"),
+            |r| r.items.swap(0, 1),
+            |r| {
+                r.items.pop();
+            },
+        ];
+        let other = fr_to_be32(&fr_from_be32(&[0x12; 32]));
+        for alter in claims {
+            let mut req = signed_claim(EPOCH_V1, &[("a", f), ("b", other)]);
+            alter(&mut req);
+            let status = svc.claim_batch(Request::new(req)).await.unwrap_err();
+            assert_eq!(status.code(), Code::PermissionDenied);
+        }
+
+        // An evaluate-page signature is not a claim signature.
+        let page = signed_evaluation(&ENCLAVE_SEED, EPOCH_V1, &[good]);
+        let mut replayed = signed_claim(EPOCH_V1, &[("a", f)]);
+        replayed.claim_sig = page.page_sig;
+        let status = svc.claim_batch(Request::new(replayed)).await.unwrap_err();
+        assert_eq!(status.code(), Code::PermissionDenied);
+
+        assert!(
+            submitted.lock().unwrap().is_empty(),
+            "nothing was submitted"
+        );
+    }
+
+    // An empty page or claim is answered empty, without a committee round or a consensus
+    // command; and a node that does not authenticate still validates what it is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_blinded_requests_handle_empty_and_unauthenticated_input() {
+        let dedup = MockDedup::new([ClaimStatus::Claimed]).before_the_first_block();
+        let claimed = dedup.claimed.clone();
+        let svc = claiming_service(dedup);
+        // `before_the_first_block` would answer UNAVAILABLE if the claim rule were consulted.
+        let resp = svc
+            .evaluate_blinded(Request::new(signed_evaluation(
+                &ENCLAVE_SEED,
+                EPOCH_V1,
+                &[],
+            )))
+            .await
+            .expect("empty page")
+            .into_inner();
+        assert!(resp.evaluated.is_empty());
+        let resp = svc
+            .claim_batch(Request::new(signed_claim(EPOCH_V1, &[])))
+            .await
+            .expect("empty claim")
+            .into_inner();
+        assert!(resp.results.is_empty());
+        assert!(claimed.lock().unwrap().is_empty(), "no consensus command");
+
+        let open = FingerprintService::new(oprf(), MockDedup::new([ClaimStatus::Claimed]))
+            .without_enclave_authentication();
+        let f = fr_to_be32(&fr_from_be32(&[0x11; 32]));
+        let unsigned = |items: Vec<pb::claim_batch_request::Item>| pb::ClaimBatchRequest {
+            loader_context: Bytes::copy_from_slice(&CTX),
+            fs_epoch: EPOCH_V1,
+            items,
+            ..Default::default()
+        };
+        let item = |f: &[u8]| pb::claim_batch_request::Item {
+            item_id: FastStr::new("a"),
+            fingerprint: Bytes::copy_from_slice(f),
+        };
+        let resp = open
+            .claim_batch(Request::new(unsigned(vec![item(&f)])))
+            .await;
+        assert_eq!(
+            resp.expect("unsigned claim").into_inner().results[0].dedup_status,
+            pb::DedupStatus::DEDUP_STATUS_FIRST
+        );
+        let status = open
+            .claim_batch(Request::new(unsigned(vec![item(&f[..31])])))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument, "a short fingerprint");
+        let mut identity = [0u8; 48];
+        identity[0] = 0xC0;
+        let status = open
+            .evaluate_blinded(Request::new(pb::EvaluateBlindedRequest {
+                fs_epoch: EPOCH_V1,
+                blinded: vec![Bytes::copy_from_slice(&identity)],
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status.code(),
+            Code::InvalidArgument,
+            "the identity, unauthenticated"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evaluate_refuses_a_page_it_cannot_authenticate_or_decode() {
+        let svc = claiming_service(MockDedup::new([]));
+        let good: [u8; 48] = PsoFpV1::compress(&PsoFpV1::h1(b"x")).try_into().unwrap();
+        let other: [u8; 48] = PsoFpV1::compress(&PsoFpV1::h1(b"y")).try_into().unwrap();
+
+        // A point swapped after signing.
+        let mut tampered = signed_evaluation(&ENCLAVE_SEED, EPOCH_V1, &[good]);
+        tampered.blinded[0] = Bytes::copy_from_slice(&other);
+        let status = svc
+            .evaluate_blinded(Request::new(tampered))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::PermissionDenied);
+
+        // An enclave nobody registered.
+        let stranger = signed_evaluation(&OTHER_SEED, EPOCH_V1, &[good]);
+        let status = svc
+            .evaluate_blinded(Request::new(stranger))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::PermissionDenied);
+
+        // The identity, correctly signed: it must never reach a share.
+        let mut identity = [0u8; 48];
+        identity[0] = 0xC0;
+        let req = signed_evaluation(&ENCLAVE_SEED, EPOCH_V1, &[good, identity]);
+        let status = svc.evaluate_blinded(Request::new(req)).await.unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+
+        // A point of the wrong length.
+        let mut short = signed_evaluation(&ENCLAVE_SEED, EPOCH_V1, &[good]);
+        short.blinded[0] = Bytes::copy_from_slice(&good[..47]);
+        let status = svc.evaluate_blinded(Request::new(short)).await.unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evaluate_answers_the_claim_rule_per_epoch() {
+        let good: [u8; 48] = PsoFpV1::compress(&PsoFpV1::h1(b"x")).try_into().unwrap();
+        let page = |epoch| Request::new(signed_evaluation(&ENCLAVE_SEED, epoch, &[good]));
+
+        let expired = claiming_service(
+            MockDedup::new([]).refusing_on_read(EPOCH_V1, ClaimRefusal::EpochExpired),
+        );
+        let resp = expired
+            .evaluate_blinded(page(EPOCH_V1))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.refusal, pb::EpochRefusal::EPOCH_REFUSAL_EXPIRED);
+        assert!(
+            resp.evaluated.is_empty(),
+            "an expired epoch evaluates nothing"
+        );
+
+        // Ahead of the clock AND no key dealt for it yet.
+        let ahead = claiming_service(
+            MockDedup::new([]).refusing_on_read(EPOCH_V1 + 5, ClaimRefusal::EpochAhead),
+        );
+        let resp = ahead
+            .evaluate_blinded(page(EPOCH_V1 + 5))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.refusal, pb::EpochRefusal::EPOCH_REFUSAL_AHEAD);
+
+        // An *ahead* read from a lagging node is not final: a held key is still used.
+        let lagging = claiming_service(
+            MockDedup::new([]).refusing_on_read(EPOCH_V1, ClaimRefusal::EpochAhead),
+        );
+        let resp = lagging
+            .evaluate_blinded(page(EPOCH_V1))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.refusal, pb::EpochRefusal::EPOCH_REFUSAL_UNSPECIFIED);
+        assert_eq!(resp.evaluated.len(), 1);
+
+        let cold = claiming_service(MockDedup::new([]).before_the_first_block());
+        let status = cold.evaluate_blinded(page(EPOCH_V1)).await.unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claim_batch_authenticates_validates_and_maps_by_position() {
+        let f = fr_to_be32(&fr_from_be32(&[0x11; 32]));
+
+        // Two items sharing an F keep distinct verdicts, in request order.
+        let svc = claiming_service(MockDedup::new([
+            ClaimStatus::Claimed,
+            ClaimStatus::Idempotent,
+        ]));
+        let resp = svc
+            .claim_batch(Request::new(signed_claim(EPOCH_V1, &[("a", f), ("b", f)])))
+            .await
+            .expect("claim")
+            .into_inner();
+        assert_eq!(resp.results[0].item_id, "a");
+        assert_eq!(
+            resp.results[0].dedup_status,
+            pb::DedupStatus::DEDUP_STATUS_FIRST
+        );
+        assert_eq!(resp.results[1].item_id, "b");
+        assert_eq!(
+            resp.results[1].dedup_status,
+            pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT
+        );
+
+        // A fingerprint swapped after signing reaches nothing.
+        let dedup = MockDedup::new([]);
+        let claimed = dedup.claimed.clone();
+        let svc = claiming_service(dedup);
+        let mut tampered = signed_claim(EPOCH_V1, &[("a", f)]);
+        tampered.items[0].fingerprint =
+            Bytes::copy_from_slice(&fr_to_be32(&fr_from_be32(&[0x12; 32])));
+        let status = svc.claim_batch(Request::new(tampered)).await.unwrap_err();
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert!(claimed.lock().unwrap().is_empty(), "nothing was submitted");
+
+        // A non-canonical field element is not a second key for the same fingerprint.
+        let status = svc
+            .claim_batch(Request::new(signed_claim(EPOCH_V1, &[("a", [0xFF; 32])])))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+
+        // The apply's refusal is the answer for the whole request.
+        let svc = claiming_service(
+            MockDedup::new([]).refusing_on_claim(EPOCH_V1, ClaimRefusal::EpochExpired),
+        );
+        let resp = svc
+            .claim_batch(Request::new(signed_claim(EPOCH_V1, &[("a", f)])))
+            .await
+            .expect("answered, not failed")
+            .into_inner();
+        assert_eq!(resp.refusal, pb::EpochRefusal::EPOCH_REFUSAL_EXPIRED);
+        assert!(resp.results.is_empty());
+
+        let svc = claiming_service(
+            MockDedup::new([]).refusing_on_claim(EPOCH_V1, ClaimRefusal::EpochAhead),
+        );
+        let resp = svc
+            .claim_batch(Request::new(signed_claim(EPOCH_V1, &[("a", f)])))
+            .await
+            .expect("answered, not failed")
+            .into_inner();
+        assert_eq!(resp.refusal, pb::EpochRefusal::EPOCH_REFUSAL_AHEAD);
+    }
+
+    // The configured scheme policy and calendar reach the raw page: a policy that does not
+    // list the item's scheme refuses it, and a calendar whose genesis is one epoch later
+    // selects the previous key epoch (which this committee does not hold).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_configured_scheme_policy_and_calendar_reach_the_raw_page() {
+        let page = || Request::new(honest_page(vec![item("a", 11)]));
+
+        let bic_only = claiming_service(MockDedup::new([]))
+            .with_scheme_policy(SchemePolicy::new(["bic"]).unwrap());
+        let status = bic_only
+            .compute_batch_fingerprint(page())
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+
+        let dedup = MockDedup::new([ClaimStatus::Claimed]);
+        let claimed = dedup.claimed.clone();
+        let default_calendar = claiming_service(dedup);
+        default_calendar
+            .compute_batch_fingerprint(page())
+            .await
+            .expect("claims");
+        assert_eq!(*claimed.lock().unwrap(), vec![EPOCH_V1]);
+
+        let later_genesis = claiming_service(MockDedup::new([]))
+            .with_calendar(Calendar::production(fp_canonical::EPOCH_LEN_SECS));
+        let status = later_genesis
+            .compute_batch_fingerprint(page())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status.code(),
+            Code::FailedPrecondition,
+            "epoch EPOCH_V1 - 1: no key"
+        );
     }
 }

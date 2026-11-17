@@ -14,7 +14,7 @@ FROM rust:1.99.1-bookworm AS builder
 RUN apt-get update \
  && apt-get install -y --no-install-recommends cmake clang \
  && rm -rf /var/lib/apt/lists/*
-# volo-build (fp-grpc's codegen) runs rustfmt on the generated stubs; the rust image's
+# volo-build (fp-proto's codegen) runs rustfmt on the generated stubs; the rust image's
 # toolchain is installed with the minimal profile, which omits it (CI runners have it).
 RUN rustup component add rustfmt
 WORKDIR /build
@@ -38,5 +38,5 @@ USER fs
 # mount a volume at /data in the deployment.
 ENV FP_STORAGE_DIR=/data
 # Overridden per service in compose; the config path is passed as the command argument.
-# Liveness is checked per-service in compose (a `cli compute` probe on that node's port).
+# Liveness is the node's `grpc.health.v1` service on its gRPC port.
 ENTRYPOINT ["node-full"]

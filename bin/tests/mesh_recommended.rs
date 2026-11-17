@@ -70,8 +70,6 @@ use std::time::{Duration, Instant};
 
 use pilota::{Bytes, FastStr};
 
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1 as pb;
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v1::FingerprintServiceClient;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
@@ -136,20 +134,15 @@ const OPTS: ClusterOpts = ClusterOpts {
     metrics_base: None,
 };
 
-/// Compute-only fingerprint of a tx settled at `settle`; `None` if the node isn't answering yet.
-async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> Option<Vec<u8>> {
-    let req = pb::ComputeSingleFingerprintRequest {
-        transaction_data: Some(common::tx_data(units, 340_000_000_000_000_000, settle)),
-        _unknown_fields: Default::default(),
-    };
-    let resp = tokio::time::timeout(
+/// Blinded-path fingerprint of a tx settled at `settle`; `None` if the node isn't answering yet.
+async fn try_fp(client: &common::Client, units: u64, settle: u64) -> Option<Vec<u8>> {
+    tokio::time::timeout(
         Duration::from_secs(15),
-        client.compute_single_fingerprint(req),
+        client.fingerprint(units, 340_000_000_000_000_000, settle),
     )
     .await
     .ok()?
-    .ok()?;
-    Some(resp.into_inner().fingerprint?.fingerprint.to_vec())
+    .ok()
 }
 
 /// Poll `client` until it serves a fingerprint, giving up at `deadline`.
@@ -160,7 +153,7 @@ async fn try_fp(client: &FingerprintServiceClient, units: u64, settle: u64) -> O
 /// more useful than "never served a fingerprint".
 async fn fp_until(
     cluster: &mut common::KillAll,
-    client: &FingerprintServiceClient,
+    client: &common::Client,
     units: u64,
     settle: u64,
     budget: Duration,

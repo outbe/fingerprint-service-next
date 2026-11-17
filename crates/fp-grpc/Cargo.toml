@@ -19,6 +19,7 @@ bs58 = "0.5"
 # (fp-p2p) and the state machine (fp-state) are adapted to this crate's seam traits
 # (`OprfBackend`, `DedupBackend`) by the binary at wiring time, keeping the
 # commonware storage/runtime and p2p subtrees out of this crate's normal cone.
+fp-proto = { path = "../fp-proto" }
 fp-core = { path = "../fp-core" }
 fp-canonical = { path = "../fp-canonical" }
 fp-types = { path = "../fp-types" }
@@ -32,17 +33,12 @@ tokio = { version = "1", features = ["sync"] }
 futures = "0.3" # the Watch stream (unfold over a watch::Receiver)
 
 [dev-dependencies]
-# One-process wiring test: gRPC front door → p2p committee on the det. runtime.
-commonware-runtime = { version = "2026.9.0", features = ["test-utils"] }
-commonware-p2p = "2026.9.0"
-commonware-cryptography.workspace = true
 commonware-utils.workspace = true # Participant, for the folded in-process reference gateway (tests)
-# In-process committee tests (`oprf.rs`, `p2p_wiring.rs`) + `#[tokio::test]` servers.
-# fp-p2p/fp-state are dev-only: the tests exercise the real committee (`GatewayClient`,
-# `EvalActor`) through a local test adapter onto this crate's `OprfBackend`, and deal
-# test keys with `fp_state::management::dkg::LocalCommittee`.
+# In-process committee tests (`oprf.rs`) + `#[tokio::test]` servers. fp-state is dev-only:
+# the tests deal keys with `fp_state::management::dkg::LocalCommittee`.
+# The real client, driven against `serve` over TCP (`server.rs` tests).
+fp-client = { path = "../fp-client" }
 fp-node = { path = "../fp-node" }
-fp-p2p = { path = "../fp-p2p" }
 fp-state = { path = "../fp-state" }
 commonware-math.workspace = true
 # The seal-certificate test decodes the response's compressed G1/G2 bytes itself, so it
@@ -51,10 +47,6 @@ commonware-codec.workspace = true
 rand.workspace = true
 futures = "0.3"
 tokio = { version = "1", features = ["full"] }
-sha2.workspace = true # proto-freeze check (tests/proto_freeze.rs)
-
-[build-dependencies]
-volo-build = "0.12"
 
 # Inherit [workspace.lints]. Without this the table at the workspace root
 # applies to nothing.

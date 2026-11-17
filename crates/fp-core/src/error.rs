@@ -9,4 +9,12 @@ pub enum Error {
     /// partials (fewer than `t`, duplicate indices, or malformed shards).
     #[error("threshold recovery failed: {0}")]
     Recover(String),
+    /// An evaluation answered a different number of points than were blinded.
+    #[error("{evaluated} evaluated points for {blinded} blinded")]
+    LengthMismatch {
+        /// Points in the answer.
+        evaluated: usize,
+        /// Points that were blinded.
+        blinded: usize,
+    },
 }

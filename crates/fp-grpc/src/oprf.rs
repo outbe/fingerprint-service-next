@@ -203,38 +203,45 @@ impl InProcessOprf {
         epoch: u32,
         preimages: &[Vec<u8>],
     ) -> Result<Vec<Fr>, OprfBackendError> {
-        let committee = self
-            .committees
-            .get(&epoch)
-            .ok_or(OprfBackendError::UnknownEpoch { epoch })?;
         let mut rng = csprng();
         let mut rhos = Vec::with_capacity(preimages.len());
         let mut blinded = Vec::with_capacity(preimages.len());
         for pre in preimages {
-            let p = Suite::h1(pre);
             let rho = Scalar::random(&mut rng);
-            blinded.push(Suite::blind(&p, &rho));
+            blinded.push(Suite::blind(&Suite::h1(pre), &rho));
             rhos.push(rho);
         }
+        let combined = self.evaluate_sync(epoch, &blinded)?;
+        fp_core::oprf::unblind_finalize(&combined, &rhos)
+            .map_err(|e| OprfBackendError::Failed(format!("finalize failed: {e:?}")))
+    }
+
+    /// Evaluate blinded points in process: combine, then re-check every σ against the
+    /// finalized `PK_e` (the aggregator is untrusted).
+    fn evaluate_sync(
+        &self,
+        epoch: u32,
+        blinded: &[Point<Suite>],
+    ) -> Result<Vec<Point<Suite>>, OprfBackendError> {
+        let committee = self
+            .committees
+            .get(&epoch)
+            .ok_or(OprfBackendError::UnknownEpoch { epoch })?;
         let combined = committee
             .gateway
-            .combine(&committee.sharing, epoch, &blinded)
+            .combine(&committee.sharing, epoch, blinded)
             .map_err(|e| OprfBackendError::Failed(format!("combine failed: {e:?}")))?;
         let pk_e: &GroupKey<Suite> = committee.sharing.public();
-        let mut out = Vec::with_capacity(preimages.len());
-        for (j, sigma) in combined.iter().enumerate() {
-            // The aggregator is untrusted — re-check σ against the finalized PK_e.
-            if !Suite::verify_combined(pk_e, &blinded[j], sigma) {
-                return Err(OprfBackendError::Failed(
-                    "combined signature failed PK_e verification".into(),
-                ));
-            }
-            let kp = Suite::unblind(sigma, &rhos[j]);
-            let f = Suite::finalize(&kp)
-                .map_err(|e| OprfBackendError::Failed(format!("finalize failed: {e:?}")))?;
-            out.push(f);
+        if !combined
+            .iter()
+            .zip(blinded)
+            .all(|(sigma, b)| Suite::verify_combined(pk_e, b, sigma))
+        {
+            return Err(OprfBackendError::Failed(
+                "combined signature failed PK_e verification".into(),
+            ));
         }
-        Ok(out)
+        Ok(combined)
     }
 
     /// Threshold-sign a seal handle in process: hash the message under `DST_SEAL`, gather the
@@ -288,6 +295,14 @@ impl OprfBackend for InProcessOprf {
         preimages: Vec<Vec<u8>>,
     ) -> Result<Vec<Fr>, OprfBackendError> {
         self.fingerprint_batch_sync(epoch, &preimages)
+    }
+
+    async fn evaluate_blinded(
+        &self,
+        epoch: u32,
+        blinded: Vec<Point<Suite>>,
+    ) -> Result<Vec<Point<Suite>>, OprfBackendError> {
+        self.evaluate_sync(epoch, &blinded)
     }
 
     async fn sign_seal_handle(

@@ -1737,6 +1737,7 @@ dependencies = [
 name = "fp-canonical"
 version = "0.21.0"
 dependencies = [
+ "ed25519-dalek",
  "hex",
  "thiserror 2.0.20",
 ]
@@ -1747,10 +1748,8 @@ version = "0.21.0"
 dependencies = [
  "fp-canonical",
  "fp-core",
- "fp-grpc",
+ "fp-proto",
  "pilota",
- "tokio",
- "volo",
  "volo-grpc",
 ]
 
@@ -1834,26 +1833,22 @@ dependencies = [
  "ark-bn254",
  "bs58",
  "commonware-codec",
- "commonware-cryptography",
  "commonware-math",
- "commonware-p2p",
- "commonware-runtime",
  "commonware-utils",
  "fp-canonical",
+ "fp-client",
  "fp-core",
  "fp-node",
- "fp-p2p",
+ "fp-proto",
  "fp-state",
  "fp-types",
  "futures",
  "pilota",
  "rand 0.10.3",
- "sha2 0.11.0",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
  "volo",
- "volo-build",
  "volo-grpc",
 ]
 
@@ -1917,6 +1912,17 @@ dependencies = [
  "rand 0.10.3",
  "thiserror 2.0.20",
  "tracing",
+]
+
+[[package]]
+name = "fp-proto"
+version = "0.21.0"
+dependencies = [
+ "pilota",
+ "sha2 0.11.0",
+ "volo",
+ "volo-build",
+ "volo-grpc",
 ]
 
 [[package]]

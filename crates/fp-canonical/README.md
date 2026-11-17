@@ -2,7 +2,7 @@
 
 > The deterministic `canonical(tx)` preimage (spec-0001 §6) — the `H1` input, and the single byte string that distinguishes one transaction from another for cross-SRA dedup.
 
-The fingerprint is `F = H2(canonical(tx), H1(canonical(tx))^{k_e})`. This crate produces `canonical(tx)` and nothing else: it contains **no crypto**, just a total, deterministic serialization of a bank transaction's identifying fields into a fixed byte string.
+The fingerprint is `F = H2(canonical(tx), H1(canonical(tx))^{k_e})`. This crate produces `canonical(tx)`: a total, deterministic serialization of a bank transaction's identifying fields into a fixed byte string. Its `enclave` module holds the bytes a BDP enclave signs for each request and the Ed25519 rule they are verified under.
 
 > ⚠️ **The single most fragile dependency in the system.** Every SRA, aggregator, and attester must produce byte-identical `canonical(tx)` for the same underlying bank transaction, or the same money is deduped twice. Any change to the field set, order, normalization, or encoding is a **new spec version** (`PSO-FP-v2`), never a mutation in place.
 
@@ -53,7 +53,7 @@ The trailing date is the raw settlement **instant in seconds** — full precisio
 
 ## Dependencies & consumers
 
-- **Depends on:** `thiserror` (typed errors) only. No crypto, no crate deps — this is deliberately the leaf of the dependency graph. `hex` is a dev-dependency for vector tests.
+- **Depends on:** `thiserror` (typed errors) and `ed25519-dalek` (the enclave signature rule). No workspace crate deps — this is deliberately the leaf of the dependency graph. `hex` is a dev-dependency for vector tests.
 - **Used by:**
   - `fp-grpc` — `preimage_from` maps a `TransactionFingerprintData` to `(epoch_of(secs), canonical_with_policy(...))` for the OPRF flow, under the service's configured `SchemePolicy`.
   - `fp-config` — parses `fingerprint.financial_institution_id_schemes` into a `SchemePolicy`.

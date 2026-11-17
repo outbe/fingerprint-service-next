@@ -1,10 +1,7 @@
 //! Wire codec: OPRF frames (commonware Write/Read/EncodeSize).
 
 use bytes::{Buf, BufMut};
-use commonware_codec::{
-    DecodeExt, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write,
-};
-use commonware_parallel::Strategy;
+use commonware_codec::{EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write};
 
 use fp_core::{FpSuite, Point};
 
@@ -340,16 +337,4 @@ pub(crate) fn compress_point(p: &Point<Suite>) -> PointBytes {
         .expect("G1 compresses to POINT_LEN bytes")
 }
 
-/// Decode raw compressed point bytes → Points, each S2-subgroup-checked, in parallel.
-/// Returns `None` if ANY point is malformed (so the caller drops the frame) — preserving
-/// the rejection the codec did inline before shards were carried raw. Order-preserving;
-/// small batches stay serial.
-pub(crate) fn decode_points(raw: &[PointBytes]) -> Option<Vec<Point<Suite>>> {
-    let decode_one = |b: &PointBytes| <Point<Suite>>::decode(b.as_ref()).ok();
-    let decoded: Vec<Option<Point<Suite>>> = if raw.len() < fp_core::OPRF_PARALLEL_THRESHOLD {
-        raw.iter().map(decode_one).collect()
-    } else {
-        fp_core::oprf_pool().map_collect_vec(raw.iter(), decode_one)
-    };
-    decoded.into_iter().collect()
-}
+pub(crate) use fp_core::oprf::decode_points;

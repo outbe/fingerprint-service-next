@@ -1,8 +1,8 @@
 //! The OPRF seam the front door drives — co-located with the dedup seam
 //! ([`crate::dedup`], refactoring plan §3.5) so this transport crate depends only
-//! on type crates. The trait lives beside its consumers (the v1/v2 handlers);
-//! the binary adapts whichever committee backend it assembled (fp-p2p's
-//! `DirectGateway` on a full node, `GatewayClient` on a remote front door) to
+//! on type crates. The trait lives beside its consumers (the v2 handlers);
+//! the binary adapts the committee backend it assembled (fp-p2p's
+//! `DirectGateway`) to
 //! this trait at wiring time, the same move the binary already makes for
 //! [`DedupBackend`](crate::dedup::DedupBackend) over an `FsHandle`.
 //!
@@ -45,6 +45,7 @@
 use std::future::Future;
 
 use ark_bn254::Fr;
+use fp_core::{Point, PsoFpV1};
 
 /// Why an OPRF evaluation failed — **typed** so the service maps each class to its
 /// own gRPC status code (see the module docs for the exact mapping).
@@ -102,6 +103,15 @@ pub trait OprfBackend: Send + Sync + 'static {
         epoch: u32,
         preimages: Vec<Vec<u8>>,
     ) -> impl Future<Output = Result<Vec<Fr>, OprfBackendError>> + Send;
+
+    /// Evaluate already-blinded points under `epoch`'s key: `σ_j = [k_e]·B_j`, index-aligned
+    /// with `blinded` and verified against `PK_e`. The blinded path's committee round — the
+    /// backend sees neither a preimage nor a fingerprint.
+    fn evaluate_blinded(
+        &self,
+        epoch: u32,
+        blinded: Vec<Point<PsoFpV1>>,
+    ) -> impl Future<Output = Result<Vec<Point<PsoFpV1>>, OprfBackendError>> + Send;
 
     /// Threshold-sign the seal handle of the batch `ctx`'s `pool_epoch` pool under that pool
     /// epoch's attestation key, returning the certificate the seal response carries.
