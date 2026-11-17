@@ -14,7 +14,7 @@ use fp_core::{FpSuite, Point, PsoFpV1};
 use fp_grpc::{HandleCertificate, OprfBackend, OprfBackendError};
 use fp_p2p::{DirectGateway, OprfError};
 
-/// An [`OprfBackend`] over the host's in-process [`DirectGateway`] (both binaries' one
+/// An [`OprfBackend`] over the host's in-process [`DirectGateway`] (the one
 /// production eval path: blind → gather+combine → verify σ vs `PK_e` → unblind → finalize).
 pub struct OprfBackendAdapter<S, E>(DirectGateway<S, E>);
 

@@ -10,7 +10,7 @@
 //! in [`fp_bin::engine`] ([`Engine::run_full`]) — §6.1 ordering: p2p peer → the always-on
 //! FS engine (FIRST, before any ceremony) → Evaluate plane → keyring driver (which owns
 //! the gen-0 boot rounds: height-anchored, retryable, fail-safe) → wait-for-boot gate →
-//! directory server → gRPC serve.
+//! gRPC serve.
 //!
 //! **One host, one identity.** This process runs exactly ONE p2p peer. Its single
 //! `Evaluate` channel is owned by the merged actor, which answers peers' `"Q"`, routes
@@ -25,7 +25,7 @@
 //! ahead of each new week of network time.
 //!
 //! Identities are derived deterministically from the shared `seed` (draws `0..n` are the
-//! node keys, `n..n+light` the light-node slots); each process selects its own by
+//! node keys); each process selects its own by
 //! `index`. Share indices are the sorted position of a node's pubkey in the participant
 //! set, so every process builds the committee `members` list identically with no
 //! cross-node exchange.

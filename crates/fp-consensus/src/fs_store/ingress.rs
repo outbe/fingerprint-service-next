@@ -127,9 +127,7 @@ pub enum FsStoreMessage<S: FpSuite> {
         epoch: u32,
         response: oneshot::Sender<bool>,
     },
-    /// A snapshot clone of the current canonical [`EpochDirectory`] — what the p2p
-    /// `DirectoryServer` answers `GetEpoch` from (so a storage-less light node can bootstrap
-    /// its gateway).
+    /// A snapshot clone of the current canonical [`EpochDirectory`].
     Directory {
         response: oneshot::Sender<EpochDirectory<S>>,
     },
@@ -341,9 +339,8 @@ impl<S: FpSuite> FsMailbox<S> {
     }
 
     /// A snapshot clone of the current canonical [`EpochDirectory`] — the finalized
-    /// `(epoch → PK_e, committee incl. ed25519 p2p keys, window, sharing)` map. Feeds
-    /// the p2p directory server so a storage-less light node can fetch the epoch directory
-    /// and gateway to the committee. `None` only if the FS actor has already closed.
+    /// `(epoch → PK_e, committee incl. ed25519 p2p keys, window, sharing)` map.
+    /// `None` only if the FS actor has already closed.
     pub async fn directory(&self) -> Option<EpochDirectory<S>> {
         let (response, rx) = oneshot::channel();
         self.sender

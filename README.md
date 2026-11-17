@@ -17,7 +17,7 @@ generated at build time by `volo-build`.
 
 ```bash
 mise install               # installs the pinned Rust toolchain
-cargo build --workspace    # the three binaries and every crate
+cargo build --workspace    # the two binaries and every crate
 cargo test  --workspace    # unit + deterministic-runtime tests, no real processes
 ```
 
@@ -110,7 +110,7 @@ byte-identically to every host, and give each host its own `listen` and
 `private_key_file` — see [Configuration](#configuration) and
 [`deploy/README.md`](deploy/README.md).
 
-A container image carrying all three binaries is published to
+A container image carrying both binaries is published to
 `ghcr.io/psonet/fingerprint-service-next` on each release tag; it takes the same
 HOCON config, mounted at run time.
 
@@ -121,8 +121,8 @@ is a startup error, never a silently defaulted one.
 
 | Section | Keys |
 |---|---|
-| `node` | `index`, `epoch` in both modes; `seed`, `size`, `base_port`, `light_nodes` in **seed mode** only — node `i` binds `base_port + i`, light slot `i` binds `base_port + n + i` |
-| `mesh` | **mesh mode**: `listen`, `private_key_file`, `committee_peers`, `light_peers`, `profile`, `allow_private_ips`, `bypass_ip_check` — declared identities and addresses, for a committee spread across hosts |
+| `node` | `index`, `epoch` in both modes; `seed`, `size`, `base_port` in **seed mode** only — node `i` binds `base_port + i` |
+| `mesh` | **mesh mode**: `listen`, `private_key_file`, `committee_peers`, `profile`, `allow_private_ips`, `bypass_ip_check` — declared identities and addresses, for a committee spread across hosts |
 | `committee` | `combine_timeout_ms`, DKG/reshare phase and agreement deadlines (no mesh-warmup knob: gen-0 boot DKGs are height-anchored, fail-safe keyring-driver rounds) |
 | `dedup` | `enabled`, `genesis_secs`, `block_interval_secs`, `blocks_per_epoch`, `reshare_interval_blocks` (`0` disables proactive resharing), `rollover_lead_days` (days of DKG lead before each new week opens; default `2`, `0` = **kill switch** back to single-epoch behavior), `active_generations` |
 | `fingerprint` | `financial_institution_id_schemes` — the accepted `{scheme}:{value}` identifier schemes, default `["dbc", "aba"]` |
@@ -171,16 +171,6 @@ disagree about one key; that is fine, because this is *admission*, not consensus
 — each node decides alone about the request in its hands, and what consensus
 replicates carries the attester the admitting node established.
 
-`node-light` is a storage-less front-end: it joins the mesh, fetches the epoch
-directory from a full node, and combines against the committee, serving the
-compute-only API with no DKG, consensus, or disk of its own. It serves the same
-multi-epoch window: at boot it probes the full in-window set, and a directory-sync
-actor (every `committee.directory_refresh_secs`, default 30 s) picks up reshares
-and rollovers, retiring an epoch — clock-free — once its `+4` successor appears.
-Reserve its slot with `node.light_nodes >= 1` in seed mode, or list it in
-`mesh.light_peers` in mesh mode — every full node must know it either way, since
-an authenticated link forms only if both sides carry the other's entry.
-
 ## Repository layout
 
 | Crate | Role |
@@ -190,11 +180,11 @@ an authenticated link forms only if both sides carry the other's entry.
 | `fp-node` | The `Evaluate` role: holds a per-epoch, per-generation share and returns shards for blinded points |
 | `fp-state` | The replicated state machines the log applies into: committee/directory/DKG management, the disk-resident dedup claim and seal store, and the unified state composing both |
 | `fp-consensus` | The always-on unified log: Simplex plus marshal, the DKG-agreement seam, and the proactive-reshare driver |
-| `fp-p2p` | Authenticated transport, one p2p identity per host: the merged Evaluate actor (answers peers' shard requests, routes replies, serves a remote combine, and gathers its own rounds — contributing its own shard in-process), DKG and reshare, and epoch-directory serve/fetch |
+| `fp-p2p` | Authenticated transport, one p2p identity per host: the merged Evaluate actor (answers peers' shard requests, routes replies, serves a remote combine, and gathers its own rounds — contributing its own shard in-process), and DKG and reshare |
 | `fp-grpc` / `fp-client` | The client-facing service (v1 compute-only, v2 dedup and seal) and a typed client for it |
 | `fp-l2` | The L2 read behind the service's enclave seam: per-key `eth_call` lookups in the co-located node's finalized `EnclaveRegistry`, cached and fail-closed |
 | `fp-config` / `fp-types` | HOCON config types; shared p2p namespaces, channel IDs, and suite aliases |
-| `bin/` | The `node-full`, `node-light`, and `cli` binaries plus their boot wiring |
+| `bin/` | The `node-full` and `cli` binaries plus their boot wiring |
 | `deploy/` | The node container image — build and publishing, config supplied at run time |
 
 The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-plane-architecture.md).
@@ -302,8 +292,6 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   follows from consensus height, and expired dedup buckets are destroyed.
 - **Configurable accepted schemes.** Which financial-institution identifier
   schemes are fingerprintable is deployment config, validated at startup.
-- **Light nodes.** Storage-less front-ends scale the client-facing API without
-  joining consensus.
 - **Disk-resident dedup store.** Write-once, bounded-RAM storage with a
   per-bucket negative cache, so the claim set is not held in memory.
 

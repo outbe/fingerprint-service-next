@@ -217,7 +217,7 @@ fn usage() -> ! {
          cli keygen  --out <key-file> --address <host:port> [--egress <ip>]\n\n\
          <grpc-addr> e.g. 127.0.0.1:53000\n\
          keygen writes this host's p2p private key (0600, never overwritten) and prints the\n\
-         `mesh.committee_peers` / `mesh.light_peers` entry to publish to every other host."
+         `mesh.committee_peers` entry to publish to every other host."
     );
     std::process::exit(2);
 }
@@ -261,8 +261,8 @@ async fn main() -> anyhow::Result<()> {
             let line = keygen(Path::new(out), address, flag(&args, "--egress"))?;
             println!("{line}");
             eprintln!(
-                "wrote {out} (mode 0600). Publish the line above in `mesh.committee_peers` (or \
-                 `mesh.light_peers`) on EVERY host, full and light, byte-identically."
+                "wrote {out} (mode 0600). Publish the line above in `mesh.committee_peers` on \
+                 EVERY host, byte-identically."
             );
             Ok(())
         }

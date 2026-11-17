@@ -8,8 +8,6 @@
 //!
 //! Full chain: [`Configured`] → [`Resolved`] → [`PeerUp`] → [`FsRecovered`] →
 //! [`BootDecided`] → [`EvalPlaneUp`] → [`KeyringDriving`] → [`BootComplete`] → [`Serving`].
-//! Light chain (same shape, shorter): [`Configured`] → [`LightResolved`] → [`LightPeerUp`]
-//! → [`DirectoryFetched`] → [`LightEvalPlaneUp`] → [`LightServing`].
 //!
 //! Every exit is a [`BootError`] variant — an operator story, not an anonymous `?` — and
 //! every exit path after handles exist (plus the happy-path server return) funnels through
@@ -41,7 +39,7 @@ use fp_core::ed25519::{PrivateKey, PublicKey};
 use fp_core::{FpSuite, Sharing};
 use fp_grpc::{ComputeService, EnclaveRegistry, FingerprintService};
 use fp_node::FpNode;
-use fp_p2p::{DirectGateway, DirectoryClient, EvalActor, EvalConfig, EvalMailbox, FetchedEpoch};
+use fp_p2p::{DirectGateway, EvalActor, EvalConfig, EvalMailbox};
 use fp_state::dedup::DedupConfig as DedupStoreConfig;
 use fp_state::fs::{FsState, MgmtRestore};
 use fp_state::management::dkg::LocalCommittee;
@@ -60,15 +58,12 @@ fn max_peers_per_set(cfg: &Config) -> std::num::NonZeroUsize {
 }
 use crate::fs_adapter::{FsBackendAdapter, SealReader};
 use crate::keyring_adapter::{CeremonyRound, EntrySigner, EvalSink, StrayTranscriptServer};
-use crate::light_sync;
-use crate::mesh::{resolve, P2pPolicy, Role};
+use crate::mesh::{resolve, P2pPolicy};
 use crate::oprf_adapter::OprfBackendAdapter;
 use crate::sharefile::{self, ShareFileStore};
 
-use super::channels::{
-    drain_fs_plane, ChannelQuotas, Ctx, DedupChannels, LightChannels, NodeChannels, P2pChannel,
-};
-use super::wiring::{DestructionAckForwarder, DirectoryServerBridge, LifecycleBridge};
+use super::channels::{ChannelQuotas, Ctx, DedupChannels, NodeChannels, P2pChannel};
+use super::wiring::{DestructionAckForwarder, LifecycleBridge};
 
 /// The BLS variant under our OPRF `Suite` — `Sharing<Var>` is the DKG's public output.
 type Var = <Suite as FpSuite>::Variant;
@@ -142,9 +137,6 @@ pub enum BootError {
     /// internal invariant, not an operator error.
     #[error(transparent)]
     InvariantViolated(anyhow::Error),
-    /// Light node: the initial directory-fetch budget was exhausted — is the committee up?
-    #[error(transparent)]
-    DirectoryUnavailable(anyhow::Error),
     /// `l2 { }` is configured and the L2 node did not answer the enclave-registry probe within
     /// `l2.boot_wait_secs` — refusing to start beats coming up healthy and answering
     /// `UNAVAILABLE` to every claim and seal.
@@ -231,20 +223,6 @@ pub async fn run_full(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
         .await
 }
 
-/// The light-node boot chain (§2.1) — [`super::wiring::Engine::run_light`]'s body.
-pub async fn run_light(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
-    Configured::new(ctx, cfg)
-        .resolve_light()?
-        .peer_up()
-        .fetch_directory()
-        .await?
-        .spawn_eval_plane()
-        .await
-        .start_serving()?
-        .serve()
-        .await
-}
-
 // ----- the full chain -----
 
 /// Boot origin: a loaded config and a runtime context; nothing resolved, nothing running.
@@ -278,9 +256,8 @@ impl Configured {
         "configured"
     }
 
-    /// Phase 1 (full): resolve this host's identity, listen address and the tracked mesh —
-    /// the ONE shared resolver (`fp_bin::mesh::resolve`), so the two binaries can never
-    /// diverge on it. It dispatches on the presence of `mesh { }`: seed mode re-projects
+    /// Phase 1: resolve this host's identity, listen address and the tracked mesh
+    /// (`fp_bin::mesh::resolve`). It dispatches on the presence of `mesh { }`: seed mode re-projects
     /// the deterministic loopback derivation, mesh mode reads this host's key file and the
     /// declared peer list. Everything downstream is one code path.
     ///
@@ -298,7 +275,7 @@ impl Configured {
             endpoint_of,
             p2p,
             ..
-        } = resolve(&self.core.cfg, Role::Full).map_err(BootError::TopologyRejected)?;
+        } = resolve(&self.core.cfg).map_err(BootError::TopologyRejected)?;
         let share_dir = self.core.share_dir();
         sharefile::ensure_writable(&share_dir).map_err(BootError::StorageUnwritable)?;
         let share_store = ShareFileStore::new(share_dir.clone());
@@ -315,34 +292,6 @@ impl Configured {
             share_store,
         })
     }
-
-    /// Phase 1 (light): the SAME identities + mesh as node-full — the ONE shared resolver
-    /// (`fp_bin::mesh::resolve`), so the two binaries can never diverge on it. In seed mode
-    /// this host is the light slot `node.index`; in mesh mode it is whichever
-    /// `mesh.light_peers` entry matches `mesh.private_key_file`. No share store: a light
-    /// node is storage-less by design.
-    pub fn resolve_light(self) -> Result<LightResolved, BootError> {
-        let crate::mesh::Resolved {
-            my_key,
-            my_pk,
-            listen,
-            mesh,
-            node_set,
-            directory_server,
-            p2p,
-            ..
-        } = resolve(&self.core.cfg, Role::Light).map_err(BootError::TopologyRejected)?;
-        Ok(LightResolved {
-            core: self.core,
-            my_key,
-            my_pk,
-            listen,
-            mesh,
-            node_set,
-            directory_server,
-            p2p,
-        })
-    }
 }
 
 /// Identity + mesh resolved and the share store probed writable; nothing listens yet.
@@ -355,7 +304,7 @@ pub struct Resolved {
     my_pk: PublicKey,
     /// Where this host's p2p listener binds (consumed by peer-up).
     listen: SocketAddr,
-    /// The single tracked peer map: committee ∪ light (consumed by peer-up).
+    /// The single tracked peer map: the committee (consumed by peer-up).
     mesh: Map<PublicKey, Address>,
     /// The committee, sorted — the participant set in BOTH modes (in seed mode that is
     /// `node.size`), so nothing downstream reads a seed-mode scalar. Also the share-index
@@ -377,8 +326,8 @@ impl Resolved {
         "resolved"
     }
 
-    /// Phase 2: bring up this host's ONE p2p peer — the whole 8-id registry (DKG 0 /
-    /// Evaluate 1 / directory 2 / FS plane 3-7 — see `docs/channels.md`) — and start the
+    /// Phase 2: bring up this host's ONE p2p peer — the whole registry (DKG 0 /
+    /// Evaluate 1 / FS plane 3-7 — see `docs/channels.md`) — and start the
     /// network.
     pub fn peer_up(self) -> PeerUp {
         let Self {
@@ -416,12 +365,7 @@ impl Resolved {
             boot_ms = core.boot_ms(),
             "node-full peer up"
         );
-        let NodeChannels {
-            dkg,
-            eval,
-            directory,
-            dedup,
-        } = channels;
+        let NodeChannels { dkg, eval, dedup } = channels;
         PeerUp {
             core,
             my_key,
@@ -433,7 +377,6 @@ impl Resolved {
             oracle: node_oracle,
             dkg,
             eval,
-            directory,
             dedup,
             net_handles,
         }
@@ -456,8 +399,6 @@ pub struct PeerUp {
     dkg: P2pChannel,
     /// The OPRF Evaluate channel (1) — the merged eval actor's ONE channel.
     eval: P2pChannel,
-    /// The GetEpoch directory channel (2) — the directory-server bridge's.
-    directory: P2pChannel,
     /// The FS-plane channels (3-7) — consumed by the FS engine assembly.
     dedup: DedupChannels,
     /// The running network task (kept alive until the ordered teardown; dropped LAST).
@@ -495,7 +436,6 @@ impl PeerUp {
             oracle,
             dkg,
             eval,
-            directory,
             dedup,
             net_handles,
         } = self;
@@ -570,7 +510,6 @@ impl PeerUp {
                 share_store,
                 dkg,
                 eval,
-                directory,
                 net_handles,
                 fs_handle,
                 fs_engine_handles,
@@ -594,7 +533,6 @@ pub struct FsRecovered {
     share_store: ShareFileStore,
     dkg: P2pChannel,
     eval: P2pChannel,
-    directory: P2pChannel,
     net_handles: Vec<Handle<()>>,
     /// Mailbox to the running engine (submit / subscribe / epoch_status / directory).
     fs_handle: FsMailbox<Suite>,
@@ -639,7 +577,6 @@ impl FsRecovered {
             share_store,
             dkg,
             eval,
-            directory,
             net_handles,
             fs_handle,
             fs_engine_handles,
@@ -714,7 +651,6 @@ impl FsRecovered {
                 share_store,
                 dkg,
                 eval,
-                directory,
                 net_handles,
                 fs_handle,
                 fs_engine_handles,
@@ -741,12 +677,11 @@ pub struct BootDecided {
     share_store: ShareFileStore,
     dkg: P2pChannel,
     eval: P2pChannel,
-    directory: P2pChannel,
     net_handles: Vec<Handle<()>>,
     fs_handle: FsMailbox<Suite>,
     fs_engine_handles: Vec<Handle<()>>,
     /// The expected in-window boot set ([`schedule::boot_epochs`]) — computed once, reused
-    /// by the decision, the gate, the view installs, and the directory-server bridge.
+    /// by the decision, the gate, and the view installs.
     boot_epochs: Vec<u32>,
     /// The decision itself: the epochs to DKG and the epochs rejoined from disk.
     decision: BootDecision,
@@ -787,7 +722,6 @@ impl BootDecided {
             share_store,
             dkg,
             eval,
-            directory,
             net_handles,
             fs_handle,
             fs_engine_handles,
@@ -908,7 +842,6 @@ impl BootDecided {
             endpoint_of,
             share_store,
             dkg,
-            directory,
             net_handles,
             fs_handle,
             fs_engine_handles,
@@ -930,7 +863,6 @@ pub struct EvalPlaneUp {
     endpoint_of: HashMap<PublicKey, String>,
     share_store: ShareFileStore,
     dkg: P2pChannel,
-    directory: P2pChannel,
     net_handles: Vec<Handle<()>>,
     fs_handle: FsMailbox<Suite>,
     fs_engine_handles: Vec<Handle<()>>,
@@ -1005,7 +937,6 @@ impl EvalPlaneUp {
             endpoint_of,
             share_store,
             dkg,
-            directory,
             net_handles,
             fs_handle,
             fs_engine_handles,
@@ -1160,7 +1091,6 @@ impl EvalPlaneUp {
         Ok(KeyringDriving {
             core,
             n,
-            directory,
             net_handles,
             fs_handle,
             fs_engine_handles,
@@ -1176,7 +1106,6 @@ pub struct KeyringDriving {
     core: Core,
     /// The committee size (the participant set's length — for the boot-complete log).
     n: usize,
-    directory: P2pChannel,
     net_handles: Vec<Handle<()>>,
     fs_handle: FsMailbox<Suite>,
     fs_engine_handles: Vec<Handle<()>>,
@@ -1209,7 +1138,6 @@ impl KeyringDriving {
         let Self {
             core,
             n,
-            directory,
             net_handles,
             fs_handle,
             fs_engine_handles,
@@ -1256,36 +1184,25 @@ impl KeyringDriving {
         );
         Ok(BootComplete {
             core,
-            directory,
             net_handles,
             fs_handle,
             fs_engine_handles,
             boot_epochs,
             backend,
             mailbox,
-            gate: GatePassed(()),
         })
     }
 }
 
-/// Proof the wait-for-boot gate has passed: minted ONLY by [`KeyringDriving::wait_for_boot`]
-/// (the private field keeps it unconstructible elsewhere) and demanded by
-/// `spawn_directory_server`, so directory publication is typed to come after the gate
-/// (§2.4).
-pub struct GatePassed(());
-
-/// Past the gate: every in-window epoch's gen-0 `Finalize` is applied. Holds the
-/// [`GatePassed`] token directory publication requires.
+/// Past the gate: every in-window epoch's gen-0 `Finalize` is applied.
 pub struct BootComplete {
     core: Core,
-    directory: P2pChannel,
     net_handles: Vec<Handle<()>>,
     fs_handle: FsMailbox<Suite>,
     fs_engine_handles: Vec<Handle<()>>,
     boot_epochs: Vec<u32>,
     backend: DirectGateway<lookup::Sender<PublicKey, Ctx>, Ctx>,
     mailbox: EvalMailbox,
-    gate: GatePassed,
 }
 
 impl BootComplete {
@@ -1294,8 +1211,8 @@ impl BootComplete {
         "boot_complete"
     }
 
-    /// The post-gate serving assembly: install every in-window epoch's public view, start
-    /// the directory server, and validate the serving policy.
+    /// The post-gate serving assembly: install every in-window epoch's public view
+    /// and validate the serving policy.
     ///
     /// Install EVERY in-window epoch's public view (D3). The driver installs views for
     /// the epochs it freshly DKG'd (re-installing the same generation here is idempotent
@@ -1311,14 +1228,12 @@ impl BootComplete {
     pub async fn start_serving(self) -> Result<Serving, BootError> {
         let Self {
             core,
-            directory,
             net_handles,
             fs_handle,
             fs_engine_handles,
             boot_epochs,
             backend,
             mailbox,
-            gate,
         } = self;
         let assembled: Result<SchemePolicy, BootError> = async {
             let dir = fs_handle
@@ -1335,7 +1250,6 @@ impl BootComplete {
                     .map_err(BootError::InvariantViolated)?;
                 mailbox.install_view(e, info.generation, info.sharing, info.att_sharing);
             }
-            spawn_directory_server(&core, &gate, fs_handle.clone(), boot_epochs, directory);
             // Validated at `Config::load` already, so this re-derivation cannot fail on a
             // booted node — mapped to its variant all the same.
             core.cfg
@@ -1455,34 +1369,7 @@ async fn install_enclave_registry(
     }
 }
 
-/// Phase 7: serve the GetEpoch directory (spec-0004 §6) so a storage-less light node can
-/// fetch any served epoch's (PK_e, committee incl. ed25519 keys, window, sharing) and
-/// gather to the committee — via the named [`DirectoryServerBridge`]. Never aborted.
-///
-/// Demands the [`GatePassed`] token: publication is typed to come after the wait-for-boot
-/// gate. The bridge nonetheless RE-CHECKS the boot set itself (see
-/// [`DirectoryServerBridge::run`]) — that actor owns the publication contract ("never
-/// serve a partial boot set"), so its poll is deliberate, typed duplication, not a
-/// redundancy the token removes.
-fn spawn_directory_server(
-    core: &Core,
-    _gate: &GatePassed,
-    fs_handle: FsMailbox<Suite>,
-    boot_epochs: Vec<u32>,
-    directory: P2pChannel,
-) {
-    let (dir_tx, dir_rx) = directory;
-    let bridge = DirectoryServerBridge {
-        fs_handle,
-        boot_epochs,
-        boot_start: core.boot_start,
-        sender: dir_tx,
-        receiver: dir_rx,
-    };
-    core.ctx.child("directory").spawn(move |c| bridge.run(c));
-}
-
-/// Fully assembled: views installed, directory published, ready to serve gRPC.
+/// Fully assembled: views installed, ready to serve gRPC.
 pub struct Serving {
     core: Core,
     net_handles: Vec<Handle<()>>,
@@ -1595,349 +1482,6 @@ impl Serving {
                 .into())
             },
         }
-    }
-}
-
-// ----- the light chain -----
-
-/// Light: identity + mesh resolved; nothing listens yet.
-pub struct LightResolved {
-    core: Core,
-    my_key: PrivateKey,
-    my_pk: PublicKey,
-    listen: SocketAddr,
-    mesh: Map<PublicKey, Address>,
-    /// The committee (for the peer-up log's `n` — a light node never joins it).
-    node_set: Set<PublicKey>,
-    /// Which committee member this light node fetches the epoch directory from.
-    directory_server: PublicKey,
-    p2p: P2pPolicy,
-}
-
-impl LightResolved {
-    /// This phase's boot-timeline name (§4.2).
-    pub fn phase_name(&self) -> &'static str {
-        "resolved"
-    }
-
-    /// Phase 2 (light): this light node's p2p peer — Evaluate (fan-out to nodes) +
-    /// directory (fetch), plus the five FS-plane DRAIN sinks — see
-    /// [`drain_fs_plane`] for why an unregistered channel would tear the whole connection
-    /// down.
-    pub fn peer_up(self) -> LightPeerUp {
-        let Self {
-            core,
-            my_key,
-            my_pk,
-            listen,
-            mesh,
-            node_set,
-            directory_server,
-            p2p,
-        } = self;
-        let quotas = ChannelQuotas::new();
-        let node_cfg = p2p.lookup_config(
-            my_key,
-            P2P_NAMESPACE,
-            listen,
-            MAX_MSG,
-            max_peers_per_set(&core.cfg),
-        );
-        let (mut net, mut oracle) = Network::new(core.ctx.child("light_net"), node_cfg);
-        let _ = oracle.track(0, mesh);
-        let LightChannels { eval, directory } = LightChannels::register(&mut net, &quotas);
-        drain_fs_plane(&core.ctx, &mut net, &quotas);
-        let net_handles: Vec<Handle<()>> = vec![net.start()];
-        // `pk` is what identifies this process in mesh mode: `light` is only a log label
-        // there, so the public key is the field an operator matches against a
-        // `mesh.light_peers` entry. (In seed mode it is this process's light-slot index.)
-        tracing::info!(
-            light = core.cfg.node.index,
-            pk = %my_pk,
-            n = node_set.len(),
-            addr = %listen,
-            "node-light peer up"
-        );
-        LightPeerUp {
-            core,
-            my_pk,
-            directory_server,
-            eval,
-            directory,
-            net_handles,
-        }
-    }
-}
-
-/// Light: the p2p peer is up (Evaluate + directory registered, FS plane drained).
-pub struct LightPeerUp {
-    core: Core,
-    my_pk: PublicKey,
-    directory_server: PublicKey,
-    eval: P2pChannel,
-    directory: P2pChannel,
-    net_handles: Vec<Handle<()>>,
-}
-
-impl LightPeerUp {
-    /// This phase's boot-timeline name (§4.2).
-    pub fn phase_name(&self) -> &'static str {
-        "peer_up"
-    }
-
-    /// Phase 3 (light): fetch the epoch directory from a full node. No warmup sleep: the
-    /// retry loop ([`light_sync::fetch_until`]) absorbs mesh formation — an `Err` is a
-    /// transport that is not ready yet, an `Ok(None)` a committee that has not finalized
-    /// yet. An exhausted budget is [`BootError::DirectoryUnavailable`].
-    pub async fn fetch_directory(self) -> Result<DirectoryFetched, BootError> {
-        let Self {
-            core,
-            my_pk,
-            directory_server,
-            eval,
-            directory,
-            net_handles,
-        } = self;
-        // The bootstrap epoch is always 0 (genesis-relative time): the directory never
-        // prunes epochs, so epoch 0's record is fetchable for the network's whole life,
-        // and the directory-sync actor walks forward from it to the current epochs.
-        let epoch = 0u32;
-        let (dir_tx, dir_rx) = directory;
-        let client = DirectoryClient::start(
-            core.ctx.child("dir_client"),
-            directory_server,
-            Duration::from_secs(core.cfg.committee.directory_fetch_timeout_secs),
-            dir_tx,
-            dir_rx,
-        );
-        let fetched = match light_sync::fetch_until(
-            &core.ctx,
-            &client,
-            epoch,
-            core.cfg.committee.directory_fetch_attempts,
-        )
-        .await
-        .context("directory never served the epoch (is the committee up?)")
-        {
-            Ok(fetched) => fetched,
-            Err(e) => {
-                ordered_teardown(Vec::new(), net_handles);
-                return Err(BootError::DirectoryUnavailable(e));
-            }
-        };
-        let need = fetched.sharing.required() as usize;
-        tracing::info!(
-            epoch,
-            members = fetched.members.len(),
-            t = need,
-            "fetched epoch directory — starting the Evaluate actor over the remote committee"
-        );
-        Ok(DirectoryFetched {
-            core,
-            my_pk,
-            eval,
-            net_handles,
-            client,
-            fetched,
-            need,
-            epoch,
-        })
-    }
-}
-
-/// Light: the bootstrap epoch's directory record is fetched — committee, window, sharing.
-pub struct DirectoryFetched {
-    core: Core,
-    my_pk: PublicKey,
-    eval: P2pChannel,
-    net_handles: Vec<Handle<()>>,
-    /// The GetEpoch client — reused by the boot probe and then owned by the sync actor.
-    client: DirectoryClient,
-    /// The fetched bootstrap-epoch record the Evaluate actor is seeded from.
-    fetched: FetchedEpoch,
-    /// The gather threshold `t` the fetched sharing yields (`required::<N3f1>()`).
-    need: usize,
-    /// The bootstrap epoch (0 — genesis-relative).
-    epoch: u32,
-}
-
-impl DirectoryFetched {
-    /// This phase's boot-timeline name (§4.2).
-    pub fn phase_name(&self) -> &'static str {
-        "directory_fetched"
-    }
-
-    /// Phase 4 (light): start this host's ONE Evaluate actor over the fetched committee:
-    /// each member's ed25519 p2p key addresses/authenticates it over the mesh (share index
-    /// = node_id), and the fetched public `Sharing` drives the Lagrange combine + per-shard
-    /// verify. `FpNode::new()` is the empty ring — this host holds no share, so it answers
-    /// no `"Q"` and contributes no in-process shard; only the gather half is exercised. The
-    /// bootstrap epoch seeds the actor's view; every other fetched epoch rides
-    /// `install_view` in the boot probe (4b), and the directory-sync actor (4c) walks
-    /// forward from there.
-    pub async fn spawn_eval_plane(self) -> LightEvalPlaneUp {
-        let Self {
-            core,
-            my_pk,
-            eval,
-            net_handles,
-            client,
-            fetched,
-            need,
-            epoch,
-        } = self;
-        let members: Vec<(PublicKey, u32)> = fetched
-            .members
-            .iter()
-            .map(|m| (m.p2p_key.clone(), m.node_id))
-            .collect();
-        let (ev_tx, ev_rx) = eval;
-        // The erased-share feed is unused (this host holds no shares to erase) — the
-        // returned receiver is dropped DELIBERATELY: the eval actor sends with
-        // `let _ = unbounded_send(..)`, so a send into the closed channel is ignored.
-        // Unbounded (were it live): at most 1 event per (epoch, node) per process lifetime.
-        let (mailbox, combine, _erased_rx) = EvalActor::start(
-            core.ctx.child("eval"),
-            EvalConfig {
-                sender: ev_tx,
-                receiver: ev_rx,
-                me: my_pk,
-                node: FpNode::<Suite>::new(),
-                epoch,
-                sharing: fetched.sharing.clone(),
-                att_sharing: fetched.att_sharing.clone(),
-                members,
-                need,
-                timeout: Duration::from_millis(core.cfg.committee.combine_timeout_ms),
-                active_generations: core.cfg.dedup.active_generations as usize,
-                // A light host runs no FS engine, so it holds no seal state and answers no
-                // `"H"` — it has nothing to establish a handle from, and signing on someone
-                // else's word is precisely what the frame is designed to prevent.
-                seals: None,
-            },
-        );
-        // Epoch-agnostic backend (D3): each round verifies against the PK_e its pinned view
-        // returns (`combine` re-derives it from the installed sharing).
-        let backend = DirectGateway::new(combine);
-
-        // 4b. Best-effort boot probe of the window shape's earlier epochs (epoch-3..epoch —
-        // empty for the genesis-relative bootstrap epoch 0): install whatever the committee
-        // already serves for them (`light_sync::boot_probe` — the bootstrap epoch was
-        // required and fetched above; the rest are opportunistic, since a light node has no
-        // consensus height and cannot derive the served set itself the way `node-full`
-        // does; the directory-sync actor walks forward from here).
-        let held = light_sync::boot_probe(&client, &mailbox, epoch, fetched.generation).await;
-        tracing::info!(epochs = ?held.keys().collect::<Vec<_>>(), "light node serving the fetched in-window epochs");
-
-        // 4c. The directory-sync actor: every `committee.directory_refresh_secs`, re-probe
-        // held-epochs ∪ {max_held + 1} — a reshare bumps a generation, a rollover appears as
-        // exactly the next epoch (epochs are dense) — and retire `e` once `e + 4` is held
-        // (clock-free: `expires_day(e) = 7e+27 < 7(e+4) = opens_day(e+4)`). Decision rules +
-        // the actor body live in `fp_bin::light_sync`, so the deterministic-runtime test
-        // drives the SAME code this engine runs.
-        {
-            let sync_client = client.clone();
-            let sync_mailbox = mailbox.clone();
-            let period = Duration::from_secs(core.cfg.committee.directory_refresh_secs.max(1));
-            core.ctx.child("dir_sync").spawn(move |c| {
-                light_sync::run_directory_sync(c, sync_client, sync_mailbox, held, period)
-            });
-        }
-
-        LightEvalPlaneUp {
-            core,
-            backend,
-            net_handles,
-        }
-    }
-}
-
-/// Light: the Evaluate plane is up over the remote committee; directory sync is running.
-pub struct LightEvalPlaneUp {
-    core: Core,
-    backend: DirectGateway<lookup::Sender<PublicKey, Ctx>, Ctx>,
-    net_handles: Vec<Handle<()>>,
-}
-
-impl LightEvalPlaneUp {
-    /// This phase's boot-timeline name (§4.2).
-    pub fn phase_name(&self) -> &'static str {
-        "eval_plane_up"
-    }
-
-    /// Validate the serving policy — the last exit before the light front door opens.
-    pub fn start_serving(self) -> Result<LightServing, BootError> {
-        let Self {
-            core,
-            backend,
-            net_handles,
-        } = self;
-        // Validated at `Config::load` already, so this re-derivation cannot fail on a
-        // booted node — mapped to its variant all the same.
-        match core
-            .cfg
-            .fingerprint
-            .scheme_policy()
-            .map_err(BootError::ConfigRejected)
-        {
-            Ok(schemes) => Ok(LightServing {
-                core,
-                backend,
-                net_handles,
-                schemes,
-            }),
-            Err(e) => {
-                ordered_teardown(Vec::new(), net_handles);
-                Err(e)
-            }
-        }
-    }
-}
-
-/// Light: ready to serve the compute-only front door.
-pub struct LightServing {
-    core: Core,
-    backend: DirectGateway<lookup::Sender<PublicKey, Ctx>, Ctx>,
-    net_handles: Vec<Handle<()>>,
-    /// The validated SRA-facing canonicalization policy.
-    schemes: SchemePolicy,
-}
-
-impl LightServing {
-    /// This phase's boot-timeline name (§4.2).
-    pub fn phase_name(&self) -> &'static str {
-        "serving"
-    }
-
-    /// Phase 5 (light): the gRPC front door (v1 compute-only, plus the standard
-    /// `grpc.health.v1` health service) — served until it returns, then the
-    /// `ordered_teardown` (trivially just the network here: a light node runs no FS
-    /// engine, so there is no plane-closed watch either — a plain await).
-    pub async fn serve(self) -> anyhow::Result<()> {
-        let Self {
-            core,
-            backend,
-            net_handles,
-            schemes,
-        } = self;
-        tracing::info!(listen = %core.cfg.grpc.listen, financial_institution_id_schemes = %schemes, "node-light ready — serving FingerprintService v1 (compute-only)");
-        let service = ComputeService::new(OprfBackendAdapter::new(backend))
-            .with_scheme_policy(schemes)
-            .with_calendar(core.calendar());
-        // Day-1 health (§4, resolved decision 3), the compute-only registry: overall + v1
-        // SERVING; v2 is not mounted here, so its name stays unregistered and probes answer
-        // SERVICE_UNKNOWN rather than a false NOT_SERVING.
-        let health = fp_grpc::HealthReporter::compute_only();
-        health.set(fp_grpc::health::OVERALL, true);
-        core.serving.set(1);
-        health.set(fp_grpc::health::V1_COMPUTE, true);
-        let result = fp_grpc::serve_compute(core.cfg.grpc.listen, service, health.clone()).await;
-        // The server only returns on failure; flip health all the same in case a straggling
-        // Watch stream outlives it by a beat.
-        health.set_all(false);
-        core.serving.set(0);
-        ordered_teardown(Vec::new(), net_handles);
-        result.map_err(|e| anyhow::anyhow!("gRPC server: {e}"))
     }
 }
 
