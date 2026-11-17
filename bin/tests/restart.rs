@@ -58,7 +58,6 @@ const EPOCH_SURVIVOR: u32 = 1;
 /// `debug` because [`APPLIED_COMMANDS`] is a per-block line).
 const BASE: ClusterOpts = ClusterOpts {
     n: N,
-    light_nodes: 0,
     seed: 41,
     genesis_secs: 0, // each test sets the spawn instant (`common::now_secs`)
     base_port: 0,

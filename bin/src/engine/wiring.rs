@@ -1,7 +1,6 @@
-//! The [`Engine`] composition type — the assembly layer both binaries' `run()` reduced to
+//! The [`Engine`] composition type — the assembly layer `node-full`'s `run()` reduced to
 //! (refactoring plan §6) — plus the NAMED bridge actors that used to live as anonymous
-//! closures inside `node-full` ([`LifecycleBridge`], [`DestructionAckForwarder`],
-//! [`DirectoryServerBridge`]).
+//! closures inside `node-full` ([`LifecycleBridge`], [`DestructionAckForwarder`]).
 //!
 //! # Full-node boot (§6.1 — engine first, ceremonies as driver rounds)
 //!
@@ -31,34 +30,25 @@
 //!   rounds too ([`fp_consensus::keyring::BootParams`]): height-anchored, retryable,
 //!   fail-safe — a ceremony that catches a half-connected committee WARNs and retries at a
 //!   later finalized height instead of killing the node;
-//! - **`KeyringDriving` → `BootComplete`**: the wait-for-boot gate — gRPC OPRF serving and
-//!   directory publication begin only after every in-window gen-0 `Finalize` is applied;
+//! - **`KeyringDriving` → `BootComplete`**: the wait-for-boot gate — gRPC OPRF serving
+//!   begins only after every in-window gen-0 `Finalize` is applied;
 //!   the gate waits on a quiet plane (no timeout, periodic WARN) and errors on a CLOSED
 //!   one;
-//! - **`BootComplete` → `Serving`**: view installs, the directory server (via
-//!   [`DirectoryServerBridge`]) → gRPC serve, with `grpc.health.v1` flipping SERVING; a
+//! - **`BootComplete` → `Serving`**: view installs → gRPC serve, with `grpc.health.v1` flipping SERVING; a
 //!   closed FS plane flips it back and halts the process (no zombie serving).
-//!
-//! The light node runs its shorter chain (`Configured → Resolved → PeerUp →
-//! DirectoryFetched → EvalPlaneUp → Serving`): p2p → directory fetch (the retry loop
-//! absorbs mesh formation) → Evaluate plane → boot probe → directory sync → compute-only
-//! gRPC.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use commonware_p2p::authenticated::lookup;
-use commonware_runtime::{Clock, Supervisor};
+use commonware_runtime::Clock;
 use futures::channel::mpsc;
 use futures::StreamExt as _;
 
 use fp_canonical::Calendar;
 use fp_consensus::FsMailbox;
-use fp_core::ed25519::PublicKey;
 use fp_core::EpochStatus;
-use fp_p2p::{directory_refresh_channel, DirectoryServer, EvalMailbox};
+use fp_p2p::EvalMailbox;
 use fp_state::fs::FsCommand;
-use fp_state::management::canonical_window;
 use fp_types::Suite;
 
 use crate::boot::{serving_transition, EpochServing, Expiry};
@@ -68,7 +58,7 @@ use crate::sharefile::ShareFileStore;
 use super::channels::Ctx;
 use super::lifecycle;
 
-/// The engine: the two binaries' one entry point into the boot. The boot itself is the
+/// The engine: the node binary's one entry point into the boot. The boot itself is the
 /// typestate chain in [`super::lifecycle`] (docs/engine-state-machine.md §2.1) — each
 /// phase a state consuming its predecessor, every exit a typed
 /// [`BootError`](super::lifecycle::BootError) — and the engine is the ONLY place two
@@ -80,13 +70,6 @@ impl Engine {
     /// server returns. The whole `node-full` binary behind CLI/config parsing.
     pub async fn run_full(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
         lifecycle::run_full(ctx, cfg).await
-    }
-
-    /// Assemble and run a LIGHT node (storage-less, compute-only front door) until its gRPC
-    /// server returns. The whole `node-light` binary behind CLI/config parsing + the
-    /// light-slot validation.
-    pub async fn run_light(ctx: Ctx, cfg: Config) -> anyhow::Result<()> {
-        lifecycle::run_light(ctx, cfg).await
     }
 }
 
@@ -397,92 +380,5 @@ fn serving_reason(state: EpochServing, has_verdict: bool) -> &'static str {
         EpochServing::Live => "in-window and keyed — answering Q",
         EpochServing::Pending if has_verdict => "window has not opened yet",
         EpochServing::Pending => "no verdict finalized for the epoch yet",
-    }
-}
-
-/// The directory-server bridge: waits until every boot epoch's `Finalize` is visible,
-/// snapshots the directory as the initial served record, starts the refreshing
-/// [`DirectoryServer`], and then feeds it a fresh snapshot whenever any
-/// `(epoch, latest generation)` changes — a reshare bumping a generation OR a rollover
-/// finalizing a brand-new epoch — so a light node fetching later always sees the current
-/// picture. Actor + channels (the refresh mpsc), not a shared lock.
-pub struct DirectoryServerBridge {
-    /// The FS plane: directory reads + height pings.
-    pub(super) fs_handle: FsMailbox<Suite>,
-    /// The expected in-window boot set — computed by the engine from
-    /// [`schedule::boot_epochs`](fp_consensus::keyring::schedule::boot_epochs) (the same
-    /// schedule the keyring driver's boot half runs on).
-    pub(super) boot_epochs: Vec<u32>,
-    /// The engine's boot stopwatch (for the time-to-directory log line).
-    pub(super) boot_start: Instant,
-    /// The `DIRECTORY_CHANNEL` sender half.
-    pub(super) sender: lookup::Sender<PublicKey, Ctx>,
-    /// The `DIRECTORY_CHANNEL` receiver half.
-    pub(super) receiver: lookup::Receiver<PublicKey>,
-}
-
-impl DirectoryServerBridge {
-    /// Run until the FS plane closes (the served snapshot keeps answering even then).
-    pub(super) async fn run(self, ctx: Ctx) {
-        let Self {
-            fs_handle,
-            boot_epochs,
-            boot_start,
-            sender,
-            receiver,
-        } = self;
-        // Poll until EVERY boot epoch's Finalize is visible (fresh this boot, or already
-        // recovered), then snapshot the directory as the initial served record. Polling
-        // (not the `subscribe()` used for refresh below) because pings fire only per NEWLY
-        // applied height: a Finalize recovered from a prior run never pings, so a
-        // subscription alone could wait forever on a quiet log. Boot-only, so the 200ms
-        // cadence costs nothing steady-state. (The engine's wait-for-boot gate has normally
-        // already passed by the time this actor is spawned, so this re-check is instant —
-        // it stays because THIS actor owns the publication contract: never serve a partial
-        // boot set.)
-        'wait: loop {
-            for &e in &boot_epochs {
-                if fs_handle
-                    .epoch_status(e, canonical_window(e).0)
-                    .await
-                    .is_none()
-                {
-                    ctx.sleep(Duration::from_millis(200)).await;
-                    continue 'wait;
-                }
-            }
-            break;
-        }
-        tracing::info!(epochs = ?boot_epochs, boot_ms = boot_start.elapsed().as_millis() as u64, "epoch directory finalized in the FS log (time-to-directory)");
-        let Some(initial) = fs_handle.directory().await else {
-            return;
-        };
-        // The change-detection snapshot: EVERY epoch's latest generation (not just one
-        // epoch's) — a rollover adds a key, a reshare bumps a value; either must refresh.
-        let mut last = initial.latest_generations();
-        let (mut refresh_tx, refresh_rx) = directory_refresh_channel();
-        tracing::info!("serving GetEpoch directory for light nodes (rollover- + reshare-aware)");
-        // The refreshing GetEpoch server owns the p2p channels + the refresh inbox
-        // (`DirectoryServer::start` owns its own spawn).
-        DirectoryServer::start(
-            ctx.child("dir_serve"),
-            sender,
-            receiver,
-            initial,
-            refresh_rx,
-        );
-        // Refresh feed: on each applied-height ping, if any (epoch, latest generation)
-        // changed, re-snapshot and hand the fresh directory to the serving actor.
-        let Some(mut pings) = fs_handle.subscribe().await else {
-            return;
-        };
-        while pings.recv().await.is_some() {
-            if let Some(dir) = fs_handle.directory().await {
-                let now = dir.latest_generations();
-                if now != last && refresh_tx.refresh(dir) {
-                    last = now;
-                }
-            }
-        }
     }
 }

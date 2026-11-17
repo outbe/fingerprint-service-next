@@ -14,10 +14,6 @@ name = "node-full"
 path = "src/bin/node-full.rs"
 
 [[bin]]
-name = "node-light"
-path = "src/bin/node-light.rs"
-
-[[bin]]
 name = "cli"
 path = "src/bin/cli.rs"
 
@@ -59,8 +55,7 @@ zeroize = "1" # scrub the decoded private-key bytes on the way in and out of a k
 [dev-dependencies]
 # Multi-process e2e: spawn N node-full processes, drive them with the volo client.
 pilota = "0.13"
-# In-process light-node wiring test: build the committee + directory + light node on the
-# deterministic runtime + simulated p2p network, and call the gRPC service directly.
+# In-process tests on the deterministic runtime + simulated p2p network.
 commonware-runtime = { version = "2026.9.0", features = ["test-utils"] }
 volo-grpc = "0.12"
 # The e2e stand-in for the L2 node reads and answers JSON-RPC (`tests/common`).

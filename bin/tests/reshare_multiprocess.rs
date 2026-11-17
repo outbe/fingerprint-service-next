@@ -72,7 +72,6 @@ const RESHARE_BLOCKS: u64 = 40;
 
 const OPTS: ClusterOpts = ClusterOpts {
     n: N,
-    light_nodes: 0,
     seed: 43,
     genesis_secs: 0, // the gate sets the spawn instant (`common::now_secs`) per cluster
     base_port: 29_300,

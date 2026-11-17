@@ -48,7 +48,6 @@ const RO_EPOCH_LEN: u64 = fp_canonical::EPOCH_LEN_DAYS as u64 * RO_DAY;
 
 const BASE: ClusterOpts = ClusterOpts {
     n: N,
-    light_nodes: 0,
     seed: 61,        // its own committee + storage partitions
     genesis_secs: 0, // set to the spawn instant below
     base_port: 29_600,
@@ -74,8 +73,7 @@ struct Scratch {
 impl Scratch {
     /// `tag` keeps the two gates in this binary (one process, run in parallel) apart.
     fn new(tag: &str) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("fp-ro-{tag}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fp-ro-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (cfg, storage) = (root.join("cfg"), root.join("storage"));
         std::fs::create_dir_all(&cfg).unwrap();
@@ -262,7 +260,10 @@ async fn a_rolled_epoch_without_a_local_share_relays_instead_of_serving() {
     let f_relayed = fp_until_on(&opts, SHARELESS, settle_next, 300)
         .await
         .expect("the shareless node must relay epoch 1 through the committee");
-    assert_eq!(f_relayed, f_next, "a relayed compute must match the served one");
+    assert_eq!(
+        f_relayed, f_next,
+        "a relayed compute must match the served one"
+    );
     cluster.assert_all_running("after the shareless restart");
 
     let _ = std::fs::remove_dir_all(s.cfg.parent().unwrap());
@@ -314,7 +315,10 @@ async fn a_restart_after_rollover_rejoins_the_rolled_epoch_from_disk() {
             "the restarted node must serve epoch 1 from its on-disk share — \
              \"no committee serving epoch 1\" is the incident this gate exists for",
         );
-    assert_eq!(f_after, f_next, "epoch 1's fingerprint drifted across the restart");
+    assert_eq!(
+        f_after, f_next,
+        "epoch 1's fingerprint drifted across the restart"
+    );
     assert!(
         log_contains_within(&s.cfg, SHARELESS, log_mark, "1: Live", 600).await,
         "node {SHARELESS} must hold epoch 1 Live after rejoining it from disk"

@@ -42,19 +42,18 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
 use fp_bin::config::Config;
-use fp_bin::mesh::{resolve, Role};
+use fp_bin::mesh::resolve;
 
 use common::ClusterOpts;
 
 const N: usize = 4;
-const BASE_PORT: u16 = 29_200; // clear of multiprocess.rs (29_000) and light_multiprocess.rs (29_100)
+const BASE_PORT: u16 = 29_200; // clear of multiprocess.rs (29_000)
 const GRPC_BASE: u16 = 53_200;
 
 const OPTS: ClusterOpts = ClusterOpts {
     n: N,
-    // `seed` / `light_nodes` are seed-mode only and are ignored by `spawn_mesh_cluster` — there
+    // `seed` is seed-mode only and is ignored by `spawn_mesh_cluster` — there
     // is no `node.seed` in any config this test writes (it would be a hard load error).
-    light_nodes: 0,
     seed: 0,
     genesis_secs: 0, // the gate sets the spawn instant (`common::now_secs`) per cluster
     base_port: BASE_PORT,
@@ -164,7 +163,7 @@ async fn claim_until(
 /// `endpoint_of`; `fp_bin::engine::wiring`).
 fn gen0_members(cfg_path: &Path) -> Vec<(u32, String, String)> {
     let cfg = Config::load(cfg_path.to_str().expect("utf8 path")).expect("the node's own config");
-    let r = resolve(&cfg, Role::Full).expect("the node's own resolution");
+    let r = resolve(&cfg).expect("the node's own resolution");
     r.node_set
         .iter()
         .enumerate()
