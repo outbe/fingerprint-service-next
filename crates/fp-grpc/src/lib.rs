@@ -29,13 +29,8 @@
 // idiomatic for a tonic/volo service, so the large-Err lint doesn't apply.
 #![allow(clippy::result_large_err)]
 
-// volo-generated bindings (private module, re-exported below).
-#[allow(clippy::all, warnings, unreachable_pub)]
-mod generator {
-    include!(concat!(env!("OUT_DIR"), "/proto_gen.rs"));
-}
-
-pub use generator::proto_gen::*;
+// The generated bindings.
+pub use fp_proto::*;
 
 mod convert;
 pub mod dedup;

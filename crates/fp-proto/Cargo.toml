@@ -1,0 +1,17 @@
+[package]
+name = "fp-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+volo = "0.12"
+volo-grpc = "0.12"
+pilota = "0.13"
+
+[dev-dependencies]
+sha2.workspace = true
+
+[build-dependencies]
+volo-build = "0.12"

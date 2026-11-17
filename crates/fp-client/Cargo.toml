@@ -5,14 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["blind"]
+# `BlindedClient`: the OPRF client half on fp-core (commonware + blst).
+blind = ["dep:fp-core"]
+
 [dependencies]
-# The generated volo clients + message types live in fp-grpc; this crate is the thin,
-# ergonomic client library the TP (and other callers) depend on instead of reaching into
-# the transport crate's generated modules directly.
-fp-grpc = { path = "../fp-grpc" }
-# The client half of the OPRF (blind, unblind + finalize) and the canonical preimage.
-fp-core = { path = "../fp-core" }
+# The generated clients and message types.
+fp-proto = { path = "../fp-proto" }
+# The canonical preimage, the calendar and the signed-message layouts.
 fp-canonical = { path = "../fp-canonical" }
+fp-core = { path = "../fp-core", optional = true }
 volo-grpc = "0.12"
 pilota = "0.13"
 

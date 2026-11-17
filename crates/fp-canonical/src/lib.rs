@@ -4,7 +4,8 @@
 //! distinguishing one transaction from another for cross-SRA dedup
 //! (`spec-0001-canonical-transaction`). The fingerprint is
 //! `F = H2(canonical(tx), H1(canonical(tx))^{k_e})`; this crate produces
-//! `canonical(tx)` — the `H1` input — and nothing else (no crypto).
+//! `canonical(tx)` — the `H1` input. Beside it, [`enclave`] holds the bytes a BDP enclave
+//! signs for each request and the Ed25519 rule they are verified under.
 //!
 //! > ⚠️ **The single most fragile dependency in the system.** Every SRA,
 //! > aggregator, and attester MUST produce byte-identical `canonical(tx)` for the
@@ -36,6 +37,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use thiserror::Error;
+
+pub mod enclave;
 
 /// Domain-separation tag prefixing every preimage (distinct from the `H1`
 /// hash-to-curve DST). ASCII, no terminator.

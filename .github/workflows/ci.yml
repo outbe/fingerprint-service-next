@@ -214,7 +214,7 @@ jobs:
           version: 2026.9.2
           install: true
           cache: false # MISE_DATA_DIR is on /permanent-cache
-      # clippy: the lint; rustfmt: fp-grpc's volo-build protobuf codegen runs it.
+      # clippy: the lint; rustfmt: fp-proto's volo-build protobuf codegen runs it.
       - run: rustup component add clippy rustfmt
       # The gRPC IDL, before the Rust build: buf.yaml names the module the release
       # pipeline pushes to the BSR, so a commit that cannot lint must stop here.
@@ -307,6 +307,10 @@ jobs:
       # Without this line they would silently stop being tested.
       - name: cargo test --doc
         run: cargo test --doc --workspace --locked
+
+      # The build an outside client takes: no committee crypto.
+      - name: fp-client without default features
+        run: cargo test -p fp-client --no-default-features --locked
 
   # ------------------------------------------------------------------ #
   # Stage 3 — gates. The cluster e2e gates, gated on `test`. The two
@@ -772,7 +776,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: "1.99.1"
-          # rustfmt: fp-grpc's volo-build protobuf codegen runs it. The hosted image shipped
+          # rustfmt: fp-proto's volo-build protobuf codegen runs it. The hosted image shipped
           # it with the toolchain; this container installs only what is listed here.
           components: llvm-tools-preview, rustfmt
           # Its built-in rust-cache would duplicate CARGO_HOME and the target dir, which

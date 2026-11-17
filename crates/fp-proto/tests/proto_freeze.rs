@@ -1,5 +1,5 @@
 //! Proto-freeze gate (refactoring plan §10.1): the gRPC API is a
-//! hard-frozen product surface. CI fails on ANY diff under `crates/fp-grpc/proto/`.
+//! hard-frozen product surface. CI fails on ANY diff under `crates/fp-proto/proto/`.
 //!
 //! An API change is a product decision outside the refactor; nothing in the plan's
 //! phases needs one. If a change really is that product decision, update the pinned
@@ -237,14 +237,14 @@ fn proto_dir_is_frozen() {
         .collect();
     assert_eq!(
         actual, expected,
-        "crates/fp-grpc/proto/ differs from the pinned hashes. The gRPC API \
+        "crates/fp-proto/proto/ differs from the pinned hashes. The gRPC API \
          is FROZEN — refactoring plan §10.1, no re-open trigger: an API change is a \
          product decision outside the plan. If this IS that product decision, update \
          FROZEN in tests/proto_freeze.rs in the same commit."
     );
 }
 
-// `hex` is not an fp-grpc dependency; a 30-line encoder beats adding one for a test.
+// `hex` is not an fp-proto dependency; a 30-line encoder beats adding one for a test.
 mod hex {
     pub fn encode(bytes: impl AsRef<[u8]>) -> String {
         bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()

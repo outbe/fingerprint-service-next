@@ -14,7 +14,7 @@ FROM rust:1.99.1-bookworm AS builder
 RUN apt-get update \
  && apt-get install -y --no-install-recommends cmake clang \
  && rm -rf /var/lib/apt/lists/*
-# volo-build (fp-grpc's codegen) runs rustfmt on the generated stubs; the rust image's
+# volo-build (fp-proto's codegen) runs rustfmt on the generated stubs; the rust image's
 # toolchain is installed with the minimal profile, which omits it (CI runners have it).
 RUN rustup component add rustfmt
 WORKDIR /build
