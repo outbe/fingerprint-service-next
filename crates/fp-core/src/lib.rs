@@ -35,6 +35,7 @@ pub mod epoch;
 pub mod epoch_entry;
 pub mod error;
 pub mod field;
+pub mod oprf;
 pub mod primitive;
 pub mod rng;
 pub mod seal;

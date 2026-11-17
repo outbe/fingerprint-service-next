@@ -34,7 +34,7 @@
 //! `finalize`) is unchanged; only the fan-out is network I/O.
 //!
 //! The pieces live in the named submodules (`frame`, `eval`, `gather`, `frontdoor`,
-//! `dkg`, `client`, `oprf`); everything above is re-exported here at the crate
+//! `dkg`, `client`); everything above is re-exported here at the crate
 //! root.
 
 use thiserror::Error;
@@ -45,7 +45,6 @@ mod client;
 mod frame;
 mod frontdoor;
 mod gather;
-mod oprf;
 
 pub mod dkg;
 pub use dkg::{

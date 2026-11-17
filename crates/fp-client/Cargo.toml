@@ -10,6 +10,9 @@ license.workspace = true
 # ergonomic client library the TP (and other callers) depend on instead of reaching into
 # the transport crate's generated modules directly.
 fp-grpc = { path = "../fp-grpc" }
+# The client half of the OPRF (blind, unblind + finalize) and the canonical preimage.
+fp-core = { path = "../fp-core" }
+fp-canonical = { path = "../fp-canonical" }
 volo = "0.12"
 volo-grpc = "0.12"
 pilota = "0.13"
