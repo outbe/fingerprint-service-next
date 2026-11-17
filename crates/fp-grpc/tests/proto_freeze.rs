@@ -189,9 +189,13 @@ const FROZEN: &[(&str, &str)] = &[
     //     claimed — instead of the whole page failing.
     //   * `ComputeBatchFingerprint` documents `UNAVAILABLE` (`ConsensusClockUnavailableError`)
     //     for a node that has applied no block since it started.
+    //   * NEW blinded path: `service EvaluationService { rpc EvaluateBlinded }` (the threshold
+    //     OPRF over client-blinded points) and `FingerprintService.ClaimBatch` (record the
+    //     fingerprints the client computed), with `EpochRefusal` and their request/response
+    //     messages. Signed under enclave-domain tags `0x18` and `0x19`. Additive.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "48e53f0213e727481cbdaf616615cf7f1f651a67c8f51d3e01dcb15e322df5b6",
+        "4f5b9644cf0a1e828ca393f6d145a7edf2b54fc3d61e98268a666966117a462d",
     ),
 ];
 

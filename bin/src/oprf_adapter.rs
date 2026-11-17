@@ -10,7 +10,7 @@ use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::Sender;
 use commonware_runtime::{Clock, Spawner};
 
-use fp_core::{FpSuite, PsoFpV1};
+use fp_core::{FpSuite, Point, PsoFpV1};
 use fp_grpc::{HandleCertificate, OprfBackend, OprfBackendError};
 use fp_p2p::{DirectGateway, OprfError};
 
@@ -50,6 +50,17 @@ where
     ) -> Result<Vec<Fr>, OprfBackendError> {
         self.0
             .fingerprint_batch(epoch, preimages)
+            .await
+            .map_err(to_backend_error)
+    }
+
+    async fn evaluate_blinded(
+        &self,
+        epoch: u32,
+        blinded: Vec<Point<PsoFpV1>>,
+    ) -> Result<Vec<Point<PsoFpV1>>, OprfBackendError> {
+        self.0
+            .evaluate(epoch, blinded)
             .await
             .map_err(to_backend_error)
     }

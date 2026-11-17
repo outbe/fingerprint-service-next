@@ -42,8 +42,9 @@ pub mod seal;
 pub mod suite;
 
 pub use enclave::{
-    claim_page_message, seal_request_message, verify_enclave_sig, EnclaveSigError, PageItem,
-    ATTESTER_ADDRESS_LEN, ENCLAVE_PK_LEN, ENCLAVE_SIG_LEN,
+    claim_page_message, evaluate_page_message, fingerprint_claim_message, seal_request_message,
+    verify_enclave_sig, EnclaveSigError, PageItem, ATTESTER_ADDRESS_LEN, BLINDED_POINT_LEN,
+    ENCLAVE_PK_LEN, ENCLAVE_SIG_LEN,
 };
 pub use epoch::EpochStatus;
 pub use epoch_entry::EpochEntry;

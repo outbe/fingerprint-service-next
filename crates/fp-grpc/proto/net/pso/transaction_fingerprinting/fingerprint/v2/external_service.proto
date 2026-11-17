@@ -12,9 +12,11 @@ import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
 // The compute half is identical to v1 (blind → threshold OPRF → F); v2 adds the
 // consensus-backed dedup claim on every batch and the sealed-batch finalization.
 //
-// **Both writes are authenticated.** A claim page (`ComputeBatchFingerprint`) and a seal
-// (`SealBatch`) each carry `attester`, `enclave_pk` and an Ed25519 signature that are
-// REQUIRED and VERIFIED before anything is submitted to consensus; a request that fails is
+// **Every write and every evaluation is authenticated.** A claim page
+// (`ComputeBatchFingerprint`), an evaluate page (`EvaluateBlinded`), a fingerprint claim
+// (`ClaimBatch`) and a seal (`SealBatch`) each carry `attester`, `enclave_pk` and an Ed25519
+// signature that are REQUIRED and VERIFIED before anything is evaluated or submitted to
+// consensus; a request that fails is
 // `PERMISSION_DENIED` (`EnclaveRejectedError`) and changes nothing. A request the service
 // cannot check because its view of L2 is unavailable or stale is `UNAVAILABLE`
 // (`EnclaveRegistryUnavailableError`) — retryable, never a verdict. Empty ⇒ absent.
@@ -28,9 +30,10 @@ import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
 // secp256k1 attester key signs nothing here: it registers the enclave on L2, and that
 // registration is what the service relies on.
 //
-// Both signatures share the BDP's enclave signing domain — `"bdp-enclave-v1" ‖ tag ‖
-// body`, tag `0x16` for a claim page and `0x17` for a seal — so neither can be mistaken
-// for any other statement the enclave key makes. This is the cross-repo contract agreed
+// The signatures share the BDP's enclave signing domain — `"bdp-enclave-v1" ‖ tag ‖
+// body`, tag `0x16` for a claim page, `0x17` for a seal, `0x18` for an evaluate page and
+// `0x19` for a fingerprint claim — so none can be mistaken for another, or for any other
+// statement the enclave key makes. This is the cross-repo contract agreed
 // with the BDP (`bank-data-provider`, `docs/rfc/0015-batch-seal.md`).
 //
 // **What the seal returns.** The BDP configures no committee — no group key, no
@@ -569,6 +572,110 @@ message GetSealedBatchResponse {
   SealState state = 15;
 }
 
+// ---------------------------------------------------------------------------------------
+// The blinded path: the client computes the fingerprint, the service never sees the
+// transaction.
+//
+//   1. the client canonicalises each transaction and blinds it:  B = [ρ]·H1(canonical(tx))
+//   2. `EvaluationService.EvaluateBlinded` returns                σ = [k_e]·B
+//   3. the client unblinds and hashes:                           F = H2([ρ⁻¹]·σ)
+//   4. `FingerprintService.ClaimBatch` records each F under the batch cursor
+//
+// One request names one key epoch (`fs_epoch`): the epoch the client's settlement dates
+// select on the network calendar. A batch whose records settled in two epochs is two
+// requests, exactly as it is two claim pools and two seals.
+//
+// The client MUST NOT send the unblinded point `[ρ⁻¹]·σ`, the blind `ρ` or `H1(…)` anywhere:
+// any of them lets the holder test a candidate transaction offline against the public `PK_e`.
+// Only `F` leaves the client.
+// ---------------------------------------------------------------------------------------
+
+// Why the service refused a whole request: a fact about `fs_epoch` judged by the claim rule
+// on the consensus clock, never about the request's items.
+enum EpochRefusal {
+  EPOCH_REFUSAL_UNSPECIFIED = 0;  // not refused
+  // The epoch is past its retention (its last day, genesis day 7e + 27, has passed) and its
+  // keys are erased. Final.
+  EPOCH_REFUSAL_EXPIRED = 1;
+  // The epoch is beyond the network's current epoch plus one. Transient: it becomes usable
+  // once the network's clock reaches it.
+  EPOCH_REFUSAL_AHEAD = 2;
+}
+
+message EvaluateBlindedRequest {
+  // The L2 the enclave is deployed on. Bound by `page_sig`.
+  uint64 l2_chain_id = 1;
+  // The key epoch to evaluate under.
+  uint32 fs_epoch = 2;
+  // The blinded points, each a 48-byte compressed BLS12-381 G1 point. On an authenticated
+  // page, a point that is malformed, outside the prime-order subgroup or the identity ⇒
+  // `INVALID_ARGUMENT`. Empty ⇒ an empty answer.
+  repeated bytes blinded = 3;
+  // REQUIRED. The 20-byte attester address the request speaks for.
+  bytes attester = 4;
+  // REQUIRED. The 32-byte Ed25519 public key of the enclave that signed `page_sig`.
+  bytes enclave_pk = 5;
+  // REQUIRED. The enclave's 64-byte Ed25519 signature over:
+  //
+  //     "bdp-enclave-v1" ‖ 0x18 ‖ u64le(l2_chain_id) ‖ attester(20) ‖ u32le(fs_epoch)
+  //       ‖ u32le(n) ‖ n × blinded(48)
+  //
+  // Verified exactly as a claim's (see the file header) before any committee work is spent.
+  bytes page_sig = 6;
+}
+
+message EvaluateBlindedResponse {
+  // `σ_j = [k_e]·B_j`, 48-byte compressed G1, index-aligned with the request's `blinded`.
+  // Verified by the service against `PK_e` before it is returned. Empty when refused.
+  repeated bytes evaluated = 1;
+  // Set when `fs_epoch` is refused; nothing was evaluated.
+  EpochRefusal refusal = 2;
+}
+
+message ClaimBatchRequest {
+  message Item {
+    string item_id = 1;
+    // The 32-byte big-endian fingerprint `F` the client computed. Not a canonical field
+    // element ⇒ `INVALID_ARGUMENT`.
+    bytes fingerprint = 2;
+  }
+
+  // The L2 the enclave is deployed on. Bound by `claim_sig`.
+  uint64 l2_chain_id = 1;
+  // REQUIRED. The 32-byte batch cursor the fingerprints are recorded under.
+  bytes loader_context = 2;
+  // The key epoch the fingerprints were evaluated under: the `(loader_context, fs_epoch)`
+  // claim pool.
+  uint32 fs_epoch = 3;
+  repeated Item items = 4;
+  // REQUIRED. The 20-byte attester address the request speaks for.
+  bytes attester = 5;
+  // REQUIRED. The 32-byte Ed25519 public key of the enclave that signed `claim_sig`.
+  bytes enclave_pk = 6;
+  // REQUIRED. The enclave's 64-byte Ed25519 signature over:
+  //
+  //     "bdp-enclave-v1" ‖ 0x19 ‖ u64le(l2_chain_id) ‖ attester(20) ‖ loader_context(32)
+  //       ‖ u32le(fs_epoch) ‖ u32le(n)
+  //       ‖ for each item, in request order: lp(item_id) ‖ fingerprint(32)
+  //
+  // where `lp(x) = u32le(len(x)) ‖ x`. Verified before anything is submitted to consensus.
+  bytes claim_sig = 7;
+}
+
+message ClaimBatchResponse {
+  message ItemResult {
+    string item_id = 1;
+    DedupStatus dedup_status = 2;
+    // When DUPLICATE: the loader_context that already holds this F.
+    bytes winning_context = 3;
+  }
+
+  // One result per request item, in request order. Empty when refused.
+  repeated ItemResult results = 1;
+  // Set when `fs_epoch` is refused; nothing was claimed.
+  EpochRefusal refusal = 2;
+}
+
 /**
  * v2 trust-surface fingerprint service: compute + in-context dedup + two-step seal.
  *
@@ -590,6 +697,19 @@ service FingerprintService {
   //   started, so it has no consensus day to judge the page's key epochs on; retry the page
   rpc ComputeBatchFingerprint(ComputeBatchFingerprintRequest) returns (ComputeBatchFingerprintResponse);
 
+  // Record/deduplicate fingerprints the client computed through `EvaluateBlinded`, in the
+  // batch's `(loader_context, fs_epoch)` pool via consensus, after authenticating the
+  // enclave that signed the claim. A refused `fs_epoch` is answered in
+  // `ClaimBatchResponse.refusal`, not as an error.
+  //
+  // INVALID_ARGUMENT - a malformed cursor, identity field or fingerprint
+  // PERMISSION_DENIED - the claim signature does not authenticate an active enclave of `attester`
+  // UNAVAILABLE - the service cannot currently check the enclave against L2
+  // RESOURCE_EXHAUSTED - the dedup plane is overloaded; retry
+  // FAILED_PRECONDITION - dedup is not enabled on this node
+  // ABORTED (DedupRejectedError) - the claim was rejected in the apply
+  rpc ClaimBatch(ClaimBatchRequest) returns (ClaimBatchResponse);
+
   // Finalize a sealed batch (BDP-attested aggregates) in the replicated store, after
   // authenticating the enclave that asked for it. Returns the committee's seal
   // certificate.
@@ -608,4 +728,22 @@ service FingerprintService {
   //
   // NOT_FOUND - the epoch is not finalized here, or its chain back to epoch 0 is incomplete
   rpc GetEpoch(GetEpochRequest) returns (GetEpochResponse);
+}
+
+/**
+ * The error codes:
+ * INVALID_ARGUMENT - a malformed point or identity field
+ * PERMISSION_DENIED - the page signature does not authenticate an active enclave of `attester`
+ * UNAVAILABLE - the service cannot currently check an enclave against L2, has applied no
+ *   block since it started, or cannot reach the committee
+ * FAILED_PRECONDITION - the committee holds no key for the epoch (`KeyUnavailableError`), or
+ *   dedup is not enabled on this node
+ * ABORTED - the evaluation could not complete
+ */
+service EvaluationService {
+  // The threshold OPRF over client-blinded points: returns `[k_e]·B` for each point, after
+  // authenticating the enclave that signed the page. The service learns neither the
+  // transactions nor the fingerprints. A refused `fs_epoch` is answered in
+  // `EvaluateBlindedResponse.refusal`, not as an error.
+  rpc EvaluateBlinded(EvaluateBlindedRequest) returns (EvaluateBlindedResponse);
 }

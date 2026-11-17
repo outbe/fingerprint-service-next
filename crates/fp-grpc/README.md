@@ -24,6 +24,11 @@ Package `net.pso.transaction_fingerprinting.fingerprint.v1` (`proto/…/external
   whole batch of blinded points is evaluated in one committee fan-out round per epoch.
   Optional `loader_context` turns on dedup; response is one `ItemFingerprint` per item
   (order not guaranteed).
+- **`EvaluateBlinded`** (v2 `EvaluationService`) — the threshold OPRF over points the client
+  blinded: 48-byte G1 points in, `[k_e]·B` out, verified against `PK_e`. One key epoch per
+  request. The service sees neither the transaction nor the fingerprint.
+- **`ClaimBatch`** (v2) — record the fingerprints the client computed from an evaluation, in
+  the `(loader_context, fs_epoch)` pool; one `ItemResult` per item, in request order.
 - **`SealBatch`** — finalize a sealed batch in the replicated store; returns `sealed` +
   `applied_height`. The seal carries `count` and **`f_fold`**, and the FS checks both: `count`
   against the cursor's finalized first-claim pool, `f_fold` against the pool's own accumulator.
