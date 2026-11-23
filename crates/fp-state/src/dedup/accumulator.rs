@@ -129,6 +129,16 @@ impl<S: FpSuite> SumAccumulator<S> {
     pub fn merge(&mut self, other: &Self) {
         self.sum += other.sum;
     }
+
+    /// The leaf [`add`](BucketAccumulator::add) folds in for `(f, ctx)`.
+    pub(crate) fn leaf(f: &[u8; 32], ctx: &LoaderContext) -> S::Field {
+        leaf::<S>(f, ctx)
+    }
+
+    /// Fold in a leaf already computed by [`leaf`](Self::leaf).
+    pub(crate) fn add_leaf(&mut self, leaf: S::Field) {
+        self.sum += leaf;
+    }
 }
 
 impl<S: FpSuite> BucketAccumulator<S> for SumAccumulator<S> {
@@ -139,7 +149,7 @@ impl<S: FpSuite> BucketAccumulator<S> for SumAccumulator<S> {
     }
 
     fn add(&mut self, f: &[u8; 32], ctx: &LoaderContext) {
-        self.sum += leaf::<S>(f, ctx);
+        self.add_leaf(Self::leaf(f, ctx));
     }
 
     fn root(&self) -> S::Field {
