@@ -11,7 +11,7 @@ serde = { version = "1", features = ["derive"] }
 # The `hocon-parser` crate (lib name `hocon`) replaced the unmaintained `hocon` 0.9,
 # whose nom v4 parser was the workspace's one future-incompat warning — same reader
 # as pso-chain-next.
-hocon-parser = { version = "1.11", features = ["serde"] }
+hocon-parser = { version = "1.14", features = ["serde"] }
 # Path-qualified config errors (`mesh.committee_peers[0].egres: unknown field …`);
 # indexmap only to rebuild the root object hocon-parser keeps crate-private.
 serde_path_to_error = "0.1"
