@@ -199,18 +199,18 @@ pub enum P2pPolicy {
 /// The p2p transport handshake: SAKE then CUPS records sealed with ChaCha20-Poly1305.
 pub type Handshake = Cups<Sake<ed25519::PrivateKey>, ChaCha20Poly1305>;
 
-/// Version 0 of both protocols is the transport every deployed node speaks (visible record
-/// length prefix, `_COMMONWARE_CRYPTOGRAPHY_HANDSHAKE` transcript). Neither version is
-/// negotiated, so moving to V1 is a coordinated wire break, not a config change.
+/// Version 1 of both protocols: both identities are committed before either signs, and record
+/// lengths are encrypted. Versions are not negotiated, so every node of a mesh runs the same
+/// one, and a node on commonware 2026.9 (which spoke version 0) cannot join.
 fn handshake(key: ed25519::PrivateKey) -> Handshake {
     Cups::new(
         Sake {
             signer: key,
             synchrony_bound: Duration::from_secs(5),
             max_handshake_age: Duration::from_secs(10),
-            version: sake::Version::V0,
+            version: sake::Version::V1,
         },
-        cups::Version::V0,
+        cups::Version::V1,
     )
 }
 
