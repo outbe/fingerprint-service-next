@@ -70,7 +70,7 @@ pub const MAX_MSG: u32 = 1 << 20;
 // `Quota::per_second` directly.
 //
 // Each value is a rate AND a size. `Quota::per_second(n)` bursts `n`, and commonware-p2p
-// 2026.9 sizes every channel's inbound mailbox at `node.max_peers_per_set x burst`,
+// 2026.9 sizes every channel's inbound mailbox at `node.max_peers_per_set x tracked_peer_sets x burst`,
 // PREALLOCATED (2026.7 took the capacity as an argument instead — a flat 256 — which is why
 // these numbers used to cost nothing). That mailbox is a DROP threshold, not backpressure:
 // the peer actor enqueues non-blocking and the overflow policy rejects at capacity

@@ -101,4 +101,3 @@ use fp_core::FpSuite;
 use crate::Suite;
 
 pub(crate) type Faults = <Suite as FpSuite>::Faults;
-pub(crate) type IdBatch = <Suite as FpSuite>::IdentityBatch;

@@ -14,9 +14,9 @@ fp-state = { path = "../fp-state" } # all state machines: management + dedup + f
 # `MAX_MSG` (the authenticated-p2p frame limit) — the single source of truth the block-size
 # cap in `marshal` budgets against. fp-types depends only on fp-core + commonware, no cycle.
 fp-types = { path = "../fp-types" }
-commonware-consensus = { version = "2026.9.0", features = ["mocks"] }
-commonware-broadcast = "2026.9.0"
-commonware-resolver = "2026.9.0"
+commonware-consensus = { version = "2026.11.0", features = ["mocks"] }
+commonware-broadcast = "2026.11.0"
+commonware-resolver = "2026.11.0"
 commonware-cryptography.workspace = true
 commonware-codec.workspace = true
 commonware-storage.workspace = true
@@ -24,11 +24,11 @@ commonware-utils.workspace = true
 futures = "0.3"
 # The reusable management-engine wiring (Simplex `Engine` over our `CmdBlock`s):
 # runtime traits + p2p Sender/Receiver bounds + the actor/strategy plumbing.
-commonware-runtime = "2026.9.0"
-commonware-p2p = "2026.9.0"
-commonware-parallel = { version = "2026.9.0", features = ["std"] }
-commonware-actor = "2026.9.0"
-commonware-macros = { version = "2026.9.0", features = ["std"] }
+commonware-runtime = "2026.11.0"
+commonware-p2p = "2026.11.0"
+commonware-parallel = { version = "2026.11.0", features = ["std"] }
+commonware-actor = "2026.11.0"
+commonware-macros = { version = "2026.11.0", features = ["std"] }
 rand.workspace = true
 rand_core.workspace = true
 thiserror.workspace = true
@@ -44,7 +44,7 @@ rand.workspace = true
 hex.workspace = true
 commonware-math.workspace = true
 # The harness adds the deterministic runtime + simulated p2p on top of the above.
-commonware-runtime = { version = "2026.9.0", features = ["test-utils"] }
+commonware-runtime = { version = "2026.11.0", features = ["test-utils"] }
 futures = "0.3"
 # The reshare test compares the OPRF-computed fingerprint `F` (an `ark_bn254::Fr`) across a bump.
 ark-bn254.workspace = true

@@ -50,6 +50,7 @@ use commonware_p2p::{CheckedSender, LimitedSender, Receiver, Recipients, Sender}
 use commonware_runtime::{IoBuf, IoBufs, Spawner};
 use futures::channel::mpsc as fmpsc;
 use futures::{FutureExt, StreamExt};
+use std::num::NonZeroUsize;
 use std::time::SystemTime;
 
 use super::seam::StrayFetchResponder;
@@ -73,6 +74,8 @@ pub struct ChannelClosed;
 /// have seen off a dedicated wire.
 pub struct RoundReceiver {
     rx: fmpsc::UnboundedReceiver<ChannelMessage>,
+    /// The real channel receiver's capacity (the inbox itself is unbounded).
+    capacity: NonZeroUsize,
 }
 
 impl std::fmt::Debug for RoundReceiver {
@@ -87,6 +90,10 @@ impl Receiver for RoundReceiver {
 
     async fn recv(&mut self) -> Result<ChannelMessage, ChannelClosed> {
         self.rx.next().await.ok_or(ChannelClosed)
+    }
+
+    fn capacity(&self) -> NonZeroUsize {
+        self.capacity
     }
 }
 
@@ -229,6 +236,7 @@ async fn keyring_reader<S, R, F>(
 pub struct KeyringDkgChannel<S> {
     sender: S,
     set_inbox: fmpsc::UnboundedSender<(u64, fmpsc::UnboundedSender<ChannelMessage>)>,
+    capacity: NonZeroUsize,
 }
 
 impl<S> KeyringDkgChannel<S>
@@ -253,11 +261,16 @@ where
         // own inner reader, which is torn down each round). It stops when the owner drops.
         // The reader keeps a cheap clone of the real sender purely for stray-fetch replies.
         let reader_sender = sender.clone();
+        let capacity = receiver.capacity();
         drop(
             ctx.child("keyring_reader")
                 .spawn(move |_| keyring_reader(reader_sender, receiver, set_rx, responder)),
         );
-        Self { sender, set_inbox }
+        Self {
+            sender,
+            set_inbox,
+            capacity,
+        }
     }
 
     /// A fresh channel for round `round` (the packed `key_round(epoch, generation)` id):
@@ -275,7 +288,10 @@ where
                 inner: self.sender.clone(),
                 tag: round.to_be_bytes(),
             },
-            RoundReceiver { rx },
+            RoundReceiver {
+                rx,
+                capacity: self.capacity,
+            },
         )
     }
 }

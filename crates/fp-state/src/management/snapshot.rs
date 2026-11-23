@@ -29,9 +29,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
-use bytes::{Buf, BufMut, Bytes};
+use bytes::{BufMut, Bytes};
 use commonware_codec::varint::UInt;
-use commonware_codec::{EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write};
+use commonware_codec::{Buf, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write};
 use commonware_cryptography::bls12381::primitives::sharing::ModeVersion;
 use fp_core::epoch_entry::{EpochEntry, PK_ATT_LEN};
 use fp_core::{FpSuite, IdentityPublic, Point, Sharing};
@@ -435,7 +435,7 @@ impl<S: FpSuite> MgmtSnapshot<S> {
         }
         let mut buf = body.clone();
         let snapshot = Self::read_cfg(&mut buf, &())?;
-        if buf.has_remaining() {
+        if !buf.is_empty() {
             return Err(SnapshotError::Codec(CodecError::Invalid(
                 "MgmtSnapshot",
                 "trailing bytes after the body",

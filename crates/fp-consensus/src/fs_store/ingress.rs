@@ -11,7 +11,7 @@ use commonware_actor::Feedback;
 use commonware_consensus::marshal::{ancestry::Ancestry, Update};
 use commonware_consensus::{Application, Heightable as _, Reporter};
 use commonware_cryptography::sha256::Digest;
-use commonware_cryptography::Digestible;
+use commonware_cryptography::{Digested, Digestible};
 use commonware_runtime::Spawner;
 use commonware_utils::acknowledgement::Exact;
 use commonware_utils::channel::fallible::FallibleExt;
@@ -485,7 +485,7 @@ where
     type SigningScheme = Sch;
     type Context = FsContext;
     type Block = FsBlk<S>;
-    /// No per-proposal input beyond the context and ancestry (commonware 2026.9).
+    /// No per-proposal input beyond the context and ancestry.
     type Input = ();
 
     async fn propose(
@@ -493,14 +493,14 @@ where
         context: (E, Self::Context),
         mut ancestry: impl Ancestry<FsBlk<S>>,
         (): Self::Input,
-    ) -> Option<FsBlk<S>> {
+    ) -> Option<Digested<FsBlk<S>>> {
         // `Deferred` supplies the parent via the ancestry stream (park-on-miss backfill), so
         // pull it asynchronously instead of `peek`-ing an inline ancestry.
         let parent = ancestry.next().await?;
         let parent_ref = (
             parent.digest(),
             parent.height().get(),
-            parent.timestamp_secs,
+            parent.inner().timestamp_secs,
         );
         let (response, rx) = oneshot::channel();
         // Embed the leader's consensus context in the block — Deferred matches `block.context()`
@@ -519,7 +519,9 @@ where
         if !pace.is_zero() {
             context.0.sleep(pace).await;
         }
-        Some(block)
+        // The block carries its digest (computed when it was built), so nothing is rehashed.
+        let digest = block.digest();
+        Some(Digested::precomputed(block, digest))
     }
 
     async fn verify(
@@ -549,11 +551,12 @@ where
         let Some(parent) = ancestry.next().await else {
             return false;
         };
-        if block.timestamp_secs < parent.timestamp_secs {
+        let (ts, parent_ts) = (block.inner().timestamp_secs, parent.inner().timestamp_secs);
+        if ts < parent_ts {
             return false;
         }
         let now_secs = super::policy::unix_secs(context.0.current());
-        block.timestamp_secs <= now_secs.saturating_add(crate::block::MAX_AHEAD_DRIFT_SECS)
+        ts <= now_secs.saturating_add(crate::block::MAX_AHEAD_DRIFT_SECS)
     }
 }
 
@@ -562,12 +565,11 @@ impl<S: FpSuite> Reporter for FsMailbox<S> {
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         if let Update::Block(block, ack) = activity {
-            // 2026.7 changed `Update::Block` to carry an `Arc<B>` so marshal can fan one block
-            // out to several reporters without cloning it. We are the sole reporter and the
-            // applier needs an owned block, so take it out of the `Arc` when the refcount is 1
-            // (the normal case — no copy, same as the pre-2026.7 owned block) and fall back to
-            // a clone only if marshal really did hand a copy to someone else.
-            let block = Arc::try_unwrap(block).unwrap_or_else(|shared| (*shared).clone());
+            // `Update::Block` carries a shared `Digested<B>` so marshal can fan one block out
+            // without cloning it. The applier needs an owned block, so take it out of the `Arc`
+            // when the refcount is 1 (no copy) and fall back to a clone only while marshal still
+            // holds its own reference.
+            let block = Arc::unwrap_or_clone(Arc::from(block));
             self.sender.send_lossy(FsStoreMessage::Apply { block, ack });
         }
         Feedback::Ok
@@ -607,7 +609,10 @@ mod tests {
             Vec::new(),
         );
         let (mut mailbox, _rx) = FsMailbox::<PsoFpV1>::channel();
-        let stream = ancestry::from_iter([Arc::new(block), Arc::new(parent)]);
+        let stream = ancestry::from_iter([block, parent].map(|b| {
+            let digest = commonware_cryptography::Digestible::digest(&b);
+            Digested::precomputed(b, digest)
+        }));
         mailbox
             .verify((context, fs_genesis_context(&CAL)), stream)
             .await

@@ -28,7 +28,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 rand.workspace = true
-commonware-runtime = { version = "2026.9.0", features = ["test-utils"] }
+commonware-runtime = { version = "2026.11.0", features = ["test-utils"] }
 
 # Inherit [workspace.lints]. Without this the table at the workspace root
 # applies to nothing.

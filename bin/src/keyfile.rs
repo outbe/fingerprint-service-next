@@ -23,7 +23,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::Context as _;
-use commonware_codec::{DecodeExt as _, Encode as _};
+use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use zeroize::Zeroizing;
 
 use fp_core::ed25519::PrivateKey;
@@ -61,7 +61,7 @@ pub fn read_private_key(path: &Path) -> anyhow::Result<PrivateKey> {
     })?);
     // The codec `Read`/`Write` impls are the only public route between `PrivateKey` and raw
     // bytes — `ed25519::core` is crate-private, and there is no `TryFrom`/`FromStr`.
-    PrivateKey::decode(bytes.as_slice()).map_err(|_| {
+    PrivateKey::decode(Copying(bytes.as_slice())).map_err(|_| {
         anyhow::anyhow!(
             "the private key file {} did not decode as an ed25519 key",
             path.display()

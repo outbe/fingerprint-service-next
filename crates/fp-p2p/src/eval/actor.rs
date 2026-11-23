@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use commonware_codec::{DecodeExt, Encode};
+use commonware_codec::{Copying, DecodeExt, Encode};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{Clock, Spawner};
@@ -361,7 +361,7 @@ where
                             // scalar-mults are CPU-bound and belong on the blocking pool. Detached
                             // — many `"Q"` can be in flight, and none of them holds up routing.
                             drop(context.child("eval").shared(true).spawn(move |_| async move {
-                                let Ok(Frame::Evaluate { points, .. }) = Frame::decode(bytes.as_ref()) else { return };
+                                let Ok(Frame::Evaluate { points, .. }) = Frame::decode(Copying(bytes.as_ref())) else { return };
                                 // Timing THIS isolates node-crypto cost from the gatherer-side
                                 // wait: `eval_ms ≈ wait_ms` ⇒ node crypto bound; `eval_ms ≪
                                 // wait_ms` ⇒ computed fast but arriving late (scheduling/network).
@@ -420,7 +420,7 @@ where
                             // state read runs there too — it is a freezer lookup behind a
                             // mailbox, which must never sit on the routing loop.
                             drop(context.child("sign_handle").shared(true).spawn(move |_| async move {
-                                let Ok(Frame::SignHandle { ctx, pool_epoch, seal_id, .. }) = Frame::decode(bytes.as_ref()) else { return };
+                                let Ok(Frame::SignHandle { ctx, pool_epoch, seal_id, .. }) = Frame::decode(Copying(bytes.as_ref())) else { return };
                                 // A pool is certified under its OWN epoch's attestation key, and
                                 // under no other: the share asked for must be the pool epoch's.
                                 // Any other share would make a rival statement about the batch,
@@ -487,7 +487,7 @@ where
                             };
                             let mut reply_to = sender.clone();
                             drop(context.child("sign_entry").shared(true).spawn(move |_| async move {
-                                let Ok(Frame::SignEntry { target, .. }) = Frame::decode(bytes.as_ref()) else { return };
+                                let Ok(Frame::SignEntry { target, .. }) = Frame::decode(Copying(bytes.as_ref())) else { return };
                                 // The epoch-`e` share signs exactly one entry: its successor's.
                                 // Anything else would make this arm a signing oracle over every
                                 // digest the directory holds.
@@ -614,7 +614,7 @@ where
         // inbox drop below deregisters us.
         let Ok(Frame::Combine {
             points: blinded, ..
-        }) = Frame::decode(raw.as_ref())
+        }) = Frame::decode(Copying(raw.as_ref()))
         else {
             tracing::debug!(
                 rid,

@@ -64,7 +64,7 @@ pub use commonware_cryptography::bls12381::primitives::{
 pub use commonware_cryptography::ed25519;
 pub use commonware_utils::N3f1;
 
-use commonware_parallel::Rayon;
+use commonware_parallel::{rayon::ThreadPoolBuilder, Rayon};
 
 /// Below this batch size, run OPRF batch crypto serially — the rayon dispatch overhead
 /// exceeds the per-point cost (~40–98 µs/pt) for tiny batches.
@@ -77,11 +77,16 @@ pub const OPRF_PARALLEL_THRESHOLD: usize = 64;
 /// built lazily on first use. Order-preserving via `map_collect_vec`.
 pub fn oprf_pool() -> &'static Rayon {
     use std::num::NonZeroUsize;
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
     static POOL: OnceLock<Rayon> = OnceLock::new();
     POOL.get_or_init(|| {
         let threads = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-        Rayon::new(threads).expect("build the shared OPRF rayon pool")
+        // `with_pool`, not `Rayon::new`: one ungrouped pool that leaves thread affinity alone.
+        // `Rayon::new` splits workers by cache domain and may re-pin the calling thread.
+        let pool = ThreadPoolBuilder::new(threads)
+            .build()
+            .expect("build the shared OPRF rayon pool");
+        Rayon::with_pool(Arc::new(pool))
     })
 }
 
@@ -101,7 +106,6 @@ impl FpSuite for PsoFpV1 {
     type Field = ark_bn254::Fr;
     type Hash = primitive::hash::Poseidon2;
     type Identity = ed25519::PrivateKey;
-    type IdentityBatch = ed25519::Batch;
 
     const DST_H2C: &'static [u8] = b"PSO-FP-v1-H2C_BLS12381G1_XMD:SHA-256_SSWU_RO_";
     const DST_F: &'static [u8] = b"PSO-FP-v1-F";

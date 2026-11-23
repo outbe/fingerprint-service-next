@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use commonware_codec::{DecodeExt, Encode};
+use commonware_codec::{Copying, DecodeExt, Encode};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::{Recipients, Sender};
 use commonware_parallel::Strategy;
@@ -342,7 +342,7 @@ where
                 generation: got_gen,
                 shards,
                 ..
-            }) = Frame::decode(buf.as_ref())
+            }) = Frame::decode(Copying(buf.as_ref()))
             else {
                 continue;
             };

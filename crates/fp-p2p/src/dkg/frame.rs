@@ -20,12 +20,12 @@
 //!
 //! [`Frame`]: crate::frame::Frame
 
-use bytes::{Buf, BufMut, Bytes};
-use commonware_codec::{Encode, EncodeSize, Error as CodecError, Read, ReadExt, Write};
+use bytes::{BufMut, Bytes};
+use commonware_codec::{Buf, Encode, EncodeSize, Error as CodecError, Read, ReadExt, Write};
 use commonware_cryptography::bls12381::dkg::feldman_desmedt::{
     DealerPrivMsg, DealerPubMsg, PlayerAck, SignedDealerLog,
 };
-use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use commonware_cryptography::ed25519::PublicKey;
 use commonware_cryptography::{Hasher, Sha256};
 use std::num::NonZeroU32;
 
@@ -130,11 +130,11 @@ pub(super) enum DkgFrame {
     /// `"A"` player → dealer: the signed ack of a valid deal (phase 2).
     PlayerAck(PlayerAck<PublicKey>),
     /// `"L"` dealer → players: the finalized `SignedDealerLog` broadcast (phase 3).
-    DealerLog(SignedDealerLog<Var, PrivateKey>),
+    DealerLog(SignedDealerLog<Var, PublicKey>),
     /// `"Q"` fetch-by-digest request (phase 5a): a 32-byte log digest the sender lacks.
     FetchReq([u8; 32]),
     /// `"R"` fetch reply (phases 5a/5c): a signed log served by digest (decoded like `"L"`).
-    FetchResp(SignedDealerLog<Var, PrivateKey>),
+    FetchResp(SignedDealerLog<Var, PublicKey>),
 }
 
 impl DkgFrame {
@@ -262,6 +262,7 @@ mod tests {
     use commonware_codec::{Decode, Encode};
     use commonware_cryptography::bls12381::dkg::feldman_desmedt::{Dealer, Info, Player};
     use commonware_cryptography::bls12381::primitives::sharing::Mode;
+    use commonware_cryptography::ed25519::PrivateKey;
     use commonware_cryptography::Signer;
     use commonware_math::algebra::Random as _;
     use commonware_utils::ordered::Set;
@@ -289,7 +290,7 @@ mod tests {
         pub_msg: DealerPubMsg<Var>,
         priv_msg: DealerPrivMsg,
         ack: PlayerAck<PublicKey>,
-        log: SignedDealerLog<Var, PrivateKey>,
+        log: SignedDealerLog<Var, PublicKey>,
     }
 
     fn payloads() -> Payloads {

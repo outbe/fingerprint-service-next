@@ -31,9 +31,10 @@ use std::time::Duration;
 /// directory, which grows as operators join — so it wants to be a ceiling, not today's
 /// membership. It can no longer be set generously by default. commonware 2026.9 dropped
 /// `Channels::register`'s explicit `backlog` argument and now PREALLOCATES each channel's
-/// inbound mailbox at `max_peers_per_set × quota.burst_size()`, summing them for the router's
-/// own mailbox. At 1024 that is `1024 × 11_584` slots ≈ 14 GiB of mailbox per process before a
-/// single frame arrives; four co-located nodes then OOM any 8 GiB-class host.
+/// inbound mailbox at `max_peers_per_set × tracked_peer_sets × quota.burst_size()` (the profiles
+/// track 4 sets), summing them for the router's own mailbox. At 1024 that is
+/// `1024 × 4 × 11_584` slots ≈ 14 GiB of mailbox per process before a single frame arrives; four
+/// co-located nodes then OOM any 8 GiB-class host.
 ///
 /// Measured on a four-node cluster, same test and host: 1024 peaks at 19.2 GiB, 64 at 6.0 GiB.
 /// 64 is the largest power of two that fits such a cluster on an 8 GiB-class host, so it is the
@@ -42,15 +43,17 @@ use std::time::Duration;
 pub const DEFAULT_MAX_PEERS_PER_SET: usize = 64;
 
 use anyhow::Context as _;
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519;
-use commonware_cryptography::{Hasher as _, Sha256, Signer};
+use commonware_cryptography::{ChaCha20Poly1305, Hasher as _, Sha256, Signer};
 use commonware_math::algebra::Random as _;
 use commonware_p2p::authenticated::lookup;
 use commonware_p2p::{Address, Ingress};
 use commonware_runtime::Quota;
+use commonware_stream::cups::{self, Cups};
+use commonware_stream::sake::{self, Sake};
 use commonware_utils::ordered::{Map, Set};
-use commonware_utils::{Hostname, IpAddrExt};
+use commonware_utils::{Hostname, IpAddrExt, NZUsize};
 use rand::{rngs::StdRng, SeedableRng};
 
 use fp_core::ed25519::PublicKey;
@@ -193,6 +196,27 @@ pub enum P2pPolicy {
     },
 }
 
+/// The p2p transport handshake: SAKE then CUPS records sealed with ChaCha20-Poly1305.
+pub type Handshake = Cups<Sake<ed25519::PrivateKey>, ChaCha20Poly1305>;
+
+/// Version 0 of both protocols is the transport every deployed node speaks (visible record
+/// length prefix, `_COMMONWARE_CRYPTOGRAPHY_HANDSHAKE` transcript). Neither version is
+/// negotiated, so moving to V1 is a coordinated wire break, not a config change.
+fn handshake(key: ed25519::PrivateKey) -> Handshake {
+    Cups::new(
+        Sake {
+            signer: key,
+            synchrony_bound: Duration::from_secs(5),
+            max_handshake_age: Duration::from_secs(10),
+            version: sake::Version::V0,
+        },
+        cups::Version::V0,
+    )
+}
+
+/// Capacity of the transport's internal actor mailboxes.
+const P2P_MAILBOX_SIZE: std::num::NonZeroUsize = NZUsize!(1_000);
+
 impl P2pPolicy {
     /// Build this host's `lookup::Config`. The [`P2pPolicy::Local`] arm is literally the call
     /// made before this type existed, so seed mode is byte-identical.
@@ -203,11 +227,17 @@ impl P2pPolicy {
         listen: SocketAddr,
         max_message_size: u32,
         max_peers_per_set: std::num::NonZeroUsize,
-    ) -> lookup::Config<ed25519::PrivateKey> {
+    ) -> lookup::Config<Handshake> {
+        let key = handshake(key);
         match self {
-            Self::Local => {
-                lookup::Config::local(key, namespace, listen, max_peers_per_set, max_message_size)
-            }
+            Self::Local => lookup::Config::local(
+                key,
+                namespace,
+                listen,
+                max_peers_per_set,
+                max_message_size,
+                P2P_MAILBOX_SIZE,
+            ),
             Self::Mesh {
                 profile,
                 allow_private_ips,
@@ -221,6 +251,7 @@ impl P2pPolicy {
                         listen,
                         max_peers_per_set,
                         max_message_size,
+                        P2P_MAILBOX_SIZE,
                     ),
                     MeshProfile::Local => lookup::Config::local(
                         key,
@@ -228,6 +259,7 @@ impl P2pPolicy {
                         listen,
                         max_peers_per_set,
                         max_message_size,
+                        P2P_MAILBOX_SIZE,
                     ),
                 };
                 cfg.allow_private_ips = allow_private_ips;
@@ -378,7 +410,7 @@ fn parse_public_key(text: &str, field: &str) -> anyhow::Result<PublicKey> {
         );
     }
     let raw = hex::decode(text).map_err(|_| anyhow::anyhow!("{field} is not hex: {text:?}"))?;
-    PublicKey::decode(raw.as_slice()).map_err(|_| {
+    PublicKey::decode(Copying(raw.as_slice())).map_err(|_| {
         anyhow::anyhow!(
             "{field} = {text:?} is not a valid ed25519 public key — it is well-formed hex but \
              does not decode to a curve point, so no host could ever authenticate as it"
@@ -1420,8 +1452,14 @@ mod tests {
         assert_eq!(tuned.peer_connection_cooldown, Duration::from_secs(60));
 
         // …and the values the tuning does NOT govern stay the profile's own.
-        let reference =
-            lookup::Config::recommended(key(), b"ns", listen, test_max_peers(), 1 << 20);
+        let reference = lookup::Config::recommended(
+            handshake(key()),
+            b"ns",
+            listen,
+            test_max_peers(),
+            1 << 20,
+            P2P_MAILBOX_SIZE,
+        );
         assert_eq!(tuned.dial_frequency, reference.dial_frequency);
         assert_eq!(tuned.block_duration, reference.block_duration);
         assert_eq!(tuned.handshake_timeout, reference.handshake_timeout);
@@ -1459,7 +1497,7 @@ mod tests {
     fn a_non_curve_point() -> String {
         for i in 0u8..=255 {
             let raw = [i; 32];
-            if PublicKey::decode(raw.as_slice()).is_err() {
+            if PublicKey::decode(Copying(raw.as_slice())).is_err() {
                 return hex::encode(raw);
             }
         }

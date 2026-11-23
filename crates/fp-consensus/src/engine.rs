@@ -10,6 +10,7 @@
 //! cross-constraints are visible in one place.
 
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
 use std::time::Duration;
 
 use commonware_broadcast::buffered;
@@ -29,7 +30,7 @@ use commonware_actor::Feedback;
 use commonware_cryptography::certificate::{ConstantProvider, Verifier as _};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_cryptography::sha256::Digest;
-use commonware_cryptography::Digestible;
+use commonware_cryptography::{Digested, Digestible};
 use commonware_p2p::utils::mux::{Builder as _, Muxer};
 use commonware_p2p::{Blocker, Provider, Receiver as P2pReceiver, Sender as P2pSender};
 use commonware_parallel::Sequential;
@@ -37,6 +38,7 @@ use commonware_runtime::buffer::paged::CacheRef;
 use commonware_runtime::{Handle, Spawner, Supervisor};
 use commonware_storage::archive::immutable;
 use commonware_utils::channel::mpsc;
+use commonware_utils::NZDuration;
 use rand_core::CryptoRng;
 
 use fp_state::dedup::{ApplyError, StoreContext};
@@ -64,17 +66,17 @@ type FsActivity = SimplexActivity<Sch, Digest>;
 /// Our automaton/relay: the [`FsMailbox`] wrapped in `Deferred` (== alto's `Marshaled`),
 /// which defers verification to marshal (fast `true` + park-on-miss backfill of the parent).
 pub(crate) type Marshaled<S, E> = Deferred<E, Sch, FsMailbox<S>, FsBlk<S>, FixedEpocher>;
-/// The consensus reporter fan-out (alto `engine.rs`): the marshal mailbox is the one real
-/// sink; the second slot is a typed no-op placeholder kept for alignment + future sinks.
-pub(crate) type FsReporter<S> =
-    Reporters<FsActivity, MarshalMailbox<Sch, FsVariant<S>>, Option<NoopReporter>>;
+/// The consensus reporter fan-out (alto `engine.rs`): the `Deferred` wrapper is the one real
+/// sink (it forwards the activity to marshal and releases the state it keeps per round); the
+/// second slot is a typed no-op placeholder kept for alignment + future sinks.
+pub(crate) type FsReporter<S, E> = Reporters<Marshaled<S, E>, Option<NoopReporter>>;
 /// The marshal actor over the FS block/variant (aliased to keep the [`FsEngine`] field readable).
 type FsMarshalActor<S, E> = MarshalActor<
     E,
     FsVariant<S>,
     ConstantProvider<Sch, Epoch>,
     immutable::Archive<E, Digest, Finalization<Sch, Digest>>,
-    immutable::Archive<E, Digest, FsBlk<S>>,
+    immutable::Archive<E, Digest, Arc<FsBlk<S>>>,
     FixedEpocher,
     Sequential,
 >;
@@ -288,10 +290,9 @@ where
     /// [`FsEngine::new`] and spawned explicitly by [`FsEngine::start`] as the last listed
     /// handle (no hidden components).
     applier: FsApplier<S, E>,
-    buffer: buffered::Engine<E, PublicKey, FsBlk<S>, NP>,
+    buffer: buffered::Engine<E, PublicKey, FsBlk<S>, NP, BL, Sequential>,
     buffer_mailbox: buffered::Mailbox<PublicKey, FsBlk<S>>,
     marshal: FsMarshalActor<S, E>,
-    marshaled: Marshaled<S, E>,
     /// The per-epoch Simplex lifecycle (unified-plane §5 step 7): spawns one consensus
     /// instance per `FixedEpocher` epoch and rotates it at each finalized boundary.
     rotor: Rotor<S, E, BL>,
@@ -299,8 +300,6 @@ where
     /// [`FsEngine::start`] — held here because `new` consumes the assembly context but
     /// the muxers can only exist once the runtime channel pairs arrive.
     mux_context: E,
-    /// Mailbox depth for the channel muxers (mirrors [`FsEngineTuning::mailbox_size`]).
-    mux_mailbox_size: usize,
     resolver_tuple: ResolverTuple,
 }
 
@@ -346,14 +345,13 @@ where
         let genesis_block = fs_genesis_block::<S>(&calendar);
         let genesis_digest = genesis_block.digest();
 
-        let page_cache = CacheRef::from_pooler(
-            &context,
+        let page_cache = CacheRef::new(
             NonZeroU16::new(1024).unwrap(),
             NonZeroUsize::new(10).unwrap(),
         );
 
         // (2) buffered block-gossip engine.
-        let (buffer, buffer_mailbox) = buffered::Engine::<_, PublicKey, FsBlk<S>, _>::new(
+        let (buffer, buffer_mailbox) = buffered::Engine::<_, PublicKey, FsBlk<S>, _, _, _>::new(
             context.child("broadcast"),
             buffered::Config {
                 public_key: me.clone(),
@@ -362,6 +360,8 @@ where
                 priority: false,
                 codec_config: (),
                 peer_provider: peer_provider.clone(),
+                blocker: blocker.clone(),
+                strategy: Sequential,
             },
         );
 
@@ -374,8 +374,8 @@ where
                 peer_provider: peer_provider.clone(),
                 blocker: blocker.clone(),
                 mailbox_size: tuning.mailbox_size,
-                timeout: tuning.resolver_timeout,
-                fetch_retry_timeout: tuning.resolver_fetch_retry,
+                fetch_timeout: NZDuration!(tuning.resolver_timeout),
+                fetch_retry_delay: tuning.resolver_fetch_retry,
                 priority_requests: false,
                 priority_responses: false,
             },
@@ -398,7 +398,7 @@ where
             .await
             .expect("init finalizations archive");
 
-        let blocks: immutable::Archive<E, Digest, FsBlk<S>> = immutable::Archive::init(
+        let blocks: immutable::Archive<E, Digest, Arc<FsBlk<S>>> = immutable::Archive::init(
             context.child("blocks"),
             archive_config(&partition_prefix, "fb", (), &page_cache, &tuning),
         )
@@ -407,7 +407,7 @@ where
 
         // (5) marshal actor. Its third return value is the DURABLE processed cursor — the last
         // height it acked before this boot, or `None` if it never acked one.
-        // 2026.9 returns a `Floor` (durable height + round bounds); only the height is used.
+        // The `Floor` also carries round bounds; only the processed height is used.
         let (marshal, marshal_mailbox, floor): (_, MarshalMailbox<Sch, FsVariant<S>>, _) =
             MarshalActor::init(
                 context.child("marshal"),
@@ -416,7 +416,7 @@ where
                 MarshalConfig {
                     provider: ConstantProvider::<Sch, Epoch>::new(scheme.clone()),
                     epocher: FixedEpocher::new(blocks_per_epoch),
-                    start: Start::Genesis(genesis_block),
+                    start: Start::Genesis(Digested::precomputed(genesis_block, genesis_digest)),
                     partition_prefix: partition_prefix.clone(),
                     mailbox_size: tuning.mailbox_size,
                     view_retention: ViewDelta::new(10),
@@ -440,7 +440,9 @@ where
         // lost" (halt — nothing will ever deliver them again). Hence the ordering: the store is
         // opened by the caller, recovered HERE (after marshal, before the applier exists), and
         // only then handed to the actor that applies blocks to it.
-        let resume_height = floor.height().map_or(0, |h| h.get().saturating_add(1));
+        let resume_height = floor
+            .processed()
+            .map_or(0, |p| p.height().get().saturating_add(1));
         // Whether the management snapshot is read back is the CALLER's call (see
         // `FsEngineConfig::mgmt`): it is always written, but restoring it while the DKG share is
         // non-durable makes a restarted node stuck rather than served.
@@ -471,8 +473,9 @@ where
         );
 
         // (6) Deferred (== alto `Marshaled`): provides Automaton/Relay from our Application,
-        // defers verify to marshal (park-on-miss backfill), and forwards finalized
-        // Update<FsBlk> to our Reporter (the FsMailbox).
+        // defers verify to marshal (park-on-miss backfill), and is the consensus Reporter
+        // (it forwards activity to marshal, which delivers finalized Update<FsBlk> to the
+        // FsMailbox).
         let marshaled = Deferred::new(
             context.child("marshaled"),
             fs_handle.clone(),
@@ -486,12 +489,11 @@ where
         // boundary (unified-plane §5 step 7 — see `crate::rotation`). It packs every
         // epoch-independent ingredient here; the per-epoch subchannels come from the
         // muxers `start` builds over the vote/cert/resolver runtime channels.
-        let mux_mailbox_size = tuning.mailbox_size.get();
         let rotor = Rotor::new(
             context.child("rotor"),
             scheme,
             blocker,
-            marshaled.clone(),
+            marshaled,
             marshal_mailbox.clone(),
             FixedEpocher::new(blocks_per_epoch),
             tuning,
@@ -507,10 +509,8 @@ where
             buffer,
             buffer_mailbox,
             marshal,
-            marshaled,
             rotor,
             mux_context: context.child("fs_mux"),
-            mux_mailbox_size,
             resolver_tuple,
         })
     }
@@ -562,14 +562,10 @@ where
         // running) is the rotor's catch-up wake-up. Each muxer's demux loop runs as its
         // own task so its stop signal is the runtime's, not any single epoch's.
         let (vote_mux, vote_handle, backup) = {
-            let (muxer, handle, backup) = Muxer::builder(
-                self.mux_context.child("vote_mux"),
-                vote.0,
-                vote.1,
-                self.mux_mailbox_size,
-            )
-            .with_backup()
-            .build();
+            let (muxer, handle, backup) =
+                Muxer::builder(self.mux_context.child("vote_mux"), vote.0, vote.1)
+                    .with_backup()
+                    .build();
             let run = self
                 .mux_context
                 .child("vote_mux_task")
@@ -585,7 +581,6 @@ where
                 self.mux_context.child("cert_mux"),
                 certificate.0,
                 certificate.1,
-                self.mux_mailbox_size,
             );
             let run = self
                 .mux_context
@@ -602,7 +597,6 @@ where
                 self.mux_context.child("resolver_mux"),
                 resolver_simplex.0,
                 resolver_simplex.1,
-                self.mux_mailbox_size,
             );
             let run = self
                 .mux_context
@@ -622,8 +616,11 @@ where
         // — then the ordered applier as the last listed handle.
         let handles = vec![
             self.buffer.start(broadcast),
-            self.marshal
-                .start(self.marshaled, self.buffer_mailbox, self.resolver_tuple),
+            self.marshal.start(
+                self.fs_handle.clone(),
+                self.buffer_mailbox,
+                self.resolver_tuple,
+            ),
             self.store_actor.start(),
             vote_handle,
             cert_handle,

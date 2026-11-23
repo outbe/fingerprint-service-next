@@ -72,7 +72,9 @@ fn live_marshal_fs_converges() {
         network.start();
 
         // Five channels per node: Simplex vote/cert/resolver + marshal backfill/broadcast.
-        let quota = Quota::per_second(NonZeroU32::MAX);
+        // Finite: the engines preallocate queues of the channel capacity the simulated network
+        // reports (`max_peers_per_set x burst`), so an unbounded burst is an unbounded allocation.
+        let quota = Quota::per_second(NonZeroU32::new(1_024).unwrap());
         let mut regs = HashMap::new();
         for v in &participants {
             let c = oracle.control(v.clone());
@@ -477,7 +479,9 @@ fn live_marshal_restart_reconverges_and_still_serves_its_directory() {
         network.start();
 
         // Five channels per node (Simplex vote/cert/resolver + marshal backfill/broadcast).
-        let quota = Quota::per_second(NonZeroU32::MAX);
+        // Finite: the engines preallocate queues of the channel capacity the simulated network
+        // reports (`max_peers_per_set x burst`), so an unbounded burst is an unbounded allocation.
+        let quota = Quota::per_second(NonZeroU32::new(1_024).unwrap());
         let register = |v: commonware_cryptography::ed25519::PublicKey| {
             let oracle = oracle.clone();
             async move {
@@ -859,7 +863,9 @@ fn live_marshal_epoch_rotation_converges() {
         .await;
         network.start();
 
-        let quota = Quota::per_second(NonZeroU32::MAX);
+        // Finite: the engines preallocate queues of the channel capacity the simulated network
+        // reports (`max_peers_per_set x burst`), so an unbounded burst is an unbounded allocation.
+        let quota = Quota::per_second(NonZeroU32::new(1_024).unwrap());
         let mut regs = HashMap::new();
         for v in &participants {
             let c = oracle.control(v.clone());
@@ -1018,7 +1024,9 @@ fn live_marshal_laggard_rejoins_across_epochs() {
         .await;
         network.start();
 
-        let quota = Quota::per_second(NonZeroU32::MAX);
+        // Finite: the engines preallocate queues of the channel capacity the simulated network
+        // reports (`max_peers_per_set x burst`), so an unbounded burst is an unbounded allocation.
+        let quota = Quota::per_second(NonZeroU32::new(1_024).unwrap());
         let register = |v: commonware_cryptography::ed25519::PublicKey| {
             let oracle = oracle.clone();
             async move {

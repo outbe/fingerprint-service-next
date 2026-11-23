@@ -89,7 +89,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use commonware_codec::{EncodeSize as _, Read as _, ReadExt as _, Write as _};
+use commonware_codec::{Copying, EncodeSize as _, Read as _, ReadExt as _, Write as _};
 use commonware_cryptography::bls12381::primitives::sharing::ModeVersion;
 use zeroize::Zeroizing;
 
@@ -191,7 +191,7 @@ impl PersistedShare {
         expect: (u32, u32),
         committee_size: usize,
     ) -> anyhow::Result<Self> {
-        let mut buf: &[u8] = body;
+        let mut buf = Copying(body);
         let version = u8::read(&mut buf).map_err(|_| truncated(path))?;
         if version != SHARE_FORMAT {
             anyhow::bail!(
@@ -241,7 +241,7 @@ impl PersistedShare {
         };
         let (share, output) = lane("OPRF")?;
         let (att_share, att_output) = lane("attestation")?;
-        if !buf.is_empty() {
+        if !buf.0.is_empty() {
             anyhow::bail!(
                 "the DKG share file {} has trailing bytes after the record.",
                 path.display()

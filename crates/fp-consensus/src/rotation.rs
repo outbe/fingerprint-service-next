@@ -60,12 +60,13 @@ use commonware_consensus::Epochable as _;
 use commonware_cryptography::sha256::Digest;
 use commonware_macros::select;
 use commonware_p2p::utils::mux::MuxHandle;
-use commonware_p2p::{Blocker, Channel, Message, Receiver as P2pReceiver, Sender as P2pSender};
+use commonware_p2p::{Blocker, Channel, Message, Sender as P2pSender};
 use commonware_parallel::Sequential;
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_runtime::{spawn_cell, ContextCell, Handle, Spawner, Supervisor};
 use commonware_utils::channel::mpsc;
 use commonware_utils::vec::NonEmptyVec;
+use commonware_utils::NZDuration;
 use rand_core::CryptoRng;
 
 use fp_core::FpSuite;
@@ -189,35 +190,29 @@ where
     /// Spawn the rotation loop. `vote` carries the vote mux handle plus the muxer's backup
     /// receiver (unrouted-subchannel traffic — the catch-up wake-up); `certificate` and
     /// `resolver` are plain mux handles.
-    pub(crate) fn start<VS, VR, CS, CR, RS, RR>(
+    pub(crate) fn start<VS, CS, RS>(
         mut self,
-        vote: (MuxHandle<VS, VR>, BackupRx),
-        certificate: MuxHandle<CS, CR>,
-        resolver: MuxHandle<RS, RR>,
+        vote: (MuxHandle<VS>, BackupRx),
+        certificate: MuxHandle<CS>,
+        resolver: MuxHandle<RS>,
     ) -> Handle<()>
     where
         VS: P2pSender<PublicKey = PublicKey>,
-        VR: P2pReceiver<PublicKey = PublicKey>,
         CS: P2pSender<PublicKey = PublicKey>,
-        CR: P2pReceiver<PublicKey = PublicKey>,
         RS: P2pSender<PublicKey = PublicKey>,
-        RR: P2pReceiver<PublicKey = PublicKey>,
     {
         spawn_cell!(self.context, self.run(vote, certificate, resolver))
     }
 
-    async fn run<VS, VR, CS, CR, RS, RR>(
+    async fn run<VS, CS, RS>(
         self,
-        vote: (MuxHandle<VS, VR>, BackupRx),
-        mut certificate: MuxHandle<CS, CR>,
-        mut resolver: MuxHandle<RS, RR>,
+        vote: (MuxHandle<VS>, BackupRx),
+        mut certificate: MuxHandle<CS>,
+        mut resolver: MuxHandle<RS>,
     ) where
         VS: P2pSender<PublicKey = PublicKey>,
-        VR: P2pReceiver<PublicKey = PublicKey>,
         CS: P2pSender<PublicKey = PublicKey>,
-        CR: P2pReceiver<PublicKey = PublicKey>,
         RS: P2pSender<PublicKey = PublicKey>,
-        RR: P2pReceiver<PublicKey = PublicKey>,
     {
         let (mut vote_mux, mut backup) = vote;
         let mut shutdown = self.context.stopped();
@@ -267,8 +262,8 @@ where
                     blocker: self.blocker.clone(),
                     automaton: self.marshaled.clone(),
                     relay: self.marshaled.clone(),
-                    reporter: FsReporter::<S>::from((
-                        self.marshal_mailbox.clone(),
+                    reporter: FsReporter::<S, E>::from((
+                        self.marshaled.clone(),
                         Option::<NoopReporter>::None,
                     )),
                     strategy: Sequential,
@@ -291,7 +286,9 @@ where
                             * self.tuning.skip_timeout_views as u32,
                         budget: SkipBudget::default(),
                     },
-                    fetch_timeout: self.tuning.fetch_timeout,
+                    fetch_timeout: NZDuration!(self.tuning.fetch_timeout),
+                    // One fetch timeout: the resolver's retry pacing from before it was configurable.
+                    fetch_retry_delay: self.tuning.fetch_timeout,
                     // Vote evidence is released once a certificate exists unless retained;
                     // this consensus has no slashing reporter, so the default stands.
                     track_historical_votes: false,

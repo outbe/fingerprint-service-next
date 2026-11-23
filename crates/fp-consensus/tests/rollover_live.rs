@@ -136,7 +136,9 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     .await;
     network.start();
 
-    let quota = Quota::per_second(NonZeroU32::MAX);
+    // Finite: the engines preallocate queues of the channel capacity the simulated network
+    // reports (`max_peers_per_set x burst`), so an unbounded burst is an unbounded allocation.
+    let quota = Quota::per_second(NonZeroU32::new(1_024).unwrap());
     // The Simplex certificate scheme MUST be over the SAME identities as the p2p peers.
     let schemes: Vec<_> = (0..N)
         .map(|i| {
