@@ -58,6 +58,10 @@ pub struct FsStore<S: FpSuite, E: StoreContext + Spawner> {
     from_applier: mpsc::UnboundedReceiver<ApplyDone>,
     /// Pending commands keyed by id, in submit order.
     pub(crate) pending: Vec<(Digest, FsCommand<S>)>,
+    /// Pending commands this node already put into a block, with that block's height. They are
+    /// skipped by [`build`](Self::build) until that height is decided, so a leader whose apply
+    /// trails consensus does not propose one command in every block it leads.
+    pub(crate) proposed: HashMap<Digest, u64>,
     genesis: Digest,
     /// The genesis block's timestamp (`Calendar::genesis_secs`) — the parent timestamp a
     /// height-1 build stamps against when no parent ref is supplied.
@@ -99,6 +103,7 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
                 applier,
                 from_applier,
                 pending: Vec::new(),
+                proposed: HashMap::new(),
                 genesis,
                 genesis_timestamp_secs,
                 last_finalized_at,
@@ -126,13 +131,17 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
     pub(crate) fn prune_committed(&mut self, block: &FsBlk<S>) {
         let ids: HashSet<Digest> = block.commands.iter().map(command_id).collect();
         self.pending.retain(|(id, _)| !ids.contains(id));
+        // Height `h` is decided: whatever this node proposed at or below it and is still
+        // pending lost its block, and may be proposed again.
+        let decided = block.height().get();
+        self.proposed.retain(|_, h| *h > decided);
     }
 
     /// Build a block extending `parent` from the pending mempool (leader propose), embedding
     /// the leader's consensus `context` and the leader's timestamp stamp
     /// (`docs/consensus-time.md` §3.2): `max(parent_ts, wall now)`, monotone non-decreasing
     /// by construction on the honest path.
-    pub(crate) fn build(&self, parent: Option<(Digest, u64, u64)>, context: FsContext) -> FsBlk<S> {
+    pub(crate) fn build(&mut self, parent: Option<(Digest, u64, u64)>, context: FsContext) -> FsBlk<S> {
         let (parent_digest, height, parent_ts) = match parent {
             Some((d, h, t)) => (d, h + 1, t),
             None => (self.genesis, 1, self.genesis_timestamp_secs),
@@ -140,7 +149,10 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
         let timestamp_secs = parent_ts.max(super::policy::unix_secs(self.clock.current()));
         // Bound the block to the p2p frame limit (see `select_block_commands`): take as many
         // whole pending commands as fit, leaving any remainder for the next block.
+        // Building at `height` means no earlier block of ours at or above it is an ancestor.
+        self.proposed.retain(|_, h| *h < height);
         let commands = self.select_block_commands();
+        self.proposed.extend(commands.iter().map(|c| (command_id(c), height)));
         FsBlock::new::<Sha256>(
             context,
             parent_digest,
@@ -401,6 +413,49 @@ mod tests {
             // itself must be idempotent).
             store.prune_committed(&block);
             assert_eq!(store.pending.len(), 2);
+        });
+    }
+
+    /// A command already in one of this node's blocks is not proposed again until that block's
+    /// height is decided or rebuilt.
+    #[test]
+    fn build_skips_commands_already_proposed() {
+        deterministic::Runner::default().start(|context| async move {
+            let (applier_mailbox, _applier_rx) = ApplierMailbox::channel();
+            let (_to_front, from_applier) = mpsc::unbounded_channel();
+            let genesis = fs_genesis_block::<PsoFpV1>(&CAL).digest();
+            let (mut store, _handle) = FsStore::<PsoFpV1, _>::new(
+                context.child("store"),
+                applier_mailbox,
+                from_applier,
+                genesis,
+                CAL.genesis_secs,
+            );
+            let ack = |node_id: u32| FsCommand::<PsoFpV1>::DestructionAck { epoch: 0, node_id };
+            let parent = |h: u64| Some((genesis, h, CAL.genesis_secs));
+            let cmds = |store: &mut FsStore<PsoFpV1, _>, p| {
+                store.build(p, fs_genesis_context(&CAL)).commands.len()
+            };
+            store.push(ack(0));
+            store.push(ack(1));
+
+            assert_eq!(cmds(&mut store, None), 2, "height 1 takes both");
+            store.push(ack(2));
+            assert_eq!(cmds(&mut store, parent(4)), 1, "height 5 takes only the new one");
+            assert_eq!(cmds(&mut store, parent(5)), 0, "nothing left to propose");
+            assert_eq!(cmds(&mut store, parent(4)), 1, "rebuilding height 5 frees its commands");
+
+            // Another leader's block is finalized at height 1: ours lost, its commands return.
+            let other: FsBlk<PsoFpV1> = FsBlock::new::<Sha256>(
+                fs_genesis_context(&CAL),
+                genesis,
+                Height::new(1),
+                CAL.genesis_secs,
+                vec![],
+            );
+            store.prune_committed(&other);
+            assert_eq!(cmds(&mut store, parent(5)), 2, "the height-1 commands, not height 5's");
+            assert_eq!(store.pending.len(), 3, "nothing is dropped before it is finalized");
         });
     }
 
