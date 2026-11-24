@@ -19,9 +19,9 @@ use std::num::NonZeroU32;
 
 use crate::dedup::{ClaimEntry, LoaderContext, MAX_CLAIMS_PER_BATCH};
 use crate::management::QualifiedLogs;
-use bytes::{Buf, BufMut};
+use bytes::BufMut;
 use commonware_codec::{
-    EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt, Write,
+    Buf, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt, Write,
 };
 use commonware_cryptography::bls12381::primitives::sharing::ModeVersion;
 use fp_core::{FpSuite, IdentityPublic, Sharing};

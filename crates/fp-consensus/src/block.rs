@@ -7,8 +7,8 @@
 //! and the marshal needs only `Block + Clone` — never `Eq`/`Debug` — so this block satisfies
 //! it. A manual `Clone` keeps the suite marker `S` free of a `Clone` bound.
 
-use bytes::{Buf, BufMut};
-use commonware_codec::{EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write};
+use bytes::BufMut;
+use commonware_codec::{Buf, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write};
 use commonware_consensus::types::Height;
 use commonware_consensus::{Block, CertifiableBlock, Heightable};
 use commonware_cryptography::{Digest, Digestible, Hasher};

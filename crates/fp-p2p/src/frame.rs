@@ -1,7 +1,7 @@
 //! Wire codec: OPRF frames (commonware Write/Read/EncodeSize).
 
-use bytes::{Buf, BufMut};
-use commonware_codec::{EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write};
+use bytes::BufMut;
+use commonware_codec::{Buf, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write};
 
 use fp_core::{FpSuite, Point};
 

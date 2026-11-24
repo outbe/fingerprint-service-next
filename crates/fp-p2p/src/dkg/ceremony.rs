@@ -269,9 +269,9 @@ struct DkgDemux {
     pub_tx: mpsc::UnboundedSender<(PublicKey, DealerPubMsg<Var>)>,
     priv_tx: mpsc::UnboundedSender<(PublicKey, DealerPrivMsg)>,
     ack_tx: mpsc::UnboundedSender<(PublicKey, PlayerAck<PublicKey>)>,
-    log_tx: mpsc::UnboundedSender<(PublicKey, SignedDealerLog<Var, PrivateKey>)>,
+    log_tx: mpsc::UnboundedSender<(PublicKey, SignedDealerLog<Var, PublicKey>)>,
     req_tx: mpsc::UnboundedSender<(PublicKey, [u8; 32])>,
-    resp_tx: mpsc::UnboundedSender<(PublicKey, SignedDealerLog<Var, PrivateKey>)>,
+    resp_tx: mpsc::UnboundedSender<(PublicKey, SignedDealerLog<Var, PublicKey>)>,
 }
 
 /// The receiver half of the demux, drained phase-by-phase by the [`Ceremony`]:
@@ -284,9 +284,9 @@ pub(super) struct DkgChannels {
     pub(super) pub_rx: mpsc::UnboundedReceiver<(PublicKey, DealerPubMsg<Var>)>,
     pub(super) priv_rx: mpsc::UnboundedReceiver<(PublicKey, DealerPrivMsg)>,
     pub(super) ack_rx: mpsc::UnboundedReceiver<(PublicKey, PlayerAck<PublicKey>)>,
-    pub(super) log_rx: mpsc::UnboundedReceiver<(PublicKey, SignedDealerLog<Var, PrivateKey>)>,
+    pub(super) log_rx: mpsc::UnboundedReceiver<(PublicKey, SignedDealerLog<Var, PublicKey>)>,
     pub(super) req_rx: mpsc::UnboundedReceiver<(PublicKey, [u8; 32])>,
-    pub(super) resp_rx: mpsc::UnboundedReceiver<(PublicKey, SignedDealerLog<Var, PrivateKey>)>,
+    pub(super) resp_rx: mpsc::UnboundedReceiver<(PublicKey, SignedDealerLog<Var, PublicKey>)>,
 }
 
 /// Create one lane's six demux channels: the sender half for [`dkg_reader`], the
@@ -824,7 +824,7 @@ struct LaneState<S, E, St> {
     /// emit a share that does not match the pinned commitments).
     acked_pubs: BTreeMap<PublicKey, Vec<u8>>,
     dealt: Option<DealtRound>,
-    my_log: Option<SignedDealerLog<Var, PrivateKey>>,
+    my_log: Option<SignedDealerLog<Var, PublicKey>>,
     have: BTreeMap<PublicKey, Variants>,
     signed_by_digest: HashMap<[u8; 32], Bytes>,
     canonical: fp_state::management::QualifiedLogs<crate::Suite>,

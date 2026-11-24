@@ -24,7 +24,7 @@ use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Superviso
 use num_traits::ToPrimitive;
 
 use bytes::Bytes;
-use commonware_codec::{DecodeExt, Encode};
+use commonware_codec::{Copying, DecodeExt, Encode};
 use commonware_utils::ordered::Set;
 use commonware_utils::N3f1;
 use futures::FutureExt as _;
@@ -61,7 +61,7 @@ where
     R: Receiver<PublicKey = ed25519::PublicKey>,
 {
     while let Ok((from, buf)) = receiver.recv().await {
-        let Ok(Frame::Evaluate { rid, points, .. }) = Frame::decode(buf.as_ref()) else {
+        let Ok(Frame::Evaluate { rid, points, .. }) = Frame::decode(Copying(buf.as_ref())) else {
             continue;
         };
         // Echo the blinded points back as "shards": valid G1 points (they decode fine on the
@@ -408,7 +408,7 @@ fn bench_node_batch_oprf() {
 
             let t = Instant::now();
             for _ in 0..iters {
-                std::hint::black_box(Frame::decode(q_bytes.as_ref()).unwrap());
+                std::hint::black_box(Frame::decode(Copying(q_bytes.as_ref())).unwrap());
             }
             let decode = total / t.elapsed().as_secs_f64();
 
@@ -420,7 +420,7 @@ fn bench_node_batch_oprf() {
 
             let t = Instant::now();
             for _ in 0..iters {
-                let Ok(Frame::Evaluate { rid, epoch: e, generation: g, points }) = Frame::decode(q_bytes.as_ref()) else {
+                let Ok(Frame::Evaluate { rid, epoch: e, generation: g, points }) = Frame::decode(Copying(q_bytes.as_ref())) else {
                     unreachable!()
                 };
                 // evaluate_wire fuses the (parallel) decode+subgroup-check with the eval.
@@ -642,7 +642,7 @@ fn bench_oprf_pipeline_stages() {
             std::hint::black_box(Suite::combine(&dealt.sharing, &partials).unwrap());
         });
         run("shard decode (1 point, subgroup)", &|| {
-            std::hint::black_box(<Point<Suite>>::decode(comp.as_slice()).unwrap());
+            std::hint::black_box(<Point<Suite>>::decode(Copying(comp.as_slice())).unwrap());
         });
         eprintln!("  -- front-door PARALLELIZED (amortized/pt across cores) --");
         {
@@ -1192,7 +1192,7 @@ fn a_share_other_than_the_pool_epochs_does_not_sign() {
         );
         let (_, reply) = from_host.recv().await.expect("the host answers");
         assert!(
-            matches!(Frame::decode(reply.as_ref()), Ok(Frame::Shards { rid: 1, ref shards, .. }) if shards.len() == 1),
+            matches!(Frame::decode(Copying(reply.as_ref())), Ok(Frame::Shards { rid: 1, ref shards, .. }) if shards.len() == 1),
             "the pool epoch's share signs"
         );
 
@@ -1335,7 +1335,7 @@ fn craft_log<M: commonware_utils::Faults>(
     dealer_idx: usize,
     ack_from: &[usize],
 ) -> (
-    SignedDealerLog<Var, ed25519::PrivateKey>,
+    SignedDealerLog<Var, ed25519::PublicKey>,
     DealerPubMsg<Var>,
     Vec<(ed25519::PublicKey, DealerPrivMsg)>,
 ) {
@@ -2386,7 +2386,7 @@ fn distributed_dkg_fetches_missing_agreed_log() {
                 let _ = dealer0.receive_player_ack(ppk.clone(), ack);
             }
         }
-        let log0: SignedDealerLog<Var, ed25519::PrivateKey> = dealer0.finalize::<N3f1>();
+        let log0: SignedDealerLog<Var, ed25519::PublicKey> = dealer0.finalize::<N3f1>();
 
         let mk = |tag: u8, bytes: &[u8]| -> Bytes {
             let mut b = vec![tag];
@@ -3978,7 +3978,7 @@ fn peek_eval_header_agrees_with_decode() {
         epoch,
         generation,
         points,
-    }) = Frame::decode(bytes.as_ref())
+    }) = Frame::decode(Copying(bytes.as_ref()))
     else {
         panic!("Evaluate must round-trip");
     };
@@ -4394,7 +4394,7 @@ fn share_less_merged_actor_gathers_but_answers_no_evaluate() {
         let control = probe_rx.recv().await.expect("a share holder DOES answer");
         assert!(
             matches!(
-                Frame::decode(control.1.as_ref()),
+                Frame::decode(Copying(control.1.as_ref())),
                 Ok(Frame::Shards { rid: 1, .. })
             ),
             "expected shards"

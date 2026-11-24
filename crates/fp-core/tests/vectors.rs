@@ -91,8 +91,7 @@ fn finalize_matches_spec0002_f() {
     use commonware_codec::DecodeExt;
     use fp_core::Point;
     for (_, _, kp_hex, f_expect) in VECTORS {
-        let kp =
-            <Point<PsoFpV1>>::decode(hex::decode(kp_hex).unwrap().as_slice()).expect("decode [k]P");
+        let kp = <Point<PsoFpV1>>::decode(hex::decode(kp_hex).unwrap()).expect("decode [k]P");
         let f = PsoFpV1::finalize(&kp).unwrap();
         assert_eq!(f_hex(&f), *f_expect, "F mismatch");
     }

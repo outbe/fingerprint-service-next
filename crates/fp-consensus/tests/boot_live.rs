@@ -182,7 +182,9 @@ async fn boot_scenario(
     .await;
     network.start();
 
-    let quota = Quota::per_second(NonZeroU32::MAX);
+    // Finite: the engines preallocate queues of the channel capacity the simulated network
+    // reports (`max_peers_per_set x burst`), so an unbounded burst is an unbounded allocation.
+    let quota = Quota::per_second(NonZeroU32::new(1_024).unwrap());
     let schemes: Vec<_> = (0..N)
         .map(|i| {
             ed_scheme::Scheme::signer(&namespace, node_set.clone(), node_keys[i].clone()).unwrap()

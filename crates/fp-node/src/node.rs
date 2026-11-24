@@ -15,7 +15,7 @@
 use core::marker::PhantomData;
 use std::collections::BTreeMap;
 
-use commonware_codec::DecodeExt;
+use commonware_codec::{Copying, DecodeExt};
 use commonware_parallel::{Rayon, Strategy};
 use fp_core::{EpochStatus, FpSuite, Point, Share};
 
@@ -328,7 +328,7 @@ pub fn evaluate_wire_with<S: FpSuite, B: AsRef<[u8]> + Sync>(
     blinded: &[B],
 ) -> Result<Shards<S>, NodeError> {
     let eval_one = |(i, b): (usize, &B)| -> Result<Point<S>, NodeError> {
-        let p = <Point<S>>::decode(b.as_ref())
+        let p = <Point<S>>::decode(Copying(b.as_ref()))
             .map_err(|e| NodeError::InvalidPoint(i, format!("{e:?}")))?;
         Ok(S::node_eval(share, &p).value)
     };

@@ -12,7 +12,7 @@
 //! the default impls under [`crate::PsoFpV1`].
 
 use ark_ff::PrimeField;
-use commonware_codec::{DecodeExt, Encode};
+use commonware_codec::{Copying, DecodeExt, Encode};
 use commonware_cryptography::bls12381::primitives::{
     group::{Scalar, Share, SmallScalar},
     ops::threshold,
@@ -52,10 +52,8 @@ pub trait FpSuite: 'static {
     type Hash: FieldHasher<Self::Field>;
     /// Committee-member identity scheme — signs DKG dealer logs and player acks
     /// (mgmt plane, spec-0004 §5). `ed25519` in PSO-FP.
-    type Identity: Signer;
-    /// Batch verifier for [`Identity`](FpSuite::Identity) signatures, used to
-    /// verify the selected dealer logs during player finalization.
-    type IdentityBatch: BatchVerifier<PublicKey = IdentityPublic<Self>>;
+    /// Its public key batch-verifies the selected dealer logs during player finalization.
+    type Identity: Signer<PublicKey: BatchVerifier>;
 
     /// RFC 9380 hash-to-curve DST for `H1`. **Not** `Variant::MESSAGE` — this is
     /// the network-wide VOPRF DST (spec-0001 §6.2).
@@ -291,8 +289,8 @@ pub trait FpSuite: 'static {
     /// is never emitted.
     fn verify_handle_bytes(group_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
         let (Ok(pk_att), Ok(sig)) = (
-            <GroupKey<Self>>::decode(group_key),
-            <Point<Self>>::decode(signature),
+            <GroupKey<Self>>::decode(Copying(group_key)),
+            <Point<Self>>::decode(Copying(signature)),
         ) else {
             return false;
         };

@@ -81,15 +81,20 @@ priv) / `A`(player ack) / `L`(signed log) / `Q`(fetch-by-digest request) /
 its own channel (`EvalActor::run` for 1, `dkg_reader` for 0), so the letter
 spaces are disjoint by construction.
 
-### Quota and mailbox semantics (verified against commonware-p2p 2026.9.0)
+### Quota and mailbox semantics (verified against commonware-p2p 2026.11.0)
 
 A channel's quota is both its rate and its size. 2026.7 took the mailbox
 capacity as an argument to `Channels::register` — a flat `fp_types::BACKLOG` of
 256 — and 2026.9 removed that argument, deriving the capacity as
-`node.max_peers_per_set x quota.burst_size()` and PREALLOCATING it. So the
-eval channel's mailbox is `64 x 10_000` slots, not 256, and raising a quota now
-raises resident memory on every node (see `fp_bin::mesh::DEFAULT_MAX_PEERS_PER_SET`).
-The behaviour at the limits is unchanged:
+`node.max_peers_per_set x tracked_peer_sets x quota.burst_size()` and
+PREALLOCATING it (`tracked_peer_sets` is the profile's 4). So the eval channel's
+mailbox is `64 x 4 x 10_000` slots, not 256, and raising a quota now raises
+resident memory on every node (see `fp_bin::mesh::DEFAULT_MAX_PEERS_PER_SET`).
+A receiver reports that capacity (`Receiver::capacity`), and the consumers
+behind it size their own queues from it rather than from a mailbox setting: the
+channel muxers and their subchannels, the buffered-broadcast decode queue, and
+the marshal and Simplex resolver handler queues. The behaviour at the limits is
+unchanged:
 
 - **Quota exceeded** (per peer, per channel): the peer's receive loop
   `sleep`s until the rate limiter admits the frame — inbound from that one
@@ -146,7 +151,8 @@ Not in the table:
 - **Commonware engine mailboxes** — `FsEngine::new` (`engine.rs:286`)
   configures the buffer/resolver/marshal/Simplex component mailboxes at
   `FsEngineTuning::mailbox_size` (default 1024, `engine.rs:139`); their
-  overflow behavior is commonware-internal.
+  overflow behavior is commonware-internal. The queues fed directly by a p2p
+  channel are sized by that channel's capacity instead (§1).
 
 Phase 3 note — the one construction-site change in this registry: the
 erased-share feed's `mpsc::unbounded()` moved from its former caller-side
