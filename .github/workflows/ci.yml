@@ -222,6 +222,9 @@ jobs:
         run: buf lint
       - name: clippy (all targets, warnings = errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # Linux-only feature no other job builds.
+      - name: check (io_uring storage)
+        run: cargo check -p fp-bin --features iouring-storage --locked
 
   # ------------------------------------------------------------------ #
   # Stage 2 — test. The fast suite, gated on `check`: no point compiling
