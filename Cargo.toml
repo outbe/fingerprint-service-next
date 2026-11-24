@@ -53,7 +53,7 @@ commonware-runtime = "2026.9.0"   # Storage/Clock/Metrics context for the store
 # the exact commit. To co-develop against a local checkout, add a gitignored patch:
 #   [patch."https://github.com/psonet/pso-poseidon"]
 #   pso-poseidon = { path = "../pso-poseidon" }
-pso-poseidon = { git = "https://github.com/psonet/pso-poseidon", tag = "v0.4.0" }
+pso-poseidon = { git = "https://github.com/psonet/pso-poseidon", tag = "v0.5.0" }
 ark-bn254 = "0.6"
 ark-ff = "0.6"
 # The rand 0.10 line (commonware 2026.7 moved to it, skipping 0.9): `rand_core::CryptoRng`

@@ -26,7 +26,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 commonware-runtime = { version = "2026.9.0", features = ["test-utils"] }
-blst = "0.3.13"
+blst = "0.3.17"
 # Only to implement `commonware_utils::Faults` for the tests' Byzantine log-crafting model
 # (the trait's method signature names `num_traits::ToPrimitive`).
 num-traits = "0.2"
