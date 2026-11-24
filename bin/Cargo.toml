@@ -66,7 +66,3 @@ serde_json.workspace = true
 # applies to nothing.
 [lints]
 workspace = true
-
-[features]
-# Linux only: blob reads and writes go through io_uring instead of the blocking thread pool.
-iouring-storage = ["commonware-runtime/iouring-storage"]
