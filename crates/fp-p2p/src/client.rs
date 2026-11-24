@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use ark_bn254::Fr;
-use commonware_codec::{DecodeExt, Encode};
+use commonware_codec::{Copying, DecodeExt, Encode};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{Clock, Spawner};
@@ -171,7 +171,7 @@ where
         if from != *gateway {
             continue; // only trust the configured gateway
         }
-        match Frame::decode(buf.as_ref()) {
+        match Frame::decode(Copying(buf.as_ref())) {
             // Only the reply to THIS request (by rid) counts.
             Ok(Frame::Failed { rid }) if rid == req_id => {
                 return Err(OprfError::Transport(

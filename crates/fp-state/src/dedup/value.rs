@@ -50,7 +50,7 @@ impl Write for DedupValue {
 
 impl Read for DedupValue {
     type Cfg = ();
-    fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
+    fn read_cfg(buf: &mut impl commonware_codec::Buf, _: &()) -> Result<Self, CodecError> {
         let ctx = LoaderContext::read(buf)?;
         let submit_height = u64::read(buf)?;
         let flags = u8::read(buf)?;

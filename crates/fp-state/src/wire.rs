@@ -10,9 +10,9 @@
 //! [`Command`]: crate::management::Command
 //! [`FsCommand`]: crate::fs::FsCommand
 
-use bytes::{Buf, BufMut};
+use bytes::BufMut;
 use commonware_codec::varint::UInt;
-use commonware_codec::{EncodeSize, Error as CodecError, ReadExt, Write};
+use commonware_codec::{Buf, EncodeSize, Error as CodecError, ReadExt, Write};
 
 use fp_core::{FpSuite, IdentityPublic};
 

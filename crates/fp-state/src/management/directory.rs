@@ -29,7 +29,7 @@
 
 use std::collections::BTreeMap;
 
-use commonware_codec::{DecodeExt, Encode};
+use commonware_codec::{Copying, DecodeExt, Encode};
 use commonware_utils::Participant;
 use fp_canonical::Calendar;
 use fp_core::epoch_entry::{g2_to_eip2537, members_hash, EpochEntry};
@@ -448,7 +448,7 @@ impl<S: FpSuite> EpochDirectory<S> {
         if record.sig_prev.is_some() {
             return Ok(Changed::No);
         }
-        let sig = <Point<S>>::decode(signature)
+        let sig = <Point<S>>::decode(Copying(signature))
             .map_err(|_| CommitteeError::EntryInvalidSignature(epoch))?;
         if !S::verify_handle(&pk_prev, &record.entry.digest(), &sig) {
             return Err(CommitteeError::EntryInvalidSignature(epoch));

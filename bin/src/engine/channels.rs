@@ -7,7 +7,7 @@
 use commonware_p2p::authenticated::lookup;
 use commonware_runtime::Quota;
 
-use fp_core::ed25519::{PrivateKey, PublicKey};
+use fp_core::ed25519::PublicKey;
 use fp_types::{
     DKG_CHANNEL, EVAL_CHANNEL, FS_BACKFILL_CHANNEL, FS_BROADCAST_CHANNEL, FS_CERT_CHANNEL,
     FS_RESOLVER_CHANNEL, FS_VOTE_CHANNEL,
@@ -18,7 +18,7 @@ pub type Ctx = commonware_runtime::tokio::Context;
 /// One registered p2p channel: the `(sender, receiver)` pair `Network::register` returns.
 pub type P2pChannel = (lookup::Sender<PublicKey, Ctx>, lookup::Receiver<PublicKey>);
 /// The authenticated-lookup network the node runs its ONE peer on.
-pub type Net = lookup::Network<Ctx, PrivateKey>;
+pub type Net = lookup::Network<Ctx, crate::mesh::Handshake>;
 
 /// Differentiated per-channel quotas — the shared `fp_types::*_QUOTA_PER_S` values, alto validator/main.rs style: the request-driven DKG
 /// and the hot OPRF Evaluate path stay high; the always-on FS-consensus channels get lower

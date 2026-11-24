@@ -5,7 +5,7 @@
 //! public `PK_e`.
 
 use ark_bn254::Fr;
-use commonware_codec::DecodeExt as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_math::algebra::Random as _;
 use commonware_parallel::Strategy;
 
@@ -74,7 +74,7 @@ pub fn unblind_finalize(combined: &[Point<Suite>], rhos: &[Scalar]) -> Result<Ve
 /// malformed: not on the curve, outside the prime-order subgroup, or the identity. This is the
 /// check that keeps a small-subgroup point away from a key share.
 pub fn decode_points<B: AsRef<[u8]> + Sync>(raw: &[B]) -> Option<Vec<Point<Suite>>> {
-    let decode_one = |b: &B| <Point<Suite>>::decode(b.as_ref()).ok();
+    let decode_one = |b: &B| <Point<Suite>>::decode(Copying(b.as_ref())).ok();
     let decoded: Vec<Option<Point<Suite>>> = if raw.len() < crate::OPRF_PARALLEL_THRESHOLD {
         raw.iter().map(decode_one).collect()
     } else {

@@ -22,7 +22,7 @@ use commonware_codec::varint::UInt;
 use commonware_codec::{EncodeSize, Error as CodecError, FixedSize, Read, ReadExt, Write};
 use commonware_cryptography::{Hasher, Sha256};
 use commonware_runtime::buffer::paged::CacheRef;
-use commonware_runtime::{BufferPooler, Clock, Metrics, Storage};
+use commonware_runtime::{Clock, Metrics, Storage};
 use commonware_storage::freezer::{Checkpoint, Config as FreezerConfig, Freezer, Identifier};
 use commonware_storage::metadata::{Config as MetadataConfig, Metadata};
 use commonware_utils::sequence::{prefixed_u64::U64 as PrefixedU64, FixedBytes};
@@ -42,9 +42,9 @@ use super::window::{epoch_of_day, is_expired};
 
 /// The runtime context the store needs: storage + clock + metrics + a buffer pool
 /// (for the freezer page cache). Buckets open on `child` contexts, so `Clone` is
-/// not required. This is the commonware `Context` bundle plus `BufferPooler`.
-pub trait StoreContext: Storage + Clock + Metrics + BufferPooler + Send + Sync + 'static {}
-impl<T: Storage + Clock + Metrics + BufferPooler + Send + Sync + 'static> StoreContext for T {}
+/// not required. This is the commonware `Context` bundle.
+pub trait StoreContext: Storage + Clock + Metrics + Send + Sync + 'static {}
+impl<T: Storage + Clock + Metrics + Send + Sync + 'static> StoreContext for T {}
 
 /// An `apply` failure: a **deterministic** rejection (`DedupError`, identical on
 /// every node — record it and continue) or a **non-deterministic** local storage
@@ -250,7 +250,7 @@ impl EncodeSize for SidecarRecord {
 
 impl Read for SidecarRecord {
     type Cfg = ();
-    fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
+    fn read_cfg(buf: &mut impl commonware_codec::Buf, _: &()) -> Result<Self, CodecError> {
         let version = u8::read(buf)?;
         let len: u64 = UInt::<u64>::read(buf)?.into();
         let len = usize::try_from(len).map_err(|_| CodecError::Invalid("SidecarRecord", "len"))?;
@@ -287,7 +287,7 @@ impl Write for PoolEntry {
 
 impl Read for PoolEntry {
     type Cfg = ();
-    fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
+    fn read_cfg(buf: &mut impl commonware_codec::Buf, _: &()) -> Result<Self, CodecError> {
         let ctx = LoaderContext::read(buf)?;
         let count = u64::read(buf)?;
         let sum = <[u8; 32]>::read(buf)?;
@@ -333,7 +333,7 @@ impl EncodeSize for PoolTable {
 
 impl Read for PoolTable {
     type Cfg = ();
-    fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
+    fn read_cfg(buf: &mut impl commonware_codec::Buf, _: &()) -> Result<Self, CodecError> {
         let len: u64 = UInt::<u64>::read(buf)?.into();
         let len = usize::try_from(len).map_err(|_| CodecError::Invalid("PoolTable", "len"))?;
         if buf.remaining() < len.saturating_mul(PoolEntry::SIZE) {
@@ -431,7 +431,7 @@ impl EncodeSize for CkptValue {
 
 impl Read for CkptValue {
     type Cfg = ();
-    fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
+    fn read_cfg(buf: &mut impl commonware_codec::Buf, _: &()) -> Result<Self, CodecError> {
         match u8::read(buf)? {
             CKPT_VALUE_BUCKET => Ok(CkptValue::Bucket(BucketMeta::read(buf)?)),
             CKPT_VALUE_SIDECAR => Ok(CkptValue::Sidecar(SidecarRecord::read(buf)?)),
@@ -488,7 +488,7 @@ impl Write for BucketMeta {
 
 impl Read for BucketMeta {
     type Cfg = ();
-    fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
+    fn read_cfg(buf: &mut impl commonware_codec::Buf, _: &()) -> Result<Self, CodecError> {
         let checkpoint = Checkpoint::read(buf)?;
         let acc_root = <[u8; 32]>::read(buf)?;
         let count = u64::read(buf)?;
@@ -810,11 +810,7 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         FreezerConfig {
             key_partition: format!("{b}_{kind}_{epoch}_key"),
             key_write_buffer: self.cfg.write_buffer,
-            key_page_cache: CacheRef::from_pooler(
-                &self.context,
-                self.cfg.page_size,
-                self.cfg.cache_pages,
-            ),
+            key_page_cache: CacheRef::new(self.cfg.page_size, self.cfg.cache_pages),
             value_partition: format!("{b}_{kind}_{epoch}_val"),
             value_compression: None,
             value_write_buffer: self.cfg.write_buffer,
@@ -1218,7 +1214,7 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
             if status == ClaimStatus::Claimed {
                 let (freezer, _) = bucket
                     .freezer
-                    .put(key, DedupValue::claimed(entry.ctx, height))
+                    .put(key, &DedupValue::claimed(entry.ctx, height))
                     .await
                     .map_err(store_fail)?;
                 bucket.freezer = freezer;
@@ -1540,7 +1536,7 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
                 "seal: seal bucket {seal_epoch} is not open"
             ))));
         };
-        let (fz, _) = fz.put(key, record).await.map_err(store_fail)?;
+        let (fz, _) = fz.put(key, &record).await.map_err(store_fail)?;
         self.seal_buckets.insert(seal_epoch, fz);
         Ok(self)
     }
@@ -2473,6 +2469,8 @@ mod tests {
                 .unwrap();
             seal_own_fold(&mut s, ctx(7), 1, 3).await.unwrap();
             s.sync().await.unwrap();
+            // A blob has one live handle: release the store's before reading its partition back.
+            drop(s);
 
             let side: Metadata<_, CkptKey, CkptValue> = Metadata::init(
                 context.child("side"),
@@ -3286,6 +3284,7 @@ mod tests {
             assert!(on_disk > 0, "the acked claim bytes must survive the halt");
 
             // And it stays halted — a restart loop cannot wear the guard down into a delete.
+            drop(s);
             let mut s = reopen_at(context.child("ml3"), "ml", 2).await;
             assert!(matches!(
                 s.open_claim_bucket(0).await,

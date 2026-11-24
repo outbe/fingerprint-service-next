@@ -1273,11 +1273,11 @@ mod tests {
     /// commonware primitives rather than `FpSuite::verify_handle_bytes`, so it does not simply
     /// re-run the function the handler used.
     fn bdp_verify(group_key: &[u8], dst: &str, signature: &[u8], message: &[u8]) -> bool {
-        use commonware_codec::DecodeExt;
+        use commonware_codec::{Copying, DecodeExt};
         use commonware_math::algebra::HashToGroup;
         let (Ok(pk), Ok(sig)) = (
-            <GroupKey<PsoFpV1>>::decode(group_key),
-            <Point<PsoFpV1>>::decode(signature),
+            <GroupKey<PsoFpV1>>::decode(Copying(group_key)),
+            <Point<PsoFpV1>>::decode(Copying(signature)),
         ) else {
             return false;
         };

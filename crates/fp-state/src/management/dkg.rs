@@ -321,7 +321,7 @@ impl<S: FpSuite> LocalCommittee<S> {
         let mut share_by_pk: BTreeMap<IdentityPublic<S>, Share> = BTreeMap::new();
         for (pk, player) in player_map {
             let (out, share) = player
-                .finalize::<S::Faults, S::IdentityBatch>(&mut *rng, logs.clone(), &Sequential)
+                .finalize::<S::Faults>(&mut *rng, logs.clone(), &Sequential)
                 .map_err(|e| CommitteeError::Dkg(format!("player finalize: {e:?}")))?;
             if output.is_none() {
                 output = Some(out);

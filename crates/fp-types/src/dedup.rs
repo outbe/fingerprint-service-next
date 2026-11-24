@@ -11,7 +11,7 @@
 //! big-endian, no storage types. The encodings are pinned by the `FsCommand`
 //! golden vectors in fp-state (`fs::command`); the bytes moved here unchanged.
 
-use commonware_codec::{DecodeExt, Error as CodecError, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{Copying, DecodeExt, Error as CodecError, FixedSize, Read, ReadExt, Write};
 
 /// Length, in bytes, of a `loader_context` and of a fingerprint `F`.
 pub const CONTEXT_LEN: usize = 32;
@@ -61,7 +61,7 @@ impl Write for LoaderContext {
 
 impl Read for LoaderContext {
     type Cfg = ();
-    fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
+    fn read_cfg(buf: &mut impl commonware_codec::Buf, _: &()) -> Result<Self, CodecError> {
         Ok(Self(<[u8; CONTEXT_LEN]>::read(buf)?))
     }
 }
@@ -110,7 +110,7 @@ impl Write for ClaimEntry {
 
 impl Read for ClaimEntry {
     type Cfg = ();
-    fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
+    fn read_cfg(buf: &mut impl commonware_codec::Buf, _: &()) -> Result<Self, CodecError> {
         let f = <[u8; CONTEXT_LEN]>::read(buf)?;
         let ctx = LoaderContext::read(buf)?;
         Ok(Self { f, ctx })
@@ -298,7 +298,7 @@ impl Write for SealCertificate {
 
 impl Read for SealCertificate {
     type Cfg = ();
-    fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
+    fn read_cfg(buf: &mut impl commonware_codec::Buf, _: &()) -> Result<Self, CodecError> {
         let group_key = <[u8; 96]>::read(buf)?;
         let signature = <[u8; 48]>::read(buf)?;
         Ok(Self {
@@ -343,7 +343,7 @@ impl Write for SealRecord {
 
 impl Read for SealRecord {
     type Cfg = ();
-    fn read_cfg(buf: &mut impl bytes::Buf, _: &()) -> Result<Self, CodecError> {
+    fn read_cfg(buf: &mut impl commonware_codec::Buf, _: &()) -> Result<Self, CodecError> {
         let f_fold = <[u8; 32]>::read(buf)?;
         let count = u64::read(buf)?;
         let applied_height = u64::read(buf)?;
@@ -356,7 +356,7 @@ impl Read for SealRecord {
         let slot = <[u8; SealCertificate::SIZE]>::read(buf)?;
         let certificate = match flag {
             0 => None,
-            1 => Some(SealCertificate::decode(slot.as_slice())?),
+            1 => Some(SealCertificate::decode(Copying(slot.as_slice()))?),
             _ => {
                 return Err(CodecError::Invalid(
                     "SealRecord",

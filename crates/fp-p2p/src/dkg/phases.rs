@@ -28,7 +28,7 @@ use fp_state::management::{DkgAgreement, QualifiedLogs};
 
 use super::ceremony::{DkgError, DkgOutput, ShareStore};
 use super::frame::{digest32, DkgFrame, KeyLane};
-use super::{Faults, IdBatch};
+use super::Faults;
 use crate::{Suite, Var};
 
 /// Re-broadcast interval for still-pending fetch-by-digest requests in phase 5a (an agreed
@@ -419,7 +419,7 @@ pub(super) async fn phase_log<S, E, St>(
     ctx: &mut RoundCtx<S, E, St>,
     dealt: DealtRound,
     ack_rx: &mut mpsc::UnboundedReceiver<(PublicKey, PlayerAck<PublicKey>)>,
-) -> SignedDealerLog<Var, PrivateKey>
+) -> SignedDealerLog<Var, PublicKey>
 where
     S: Sender<PublicKey = PublicKey>,
     E: Clock,
@@ -491,14 +491,14 @@ where
 /// (exiting early once each has ≥1 variant); the deadline bounds liveness.
 pub(super) async fn phase_gather_logs<S, E, St>(
     ctx: &RoundCtx<S, E, St>,
-    my_log: Option<SignedDealerLog<Var, PrivateKey>>,
-    log_rx: &mut mpsc::UnboundedReceiver<(PublicKey, SignedDealerLog<Var, PrivateKey>)>,
+    my_log: Option<SignedDealerLog<Var, PublicKey>>,
+    log_rx: &mut mpsc::UnboundedReceiver<(PublicKey, SignedDealerLog<Var, PublicKey>)>,
 ) -> BTreeMap<PublicKey, Variants>
 where
     E: Clock,
 {
     let mut have: BTreeMap<PublicKey, Variants> = BTreeMap::new();
-    let ingest = |signed: SignedDealerLog<Var, PrivateKey>,
+    let ingest = |signed: SignedDealerLog<Var, PublicKey>,
                   have: &mut BTreeMap<PublicKey, Variants>| {
         let enc = signed.encode();
         let digest = digest32(enc.as_ref());
@@ -756,7 +756,7 @@ where
         let n_players =
             NonZeroU32::new(ctx.player_set.len() as u32).expect("player set checked non-empty");
         let Ok(signed) =
-            SignedDealerLog::<Var, PrivateKey>::decode_cfg(Bytes::from(raw.clone()), &n_players)
+            SignedDealerLog::<Var, PublicKey>::decode_cfg(Bytes::from(raw.clone()), &n_players)
         else {
             continue;
         };
@@ -837,7 +837,7 @@ pub(super) async fn phase_fetch_missing<S, E, St>(
     have: &mut BTreeMap<PublicKey, Variants>,
     signed_by_digest: &HashMap<[u8; 32], Bytes>,
     req_rx: &mut mpsc::UnboundedReceiver<(PublicKey, [u8; 32])>,
-    resp_rx: &mut mpsc::UnboundedReceiver<(PublicKey, SignedDealerLog<Var, PrivateKey>)>,
+    resp_rx: &mut mpsc::UnboundedReceiver<(PublicKey, SignedDealerLog<Var, PublicKey>)>,
 ) -> Result<(), DkgError>
 where
     S: Sender<PublicKey = PublicKey>,
@@ -940,7 +940,7 @@ pub(super) fn phase_finalize(
         }
     }
     player
-        .finalize::<Faults, IdBatch>(&mut csprng(), logs, &Sequential)
+        .finalize::<Faults>(&mut csprng(), logs, &Sequential)
         .map_err(|e| DkgError::Protocol(format!("player finalize: {e:?}")))
 }
 
