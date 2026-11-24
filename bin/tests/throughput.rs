@@ -16,10 +16,8 @@
 //!   cargo test -p fp-bin --test throughput -- --ignored --nocapture
 //! Tunables (env): FP_TP_PHASE_SECS (default 15), FP_TP_CONCURRENCY (default 16).
 //!
-//! The concurrency default sits on the measured-good side of the overload knee: past it
-//! phase 1 itself collapses (48 workers → 546 tx/s with failed batches vs 16 → ~920 with
-//! none), and phase 2's liveness assertion then reports client overload as a consensus
-//! stall. Raise it to drive the box into saturation on purpose.
+//! Throughput rises with concurrency until the co-located box saturates (16 workers → ~6.0k
+//! tx/s, 32 and 64 → ~7.7k, none with failed batches).
 //!
 //! ## Resource requirement (important)
 //!

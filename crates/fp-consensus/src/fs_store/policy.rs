@@ -114,7 +114,10 @@ impl<S: FpSuite, E: StoreContext + Spawner> FsStore<S, E> {
     /// order) and the [`MAX_BLOCK_BYTES`]-minus-[`BLOCK_HEADER_OVERHEAD`] budget.
     pub(crate) fn select_block_commands(&self) -> Vec<FsCommand<S>> {
         select_block_commands(
-            self.pending.iter().map(|(_, c)| c),
+            self.pending
+                .iter()
+                .filter(|(id, _)| !self.proposed.contains_key(id))
+                .map(|(_, c)| c),
             MAX_BLOCK_BYTES.saturating_sub(BLOCK_HEADER_OVERHEAD),
         )
     }
