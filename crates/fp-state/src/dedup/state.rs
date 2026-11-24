@@ -21,6 +21,7 @@ use std::num::{NonZeroU16, NonZeroUsize};
 use commonware_codec::varint::UInt;
 use commonware_codec::{EncodeSize, Error as CodecError, FixedSize, Read, ReadExt, Write};
 use commonware_cryptography::{Hasher, Sha256};
+use commonware_parallel::Strategy as _;
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_runtime::{Clock, Metrics, Storage};
 use commonware_storage::freezer::{Checkpoint, Config as FreezerConfig, Freezer, Identifier};
@@ -1176,7 +1177,15 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
         // after the loop; an error path returns instead, consuming the store, so no caller
         // can observe a map that is missing this bucket.
         let mut bucket = self.claim_buckets.remove(&fs_epoch).expect("just opened");
-        for entry in claims {
+        // One Poseidon2 leaf per claim feeds both the bucket's and the pool's accumulator. It is
+        // the costliest CPU step of a claim, so a batch hashes its leaves across cores first.
+        let leaf_of = |e: &ClaimEntry| SumAccumulator::<S>::leaf(&e.f, &e.ctx);
+        let leaves: Vec<S::Field> = if claims.len() < fp_core::OPRF_PARALLEL_THRESHOLD {
+            claims.iter().map(leaf_of).collect()
+        } else {
+            fp_core::oprf_pool().map_collect_vec(claims.iter(), leaf_of)
+        };
+        for (entry, leaf) in claims.into_iter().zip(leaves) {
             let key = FixedBytes::new(entry.f);
             // Bloom fast-path: a *sound* bloom that reports the F absent is authoritative
             // (Bloom filters have no false negatives), so we skip the freezer dup-check
@@ -1219,7 +1228,7 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
                     .map_err(store_fail)?;
                 bucket.freezer = freezer;
                 bucket.bloom.insert(&entry.f);
-                bucket.acc.add(&entry.f, &entry.ctx);
+                bucket.acc.add_leaf(leaf);
                 bucket.count += 1;
                 // The cursor's pool grows in lockstep with `acc` — same leaf, one pool per
                 // claim — so the bucket's pool decomposition always re-folds to `acc`.
@@ -1228,7 +1237,7 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
                     acc: SumAccumulator::empty(),
                 });
                 pool.count += 1;
-                pool.acc.add(&entry.f, &entry.ctx);
+                pool.acc.add_leaf(leaf);
                 self.live_entries += 1;
             }
             outcomes.push(ClaimOutcome { f: entry.f, status });
