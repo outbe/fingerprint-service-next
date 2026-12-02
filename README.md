@@ -156,9 +156,10 @@ request declares. L2 is what verified the enclave's SEV-SNP report when the
 deployment was registered, and what keeps its status, its attester's standing,
 the measurement allowlist, the TCB floor and revoked chips current; the node
 asks it rather than re-checking TEE evidence itself. An authenticating node
-configures `l2 { rpc_url = "http://127.0.0.1:8546" }` (the L2 node's SRA port,
-which serves `eth_getBlockByNumber` and `eth_call` against the PSO system
-contracts); without it, it accepts no claim or seal at all. A dev deployment
+configures `l2 { rpc_url = "http://127.0.0.1:8545" }` (the Outbe node's JSON-RPC port,
+which serves `eth_getBlockByNumber` and `eth_call` against the Outbe native
+precompiles, with `EnclaveRegistry` at `0x000000000000000000000000000000000000ee17` by
+default); without it, it accepts no claim or seal at all. A dev deployment
 whose client is no enclave sets `enclaves { authenticate = false }`.
 
 The L2 read looks each key up at the latest **finalized** block (`getDeployment`
