@@ -53,10 +53,11 @@ mod rpc;
 
 pub use registry::{L2EnclaveRegistry, Probe};
 
-/// The `EnclaveRegistry` predeploy address on PSO L2 — the default for `l2.enclave_registry`.
+/// The `EnclaveRegistry` native precompile address on Outbe — the default for
+/// `l2.enclave_registry`.
 pub const DEFAULT_ENCLAVE_REGISTRY: [u8; 20] = [
-    0x52, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x02,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0xee, 0x17,
 ];
 
 /// What [`L2EnclaveRegistry::new`] needs: the endpoint, the contract, and the two durations.
@@ -65,7 +66,7 @@ pub const DEFAULT_ENCLAVE_REGISTRY: [u8; 20] = [
 /// also where an operator's mistake is caught — this struct is already-validated values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L2Options {
-    /// The L2 node's JSON-RPC endpoint (`l2.rpc_url`, e.g. `http://127.0.0.1:8546`).
+    /// The Outbe node's JSON-RPC endpoint (`l2.rpc_url`, e.g. `http://127.0.0.1:8545`).
     pub rpc_url: String,
     /// The `EnclaveRegistry` contract address (`l2.enclave_registry`).
     pub enclave_registry: [u8; 20],

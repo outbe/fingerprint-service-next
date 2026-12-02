@@ -10,9 +10,8 @@
 //! A lookup is two calls (`getDeployment` and `isActive`). Both are made at the **same**
 //! finalized block number, so the attester and the activity they report are one consistent
 //! read of finalized state — never the attester of one block and the status of the next, and
-//! never a block that could still be reorganised away. The node's private SRA port serves both
-//! methods; `eth_call` there is restricted to the PSO system contracts, `EnclaveRegistry`
-//! among them.
+//! never a block that could still be reorganised away. The Outbe node's JSON-RPC endpoint serves
+//! both methods against the native precompiles, `EnclaveRegistry` among them.
 //!
 //! Every failure — transport, HTTP status, JSON-RPC error (including a revert), malformed
 //! body — is an `Err`, because the caller does the same thing with all of them: no fresh

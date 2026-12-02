@@ -196,13 +196,12 @@ impl EnclavesConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct L2Config {
-    /// REQUIRED. The L2 node's JSON-RPC endpoint — its private SRA port,
-    /// `http://127.0.0.1:8546` for the co-located node, which serves `eth_getBlockByNumber`
-    /// and `eth_call` against the PSO system contracts. Must be an `http`/`https` URL with a
-    /// host.
+    /// REQUIRED. The Outbe node's JSON-RPC endpoint (e.g. `http://127.0.0.1:8545` for the
+    /// co-located node), which serves `eth_getBlockByNumber` and `eth_call` against the Outbe
+    /// native precompiles. Must be an `http`/`https` URL with a host.
     pub rpc_url: String,
     /// The `EnclaveRegistry` contract address, 20-byte hex with or without `0x` (default
-    /// `0x5200000000000000000000000000000000000002`, the PSO L2 predeploy).
+    /// `0x000000000000000000000000000000000000ee17`, the Outbe native precompile).
     #[serde(default = "L2Config::default_enclave_registry")]
     pub enclave_registry: String,
     /// How long one key's answer is served before it is re-read, in seconds (default 5,
@@ -226,9 +225,9 @@ pub struct L2Config {
 }
 
 impl L2Config {
-    /// The PSO L2 `EnclaveRegistry` predeploy.
+    /// The Outbe `EnclaveRegistry` native precompile.
     fn default_enclave_registry() -> String {
-        "0x5200000000000000000000000000000000000002".to_string()
+        "0x000000000000000000000000000000000000ee17".to_string()
     }
     /// Cache lifetime in seconds (default `5`).
     fn default_cache_secs() -> u64 {
@@ -513,7 +512,7 @@ mod tests {
         assert_eq!(l2.rpc_url, "http://127.0.0.1:8546");
         assert_eq!(
             l2.enclave_registry_address().expect("default address"),
-            [0x52, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02]
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xee, 0x17]
         );
         assert_eq!(l2.cache_secs, 5);
         assert_eq!(l2.max_stale_secs, 600);
