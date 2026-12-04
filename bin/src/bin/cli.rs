@@ -39,13 +39,13 @@ const SECS: u64 = 1_758_628_800;
 /// The fingerprint of the demo `dbc:GB:NWBK` GBP debit of `units` whole units, under `epoch`.
 async fn fingerprint(client: &BlindedClient, units: u64, epoch: u32) -> anyhow::Result<[u8; 32]> {
     let preimage = canonical::canonical(
-        "dbc:GB:NWBK",
+        &canonical::bank_identifier_hash("dbc:GB:NWBK")?,
         826,
         units,
         340_000_000_000_000_000,
         canonical::Direction::Debit,
         SECS,
-    )?;
+    );
     let fps = client
         .fingerprint(epoch, &[preimage])
         .await

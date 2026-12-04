@@ -70,7 +70,7 @@ mod tests {
     use pilota::FastStr;
     use rand::{rngs::StdRng, SeedableRng};
 
-    use fp_canonical::{canonical, Direction};
+    use fp_canonical::{bank_identifier_hash, canonical, Direction};
     use fp_core::fr_to_be32;
     use fp_core::PsoFpV1;
     use fp_state::management::dkg::LocalCommittee;
@@ -232,7 +232,14 @@ mod tests {
         let fps = answer.unwrap_or_else(|| panic!("server never answered: {last_err:?}"));
         let (epoch, f) = (fps[0].0, fps[0].1.expect("not refused"));
         assert_eq!(epoch, EPOCH_V1, "the calendar selects the key epoch");
-        let pre = canonical("dbc:GB:NWBK", 826, 12, 0, Direction::Debit, SECS_V1).unwrap();
+        let pre = canonical(
+            &bank_identifier_hash("dbc:GB:NWBK").unwrap(),
+            826,
+            12,
+            0,
+            Direction::Debit,
+            SECS_V1,
+        );
         let want = reference
             .fingerprint_batch(EPOCH_V1, vec![pre])
             .await

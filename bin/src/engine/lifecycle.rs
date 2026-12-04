@@ -31,7 +31,7 @@ use commonware_runtime::{Clock, Handle, Spawner, Supervisor};
 use commonware_utils::ordered::{Map, Set};
 use futures::channel::mpsc;
 
-use fp_canonical::{Calendar, SchemePolicy};
+use fp_canonical::Calendar;
 use fp_consensus::keyring::schedule;
 use fp_consensus::keyring::{BootParams, KeyringDriver, KeyringParams};
 use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
@@ -1235,7 +1235,7 @@ impl BootComplete {
             backend,
             mailbox,
         } = self;
-        let assembled: Result<SchemePolicy, BootError> = async {
+        let assembled: Result<(), BootError> = async {
             let dir = fs_handle
                 .directory()
                 .await
@@ -1250,22 +1250,16 @@ impl BootComplete {
                     .map_err(BootError::InvariantViolated)?;
                 mailbox.install_view(e, info.generation, info.sharing, info.att_sharing);
             }
-            // Validated at `Config::load` already, so this re-derivation cannot fail on a
-            // booted node — mapped to its variant all the same.
-            core.cfg
-                .fingerprint
-                .scheme_policy()
-                .map_err(BootError::ConfigRejected)
+            Ok(())
         }
         .await;
         match assembled {
-            Ok(schemes) => Ok(Serving {
+            Ok(()) => Ok(Serving {
                 core,
                 net_handles,
                 fs_handle,
                 fs_engine_handles,
                 backend,
-                schemes,
             }),
             Err(e) => {
                 ordered_teardown(fs_engine_handles, net_handles);
@@ -1376,8 +1370,6 @@ pub struct Serving {
     fs_handle: FsMailbox<Suite>,
     fs_engine_handles: Vec<Handle<()>>,
     backend: DirectGateway<lookup::Sender<PublicKey, Ctx>, Ctx>,
-    /// The validated SRA-facing canonicalization policy both services share.
-    schemes: SchemePolicy,
 }
 
 impl Serving {
@@ -1408,7 +1400,6 @@ impl Serving {
             fs_handle,
             fs_engine_handles,
             backend,
-            schemes,
         } = self;
         // Subscribe BEFORE the front door opens, so no close can slip between the last boot
         // phase and the watch.
@@ -1429,12 +1420,11 @@ impl Serving {
                 return Err(e.into());
             }
         };
-        tracing::info!(listen = %core.cfg.grpc.listen, dedup = core.cfg.dedup.enabled, financial_institution_id_schemes = %schemes, boot_ms = core.boot_ms(), "node-full ready — serving FingerprintService v2");
+        tracing::info!(listen = %core.cfg.grpc.listen, dedup = core.cfg.dedup.enabled, boot_ms = core.boot_ms(), "node-full ready — serving FingerprintService v2");
         let fingerprint = FingerprintService::new(
             OprfBackendAdapter::new(backend),
             FsBackendAdapter::new(fs_handle, core.cfg.dedup.enabled),
         )
-        .with_scheme_policy(schemes)
         .with_calendar(core.calendar());
         let fingerprint = match enclaves {
             Some(registry) => fingerprint.with_enclave_registry(registry),

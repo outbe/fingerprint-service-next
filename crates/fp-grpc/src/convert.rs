@@ -4,7 +4,7 @@
 
 use pilota::{Bytes, FastStr};
 
-use fp_canonical::{canonical_with_policy, Calendar, Direction, SchemePolicy};
+use fp_canonical::{canonical, parse_bank_identifier_hash, Calendar, Direction};
 use fp_types::dedup::LoaderContext;
 
 use crate::error::FpError;
@@ -15,13 +15,12 @@ use crate::net::pso::transaction_fingerprinting::common::v1 as common;
 /// ([`Calendar::epoch_of`], saturating to epoch 0 for pre-genesis settlements — the
 /// launch-window backlog); the settlement instant (Unix seconds) enters the preimage at
 /// full precision. `calendar` is the deployment calendar (`dedup.genesis_secs` +
-/// `dedup.epoch_len_secs`), the same on every node. Enforces the
-/// deployment's accepted financial-institution identifier schemes (spec-0001 §7 #2) — see
-/// `fingerprint.financial_institution_id_schemes`.
+/// `dedup.epoch_len_secs`), the same on every node. `bank_identifier_hash` is the
+/// producer's blinded identifier: exactly 32 bytes and a canonical field element, under
+/// any scheme.
 pub(crate) fn preimage_from(
-    schemes: &SchemePolicy,
     calendar: &Calendar,
-    bank_identifier: &str,
+    bank_identifier_hash: &[u8],
     amount: Option<&common::Money>,
     settlement_date: u64,
     direction_raw: i32,
@@ -43,16 +42,16 @@ pub(crate) fn preimage_from(
             "settlement_date missing (pending)".into(),
         ));
     }
-    let preimage = canonical_with_policy(
-        schemes,
-        bank_identifier,
+    let bank_identifier_hash = parse_bank_identifier_hash(bank_identifier_hash)
+        .map_err(|e| FpError::InvalidArgument(format!("not fingerprintable: {e}")))?;
+    let preimage = canonical(
+        &bank_identifier_hash,
         ccy,
         amount.units,
         amount.atto,
         direction,
         settlement_date,
-    )
-    .map_err(|e| FpError::InvalidArgument(format!("not fingerprintable: {e}")))?;
+    );
     Ok((calendar.epoch_of(settlement_date), preimage))
 }
 

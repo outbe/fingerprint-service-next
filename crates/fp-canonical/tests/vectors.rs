@@ -2,17 +2,18 @@
 //! interop contract. A single mismatched byte = a different fingerprint = silent
 //! dedup failure, so these are byte-exact and must never be relaxed.
 //!
-//! v1 (seconds-precision settlement date): the trailing date field is the
-//! settlement instant as `u64` Unix seconds, big-endian (not a day-truncated
-//! `worldwide_day`). The bank/amount/direction/normalization columns are
-//! unchanged from the original vectors.
+//! v2: the preimage carries the 32-byte [`bank_identifier_hash`] of the normalized
+//! identifier where v1 carried the identifier itself. The bank/amount/direction/
+//! normalization columns are unchanged from the v1 vectors; `bank_hash_hex` is the
+//! cross-repo pin a producer (the BDP) reproduces bit-exactly.
 
 use fp_canonical::{
-    canonical, canonical_with_policy, epoch_of, normalize_bank_id, CanonError, Direction,
-    SchemePolicy, SchemePolicyError, DEFAULT_SCHEMES,
+    bank_identifier_hash, canonical, epoch_of, normalize_bank_id, parse_bank_identifier_hash,
+    CanonError, Direction, BANK_ID_HASH_LEN,
 };
 
-/// (input bank_id, normalized, ccy, base, atto, direction, settlement_secs, epoch, canonical hex)
+/// (input bank_id, normalized, its hash, ccy, base, atto, direction, settlement_secs, epoch,
+/// canonical hex)
 ///
 /// `epoch` is the key epoch at `genesis_secs = 0` — epochs are genesis-relative
 /// (`⌊(secs − genesis) / 604800⌋`), so the column pins the arithmetic, not a
@@ -20,6 +21,7 @@ use fp_canonical::{
 struct Vector {
     raw_bank: &'static str,
     norm_bank: &'static str,
+    bank_hash_hex: &'static str,
     ccy: u16,
     base: u64,
     atto: u64,
@@ -33,64 +35,70 @@ const VECTORS: &[Vector] = &[
     Vector {
         raw_bank: "dbc:GB:NWBK",
         norm_bank: "dbc:GB:NWBK",
+        bank_hash_hex: "007aab269f59b84747f87ae43fce9d8cb253806e905de35d91ddc9e2308fdd62",
         ccy: 826,
         base: 12,
         atto: 340_000_000_000_000_000,
         dir: Direction::Debit,
         secs: 1_758_628_800,
         epoch: 2907,
-        canonical_hex: "50534f2d46502d763101000b6462633a47423a4e57424b033a000000000000000c04b7ec32d7a20000010000000068d28bc0",
+        canonical_hex: "50534f2d46502d763202007aab269f59b84747f87ae43fce9d8cb253806e905de35d91ddc9e2308fdd62033a000000000000000c04b7ec32d7a20000010000000068d28bc0",
     },
     Vector {
         raw_bank: "aba:021000021",
         norm_bank: "aba:021000021",
+        bank_hash_hex: "256ac95ba0af8c0d4c6545dc88f676e418fedf22fc1a30d1b2c8ce6eb63ca104",
         ccy: 840,
         base: 100,
         atto: 0,
         dir: Direction::Debit,
         secs: 1_758_628_800,
         epoch: 2907,
-        canonical_hex: "50534f2d46502d763101000d6162613a303231303030303231034800000000000000640000000000000000010000000068d28bc0",
+        canonical_hex: "50534f2d46502d763202256ac95ba0af8c0d4c6545dc88f676e418fedf22fc1a30d1b2c8ce6eb63ca104034800000000000000640000000000000000010000000068d28bc0",
     },
     Vector {
         raw_bank: "BIC:nwbkgb2lXXX",
         norm_bank: "bic:NWBKGB2L",
+        bank_hash_hex: "29c0599a47328ebdbc0b03ae809b429181b24121f6b2312f56f74811fabcd153",
         ccy: 978,
         base: 0,
         atto: 50_000_000_000_000_000,
         dir: Direction::Credit,
         secs: 1_759_320_000,
         epoch: 2908,
-        canonical_hex: "50534f2d46502d763101000c6269633a4e57424b4742324c03d2000000000000000000b1a2bc2ec50000020000000068dd17c0",
+        canonical_hex: "50534f2d46502d76320229c0599a47328ebdbc0b03ae809b429181b24121f6b2312f56f74811fabcd15303d2000000000000000000b1a2bc2ec50000020000000068dd17c0",
     },
     Vector {
         raw_bank: "infsc:sbin0001234",
         norm_bank: "infsc:SBIN0001234",
+        bank_hash_hex: "29d1d6ee77a9194cd7214bf8fc318ce5e74ba58d16cd16186ea5988cbd9aeb18",
         ccy: 356,
         base: 2500,
         atto: 0,
         dir: Direction::Debit,
         secs: 1_755_259_200,
         epoch: 2902,
-        canonical_hex: "50534f2d46502d7631010011696e6673633a5342494e30303031323334016400000000000009c400000000000000000100000000689f2140",
+        canonical_hex: "50534f2d46502d76320229d1d6ee77a9194cd7214bf8fc318ce5e74ba58d16cd16186ea5988cbd9aeb18016400000000000009c400000000000000000100000000689f2140",
     },
     Vector {
         raw_bank: "clabe:002010077777777771",
         norm_bank: "clabe:002010077777777771",
+        bank_hash_hex: "181e2c908dd95c66225d272e796ba2f88ce2cf68d62593538ad87eccbd55b000",
         ccy: 484,
         base: 1,
         atto: 999_999_999_999_999_999,
         dir: Direction::Debit,
         secs: 1_767_182_400,
         epoch: 2921,
-        canonical_hex: "50534f2d46502d7631010018636c6162653a30303230313030373737373737373737373101e400000000000000010de0b6b3a763ffff010000000069551040",
+        canonical_hex: "50534f2d46502d763202181e2c908dd95c66225d272e796ba2f88ce2cf68d62593538ad87eccbd55b00001e400000000000000010de0b6b3a763ffff010000000069551040",
     },
 ];
 
 #[test]
 fn canonical_matches_spec0002_bytes() {
     for v in VECTORS {
-        let bytes = canonical(v.raw_bank, v.ccy, v.base, v.atto, v.dir, v.secs).unwrap();
+        let hash = bank_identifier_hash(v.raw_bank).unwrap();
+        let bytes = canonical(&hash, v.ccy, v.base, v.atto, v.dir, v.secs);
         assert_eq!(
             hex::encode(&bytes),
             v.canonical_hex,
@@ -133,8 +141,9 @@ fn epoch_is_genesis_relative_and_saturates_before_genesis() {
 /// yield different preimages (and thus different fingerprints).
 #[test]
 fn one_second_difference_changes_preimage() {
-    let a = canonical("dbc:GB:NWBK", 826, 12, 0, Direction::Debit, 1_758_628_800).unwrap();
-    let b = canonical("dbc:GB:NWBK", 826, 12, 0, Direction::Debit, 1_758_628_801).unwrap();
+    let hash = bank_identifier_hash("dbc:GB:NWBK").unwrap();
+    let a = canonical(&hash, 826, 12, 0, Direction::Debit, 1_758_628_800);
+    let b = canonical(&hash, 826, 12, 0, Direction::Debit, 1_758_628_801);
     assert_ne!(a, b, "1s difference must change the preimage");
 }
 
@@ -192,106 +201,130 @@ fn numeric_schemes_keep_leading_zeros() {
     );
 }
 
-/// The default policy accepts `dbc` + `aba` and produces bytes identical to the
-/// unrestricted `canonical`; every other scheme takes the exception path.
+/// The hash pins: what a producer must reproduce bit-exactly for each identifier.
 #[test]
-fn default_policy_accepts_dbc_and_aba() {
-    assert_eq!(DEFAULT_SCHEMES, ["dbc", "aba"]);
-    let policy = SchemePolicy::default();
-    for v in &VECTORS[..2] {
-        // dbc, aba
-        let strict =
-            canonical_with_policy(&policy, v.raw_bank, v.ccy, v.base, v.atto, v.dir, v.secs)
-                .unwrap();
+fn bank_identifier_hash_matches_the_cross_repo_pins() {
+    for v in VECTORS {
         assert_eq!(
-            hex::encode(&strict),
-            v.canonical_hex,
-            "policy path must not change the bytes"
+            hex::encode(bank_identifier_hash(v.raw_bank).unwrap()),
+            v.bank_hash_hex,
+            "hash of {}",
+            v.raw_bank
         );
     }
-    for raw in [
-        "bic:NWBKGB2L",
-        "infsc:SBIN0001234",
-        "clabe:002010077777777771",
-    ] {
-        let scheme = raw.split(':').next().unwrap().to_string();
+    // A provider's own institution id, the fallback where no bank-issued identifier exists.
+    // Case is kept: such ids are case-sensitive.
+    assert_eq!(
+        hex::encode(bank_identifier_hash("plaid:ins_3").unwrap()),
+        PLAID_INS_3_HASH_HEX
+    );
+    assert_ne!(
+        bank_identifier_hash("plaid:ins_3").unwrap(),
+        bank_identifier_hash("plaid:INS_3").unwrap()
+    );
+}
+
+const PLAID_INS_3_HASH_HEX: &str =
+    "21281123100ca3f51f6921e6bdcebb454f381d4cec3a4a490c4df60eb21c4b23";
+
+/// The hash is of the normalized identifier, so every spelling one normalization merges
+/// hashes alike — and the scheme is part of what is hashed.
+#[test]
+fn hash_follows_normalization_and_the_scheme() {
+    for v in VECTORS {
         assert_eq!(
-            canonical_with_policy(&policy, raw, 826, 1, 0, Direction::Debit, 1_758_628_800),
-            Err(CanonError::UnsupportedScheme(scheme)),
-            "{raw} must be rejected (default policy is dbc + aba)",
+            bank_identifier_hash(v.raw_bank).unwrap(),
+            bank_identifier_hash(v.norm_bank).unwrap(),
+            "{}",
+            v.raw_bank
         );
+    }
+    assert_eq!(
+        bank_identifier_hash("  DBC : gb:nwbk ").unwrap(),
+        bank_identifier_hash("dbc:GB:NWBK").unwrap()
+    );
+    assert_ne!(
+        bank_identifier_hash("aba:021000021").unwrap(),
+        bank_identifier_hash("cacpa:021000021").unwrap(),
+        "same value under another scheme"
+    );
+}
+
+/// Chunks are 31 bytes and the length is absorbed: identifiers either side of a chunk
+/// boundary, and one that differs only by trailing zero bytes a padded chunk would hide,
+/// all hash apart.
+#[test]
+fn chunk_boundaries_and_padding_are_unambiguous() {
+    let at = |n: usize| format!("x:{}", "a".repeat(n - 2));
+    let hashes: Vec<_> = [30, 31, 32, 62, 63]
+        .into_iter()
+        .map(|n| bank_identifier_hash(&at(n)).unwrap())
+        .collect();
+    for (i, a) in hashes.iter().enumerate() {
+        for b in &hashes[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+    assert_ne!(
+        bank_identifier_hash("x:a").unwrap(),
+        bank_identifier_hash("x:a\0").unwrap(),
+        "a trailing NUL is not padding"
+    );
+}
+
+/// Every hash is a canonical field element, so it survives the service's check unchanged.
+#[test]
+fn every_hash_parses_back() {
+    for v in VECTORS {
+        let hash = bank_identifier_hash(v.raw_bank).unwrap();
+        assert_eq!(parse_bank_identifier_hash(&hash), Ok(hash));
     }
 }
 
-/// A configured policy gates exactly its own set — a scheme the default accepts
-/// (`aba`) is rejected under a `dbc`-only policy, and one it rejects (`bic`) is
-/// accepted when configured. Entries are trimmed/lowercased/deduplicated.
+/// The service accepts exactly 32 bytes below the modulus.
 #[test]
-fn configured_policy_gates_its_own_set() {
-    let dbc_only = SchemePolicy::new(["DBC"]).unwrap();
-    assert!(dbc_only.accepts("dbc"));
+fn a_malformed_hash_is_refused() {
     assert_eq!(
-        canonical_with_policy(
-            &dbc_only,
-            "aba:021000021",
-            840,
-            100,
-            0,
-            Direction::Debit,
-            1_758_628_800
-        ),
-        Err(CanonError::UnsupportedScheme("aba".to_string())),
+        parse_bank_identifier_hash(&[0u8; 31]),
+        Err(CanonError::BankIdHashLength(31))
     );
-
-    let with_bic = SchemePolicy::new([" Bic ", "bic", "dbc"]).unwrap();
     assert_eq!(
-        with_bic.schemes().collect::<Vec<_>>(),
-        ["bic", "dbc"],
-        "trimmed, lowercased, deduped"
+        parse_bank_identifier_hash(&[]),
+        Err(CanonError::BankIdHashLength(0))
     );
-    assert_eq!(with_bic.to_string(), "bic, dbc");
-    let v = &VECTORS[2]; // bic
-    let bytes =
-        canonical_with_policy(&with_bic, v.raw_bank, v.ccy, v.base, v.atto, v.dir, v.secs).unwrap();
-    assert_eq!(hex::encode(&bytes), v.canonical_hex);
+    assert_eq!(
+        parse_bank_identifier_hash(&[0u8; 33]),
+        Err(CanonError::BankIdHashLength(33))
+    );
+    // All-ones is above the BN254 modulus; so is the modulus itself.
+    assert_eq!(
+        parse_bank_identifier_hash(&[0xFF; BANK_ID_HASH_LEN]),
+        Err(CanonError::BankIdHashNotCanonical)
+    );
+    let modulus =
+        hex::decode("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001").unwrap();
+    assert_eq!(
+        parse_bank_identifier_hash(&modulus),
+        Err(CanonError::BankIdHashNotCanonical)
+    );
+    let mut below = modulus.clone();
+    below[31] = 0;
+    assert!(parse_bank_identifier_hash(&below).is_ok());
 }
 
-/// A misconfigured scheme list fails at construction (i.e. at node startup), not
-/// silently at the first transaction.
+/// The preimage layout, field by field.
 #[test]
-fn malformed_scheme_list_is_rejected() {
-    assert_eq!(
-        SchemePolicy::new(Vec::<String>::new()),
-        Err(SchemePolicyError::Empty)
-    );
-    assert_eq!(
-        SchemePolicy::new([" "]),
-        Err(SchemePolicyError::InvalidScheme(" ".to_string()))
-    );
-    // A pasted `{scheme}:{value}` or an inner space is a config typo, not a scheme.
-    assert_eq!(
-        SchemePolicy::new(["dbc:"]),
-        Err(SchemePolicyError::InvalidScheme("dbc:".to_string()))
-    );
-    assert_eq!(
-        SchemePolicy::new(["dbc", "a ba"]),
-        Err(SchemePolicyError::InvalidScheme("a ba".to_string()))
-    );
-}
-
-/// The scheme gate runs before normalization, so a structurally broken
-/// identifier still reports the structural fault (not "unsupported scheme").
-#[test]
-fn policy_path_keeps_structural_errors() {
-    let policy = SchemePolicy::default();
-    assert_eq!(
-        canonical_with_policy(&policy, "NWBKGB2L", 826, 1, 0, Direction::Debit, 1),
-        Err(CanonError::MissingScheme),
-    );
-    assert_eq!(
-        canonical_with_policy(&policy, "dbc:  ", 826, 1, 0, Direction::Debit, 1),
-        Err(CanonError::EmptyValue),
-    );
+fn canonical_layout_is_pinned() {
+    let bytes = canonical(&[0xAB; 32], 826, 12, 34, Direction::Credit, 56);
+    assert_eq!(bytes.len(), 9 + 1 + 32 + 2 + 8 + 8 + 1 + 8);
+    assert_eq!(&bytes[..9], b"PSO-FP-v2");
+    assert_eq!(bytes[9], 2, "spec_version");
+    assert_eq!(&bytes[10..42], &[0xAB; 32], "bank_identifier_hash");
+    assert_eq!(&bytes[42..44], &826u16.to_be_bytes());
+    assert_eq!(&bytes[44..52], &12u64.to_be_bytes());
+    assert_eq!(&bytes[52..60], &34u64.to_be_bytes());
+    assert_eq!(bytes[60], 2, "direction");
+    assert_eq!(&bytes[61..], &56u64.to_be_bytes());
 }
 
 /// Rejected inputs (spec-0002 §Rejected) take the exception path — never a
@@ -305,10 +338,8 @@ fn unfingerprintable_inputs_are_rejected() {
     ); // no scheme
     assert_eq!(normalize_bank_id(":value"), Err(CanonError::EmptyScheme));
     assert_eq!(normalize_bank_id("bic:   "), Err(CanonError::EmptyValue));
-    assert_eq!(
-        canonical("", 826, 1, 0, Direction::Debit, 1),
-        Err(CanonError::MissingScheme)
-    );
+    assert_eq!(bank_identifier_hash(""), Err(CanonError::MissingScheme));
+    assert_eq!(bank_identifier_hash("dbc:  "), Err(CanonError::EmptyValue));
 }
 
 /// Direction byte round-trips and rejects out-of-range values.
