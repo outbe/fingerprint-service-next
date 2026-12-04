@@ -28,7 +28,7 @@ import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
 // registration is what the service relies on.
 //
 // The signatures share the BDP's enclave signing domain — `"bdp-enclave-v1" ‖ tag ‖
-// body`, tag `0x16` for a claim page, `0x17` for a seal, `0x18` for an evaluate page and
+// body`, tag `0x1A` for a claim page, `0x17` for a seal, `0x18` for an evaluate page and
 // `0x19` for a fingerprint claim — so none can be mistaken for another, or for any other
 // statement the enclave key makes. This is the cross-repo contract agreed
 // with the BDP (`bank-data-provider`, `docs/rfc/0015-batch-seal.md`).
@@ -47,9 +47,17 @@ enum Direction {
 }
 
 message TransactionFingerprintData {
-  // Self-describing `{scheme}:{value}` bank identifier; the network accepts a
-  // configured scheme set (`fingerprint.financial_institution_id_schemes`, default `dbc` + `aba`).
-  string bank_identifier = 1;
+  // Field 1 was `bank_identifier`, the plaintext `{scheme}:{value}` identifier of spec v1.
+  // The service no longer sees which scheme or value a producer used, only its hash.
+  reserved 1;
+  reserved "bank_identifier";
+
+  // REQUIRED. The 32-byte blinded bank identifier: `fp_canonical::bank_identifier_hash` of
+  // the producer's normalized `{scheme}:{value}` identifier — BN254 Poseidon2, big-endian.
+  // Any scheme is accepted, including a provider's own institution id where no bank-issued
+  // identifier exists. Not exactly 32 bytes, or not a canonical field element ⇒
+  // `INVALID_ARGUMENT` for the page.
+  bytes bank_identifier_hash = 2;
 
   // Amount of transaction (non signed).
   net.pso.transaction_fingerprinting.common.v1.Money amount = 10;
@@ -101,16 +109,16 @@ message ComputeBatchFingerprintRequest {
   //
   // **Signed bytes (frozen — the producer must match bit-exactly):**
   //
-  //     "bdp-enclave-v1" ‖ 0x16 ‖ attester(20) ‖ loader_context(32) ‖ u32le(n)
+  //     "bdp-enclave-v1" ‖ 0x1A ‖ attester(20) ‖ loader_context(32) ‖ u32le(n)
   //       ‖ for each item, in request order:
-  //           lp(item_id) ‖ lp(bank_identifier) ‖ u32le(currency) ‖ u64le(units)
+  //           lp(item_id) ‖ lp(bank_identifier_hash) ‖ u32le(currency) ‖ u64le(units)
   //           ‖ u64le(atto) ‖ u64le(settlement_date) ‖ u8(direction)
   //
   // where `lp(x) = u32le(len(x)) ‖ x`, `currency` and `direction` are the proto enum
   // numbers, and an absent `transaction_data` or `amount` contributes its proto3 defaults
-  // (empty string, zero). The values are the request's own, exactly as sent — no
-  // bank-identifier normalisation and no scheme policy — so the producer never has to
-  // reproduce the service's canonicalisation to sign a page.
+  // (empty bytes, zero). The values are the request's own, exactly as sent — the hash
+  // unchecked — so the producer never has to reproduce the service's canonicalisation to
+  // sign a page. `0x16`, the spec-v1 page with a plaintext bank identifier, is retired.
   //
   // **Verified before the page is claimed.** The signature must verify under `enclave_pk`,
   // and `enclave_pk` must be an active L2 deployment of `attester` (see the file header). A

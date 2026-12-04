@@ -94,7 +94,7 @@ use pilota::{Bytes, FastStr};
 use tracing::{debug, info, warn};
 use volo_grpc::{Request, Response, Status};
 
-use fp_canonical::{Calendar, SchemePolicy};
+use fp_canonical::Calendar;
 use fp_core::epoch_entry::g1_to_eip2537;
 use fp_core::oprf::decode_points;
 use fp_core::{
@@ -120,7 +120,6 @@ use crate::oprf_backend::{OprfBackend, OprfBackendError};
 pub struct FingerprintService<B, D> {
     oprf: Arc<B>,
     dedup: Arc<D>,
-    schemes: Arc<SchemePolicy>,
     /// The deployment calendar (`dedup.genesis_secs` + `dedup.epoch_len_secs`) — the
     /// settlement-timestamp → key-epoch mapping.
     calendar: Calendar,
@@ -139,7 +138,6 @@ impl<B, D> Clone for FingerprintService<B, D> {
         Self {
             oprf: self.oprf.clone(),
             dedup: self.dedup.clone(),
-            schemes: self.schemes.clone(),
             calendar: self.calendar,
             enclaves: self.enclaves.clone(),
             authenticate: self.authenticate,
@@ -148,8 +146,7 @@ impl<B, D> Clone for FingerprintService<B, D> {
 }
 
 impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
-    /// Build the service over a committee backend + a dedup backend, accepting the
-    /// default financial-institution identifier schemes ([`SchemePolicy::default`]).
+    /// Build the service over a committee backend + a dedup backend.
     pub fn new(oprf: B, dedup: D) -> Self {
         Self::from_arc(Arc::new(oprf), dedup)
     }
@@ -161,7 +158,6 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
         Self {
             oprf,
             dedup: Arc::new(dedup),
-            schemes: Arc::new(SchemePolicy::default()),
             calendar: Calendar::production(0),
             enclaves: Arc::new(NoEnclaves),
             authenticate: true,
@@ -187,25 +183,12 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
         self
     }
 
-    /// Accept the given financial-institution identifier schemes instead of the default set — the
-    /// configured (`fingerprint.financial_institution_id_schemes`) policy. Must match every other node
-    /// on the network.
-    pub fn with_scheme_policy(mut self, schemes: SchemePolicy) -> Self {
-        self.schemes = Arc::new(schemes);
-        self
-    }
-
     /// Use the deployment calendar (`dedup.genesis_secs` + `dedup.epoch_len_secs`) —
     /// epochs are genesis-relative, so every node (and every client picking a `PK_e`)
     /// must use the same calendar.
     pub fn with_calendar(mut self, calendar: Calendar) -> Self {
         self.calendar = calendar;
         self
-    }
-
-    /// The accepted-scheme policy this service enforces.
-    pub fn scheme_policy(&self) -> &SchemePolicy {
-        &self.schemes
     }
 
     fn to_fingerprint(be: [u8; 32]) -> pb::Fingerprint {
@@ -454,7 +437,7 @@ fn page_item(item: &pb::compute_batch_fingerprint_request::Item) -> Result<PageI
     let direction = data.map_or(0, |d| d.direction.inner());
     Ok(PageItem {
         item_id: item.item_id.as_ref(),
-        bank_identifier: data.map_or("", |d| d.bank_identifier.as_ref()),
+        bank_identifier_hash: data.map_or(&[][..], |d| d.bank_identifier_hash.as_ref()),
         currency: u32::try_from(currency)
             .map_err(|_| FpError::InvalidArgument("currency out of range".into()))?,
         units: amount.map_or(0, |a| a.units),
@@ -595,9 +578,8 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
                 .as_ref()
                 .ok_or_else(|| invalid_argument("transaction_data missing"))?;
             let (epoch, preimage) = preimage_from(
-                &self.schemes,
                 &self.calendar,
-                data.bank_identifier.as_ref(),
+                data.bank_identifier_hash.as_ref(),
                 data.amount.as_ref(),
                 data.settlement_date,
                 data.direction.inner(),
@@ -1227,7 +1209,7 @@ mod tests {
         let amount = data.amount.as_ref().expect("test items carry an amount");
         PageItem {
             item_id: item.item_id.as_ref(),
-            bank_identifier: data.bank_identifier.as_ref(),
+            bank_identifier_hash: data.bank_identifier_hash.as_ref(),
             currency: amount.currency.inner() as u32,
             units: amount.units,
             atto: amount.atto,
@@ -1713,6 +1695,11 @@ mod tests {
         item_at(id, units, SECS_V1)
     }
 
+    /// The wire form of `raw`'s blinded bank identifier, as a producer sends it.
+    fn bank_hash(raw: &str) -> pilota::Bytes {
+        pilota::Bytes::copy_from_slice(&fp_canonical::bank_identifier_hash(raw).unwrap())
+    }
+
     /// An item settled at `settlement_date` (so in that instant's key epoch).
     fn item_at(
         id: &str,
@@ -1722,7 +1709,7 @@ mod tests {
         pb::compute_batch_fingerprint_request::Item {
             item_id: FastStr::new(id),
             transaction_data: Some(pb::TransactionFingerprintData {
-                bank_identifier: FastStr::new("dbc:GB:NWBK"),
+                bank_identifier_hash: bank_hash("dbc:GB:NWBK"),
                 amount: Some(common::Money {
                     currency: common::Currency::CURRENCY_GBP,
                     units,
@@ -2082,12 +2069,12 @@ mod tests {
                     .unwrap()
                     .units += 1
             }),
-            ("bank_identifier", |r| {
+            ("bank_identifier_hash", |r| {
                 r.transaction_batch[0]
                     .transaction_data
                     .as_mut()
                     .unwrap()
-                    .bank_identifier = FastStr::new("dbc:GB:BARC")
+                    .bank_identifier_hash = bank_hash("dbc:GB:BARC")
             }),
             ("item_id", |r| {
                 r.transaction_batch[0].item_id = FastStr::new("z")
@@ -3210,14 +3197,13 @@ mod tests {
     /// The canonical preimage of [`item`]`(_, units)`.
     fn preimage(units: u64) -> Vec<u8> {
         fp_canonical::canonical(
-            "dbc:GB:NWBK",
+            &fp_canonical::bank_identifier_hash("dbc:GB:NWBK").unwrap(),
             826,
             units,
             0,
             fp_canonical::Direction::Debit,
             SECS_V1,
         )
-        .unwrap()
     }
 
     // The load-bearing equivalence: a fingerprint the client computes through the blinded
@@ -3544,20 +3530,37 @@ mod tests {
         assert_eq!(resp.refusal, pb::EpochRefusal::EPOCH_REFUSAL_AHEAD);
     }
 
-    // The configured scheme policy and calendar reach the raw page: a policy that does not
-    // list the item's scheme refuses it, and a calendar whose genesis is one epoch later
-    // selects the previous key epoch (which this committee does not hold).
+    // A bank-identifier hash no producer can have computed — the wrong length, or not a
+    // canonical field element — refuses the page as not fingerprintable, after the signature
+    // over it has verified; nothing is claimed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_configured_scheme_policy_and_calendar_reach_the_raw_page() {
-        let page = || Request::new(honest_page(vec![item("a", 11)]));
+    async fn a_malformed_bank_identifier_hash_refuses_the_page() {
+        // The BN254 scalar modulus itself: 32 bytes, one past the largest element.
+        const MODULUS: [u8; 32] = [
+            0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29, 0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81,
+            0x58, 0x5d, 0x28, 0x33, 0xe8, 0x48, 0x79, 0xb9, 0x70, 0x91, 0x43, 0xe1, 0xf5, 0x93,
+            0xf0, 0x00, 0x00, 0x01,
+        ];
+        let modulus = pilota::Bytes::from_static(&MODULUS);
+        for bad in [pilota::Bytes::from_static(&[7; 31]), modulus] {
+            let mut it = item("a", 11);
+            it.transaction_data.as_mut().unwrap().bank_identifier_hash = bad;
+            let dedup = MockDedup::new([]);
+            let claimed = dedup.claimed.clone();
+            let status = claiming_service(dedup)
+                .compute_batch_fingerprint(Request::new(honest_page(vec![it])))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert!(claimed.lock().unwrap().is_empty());
+        }
+    }
 
-        let bic_only = claiming_service(MockDedup::new([]))
-            .with_scheme_policy(SchemePolicy::new(["bic"]).unwrap());
-        let status = bic_only
-            .compute_batch_fingerprint(page())
-            .await
-            .unwrap_err();
-        assert_eq!(status.code(), Code::InvalidArgument);
+    // The configured calendar reaches the raw page: a calendar whose genesis is one epoch
+    // later selects the previous key epoch (which this committee does not hold).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_configured_calendar_reaches_the_raw_page() {
+        let page = || Request::new(honest_page(vec![item("a", 11)]));
 
         let dedup = MockDedup::new([ClaimStatus::Claimed]);
         let claimed = dedup.claimed.clone();

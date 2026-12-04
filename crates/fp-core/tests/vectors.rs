@@ -15,9 +15,10 @@ use fp_core::{FpSuite, PsoFpV1};
 /// Frozen H1/H2 known-answer vectors (spec-0002): `(preimage-bytes hex,
 /// P=H1(bytes) compressed-G1, [k]P compressed-G1, F hex)`. These pin RFC-9380
 /// hash-to-G1 and the chain BN254 Poseidon2 against the external reference. The
-/// preimage bytes are the **live seconds-precision `canonical(tx)`** outputs
-/// (V1, V5 from the spec-0002 set — byte-exact conformance lives in
-/// `fp-canonical`); `[k]P` uses the spec-0002 doc-fixed `k`.
+/// preimage bytes are spec-**v1** `canonical(tx)` outputs (V1, V5 from the spec-0002
+/// set); `H1`/`H2` take any byte string, so they stay valid KATs of those strings now
+/// that the live preimage is v2 (byte-exact conformance lives in `fp-canonical`). `[k]P`
+/// uses the spec-0002 doc-fixed `k`.
 const VECTORS: &[(&str, &str, &str, &str)] = &[
     (
         "50534f2d46502d763101000b6462633a47423a4e57424b033a000000000000000c04b7ec32d7a20000010000000068d28bc0",
@@ -50,36 +51,34 @@ fn h1_matches_spec0002_p() {
     }
 }
 
-/// The live (seconds-precision) `canonical(tx)` reproduces the frozen V1 KAT
-/// preimage **byte-for-byte**, and `H1` of it compresses to the frozen `P` —
-/// tying the canonicalizer→core boundary to the spec-0002 KATs above. (The full
-/// V1–V5 byte conformance lives in `fp-canonical`; here we pin that the same
-/// bytes feed the frozen `P`/`F`.)
+/// The live `canonical(tx)` of the V1 transaction is the spec-v2 preimage `fp-canonical`
+/// pins — the blinded bank identifier in place of the plaintext one — and feeds the suite:
+/// `H1` of it finalizes to a field element. (The full byte conformance lives in
+/// `fp-canonical`; here we pin that the canonicalizer→core boundary carries the v2 bytes.)
 #[test]
-fn fp_canonical_preimage_matches_frozen_v1_kat() {
-    use fp_canonical::{canonical, Direction};
+fn fp_canonical_preimage_is_the_v2_vector() {
+    use fp_canonical::{bank_identifier_hash, canonical, Direction};
     // Exactly the V1 transaction (dbc:GB:NWBK, £12.34 debit, settling 2025-09-23).
     let pre = canonical(
-        "dbc:GB:NWBK",
+        &bank_identifier_hash("dbc:GB:NWBK").unwrap(),
         826,
         12,
         340_000_000_000_000_000,
         Direction::Debit,
         1_758_628_800,
-    )
-    .unwrap();
+    );
     assert_eq!(
         hex::encode(&pre),
+        "50534f2d46502d763202007aab269f59b84747f87ae43fce9d8cb253806e905de35d91ddc9e2308fdd62\
+         033a000000000000000c04b7ec32d7a20000010000000068d28bc0",
+        "live canonical(V1) != the fp-canonical v2 vector"
+    );
+    assert_ne!(
+        hex::encode(&pre),
         VECTORS[0].0,
-        "live canonical(V1) != frozen V1 preimage"
+        "a v2 preimage never equals the v1 one"
     );
     let p = PsoFpV1::h1(&pre);
-    assert_eq!(
-        hex::encode(PsoFpV1::compress(&p)),
-        VECTORS[0].1,
-        "H1(canonical(V1)) != frozen P"
-    );
-    // And it finalizes to a field element through the suite.
     assert!(PsoFpV1::finalize(&p).is_ok());
 }
 

@@ -27,7 +27,8 @@ pub struct Signer {
 /// One transaction, as its canonical preimage reads it (see [`canonical::canonical`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Transaction<'a> {
-    /// The scheme-prefixed financial-institution identifier, e.g. `dbc:GB:NWBK`.
+    /// The scheme-prefixed financial-institution identifier, e.g. `dbc:GB:NWBK`. Any scheme;
+    /// it enters the preimage only as its [`canonical::bank_identifier_hash`], computed here.
     pub bank_identifier: &'a str,
     /// ISO 4217 numeric currency code.
     pub currency: u16,
@@ -119,15 +120,16 @@ impl BlindedClient {
     ) -> Result<Vec<(u32, Result<[u8; 32], v2::EpochRefusal>)>, Status> {
         let mut by_epoch: BTreeMap<u32, (Vec<usize>, Vec<Vec<u8>>)> = BTreeMap::new();
         for (i, tx) in transactions.iter().enumerate() {
+            let bank_identifier_hash = canonical::bank_identifier_hash(tx.bank_identifier)
+                .map_err(|e| Status::invalid_argument(format!("transaction {i}: {e}")))?;
             let preimage = canonical::canonical(
-                tx.bank_identifier,
+                &bank_identifier_hash,
                 tx.currency,
                 tx.units,
                 tx.atto,
                 tx.direction,
                 tx.settlement_secs,
-            )
-            .map_err(|e| Status::invalid_argument(format!("transaction {i}: {e}")))?;
+            );
             let group = by_epoch
                 .entry(calendar.epoch_of(tx.settlement_secs))
                 .or_default();

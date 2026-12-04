@@ -4,23 +4,48 @@
 //! distinguishing one transaction from another for cross-SRA dedup
 //! (`spec-0001-canonical-transaction`). The fingerprint is
 //! `F = H2(canonical(tx), H1(canonical(tx))^{k_e})`; this crate produces
-//! `canonical(tx)` — the `H1` input. Beside it, [`enclave`] holds the bytes a BDP enclave
-//! signs for each request and the Ed25519 rule they are verified under.
+//! `canonical(tx)` — the `H1` input — and the [`bank_identifier_hash`] a producer puts in
+//! it. Beside them, [`enclave`] holds the bytes a BDP enclave signs for each request and
+//! the Ed25519 rule they are verified under.
 //!
 //! > ⚠️ **The single most fragile dependency in the system.** Every SRA,
 //! > aggregator, and attester MUST produce byte-identical `canonical(tx)` for the
 //! > same underlying bank transaction, or the same money is deduped twice. Any
 //! > change to the field set, order, normalization, or encoding is a **new spec
-//! > version** (`PSO-FP-v2`), never a mutation in place.
+//! > version**, never a mutation in place.
 //!
-//! ## Encoding (spec-0001 §6, v1)
+//! ## The bank identifier is blinded
+//!
+//! The service never sees a bank identifier, only its 32-byte hash: the producer
+//! normalizes its self-describing `{scheme}:{value}` identifier ([`normalize_bank_id`])
+//! and hashes it ([`bank_identifier_hash`]) before anything leaves it. Which scheme an
+//! identifier was written in is therefore invisible here, and the service accepts any:
+//! a routing number (`aba:…`), a domestic bank code (`dbc:…`), or a provider's own
+//! institution id where no bank-issued one exists (`plaid:…`).
+//!
+//! ```text
+//! bank_identifier_hash(raw) :=
+//!     id     = UTF-8 of normalize_bank_id(raw)
+//!     chunks = id in 31-byte pieces, the last zero-padded on the right
+//!     h      = Poseidon2_BN254( Fr(SHA-256("PSO-BANK-ID-v1")[0..31]),
+//!                               Fr(len(id)),
+//!                               Fr_be(chunk_1), …, Fr_be(chunk_k) )
+//!     → h as 32 bytes big-endian (a canonical field element, left zero-padded)
+//! ```
+//!
+//! `Poseidon2_BN254` is `pso-poseidon`'s `PoseidonHasher::hash` (the circuit framing; a
+//! final permutation always), and the tag is derived the way the dedup leaf's is: 31 bytes,
+//! so it is below the modulus without a reduction. A 31-byte chunk is below the modulus for
+//! the same reason, so no chunk is ever reduced. The hash is unkeyed: it hides the scheme
+//! from the service, not the value from anyone willing to hash every routing number.
+//!
+//! ## Encoding (spec-0001 §6, v2)
 //!
 //! ```text
 //! canonical(tx) :=
-//!     "PSO-FP-v1"           (9B ASCII DST)
-//!  || 0x01                  (u8 spec_version)
-//!  || u16(len(bank_id_norm)) BE
-//!  || bank_id_norm          (UTF-8)
+//!     "PSO-FP-v2"           (9B ASCII DST)
+//!  || 0x02                  (u8 spec_version)
+//!  || bank_identifier_hash  (32B, a canonical BN254 field element)
 //!  || u16(currency_iso_num) BE
 //!  || u64(base) BE
 //!  || u64(atto) BE
@@ -28,23 +53,35 @@
 //!  || u64(settlement_date)  BE, **Unix seconds** when the tx settled
 //! ```
 //!
+//! v1 carried the normalized identifier itself (`u16 len ‖ UTF-8`) and restricted it to a
+//! configured scheme set. v2 replaces both with the fixed-length hash, so a v1 and a v2
+//! preimage of the same transaction never coincide.
+//!
 //! The date is the raw **settlement instant in seconds** (not truncated to a
 //! day). The key epoch is derived separately from the same seconds, relative to
 //! the network's genesis instant (`⌊(secs − genesis_secs) / EPOCH_LEN_SECS⌋`,
 //! see [`epoch_of`]) and is **not** part of the preimage.
 
-use std::collections::BTreeSet;
-use std::fmt;
-
+use ark_bn254::Fr;
+use ark_ff::{BigInteger, PrimeField};
+use pso_poseidon::{Poseidon2, PoseidonHasher};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub mod enclave;
 
 /// Domain-separation tag prefixing every preimage (distinct from the `H1`
 /// hash-to-curve DST). ASCII, no terminator.
-pub const DST: &[u8] = b"PSO-FP-v1";
-/// Preimage layout version. Bumping this is a new spec (`PSO-FP-v2`).
-pub const SPEC_VERSION: u8 = 1;
+pub const DST: &[u8] = b"PSO-FP-v2";
+/// Preimage layout version. Bumping this is a new spec (`PSO-FP-v3`).
+pub const SPEC_VERSION: u8 = 2;
+/// Preimage of the bank-identifier hash's domain tag (see [`bank_identifier_hash`]).
+pub const BANK_ID_DST: &[u8] = b"PSO-BANK-ID-v1";
+/// Length of a [`bank_identifier_hash`]: one BN254 field element, big-endian.
+pub const BANK_ID_HASH_LEN: usize = 32;
+/// Bytes of the normalized identifier absorbed per field element: 31, so every chunk is
+/// below the modulus whatever its bytes are.
+const BANK_ID_CHUNK: usize = 31;
 /// Canonical epoch length in days (`L`, spec-0001 §5) — the **single** cross-repo home of
 /// this constant: `fp_state`'s window/directory arithmetic derives from it (no local twin),
 /// pinned by fp-state's `expiry_agrees_with_the_directorys_canonical_window` cross-check.
@@ -104,9 +141,6 @@ impl Calendar {
         (self.day_of(settlement_secs) / EPOCH_LEN_DAYS as u64) as u32
     }
 }
-/// The financial-institution identifier schemes accepted when a deployment configures none:
-/// `dbc` + `aba` (see [`SchemePolicy`]).
-pub const DEFAULT_SCHEMES: &[&str] = &["dbc", "aba"];
 
 /// The raw debit/credit signal (spec-0001 §4.3), one byte in the preimage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,99 +187,16 @@ pub enum CanonError {
     /// Empty value after normalization (e.g. blank or whitespace-only).
     #[error("bank_identifier value is empty after normalization")]
     EmptyValue,
-    /// Scheme is outside the deployment's accepted set ([`SchemePolicy`]).
-    #[error("bank_identifier uses an unsupported scheme '{0}'")]
-    UnsupportedScheme(String),
-    /// Normalized identifier exceeds the `u16` length prefix (cannot happen for
-    /// real identifiers; guarded for totality).
-    #[error("normalized bank_identifier is too long ({0} bytes)")]
-    BankIdTooLong(usize),
+    /// A bank-identifier hash that is not [`BANK_ID_HASH_LEN`] bytes long.
+    #[error("bank_identifier_hash is {0} bytes, expected 32")]
+    BankIdHashLength(usize),
+    /// A bank-identifier hash that is not a canonical field element (`≥` the modulus), so
+    /// no [`bank_identifier_hash`] can have produced it.
+    #[error("bank_identifier_hash is not a canonical field element")]
+    BankIdHashNotCanonical,
     /// Direction byte outside `{0,1,2}`.
     #[error("invalid direction byte {0}")]
     InvalidDirection(u8),
-}
-
-/// Why a configured scheme set cannot be used. A **startup/config** fault (the
-/// operator's list is malformed), distinct from [`CanonError`], which is a
-/// per-transaction "not fingerprintable" verdict.
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum SchemePolicyError {
-    /// The configured list is empty — no identifier could ever be fingerprinted.
-    #[error("no financial-institution identifier schemes configured (at least one is required)")]
-    Empty,
-    /// A list entry is not a bare scheme token (e.g. `"dbc:"`, `"db c"`, `""`).
-    #[error("invalid financial-institution identifier scheme {0:?} (expected a bare alphanumeric token, e.g. \"dbc\")")]
-    InvalidScheme(String),
-}
-
-/// The set of financial-institution identifier schemes a deployment accepts as **fingerprintable**
-/// (spec-0001 §7 #2). An identifier under any other scheme takes the exception
-/// path — restricting the set, not normalization alone, is what eliminates the
-/// cross-SRA "same bank, different scheme" hazard: the narrower the set, the
-/// fewer ways one bank can be spelled.
-///
-/// > ⚠️ **Network-wide, not per-node.** The accepted set gates what enters
-/// > `canonical(tx)`, so every SRA, aggregator, and attester on a network MUST be
-/// > configured with the **same** set. Two nodes disagreeing does not fail
-/// > loudly — it silently puts the same bank in different dedup buckets.
-///
-/// Schemes are stored trimmed + lowercased, matching [`scheme_of`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SchemePolicy(BTreeSet<String>);
-
-impl SchemePolicy {
-    /// Build a policy from configured scheme names (trimmed + lowercased,
-    /// duplicates collapsed). Rejects an empty set and any entry that is not a
-    /// bare alphanumeric token, so a mistyped config fails at startup rather
-    /// than silently rejecting every transaction.
-    pub fn new<I, S>(schemes: I) -> Result<Self, SchemePolicyError>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut set = BTreeSet::new();
-        for raw in schemes {
-            let scheme = raw.as_ref().trim().to_ascii_lowercase();
-            if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric()) {
-                return Err(SchemePolicyError::InvalidScheme(raw.as_ref().to_string()));
-            }
-            set.insert(scheme);
-        }
-        if set.is_empty() {
-            return Err(SchemePolicyError::Empty);
-        }
-        Ok(Self(set))
-    }
-
-    /// Whether `scheme` (already normalized, as [`scheme_of`] returns) is accepted.
-    pub fn accepts(&self, scheme: &str) -> bool {
-        self.0.contains(scheme)
-    }
-
-    /// The accepted schemes in sorted order (for logging / diagnostics).
-    pub fn schemes(&self) -> impl ExactSizeIterator<Item = &str> {
-        self.0.iter().map(String::as_str)
-    }
-}
-
-impl Default for SchemePolicy {
-    /// [`DEFAULT_SCHEMES`] — `aba` + `dbc`.
-    fn default() -> Self {
-        Self::new(DEFAULT_SCHEMES).expect("DEFAULT_SCHEMES is a valid policy")
-    }
-}
-
-impl fmt::Display for SchemePolicy {
-    /// Comma-separated accepted schemes, e.g. `aba, dbc`.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, scheme) in self.schemes().enumerate() {
-            if i > 0 {
-                f.write_str(", ")?;
-            }
-            f.write_str(scheme)?;
-        }
-        Ok(())
-    }
 }
 
 /// Normalize a self-describing `{scheme}:{value}` bank identifier (spec-0001
@@ -254,6 +205,9 @@ impl fmt::Display for SchemePolicy {
 /// uppercased + spaces stripped + 11→8 `XXX`-branch drop; `dbc`/`infsc`
 /// uppercased; every numeric scheme kept verbatim (spaces stripped, leading
 /// zeros and case preserved). Mirrors the spec-0002 reference generator exactly.
+///
+/// The first step of [`bank_identifier_hash`]: producers normalize, then hash; the
+/// service never normalizes anything.
 pub fn normalize_bank_id(raw: &str) -> Result<String, CanonError> {
     let raw = raw.trim();
     let (scheme, value) = raw.split_once(':').ok_or(CanonError::MissingScheme)?;
@@ -281,76 +235,80 @@ pub fn normalize_bank_id(raw: &str) -> Result<String, CanonError> {
     Ok(format!("{scheme}:{value}"))
 }
 
-/// The (lowercased, trimmed) scheme of a `{scheme}:{value}` identifier — the
-/// text before the first colon. Used to enforce the accepted-scheme set.
-pub fn scheme_of(raw: &str) -> Result<String, CanonError> {
-    let (scheme, _) = raw
-        .trim()
-        .split_once(':')
-        .ok_or(CanonError::MissingScheme)?;
-    let scheme = scheme.trim().to_ascii_lowercase();
-    if scheme.is_empty() {
-        return Err(CanonError::EmptyScheme);
+/// The 32-byte blinded form of a self-describing `{scheme}:{value}` bank identifier — the
+/// only form of it the service ever sees (layout in the crate docs). Normalizes `raw` first
+/// ([`normalize_bank_id`]), so every spelling one normalization merges hashes alike.
+///
+/// Fails only where normalization does: an identifier without a scheme or a value is not
+/// fingerprintable.
+pub fn bank_identifier_hash(raw: &str) -> Result<[u8; BANK_ID_HASH_LEN], CanonError> {
+    let id = normalize_bank_id(raw)?;
+    let id = id.as_bytes();
+    let mut inputs = Vec::with_capacity(2 + id.len().div_ceil(BANK_ID_CHUNK));
+    inputs.push(bank_id_domain_tag());
+    inputs.push(Fr::from(id.len() as u64));
+    for chunk in id.chunks(BANK_ID_CHUNK) {
+        let mut padded = [0u8; BANK_ID_CHUNK];
+        padded[..chunk.len()].copy_from_slice(chunk);
+        inputs.push(Fr::from_be_bytes_mod_order(&padded));
     }
-    Ok(scheme)
+    let hash = Poseidon2::new()
+        .hash(&inputs)
+        // The Poseidon2 sponge is total: `Result` exists only for the trait's other hasher.
+        .expect("poseidon2 hashes any number of field elements");
+    Ok(fr_to_be32(&hash))
 }
 
-/// Build the `canonical(tx)` preimage bytes (spec-0001 §6). `currency_iso_num`
-/// is the ISO-4217 **numeric** code (e.g. GBP=826), `base`/`atto` the `Money`
-/// integers (`atto < 1e18`), `settlement_secs` the settlement instant as **Unix
-/// seconds** (full precision — not truncated to a day). The bank identifier is
-/// normalized internally.
+/// Read a bank-identifier hash as a request carries it: exactly [`BANK_ID_HASH_LEN`]
+/// bytes, and a canonical field element — anything else no [`bank_identifier_hash`] can
+/// have produced, and two encodings of one element would split one bank across two
+/// fingerprints.
+pub fn parse_bank_identifier_hash(bytes: &[u8]) -> Result<[u8; BANK_ID_HASH_LEN], CanonError> {
+    let hash: [u8; BANK_ID_HASH_LEN] = bytes
+        .try_into()
+        .map_err(|_| CanonError::BankIdHashLength(bytes.len()))?;
+    if fr_to_be32(&Fr::from_be_bytes_mod_order(&hash)) != hash {
+        return Err(CanonError::BankIdHashNotCanonical);
+    }
+    Ok(hash)
+}
+
+/// `Fr(SHA-256(BANK_ID_DST)[0..31])` — the fixed first input of every bank-identifier hash.
+fn bank_id_domain_tag() -> Fr {
+    Fr::from_be_bytes_mod_order(&Sha256::digest(BANK_ID_DST)[0..31])
+}
+
+/// A field element as 32 bytes big-endian, left zero-padded.
+fn fr_to_be32(f: &Fr) -> [u8; 32] {
+    let be = f.into_bigint().to_bytes_be();
+    let mut out = [0u8; 32];
+    out[32 - be.len()..].copy_from_slice(&be);
+    out
+}
+
+/// Build the `canonical(tx)` preimage bytes (spec-0001 §6, v2). `bank_identifier_hash` is
+/// the producer's [`bank_identifier_hash`] (checked with [`parse_bank_identifier_hash`]
+/// where it arrives off the wire), `currency_iso_num` the ISO-4217 **numeric** code (e.g.
+/// GBP=826), `base`/`atto` the `Money` integers (`atto < 1e18`), `settlement_secs` the
+/// settlement instant as **Unix seconds** (full precision — not truncated to a day).
 pub fn canonical(
-    bank_identifier: &str,
+    bank_identifier_hash: &[u8; BANK_ID_HASH_LEN],
     currency_iso_num: u16,
     base: u64,
     atto: u64,
     direction: Direction,
     settlement_secs: u64,
-) -> Result<Vec<u8>, CanonError> {
-    let bid = normalize_bank_id(bank_identifier)?;
-    let bid = bid.as_bytes();
-    let len = u16::try_from(bid.len()).map_err(|_| CanonError::BankIdTooLong(bid.len()))?;
-
-    let mut out = Vec::with_capacity(DST.len() + 30 + bid.len());
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DST.len() + 1 + BANK_ID_HASH_LEN + 27);
     out.extend_from_slice(DST);
     out.push(SPEC_VERSION);
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(bid);
+    out.extend_from_slice(bank_identifier_hash);
     out.extend_from_slice(&currency_iso_num.to_be_bytes());
     out.extend_from_slice(&base.to_be_bytes());
     out.extend_from_slice(&atto.to_be_bytes());
     out.push(direction.as_u8());
     out.extend_from_slice(&settlement_secs.to_be_bytes());
-    Ok(out)
-}
-
-/// Like [`canonical`] but enforces the deployment's [`SchemePolicy`]: an
-/// identifier under any non-accepted scheme is rejected as not fingerprintable
-/// (spec-0001 §7 #2). This is what the production service uses; the unrestricted
-/// [`canonical`] remains for conformance against the full spec-0002 vector set
-/// (which exercises every scheme's normalization).
-pub fn canonical_with_policy(
-    policy: &SchemePolicy,
-    bank_identifier: &str,
-    currency_iso_num: u16,
-    base: u64,
-    atto: u64,
-    direction: Direction,
-    settlement_secs: u64,
-) -> Result<Vec<u8>, CanonError> {
-    let scheme = scheme_of(bank_identifier)?;
-    if !policy.accepts(&scheme) {
-        return Err(CanonError::UnsupportedScheme(scheme));
-    }
-    canonical(
-        bank_identifier,
-        currency_iso_num,
-        base,
-        atto,
-        direction,
-        settlement_secs,
-    )
+    out
 }
 
 /// The key epoch for a settlement instant (spec-0001 §5):

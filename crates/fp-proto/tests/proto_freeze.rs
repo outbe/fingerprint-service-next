@@ -190,9 +190,18 @@ const FROZEN: &[(&str, &str)] = &[
     //     fingerprints the client computed), with `EpochRefusal` and their request/response
     //     messages. Signed under enclave-domain tags `0x18` and `0x19`. Additive.
     //   * `fingerprint.v1` is removed; the header no longer describes v2 relative to it.
+    //
+    // Re-pinned (10), 2026-12-04: the blinded bank identifier (spec v2). A hard cutover with
+    // the BDP.
+    //   * `TransactionFingerprintData.bank_identifier` (1) REMOVED and reserved (number and
+    //     name); NEW `bank_identifier_hash` (2), the 32-byte `fp_canonical::bank_identifier_hash`
+    //     of the producer's normalized identifier. The service accepts any scheme and never
+    //     sees which one.
+    //   * `page_sig` is over enclave-domain tag `0x1A` with `lp(bank_identifier_hash)` where
+    //     `lp(bank_identifier)` was; tag `0x16` is retired.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "37184f3da5eaa512022ac178748fa425952fa362af77ceb95a4ba244f4b5bcc0",
+        "5ed7daaa9337ea886595fb62a99e2ed9578fb6e4b5c3c0c5fe8556dc3667ff0a",
     ),
 ];
 

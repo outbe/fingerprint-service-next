@@ -57,7 +57,6 @@ for i in 0 1 2 3; do
 node        { seed = 7, size = 4, index = $i, base_port = 18100 }
 committee   { combine_timeout_ms = 8000 }
 dedup       { enabled = true, genesis_secs = 1758628800, block_interval_secs = 1 }
-fingerprint { financial_institution_id_schemes = ["dbc", "aba"] }
 enclaves    { authenticate = false }
 grpc        { listen = "127.0.0.1:1800$i" }
 log         { level = "info" }
@@ -127,7 +126,6 @@ is a startup error, never a silently defaulted one.
 | `mesh` | **mesh mode**: `listen`, `private_key_file`, `committee_peers`, `profile`, `allow_private_ips`, `bypass_ip_check` — declared identities and addresses, for a committee spread across hosts |
 | `committee` | `combine_timeout_ms`, DKG/reshare phase and agreement deadlines (no mesh-warmup knob: gen-0 boot DKGs are height-anchored, fail-safe keyring-driver rounds) |
 | `dedup` | `enabled`, `genesis_secs`, `block_interval_secs`, `blocks_per_epoch`, `reshare_interval_blocks` (`0` disables proactive resharing), `rollover_lead_days` (days of DKG lead before each new week opens; default `2`, `0` = **kill switch** back to single-epoch behavior), `active_generations` |
-| `fingerprint` | `financial_institution_id_schemes` — the accepted `{scheme}:{value}` identifier schemes, default `["dbc", "aba"]` |
 | `enclaves` | `authenticate` (true) — `false` switches the evaluation, claim and seal check off entirely, dev only, and is rejected next to `l2 { }` |
 | `l2` | `rpc_url` (required when present), `enclave_registry` (the PSO L2 predeploy), `cache_secs` (5), `max_stale_secs` (600), `boot_wait_secs` (30) — the enclave check's read of the co-located L2 node. **Presence selects it**; without it an authenticating node accepts no claim or seal |
 | `grpc` | `listen` |
@@ -142,11 +140,11 @@ is a deterministic function of it. With it, each host holds one key
 span hosts. Mixing the two is a hard startup error naming the offending key,
 not a silently ignored leftover.
 
-Whichever mode, every node must agree on `epoch` and on
-`financial_institution_id_schemes` (it gates what enters the canonical preimage,
-so a mismatch splits one institution across dedup buckets instead of failing
-loudly), plus — in mesh mode — a byte-identical `committee_peers` block, whose
-text each host stringifies into the generation-0 directory.
+Whichever mode, every node must agree on `epoch`, plus — in mesh mode — a
+byte-identical `committee_peers` block, whose text each host stringifies into the
+generation-0 directory. The retired `fingerprint { }` section (the accepted-scheme
+list) is a load error: the service sees only blinded bank identifiers, under any
+scheme.
 
 **Who may claim and seal.** Both writes on the v2 surface — a claim page and a
 seal — are signed by a bank-data-provider enclave with its Ed25519 key. The node
@@ -178,7 +176,7 @@ replicates carries the attester the admitting node established.
 | Crate | Role |
 |---|---|
 | `fp-core` | The crypto suite: threshold VOPRF over BLS12-381 (blinded points in G1, keys in G2, pairing verify), `F` as a BN254 scalar, ed25519 identities, the `n >= 3f+1` fault model |
-| `fp-canonical` | The deterministic canonical preimage — the exact bytes hashed to the curve, plus the accepted-scheme policy |
+| `fp-canonical` | The deterministic canonical preimage — the exact bytes hashed to the curve — and the bank-identifier hash producers put in it |
 | `fp-node` | The `Evaluate` role: holds a per-epoch, per-generation share and returns shards for blinded points |
 | `fp-state` | The replicated state machines the log applies into: committee/directory/DKG management, the disk-resident dedup claim and seal store, and the unified state composing both |
 | `fp-consensus` | The always-on unified log: Simplex plus marshal, the DKG-agreement seam, and the proactive-reshare driver |
@@ -293,8 +291,9 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   no restart and no config change.
 - **Day-derived epoch lifecycle.** An epoch's pending, live, and expired status
   follows from consensus height, and expired dedup buckets are destroyed.
-- **Configurable accepted schemes.** Which financial-institution identifier
-  schemes are fingerprintable is deployment config, validated at startup.
+- **Blinded bank identifiers.** A producer sends the 32-byte Poseidon2 hash of
+  its normalized `{scheme}:{value}` identifier, never the identifier: the
+  service accepts any scheme and cannot tell which one was used.
 - **Disk-resident dedup store.** Write-once, bounded-RAM storage with a
   per-bucket negative cache, so the claim set is not held in memory.
 

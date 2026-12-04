@@ -23,9 +23,9 @@
 //! ```text
 //! message = "bdp-enclave-v1" ‖ tag(1) ‖ body
 //!
-//! TAG_CLAIM_PAGE   0x16  body = attester(20) ‖ loader_context(32) ‖ u32le(n)
+//! TAG_CLAIM_PAGE   0x1A  body = attester(20) ‖ loader_context(32) ‖ u32le(n)
 //!                               ‖ for each item, in request order:
-//!                                   lp(item_id) ‖ lp(bank_identifier) ‖ u32le(currency)
+//!                                   lp(item_id) ‖ lp(bank_identifier_hash) ‖ u32le(currency)
 //!                                   ‖ u64le(units) ‖ u64le(atto) ‖ u64le(settlement_date)
 //!                                   ‖ u8(direction)
 //! TAG_SEAL_REQUEST 0x17  body = attester(20) ‖ loader_context(32) ‖ seal_id(32)
@@ -38,6 +38,9 @@
 //!
 //! lp(x) = u32le(len(x)) ‖ x
 //! ```
+//!
+//! `0x16` was the claim page of spec v1, which carried the plaintext `{scheme}:{value}` bank
+//! identifier. It is retired, never reused: a v1 page signature cannot verify as a v2 page.
 //!
 //! Sharing the domain is deliberate: the enclave signs other statements with the same key
 //! (`0x11` sync change … `0x15` attester binding), and one tag space is what guarantees none
@@ -52,12 +55,13 @@
 //!
 //! ## Why a claim page signs raw values
 //!
-//! The page body carries each item's fields **exactly as sent** — the bank identifier before
-//! normalisation, the currency and direction as their proto enum numbers, absent sub-messages
-//! as their proto3 defaults. The FS rebuilds it from the decoded request before it
-//! canonicalises anything. Signing `fp_canonical::canonical(tx)` instead would make every
-//! producer re-implement this service's normalisation and scheme policy, and any later change
-//! to either would refuse every page.
+//! The page body carries each item's fields **exactly as sent** — the bank-identifier hash's
+//! bytes before they are checked, the currency and direction as their proto enum numbers,
+//! absent sub-messages as their proto3 defaults. The FS rebuilds it from the decoded request
+//! before it canonicalises anything, so a malformed hash is still covered by the signature
+//! and refused as a field, never as a signature. Signing `fp_canonical::canonical(tx)`
+//! instead would make every producer re-implement this service's encoding, and any later
+//! change to it would refuse every page.
 //!
 //! ## Verification
 //!
@@ -72,8 +76,9 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 /// The enclave signing domain, shared with every other statement the BDP enclave key makes.
 pub const ENCLAVE_DOMAIN: &[u8] = b"bdp-enclave-v1";
 
-/// Tag of a claim-page signature (`ComputeBatchFingerprintRequest.page_sig`).
-pub const TAG_CLAIM_PAGE: u8 = 0x16;
+/// Tag of a claim-page signature (`ComputeBatchFingerprintRequest.page_sig`). `0x16`, the
+/// spec-v1 page with a plaintext bank identifier, is retired.
+pub const TAG_CLAIM_PAGE: u8 = 0x1A;
 
 /// Tag of a seal-request signature (`SealBatchRequest.enclave_sig`).
 pub const TAG_SEAL_REQUEST: u8 = 0x17;
@@ -117,8 +122,8 @@ pub enum EnclaveSigError {
 pub struct PageItem<'a> {
     /// The item's caller-chosen id.
     pub item_id: &'a str,
-    /// The `{scheme}:{value}` bank identifier, verbatim.
-    pub bank_identifier: &'a str,
+    /// The bank-identifier hash, verbatim (unchecked: any length, any value).
+    pub bank_identifier_hash: &'a [u8],
     /// The `Currency` enum number.
     pub currency: u32,
     /// `Money.units`.
@@ -170,7 +175,7 @@ pub fn claim_page_message<'a>(
     out.extend_from_slice(&count.to_le_bytes());
     for item in items {
         put_lp(&mut out, item.item_id.as_bytes());
-        put_lp(&mut out, item.bank_identifier.as_bytes());
+        put_lp(&mut out, item.bank_identifier_hash);
         out.extend_from_slice(&item.currency.to_le_bytes());
         out.extend_from_slice(&item.units.to_le_bytes());
         out.extend_from_slice(&item.atto.to_le_bytes());
@@ -310,7 +315,7 @@ mod tests {
         [
             PageItem {
                 item_id: "item-1",
-                bank_identifier: "dbc:GB:BARC20000",
+                bank_identifier_hash: &[0x1B; 32],
                 currency: 826,
                 units: 12,
                 atto: 500_000_000_000_000_000,
@@ -319,7 +324,7 @@ mod tests {
             },
             PageItem {
                 item_id: "item-2",
-                bank_identifier: "aba:021000021",
+                bank_identifier_hash: &[0x2B; 32],
                 currency: 840,
                 units: 7,
                 atto: 0,
@@ -387,17 +392,18 @@ mod tests {
     #[test]
     fn claim_page_message_equals_the_cross_repo_vector() {
         let msg = pinned_page();
-        assert_eq!(msg.len(), 186);
+        assert_eq!(msg.len(), 221);
         assert_eq!(
             hex::encode(&msg),
-            "6264702d656e636c6176652d763116\
+            "6264702d656e636c6176652d76311a\
              a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7\
              c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7\
              02000000\
-             060000006974656d2d31100000006462633a47423a4241524332303030303a03\
-             00000c000000000000000000b2d3595bf0060078e76800000000010600000069\
-             74656d2d320d0000006162613a30323130303030323148030000070000000000\
-             0000000000000000000080c9e8680000000002"
+             060000006974656d2d31200000001b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b\
+             1b1b1b1b1b1b1b1b1b1b1b1b1b1b3a0300000c000000000000000000b2d3595b\
+             f0060078e7680000000001060000006974656d2d32200000002b2b2b2b2b2b2b\
+             2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b48030000070000\
+             0000000000000000000000000080c9e8680000000002"
                 .replace(['\n', ' '], "")
         );
     }
@@ -407,7 +413,7 @@ mod tests {
     fn claim_page_message_layout_is_pinned() {
         let msg = pinned_page();
         assert_eq!(&msg[..14], b"bdp-enclave-v1");
-        assert_eq!(msg[14], 0x16, "tag");
+        assert_eq!(msg[14], 0x1A, "tag");
         assert_eq!(&msg[15..35], &ATTESTER, "attester");
         assert_eq!(&msg[35..67], &CTX, "loader_context");
         assert_eq!(&msg[67..71], &2u32.to_le_bytes(), "u32le item count");
@@ -491,8 +497,8 @@ mod tests {
         type Edit = fn(&mut PageItem<'static>);
         let edits: [(&str, Edit); 7] = [
             ("item_id", |i| i.item_id = "item-9"),
-            ("bank_identifier", |i| {
-                i.bank_identifier = "dbc:GB:BARC20001"
+            ("bank_identifier_hash", |i| {
+                i.bank_identifier_hash = &[0x1C; 32]
             }),
             ("currency", |i| i.currency = 978),
             ("units", |i| i.units += 1),
@@ -533,12 +539,14 @@ mod tests {
     }
 
     /// The length prefixes are what keep the strings unambiguous: moving a byte from the id to
-    /// the bank identifier must change the message.
+    /// the bank-identifier hash must change the message.
     #[test]
     fn page_strings_are_length_prefixed() {
+        let mut shifted_hash = [0x1B; 33];
+        shifted_hash[0] = b'1';
         let mut shifted = pinned_items();
         shifted[0].item_id = "item-";
-        shifted[0].bank_identifier = "1dbc:GB:BARC20000";
+        shifted[0].bank_identifier_hash = &shifted_hash;
         assert_ne!(
             pinned_page(),
             claim_page_message(&ATTESTER, &CTX, shifted.into_iter())

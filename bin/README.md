@@ -49,7 +49,7 @@ node-full  node1.conf   # node.index = 1 … one process per index in 0..size
 cli compute 127.0.0.1:53000 100
 ```
 
-Key config groups: `node { seed, size, index, base_port }` (one identity per host: node `i` binds `base_port + i`; port budget `n`), `committee { combine_timeout_ms, ... }`, `dedup { enabled, genesis_secs, block_interval_secs, … }`, `fingerprint { financial_institution_id_schemes }` (accepted `{scheme}:{value}` financial-institution identifier schemes, default `["dbc", "aba"]` — must match across the network), `grpc { listen }`, and `log { level }` (`RUST_LOG` overrides).
+Key config groups: `node { seed, size, index, base_port }` (one identity per host: node `i` binds `base_port + i`; port budget `n`), `committee { combine_timeout_ms, ... }`, `dedup { enabled, genesis_secs, block_interval_secs, … }`, `grpc { listen }`, and `log { level }` (`RUST_LOG` overrides).
 
 That seed derivation puts every host on loopback, so it is a **single-box devnet default** — and only that. The `seed` is a `u64` in plaintext in every node's config from which *every* node's private key is a deterministic function, so anyone who can read one config file can impersonate any committee member; the space it is drawn from is small enough that a search recovers the committee from a single published public key. Upstream documents its analogous `Signer::from_seed` in the same terms — *"This function is insecure and should only be used for examples and testing."* **Seed mode is never a security boundary.**
 

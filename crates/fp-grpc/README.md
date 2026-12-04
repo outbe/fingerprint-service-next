@@ -61,7 +61,7 @@ Package `net.pso.transaction_fingerprinting.fingerprint.v2`
 `ComputeBatchFingerprint` and `SealBatch` each carry `attester` (20 bytes), `enclave_pk`
 (32 bytes) and the BDP enclave's 64-byte Ed25519 signature over
 `"bdp-enclave-v1" ‖ tag ‖ body` — `page_sig` under tag `0x18` on an evaluate page,
-`claim_sig` under `0x19` on a fingerprint claim, `page_sig` under `0x16` on a raw page,
+`claim_sig` under `0x19` on a fingerprint claim, `page_sig` under `0x1A` on a raw page,
 `enclave_sig` under `0x17` on a seal. The signature must verify under `enclave_pk`, and that
 key must be an active deployment of `attester` in the `EnclaveRegistry`, before anything is
 evaluated or submitted to consensus: a failure is `PERMISSION_DENIED`
@@ -75,9 +75,9 @@ full names, `net.pso.transaction_fingerprinting.fingerprint.v2.FingerprintServic
 
 Message shapes at a glance:
 
-- `TransactionFingerprintData` = `bank_identifier` (self-describing `{scheme}:{value}`, an
-  accepted scheme only — `dbc` + `aba` by default, see `fingerprint.financial_institution_id_schemes`, e.g.
-  `dbc:GB:NWBK`) · `Money amount` (`Currency` ISO-4217 +
+- `TransactionFingerprintData` = `bank_identifier_hash` (32 bytes: the producer's
+  `fp_canonical::bank_identifier_hash` of its normalized `{scheme}:{value}` identifier, under any
+  scheme; not 32 bytes or not a canonical field element ⇒ `INVALID_ARGUMENT`) · `Money amount` (`Currency` ISO-4217 +
   `units` + `atto` 10⁻¹⁸) · `settlement_date` (UTC **Unix seconds**; `0` ⇒ pending/unset) ·
   `direction` (`DEBIT` / `CREDIT`).
 - `Fingerprint` = `fingerprint` (32-byte BE field element `F`) + `compact_fingerprint`
@@ -128,8 +128,8 @@ The generated wire code lives under `src/net/**` and is not documented here.
 ## Design notes
 
 - **compute → claim pipeline (the raw page).** `preimage_from` derives the key epoch from the
-  settlement seconds (`Calendar::epoch_of`, genesis-relative — the service carries the deployment calendar via `with_calendar`) and builds `canonical_with_policy(...)` under the service's
-  configured `SchemePolicy` (`FingerprintService::with_scheme_policy`). The batch
+  settlement seconds (`Calendar::epoch_of`, genesis-relative — the service carries the deployment calendar via `with_calendar`), checks
+  the bank-identifier hash (`parse_bank_identifier_hash`) and builds `canonical(...)`. The batch
   handler groups items into a `BTreeMap<epoch, …>` so each epoch is exactly one committee
   fan-out round; it then claims that epoch's `F`s and maps each `F` back to its item.
 - **The amount is part of the preimage.** Currency + `units` + `atto` and the `direction`
@@ -145,7 +145,7 @@ The generated wire code lives under `src/net/**` and is not documented here.
 ## Dependencies & consumers
 
 - **Depends on:** type crates only (plan §3.5) — `fp-proto` (the generated bindings), `fp-core` (`PsoFpV1` suite, `fr_to_be32`,
-  group types), `fp-canonical` (`canonical_with_policy` / `SchemePolicy` / `epoch_of` /
+  group types), `fp-canonical` (`canonical` / `parse_bank_identifier_hash` / `epoch_of` /
   `Direction`), `fp-types` (dedup vocabulary: `ClaimEntry` / `ClaimStatus` /
   `LoaderContext` / `SealHandle` / `SealRecord`), `ark-bn254` (`Fr`),
   `volo` / `volo-grpc` / `pilota` (transport), `bs58`, `thiserror`. Dev-only: `fp-state` (`LocalCommittee` test DKG), `fp-node` (`FpNode`, for the

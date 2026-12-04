@@ -14,8 +14,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use pilota::FastStr;
-
 use fp_grpc::net::pso::transaction_fingerprinting::common::v1 as pbc;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::{
@@ -60,7 +58,7 @@ pub fn signed_page(
         let amount = data.amount.as_ref().expect("e2e items carry an amount");
         fp_core::PageItem {
             item_id: item.item_id.as_ref(),
-            bank_identifier: data.bank_identifier.as_ref(),
+            bank_identifier_hash: data.bank_identifier_hash.as_ref(),
             currency: amount.currency.inner() as u32,
             units: amount.units,
             atto: amount.atto,
@@ -778,7 +776,6 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
                  {cluster_block}}}\n\
                  committee {{ combine_timeout_ms = {} }}\n\
                  dedup {{ {dedup} }}\n\
-                 fingerprint {{ financial_institution_id_schemes = [\"dbc\", \"aba\"] }}\n\
                  {enclave_source}\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
                  {metrics}\
@@ -854,7 +851,9 @@ pub fn tx_data_v2(
 ) -> fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::TransactionFingerprintData {
     use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
     pbv2::TransactionFingerprintData {
-        bank_identifier: FastStr::new("dbc:GB:NWBK"),
+        bank_identifier_hash: pilota::Bytes::copy_from_slice(
+            &fp_canonical::bank_identifier_hash("dbc:GB:NWBK").unwrap(),
+        ),
         amount: Some(pbc::Money {
             currency: pbc::Currency::CURRENCY_GBP,
             units,
