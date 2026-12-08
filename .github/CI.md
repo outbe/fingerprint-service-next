@@ -1,75 +1,57 @@
-# CI — one pipeline, staged (milestone-I0 exit gate, PL-271)
+# CI & Release — Outbe Infrastructure
 
-[`workflows/ci.yml`](workflows/ci.yml) is the only workflow a PR or a push to `main` starts.
-Its jobs are chained with `needs:`, so a stage runs only when the one before it passed:
+[`workflows/ci.yml`](workflows/ci.yml) runs on pull requests, pushes to `main`, and manual `workflow_dispatch`.
+Its core Rust/E2E jobs are staged with `needs:` so failing fast avoids wasting runner time:
 
-```
-check ──> test ──> ┌─ I0 e2e gate ─┐ ──> build ──> tag (push to main only)
+```text
+check ──> test ──> ┌─ I0 e2e gate ─┐ ──> build
                    └─ mesh gates ──┘
-
-pull_request closed ──> cleanup (and nothing else)
 ```
 
-| Stage | Job (`name:`) | What it proves | Gate? |
-|---|---|---|---|
-| check | **`check (clippy, actionlint, version preview)`** | `cargo clippy --workspace --all-targets -D warnings`, `actionlint` (+ shellcheck) over the workflows and `scripts/ci/`, and — on a PR — the version `cog bump --auto` would cut | ✅ required |
-| test | **`standard suite`** | `cargo test --workspace --locked` — the standard suite, including the deterministic 4-node live-consensus test (`fp-consensus` `marshal_live`: claim → seal → replay → a proposed seal leaves the pool open) | ✅ required |
-| gates | **`I0 e2e gate (…)`** | `bin/tests/multiprocess.rs` (`--ignored`, `ci` profile — `release` optimisation without its fat-LTO link, see `[profile.ci]` in `Cargo.toml`): a real multi-node `node-full` committee boots the distributed DKG, then serves the **blinded evaluation path** **and** the dedup/seal path (claim → cross-node duplicate → seal → `GetSealedBatch` recovery) | ✅ required |
-| gates | **`mesh gates (declared committee, IP + DNS)`** | `mesh_mode` (IP-declared) + `mesh_dns` (name-declared) cluster boots — the regression guard on key files, the peer table, DNS resolution and the egress filter | recommended |
-| gates | **`production handshake profile (manual)`** | `mesh_recommended` — the handshake profile real deployments use (~5 min, mostly rate-limit sleeping) | manual only (`workflow_dispatch`) |
-| gates | **`throughput (manual)`** | `bin/tests/throughput.rs` load + kill-one fault test | manual only (`workflow_dispatch`) — thermally sensitive measurement, not a gate |
-| build | **`release build (linux x86-64-v3)`** | `scripts/ci/build-release-binaries.sh` — the same release build + exec/dynamic-linkage smoke `release.yml` publishes, so a merge cannot cut a tag whose release build then fails | recommended |
-| tag | **`Bump version & tag`** | `cog bump --auto` on `main`: rewrites the workspace version, commits + tags, dispatches `release.yml` | main only |
-| — | **`cleanup PR caches`** | deletes the closing PR's Actions cache entries | runs only on `pull_request: closed` |
+Parallel checks (`typos`, `supply-chain`, and non-gating `coverage`) run alongside the main chain.
+The `ci` job aggregates every required check into a single status context for branch protection.
 
-Together `test` + `I0 e2e gate` are the milestone exit criterion: *the unchanged TP flow runs
-entirely against the new FS, with the hardened seal accounting exercised on a multi-node
-deployment.*
+| Stage | Job (`name:`) | Runner | What it proves | Gate? |
+|---|---|---|---|---|
+| check | **`check (clippy, actionlint, buf lint)`** | `testnet-release-sgx` | `actionlint` (+ `shellcheck`), `shellcheck scripts/ci/*.sh`, `buf lint`, `cargo clippy --workspace --all-targets -- -D warnings` | ✅ required (`ci`) |
+| test | **`standard suite`** | `testnet-release-sgx` | `cargo nextest run --workspace --profile ci --locked`, flaky-test warnings, `cargo test --doc`, `fp-client --no-default-features` | ✅ required (`ci`) |
+| gates | **`I0 e2e gate (…)`** | `testnet-release-sgx` | `bin/tests/multiprocess.rs` (`--ignored`, `ci` profile): multi-node DKG + blinded eval + dedup/seal/replay | ✅ required (`ci`) |
+| gates | **`mesh gates (declared committee, IP + DNS)`** | `testnet-release-sgx` | `mesh_mode` + `mesh_dns` declared-committee cluster boots | ✅ required (`ci`) |
+| gates | **`production handshake profile (manual)`** | `testnet-release-sgx` | `mesh_recommended` (~5m, manual `workflow_dispatch` only) | manual only |
+| gates | **`throughput (manual)`** | `testnet-release-sgx` | `bin/tests/throughput.rs` (`release` profile, manual `workflow_dispatch` only) | manual only |
+| build | **`release build (linux x86-64-v3)`** | `testnet-release-sgx` | `scripts/ci/build-release-binaries.sh` (`node-full` + `cli` + smoke); uploads artifact on `main` | ✅ required (`ci`) |
+| parallel | **`supply chain`** | `ubuntu-24.04` | `cargo deny` (`licenses`/`sources`/`bans` gating; `advisories` + `cargo audit` warnings) | ✅ required (`ci`) |
+| parallel | **`typos`** | `ubuntu-24.04` | `crate-ci/typos` with `typos.toml` | ✅ required (`ci`) |
+| parallel | **`coverage`** | `testnet-release-sgx` | `cargo llvm-cov nextest` summary + sticky PR comment + artifact | informational (outside `ci`) |
+| join | **`ci`** | `ubuntu-24.04` | Single required status check over all gating jobs | ✅ branch protection target |
 
-## Why staged
+## Runners & Build Caching
 
-The four checks used to start together, so a clippy failure still paid for a 45-minute e2e
-runner and a mesh runner that were doomed from the first line of output — and every push
-started three workflows (CI, Version, and on close the cache cleanup). Chained into one
-workflow, a broken commit stops at the first stage that catches it. A green run now costs
-roughly the sum of the stages rather than the slowest one; runner minutes, not calendar time
-on a PR about to be approved, are the scarce resource. The one parallelism kept is inside
-`gates` — two independent ~6-minute jobs on separate runners.
+Heavy Rust and E2E jobs run in `ubuntu:24.04` containers on Outbe's on-prem `testnet-release-sgx` runner pool, mounting the host Docker volume `outbe-rust-cache` at `/__w/_outbe_rust_cache`.
 
-## Build caching
+[`.github/actions/setup-rust-env/action.yml`](actions/setup-rust-env/action.yml) sets up per-job, per-ref cache directories under `/__w/_outbe_rust_cache/$GITHUB_REPOSITORY_ID/$cache_key` (`cargo/`, `target/`, `mise/`, `rustup/`), locks `.maintenance.lock` with `flock` to coordinate with the host cleanup timer (`.active-container` + `.last-used`), and installs the pinned toolchain from `mise.toml`.
 
-The self-hosted jobs run in `ubuntu:24.04` containers, and the runner mounts a persistent cache
-into each one as `/permanent-cache`. They keep their build state there, not in the Actions cache
-service:
+## Releases
 
-- `CARGO_HOME` and mise's data dir (toolchains) are shared by every job.
-- An sccache store is shared by every job except `coverage`, whose instrumented objects never
-  match anything another job compiled. It lets one job reuse dependencies another already built.
-- Each job has its own `CARGO_TARGET_DIR` (`/permanent-cache/target/<job>`). The jobs build
-  different shapes (clippy's check-mode `.rmeta`, the test build's `.rlib`, the `ci` and
-  `release` profiles, the instrumented coverage build), so one shared dir would rebuild
-  constantly. The concurrent gates would also queue on cargo's build lock.
+[`workflows/release.yml`](workflows/release.yml) is triggered manually via **Actions -> Release -> Run workflow** (`workflow_dispatch`):
 
-No `ci.yml` job writes the Actions cache any more. The `cleanup` job stays, to delete entries a
-PR's older runs stored.
+- Optional input `tag`: e.g. `v0.23.0` (if left empty, defaults to `sha-<short7>`).
+- Builds `linux x86-64-v3` binaries (`node-full`, `cli`) + `SHA256SUMS` on `testnet-release-sgx`.
+- Builds and pushes the `linux/amd64` container image to `ghcr.io/outbe/fingerprint-service-next` (`:X.Y.Z`, plus `:X.Y` and `:latest` only when `tag` is stable `vX.Y.Z` on `main`).
+- Publishes/updates the GitHub Release attaching the binaries and checksums.
 
-## Making the gate required (the "required on merges" step)
+## Branch Protection
 
-The workflow runs automatically, but a repo admin must mark the checks **required** in
-branch protection for `main` (one-time). Either the GitHub UI (Settings → Branches → add
-rule for `main` → *Require status checks to pass*), or the API:
+Protect `main` by requiring the single `ci` status check:
 
 ```sh
-gh api -X PUT repos/psonet/fingerprint-service-next/branches/main/protection \
+gh api -X PUT repos/outbe/fingerprint-service-next/branches/main/protection \
   --input - <<'JSON'
 {
   "required_status_checks": {
     "strict": true,
     "contexts": [
-      "check (clippy, actionlint, version preview)",
-      "standard suite",
-      "I0 e2e gate (multi-node claim -> seal -> replay + TP compute)",
-      "release build (linux x86-64-v3)"
+      "ci"
     ]
   },
   "enforce_admins": false,
@@ -78,11 +60,3 @@ gh api -X PUT repos/psonet/fingerprint-service-next/branches/main/protection \
 }
 JSON
 ```
-
-(The context names are the jobs' `name:` values. `strict: true` requires the branch to
-be up to date with `main` before merge.)
-
-> **Re-apply this after the single-pipeline change.** The old `lint (clippy)` context no
-> longer exists — a protection rule still naming it will block every PR on a check that can
-> never report. `release build (linux x86-64-v3)` is new and is the terminal stage of a PR
-> run, so requiring it implies every stage before it.

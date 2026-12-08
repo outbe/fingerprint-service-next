@@ -1,0 +1,61 @@
+name: Setup Rust CI environment
+description: Configure persistent outbe-rust-cache volume and install pinned mise toolchain
+
+inputs:
+  components:
+    description: Space-separated rustup components to add (e.g. "clippy rustfmt")
+    required: false
+    default: "rustfmt"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up persistent local Rust cache
+      shell: bash
+      run: |
+        set -euo pipefail
+        cache_key="$(
+          {
+            printf '%s\n' "$GITHUB_WORKFLOW" "$GITHUB_JOB" "$GITHUB_REF" "$(uname -m)"
+            sha256sum mise.toml .github/actions/setup-rust-env/action.yml
+          } | sha256sum | cut -d ' ' -f1
+        )"
+        # The Docker volume is shared by all runner instances on this host.
+        # Coordinate with the host cleanup timer before registering this container.
+        exec 9>/__w/_outbe_rust_cache/.maintenance.lock
+        flock -x 9
+        cache_dir="/__w/_outbe_rust_cache/$GITHUB_REPOSITORY_ID/$cache_key"
+        mkdir -p "$cache_dir/cargo" "$cache_dir/target" "$cache_dir/mise" "$cache_dir/rustup"
+        [[ "$HOSTNAME" =~ ^[0-9a-f]{12,64}$ ]]
+        printf '%s\n' "$HOSTNAME" > "$cache_dir/.active-container"
+        touch "$cache_dir/.last-used"
+        if [ -L "$GITHUB_WORKSPACE/target" ]; then
+          rm -f "$GITHUB_WORKSPACE/target"
+        fi
+        test ! -e "$GITHUB_WORKSPACE/target"
+        ln -s "$cache_dir/target" "$GITHUB_WORKSPACE/target"
+        {
+          printf 'CARGO_HOME=%s\n' "$cache_dir/cargo"
+          printf 'CARGO_TARGET_DIR=%s\n' "$GITHUB_WORKSPACE/target"
+          printf 'MISE_DATA_DIR=%s\n' "$cache_dir/mise"
+          printf 'RUSTUP_HOME=%s\n' "$cache_dir/rustup"
+        } >> "$GITHUB_ENV"
+
+    - uses: jdx/mise-action@v2
+      with:
+        # Pinned: without it the action installs whatever mise.jdx.dev/VERSION names,
+        # and that endpoint has advertised a release before its GitHub assets existed.
+        version: 2026.9.2
+        install: true
+        cache: false # MISE_DATA_DIR is on outbe-rust-cache
+
+    - name: Install rustup components
+      shell: bash
+      env:
+        INPUT_COMPONENTS: ${{ inputs.components }}
+      run: |
+        set -euo pipefail
+        if [ -n "$INPUT_COMPONENTS" ]; then
+          read -r -a components <<< "$INPUT_COMPONENTS"
+          rustup component add "${components[@]}"
+        fi
