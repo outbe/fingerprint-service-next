@@ -37,7 +37,7 @@ Heavy Rust and E2E jobs run in `ubuntu:24.04` containers on Outbe's on-prem `tes
 
 - Optional input `tag`: e.g. `v0.23.0` (if left empty, defaults to `sha-<short7>`).
 - Builds `linux x86-64-v3` binaries (`node-full`, `cli`) + `SHA256SUMS` on `testnet-release-sgx`.
-- Builds and pushes the `linux/amd64` container image to `ghcr.io/outbe/fingerprint-service-next` (`:X.Y.Z`, plus `:X.Y` and `:latest` only when `tag` is stable `vX.Y.Z` on `main`).
+- Builds and pushes the multi-arch (`linux/amd64` on `testnet-release-sgx` + `linux/arm64` on `ubuntu-24.04-arm`) container image to `ghcr.io/outbe/fingerprint-service-next` (`:X.Y.Z`, plus `:X.Y` and `:latest` only when `tag` is stable `vX.Y.Z` on `main`).
 - Publishes/updates the GitHub Release attaching the binaries and checksums.
 
 ## Branch Protection
