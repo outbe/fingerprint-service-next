@@ -29,7 +29,7 @@ pub use fp_canonical::enclave::{evaluate_page_message, fingerprint_claim_message
 #[cfg(feature = "blind")]
 pub use fp_core::oprf::{blind_batch, decode_points, unblind_finalize};
 
-/// Shared message types (`Money`, `Currency`, `Timestamp`, and the typed error details).
+/// Shared message types: the typed error details.
 pub use fp_proto::net::pso::transaction_fingerprinting::common::v1 as common;
 /// The v2 (dedup + seal) messages, service trait, and generated client.
 pub use fp_proto::net::pso::transaction_fingerprinting::fingerprint::v2;

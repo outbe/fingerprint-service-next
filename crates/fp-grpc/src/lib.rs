@@ -7,8 +7,8 @@
 //!
 //! - `EvaluationService` — `EvaluateBlinded`, the threshold OPRF over points the client
 //!   blinded.
-//! - `FingerprintService` — the trust surface: `ClaimBatch` and `ComputeBatchFingerprint`
-//!   (dedup under a `loader_context`), and `SealBatch`. Every write is **authenticated**: it
+//! - `FingerprintService` — the trust surface: `ClaimBatch` (dedup of client-computed
+//!   fingerprints under a `loader_context`) and `SealBatch`. Every write is **authenticated**: it
 //!   carries a BDP enclave's Ed25519 signature, verified and then checked against this
 //!   deployment's [`EnclaveRegistry`] before anything is submitted, and the sealed batch
 //!   comes back with the committee's certificate (as does `GetSealedBatch`) plus the pool
@@ -19,9 +19,8 @@
 //! [`health`].
 //!
 //! The OPRF is `canonical(tx) → H1 → blind → committee Evaluate → Combine → unblind →
-//! finalize → F`. On the blinded path the client runs every step but the committee's, so this
-//! front door sees only blinded points and fingerprints; on the raw page it is trusted with
-//! the transaction and blinds it itself. Error handling follows the BDP pattern (see
+//! finalize → F`. The client runs every step but the committee's, so this front door sees only
+//! blinded points and fingerprints — never a transaction or its bank identifier. Error handling follows the BDP pattern (see
 //! [`error`]): a domain [`FpError`] mapped centrally to a `Status` with a typed detail.
 //! Internode committee traffic rides commonware-p2p.
 

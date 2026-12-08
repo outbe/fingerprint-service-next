@@ -7,10 +7,7 @@
 //! `worldwide_day`). The bank/amount/direction/normalization columns are
 //! unchanged from the original vectors.
 
-use fp_canonical::{
-    canonical, canonical_with_policy, epoch_of, normalize_bank_id, CanonError, Direction,
-    SchemePolicy, SchemePolicyError, DEFAULT_SCHEMES,
-};
+use fp_canonical::{canonical, epoch_of, normalize_bank_id, CanonError, Direction, DST};
 
 /// (input bank_id, normalized, ccy, base, atto, direction, settlement_secs, epoch, canonical hex)
 ///
@@ -192,106 +189,37 @@ fn numeric_schemes_keep_leading_zeros() {
     );
 }
 
-/// The default policy accepts `dbc` + `aba` and produces bytes identical to the
-/// unrestricted `canonical`; every other scheme takes the exception path.
+/// Any scheme is fingerprintable: the preimage is built and blinded by the client, so there
+/// is no scheme set to enforce. An identifier under a scheme with no special rule — here an
+/// aggregator's own institution id, as a provider uses for a card account — enters the
+/// preimage verbatim, its scheme lowercased like every other.
 #[test]
-fn default_policy_accepts_dbc_and_aba() {
-    assert_eq!(DEFAULT_SCHEMES, ["dbc", "aba"]);
-    let policy = SchemePolicy::default();
-    for v in &VECTORS[..2] {
-        // dbc, aba
-        let strict =
-            canonical_with_policy(&policy, v.raw_bank, v.ccy, v.base, v.atto, v.dir, v.secs)
-                .unwrap();
-        assert_eq!(
-            hex::encode(&strict),
-            v.canonical_hex,
-            "policy path must not change the bytes"
-        );
-    }
+fn any_scheme_is_fingerprintable() {
+    assert_eq!(normalize_bank_id("plaid:ins_3").unwrap(), "plaid:ins_3");
+    assert_eq!(normalize_bank_id(" PLAID: ins_3 ").unwrap(), "plaid:ins_3");
+
+    let bytes = canonical("plaid:ins_3", 840, 12, 0, Direction::Debit, 1_758_628_800).unwrap();
+    let id = b"plaid:ins_3";
+    assert_eq!(&bytes[..DST.len()], DST);
+    assert_eq!(bytes[DST.len()], 0x01, "spec version");
+    let at = DST.len() + 1;
+    assert_eq!(&bytes[at..at + 2], &(id.len() as u16).to_be_bytes());
+    assert_eq!(&bytes[at + 2..at + 2 + id.len()], id);
+    assert_eq!(
+        bytes.len(),
+        DST.len() + 1 + 2 + id.len() + 2 + 8 + 8 + 1 + 8
+    );
+
     for raw in [
         "bic:NWBKGB2L",
         "infsc:SBIN0001234",
         "clabe:002010077777777771",
     ] {
-        let scheme = raw.split(':').next().unwrap().to_string();
-        assert_eq!(
-            canonical_with_policy(&policy, raw, 826, 1, 0, Direction::Debit, 1_758_628_800),
-            Err(CanonError::UnsupportedScheme(scheme)),
-            "{raw} must be rejected (default policy is dbc + aba)",
+        assert!(
+            canonical(raw, 826, 1, 0, Direction::Debit, 1_758_628_800).is_ok(),
+            "{raw}"
         );
     }
-}
-
-/// A configured policy gates exactly its own set — a scheme the default accepts
-/// (`aba`) is rejected under a `dbc`-only policy, and one it rejects (`bic`) is
-/// accepted when configured. Entries are trimmed/lowercased/deduplicated.
-#[test]
-fn configured_policy_gates_its_own_set() {
-    let dbc_only = SchemePolicy::new(["DBC"]).unwrap();
-    assert!(dbc_only.accepts("dbc"));
-    assert_eq!(
-        canonical_with_policy(
-            &dbc_only,
-            "aba:021000021",
-            840,
-            100,
-            0,
-            Direction::Debit,
-            1_758_628_800
-        ),
-        Err(CanonError::UnsupportedScheme("aba".to_string())),
-    );
-
-    let with_bic = SchemePolicy::new([" Bic ", "bic", "dbc"]).unwrap();
-    assert_eq!(
-        with_bic.schemes().collect::<Vec<_>>(),
-        ["bic", "dbc"],
-        "trimmed, lowercased, deduped"
-    );
-    assert_eq!(with_bic.to_string(), "bic, dbc");
-    let v = &VECTORS[2]; // bic
-    let bytes =
-        canonical_with_policy(&with_bic, v.raw_bank, v.ccy, v.base, v.atto, v.dir, v.secs).unwrap();
-    assert_eq!(hex::encode(&bytes), v.canonical_hex);
-}
-
-/// A misconfigured scheme list fails at construction (i.e. at node startup), not
-/// silently at the first transaction.
-#[test]
-fn malformed_scheme_list_is_rejected() {
-    assert_eq!(
-        SchemePolicy::new(Vec::<String>::new()),
-        Err(SchemePolicyError::Empty)
-    );
-    assert_eq!(
-        SchemePolicy::new([" "]),
-        Err(SchemePolicyError::InvalidScheme(" ".to_string()))
-    );
-    // A pasted `{scheme}:{value}` or an inner space is a config typo, not a scheme.
-    assert_eq!(
-        SchemePolicy::new(["dbc:"]),
-        Err(SchemePolicyError::InvalidScheme("dbc:".to_string()))
-    );
-    assert_eq!(
-        SchemePolicy::new(["dbc", "a ba"]),
-        Err(SchemePolicyError::InvalidScheme("a ba".to_string()))
-    );
-}
-
-/// The scheme gate runs before normalization, so a structurally broken
-/// identifier still reports the structural fault (not "unsupported scheme").
-#[test]
-fn policy_path_keeps_structural_errors() {
-    let policy = SchemePolicy::default();
-    assert_eq!(
-        canonical_with_policy(&policy, "NWBKGB2L", 826, 1, 0, Direction::Debit, 1),
-        Err(CanonError::MissingScheme),
-    );
-    assert_eq!(
-        canonical_with_policy(&policy, "dbc:  ", 826, 1, 0, Direction::Debit, 1),
-        Err(CanonError::EmptyValue),
-    );
 }
 
 /// Rejected inputs (spec-0002 §Rejected) take the exception path — never a

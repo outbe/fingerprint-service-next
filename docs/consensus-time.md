@@ -283,15 +283,14 @@ an epoch boundary a hair before the chain's clock crosses it.
 
 Both bounds are one pure function, `fp_state::dedup::claim_refusal(fs_epoch, day)`,
 and they are per epoch: a `ClaimBatch` names one epoch, so a refusal rejects that
-command whole and nothing else. The front door answers it per record
-(`ComputeBatchFingerprintResponse.ItemFingerprint.refusal`): before an epoch's OPRF
-round it asks the same function against the last applied block's day
-(`FsMailbox::claim_refusal`). That day lags the applying block's, so only an
-*expired* verdict is final there; an *ahead* verdict answers the epoch's items
-only when the committee holds no key for it, and otherwise the epoch is claimed
-and the apply decides. A refusal the apply itself returns — a later block, whose
-day crossed the bound — is answered the same way. The page's other epochs are
-claimed normally.
+command whole and nothing else. The front door answers it per request
+(`EvaluateBlindedResponse.refusal` / `ClaimBatchResponse.refusal`): before an
+evaluation's OPRF round it asks the same function against the last applied block's
+day (`FsMailbox::claim_refusal`). That day lags the applying block's, so only an
+*expired* verdict is final there; an *ahead* verdict answers the evaluation only
+when the committee holds no key for the epoch, and otherwise the points are
+evaluated and the claim's apply decides. A refusal the apply itself returns — a
+later block, whose day crossed the bound — is answered as the claim's refusal.
 
 A node has no applied day between starting and the first block it applies
 (the applier keeps none across a restart), and in that window the read cannot
