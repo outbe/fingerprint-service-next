@@ -1,7 +1,6 @@
 version: v2
 modules:
   - path: crates/fp-proto/proto
-    name: buf.build/psonet/fingerprint-service-next
 lint:
   use:
     - STANDARD

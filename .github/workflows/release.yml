@@ -1,57 +1,23 @@
 name: Release
 
-# The release half of the pipeline, staged resolve -> build -> publish. ci.yml's `tag` stage
-# bumps on a merge to `main` (cog `bump --auto`), pushes `chore(version): vX.Y.Z` + the tag,
-# and dispatches this workflow with that tag; a maintainer can also re-run it by hand for any
-# existing tag.
+# Manual release pipeline: resolve -> (release-binaries + image) -> github-release.
 #
-#   merge to main -> ci.yml (check -> test -> gates -> build -> tag: cog bump) -> dispatch
-#                                                                                   |
-#   push: tags v* -------------------------------------------------------------------+-> resolve
-#
-#                      build                              publish
-#   resolve -+-> release-binaries ------------------------------------+-> github-release
-#            +-> image (amd64 + arm64) ----+-> image-merge -----------+
-#            +-> push-protos (BSR, independent of the artifact paths)
-#
-# What a release publishes (PL-251 + the binaries/notes half):
-#   * the FS node image on GHCR — bundles node-full / cli (entrypoint
-#     node-full); an operator supplies the config + genesis at run time, none of that
-#     lives in this repo. Multi-arch, built natively per arch (amd64 on ubuntu-latest,
-#     arm64 on the org's ubuntu-24.04-arm hosted runner — no QEMU), pushed by digest,
-#     then merged into semver tags. Mirrors psonet/pso-chain-next's image flow.
-#     Tags for `vX.Y.Z`: ghcr.io/psonet/fingerprint-service-next:{X.Y.Z, X.Y, latest}.
-#   * the two Linux `x86-64-v3` release binaries + `SHA256SUMS`.
-#   * the GitHub release: this version's CHANGELOG section, the asset table, the image
-#     tags, and how to run it — with the binaries attached.
-#   * the gRPC IDL on the Buf Schema Registry (buf.build/psonet/fingerprint-service-next),
-#     labeled with the release tag.
-#
-# `github-release` is deliberately the JOIN of both artifact paths, not a sibling: its
-# notes attach the binaries AND advertise the image tags, so announcing it before they
-# exist would publish a release pointing at things that are not there.
-#
-# No tests here — the commit the tag points at already passed ci.yml, whose `build` stage ran
-# this exact release build (scripts/ci/build-release-binaries.sh) on the commit that was
-# merged. The binaries are nevertheless rebuilt AT THE TAG rather than downloaded from that
-# run: cog creates the `chore(version):` commit after ci.yml finishes, so the tag points at a
-# commit no CI run ever built, carrying a Cargo.toml/Cargo.lock version those artifacts do not
-# have. The two builds share a rust-cache entry (`release-binaries`), so the rebuild starts
-# warm from what main's pipeline compiled.
+# Triggered manually via `workflow_dispatch` on any branch/commit:
+#   * linux/amd64 container image on GHCR (`ghcr.io/outbe/fingerprint-service-next`)
+#   * linux x86-64-v3 release binaries (`node-full`, `cli`) + `SHA256SUMS`
+#   * GitHub Release with notes and attached binaries
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build + publish (e.g. v0.1.0)."
-        required: true
+        description: "Release tag / image tag (e.g. v0.23.0; leave empty for sha-<short>)"
+        required: false
+        type: string
+        default: ""
 
 concurrency:
-  # Key on the tag (not github.ref) so a manual workflow_dispatch re-release and an
-  # automatic tag-push of the same version don't race to move :latest.
-  group: release-${{ github.event.inputs.tag || github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -59,130 +25,104 @@ permissions:
 
 jobs:
   resolve:
-    name: Resolve tag
-    runs-on: ubuntu-latest
+    name: Resolve release metadata
+    runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.r.outputs.tag }}
+      version: ${{ steps.r.outputs.version }}
+      is_stable: ${{ steps.r.outputs.is_stable }}
     steps:
       - id: r
         env:
-          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GIT_SHA: ${{ github.sha }}
+          GIT_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          # Accept vX.Y.Z or vX.Y.Z-<prerelease>; reject junk (e.g. `vfoo`) so a bad tag
-          # can never derive a bogus image tag.
-          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "release tag must be vX.Y.Z[-prerelease] (got '$TAG')"; exit 1
+          if [ -z "$INPUT_TAG" ]; then
+            tag="sha-${GIT_SHA:0:7}"
+            version="$tag"
+          else
+            case "$INPUT_TAG" in
+              *..*)
+                echo "release tag must not contain '..' (got '$INPUT_TAG')" >&2
+                exit 1
+                ;;
+            esac
+            if ! printf '%s' "$INPUT_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'; then
+              echo "release tag contains unsupported characters (got '$INPUT_TAG')" >&2
+              exit 1
+            fi
+            tag="$INPUT_TAG"
+            version="${tag#v}"
+            if [ -z "$version" ]; then
+              echo "release tag cannot be bare 'v'" >&2
+              exit 1
+            fi
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-  # The gRPC IDL to the BSR (module named in buf.yaml), labeled with the tag, so
-  # consumers pin released labels. PREREQUISITE: a BUF_TOKEN repo secret with push
-  # access to buf.build/psonet.
-  push-protos:
-    name: Push protos to the BSR
-    runs-on: ubuntu-latest
-    needs: [resolve]
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.resolve.outputs.tag }}
-          persist-credentials: false
-
-      # buf is pinned in mise.toml alongside rust, so local and CI agree.
-      - uses: jdx/mise-action@v2
-        with:
-          # Pinned: without it the action installs whatever mise.jdx.dev/VERSION names,
-          # and that endpoint has advertised a release hours before its GitHub assets
-          # existed (every job 404'd). Bump deliberately.
-          version: 2026.9.2
-          install: true
-          cache: true
-
-      - name: buf push
-        env:
-          BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
-          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
-        run: |
-          set -euo pipefail
-          # A re-dispatched pre-buf tag has no buf.yaml — nothing to push.
-          if [ ! -f buf.yaml ]; then
-            echo "::notice::no buf.yaml at ${RELEASE_TAG} — skipping the schema push"
-            exit 0
+          is_stable="false"
+          if [ "$GIT_REF" = "refs/heads/main" ] && printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            is_stable="true"
           fi
-          # --create: the first push creates the module; public like the repo itself,
-          # and the consumer's drift gate reads it anonymously.
-          buf push --create --create-visibility public --label "$RELEASE_TAG"
 
-  # ------------------------------------------------------------------ #
-  # The downloadable binaries. Built on a GitHub-hosted ubuntu-latest
-  # (a clean, known x86-64 environment) rather than in the image, so the
-  # baseline is explicit: x86-64-v3 (Haswell+ / Zen 2+), with the C/C++
-  # flags matching it — aws-lc-sys and blst both compile C/asm through
-  # `cc`/`cmake`, and leaving them at the default -march would ship a
-  # binary whose Rust half assumes AVX2 and whose crypto half does not.
-  # ------------------------------------------------------------------ #
+          {
+            printf 'tag=%s\n' "$tag"
+            printf 'version=%s\n' "$version"
+            printf 'is_stable=%s\n' "$is_stable"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release: tag=${tag} version=${version} is_stable=${is_stable} ref=${GIT_REF}"
+
   release-binaries:
     name: Release binaries (linux x86-64-v3)
-    runs-on: ubuntu-latest
     needs: [resolve]
+    runs-on: testnet-release-sgx
+    container:
+      image: ubuntu:24.04
+      volumes:
+        - outbe-rust-cache:/__w/_outbe_rust_cache
+    concurrency:
+      group: rust-cache-${{ github.workflow }}-release-binaries-${{ github.ref }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 60
     env:
-      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
       RUSTFLAGS: "-D warnings -C target-cpu=x86-64-v3"
       CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64-v3"
       CXXFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64-v3"
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
     steps:
+      - name: Install base tooling
+        run: |
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates xz-utils build-essential pkg-config \
+            cmake clang zlib1g-dev python3
+          git config --system --add safe.directory '*'
+
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.tag }}
           persist-credentials: false
 
-      # Toolchain exactly as ci.yml installs it: pinned by mise.toml, plus rustfmt —
-      # fp-proto's volo-build protobuf codegen shells out to it. (cmake + clang, which
-      # aws-lc-sys needs, are preinstalled on ubuntu-latest; only the slim rust image in
-      # deploy/Dockerfile has to apt-get them.)
-      - uses: jdx/mise-action@v2
-        with:
-          # Pinned: without it the action installs whatever mise.jdx.dev/VERSION names,
-          # and that endpoint has advertised a release before its GitHub assets existed
-          # (2026.9.2 → 404 on every job). Bump deliberately.
-          version: 2026.9.2
-          install: true
-          cache: true
-      - run: rustup component add rustfmt
+      - uses: ./.github/actions/setup-rust-env
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # Shared with ci.yml's `build` stage — same profile, same RUSTFLAGS, same dependency
-          # graph — so this restores what main's last pipeline compiled instead of starting
-          # cold. Restore-only: the entry is written from main by that job, and a tag-scoped
-          # save here would only consume the repo-wide cache budget ci.yml's policy protects.
-          shared-key: release-binaries
-          save-if: "false"
-
-      # The build (`--locked`) and the exec/dynamic-linkage smoke, from the one copy ci.yml's
-      # `build` stage also runs — the release assets and their pre-tag proof must not drift.
-      # The x86-64-v3 RUSTFLAGS/C flags come from this job's `env:` above.
       - name: Build release binaries + smoke
         run: ./scripts/ci/build-release-binaries.sh
 
-      # Asset names are prefixed `fingerprint-` after the published image
-      # (ghcr.io/psonet/fingerprint-service-next) rather than carrying the in-repo binary
-      # names bare: `cli` and `node-full` are meaningless once downloaded out of the repo.
       - name: Stage artifacts
         run: |
           set -euo pipefail
-          version="${RELEASE_TAG#v}"
+          rm -rf dist
           mkdir -p dist
           for bin in node-full cli; do
-            cp "target/release/${bin}" "dist/fingerprint-${bin}-${version}-linux-x86_64-v3"
+            cp "target/release/${bin}" "dist/fingerprint-${bin}-${RELEASE_VERSION}-linux-x86_64-v3"
           done
-          # `*` is expanded before the redirection creates SHA256SUMS, so the file does
-          # not checksum itself.
           ( cd dist && sha256sum -- * > SHA256SUMS )
           ls -lh dist/
           cat dist/SHA256SUMS
@@ -195,33 +135,41 @@ jobs:
           retention-days: 7
 
   image:
-    name: Build image (${{ matrix.platform }})
-    runs-on: ${{ matrix.runner }}
+    name: Build and push image (linux/amd64)
     needs: [resolve]
+    runs-on: testnet-release-sgx
     timeout-minutes: 60
     permissions:
       contents: read
       packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux/amd64
-            runner: ubuntu-latest
-          - platform: linux/arm64
-            runner: ubuntu-24.04-arm
     env:
       IMAGE: ghcr.io/${{ github.repository }}
+      # Container jobs can leave root-owned files in the runner's default checkout.
+      # Keep this host-side Docker build in a dedicated directory that checkout owns.
+      RELEASE_CHECKOUT: _release-image-source
     steps:
-      - name: Prepare platform tag
-        run: echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
-        env:
-          PLATFORM: ${{ matrix.platform }}
-
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.tag }}
+          path: ${{ env.RELEASE_CHECKOUT }}
           persist-credentials: false
+
+      - name: Compute image tags
+        id: tags
+        env:
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          IS_STABLE: ${{ needs.resolve.outputs.is_stable }}
+        run: |
+          set -euo pipefail
+          {
+            echo "tags<<EOF"
+            printf '%s:%s\n' "$IMAGE" "$RELEASE_VERSION"
+            if [ "$IS_STABLE" = "true" ]; then
+              majmin="$(printf '%s' "$RELEASE_VERSION" | cut -d. -f1-2)"
+              printf '%s:%s\n' "$IMAGE" "$majmin"
+              printf '%s:latest\n' "$IMAGE"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - id: meta
         uses: docker/metadata-action@v5
@@ -236,116 +184,30 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
-      - id: build
-        uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v6
         with:
-          context: .
-          file: deploy/Dockerfile
-          platforms: ${{ matrix.platform }}
+          context: ${{ env.RELEASE_CHECKOUT }}
+          file: ${{ env.RELEASE_CHECKOUT }}/deploy/Dockerfile
+          platforms: linux/amd64
+          push: true
           provenance: false
+          tags: ${{ steps.tags.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
-          cache-from: type=gha,scope=image-${{ env.PLATFORM_PAIR }}
+          cache-from: type=gha,scope=image-linux-amd64
           # ignore-error: the GHA cache backend intermittently fails the export; that must
           # not fail the release (the image push has already succeeded by then).
-          cache-to: type=gha,scope=image-${{ env.PLATFORM_PAIR }},mode=max,ignore-error=true
+          cache-to: type=gha,scope=image-linux-amd64,mode=max,ignore-error=true
 
-      - name: Export digest
-        run: |
-          mkdir -p /tmp/digests
-          touch "/tmp/digests/${DIGEST#sha256:}"
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: digests-${{ env.PLATFORM_PAIR }}
-          path: /tmp/digests/*
-          if-no-files-found: error
-          retention-days: 1
-
-  image-merge:
-    name: Publish multi-arch image
-    runs-on: ubuntu-latest
-    needs: [resolve, image]
-    permissions:
-      contents: read
-      packages: write
-    env:
-      IMAGE: ghcr.io/${{ github.repository }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: /tmp/digests
-          pattern: digests-*
-          merge-multiple: true
-
-      # <version> + <major>.<minor> + latest, computed from the tag.
-      - id: tags
-        env:
-          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
-        run: |
-          set -euo pipefail
-          v="${RELEASE_TAG#v}"
-          # Always publish the exact version. Only move the floating :X.Y and :latest for a
-          # STABLE release (X.Y.Z with no pre-release suffix) — a pre-release like
-          # 0.1.0-rc1 must not become :latest or move :0.1.
-          list="${IMAGE}:${v}"
-          if printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            majmin="$(printf '%s' "$v" | cut -d. -f1-2)"
-            list="$list ${IMAGE}:${majmin} ${IMAGE}:latest"
-          fi
-          echo "list=$list" >> "$GITHUB_OUTPUT"
-          echo "first=${list%% *}" >> "$GITHUB_OUTPUT"
-          echo "image tags: $list"
-
-      - uses: docker/setup-buildx-action@v3
-
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Create and push manifest list
-        working-directory: /tmp/digests
-        env:
-          TAGS: ${{ steps.tags.outputs.list }}
-        run: |
-          # Intentional word-splitting: each `-t <tag>` and each `<image>@sha256:<digest>`
-          # must be a separate argv element.
-          # shellcheck disable=SC2046,SC2086
-          docker buildx imagetools create \
-            $(for t in $TAGS; do printf -- '-t %s ' "$t"; done) \
-            $(printf "${IMAGE}@sha256:%s " *)
-
-      - name: Inspect
-        run: docker buildx imagetools inspect "${{ steps.tags.outputs.first }}"
-
-  # ------------------------------------------------------------------ #
-  # The GitHub release: the last thing published, gated on everything it
-  # advertises — the binaries it attaches AND the multi-arch image its
-  # notes tell people to pull. A release whose "Container image" section
-  # points at tags that were never pushed is worse than a late one.
-  #
-  # Idempotent: softprops/action-gh-release looks the tag's release up
-  # first and PATCHes it when it exists (assets with the same name are
-  # replaced — `overwrite_files` defaults to true), so re-dispatching
-  # this workflow for an already-released tag refreshes the notes and
-  # the assets instead of failing.
-  # ------------------------------------------------------------------ #
   github-release:
     name: GitHub release
-    runs-on: ubuntu-latest
-    needs: [resolve, release-binaries, image-merge]
+    needs: [resolve, release-binaries, image]
+    runs-on: ubuntu-24.04
     permissions:
-      contents: write # create/update the release + upload its assets
+      contents: write
     steps:
-      # Only CHANGELOG.md is read here, but it must be the one AT THE TAG.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.tag }}
           persist-credentials: false
 
       - uses: actions/download-artifact@v4
@@ -356,48 +218,37 @@ jobs:
       - name: Compose release notes
         env:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          IS_STABLE: ${{ needs.resolve.outputs.is_stable }}
+          GIT_SHA: ${{ github.sha }}
           IMAGE: ghcr.io/${{ github.repository }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
           set -euo pipefail
-          version="${RELEASE_TAG#v}"
 
-          # 1. This version's CHANGELOG section, verbatim. cog writes one
-          #    `## vX.Y.Z - <date>` heading per version and separates versions with a
-          #    `- - -` rule, so the section is everything between this heading and the
-          #    next rule (or heading, if the format ever loses the rule).
           awk -v tag="$RELEASE_TAG" '
             !inside && ($0 == "## " tag || index($0, "## " tag " ") == 1) { inside = 1; next }
             inside && (/^- - -/ || /^## /) { exit }
             inside { print }
           ' CHANGELOG.md > section.raw
-          # Trim leading and trailing blank lines (the sed deletes a run of blanks at the
-          # head; the tac sandwich does the same to the tail).
           sed -e '/./,$!d' section.raw | tac | sed -e '/./,$!d' | tac > section.md
           if [ ! -s section.md ]; then
-            # A hand-cut tag, or a bump whose changelog entry landed elsewhere.
-            printf 'No changelog entry for **%s** at this tag — see [CHANGELOG.md](%s/blob/%s/CHANGELOG.md).\n' \
-              "$RELEASE_TAG" "$REPO_URL" "$RELEASE_TAG" > section.md
+            printf 'Manual release **%s** (%s) — see [CHANGELOG.md](%s/blob/%s/CHANGELOG.md).\n' \
+              "$RELEASE_TAG" "${GIT_SHA:0:7}" "$REPO_URL" "$GIT_SHA" > section.md
           fi
 
-          # 2. The image tags `image-merge` published, recomputed with ITS rule: always
-          #    the exact version, and :X.Y + :latest only for a stable release. Keep the
-          #    two in step — notes advertising a tag the merge job did not push are a
-          #    broken release.
-          tags_md="\`${IMAGE}:${version}\`"
-          if printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            majmin="$(printf '%s' "$version" | cut -d. -f1-2)"
+          tags_md="\`${IMAGE}:${RELEASE_VERSION}\`"
+          if [ "$IS_STABLE" = "true" ]; then
+            majmin="$(printf '%s' "$RELEASE_VERSION" | cut -d. -f1-2)"
             tags_md="${tags_md}, \`${IMAGE}:${majmin}\`, \`${IMAGE}:latest\`"
           fi
 
-          # 3. Assemble. Literal heredocs (backticks and ${...} in the markdown must
-          #    survive the shell), then one sed pass for the @@…@@ placeholders.
           {
             cat <<'EOF'
           ## fingerprint-service-next @@TAG@@
 
           The Fingerprint Service node — `node-full` (committee member) and `cli` (operator tool) —
-          as Linux binaries and as a multi-arch container image.
+          as Linux binaries and as a `linux/amd64` container image.
 
           ### Changes
 
@@ -420,7 +271,7 @@ jobs:
           sha256sum -c SHA256SUMS   # run in the directory you downloaded them into
           ```
 
-          ### Container image — GHCR, multi-arch (amd64 + arm64)
+          ### Container image — GHCR (`linux/amd64`)
 
           Bundles both binaries; `node-full` is the entrypoint (override it for
           `cli`). The operator supplies the config at run time — nothing is baked in.
@@ -436,37 +287,34 @@ jobs:
 
           ```bash
           chmod +x fingerprint-node-full-@@VERSION@@-linux-x86_64-v3
-          # The complete effective baseline — every field, defaults active, required
-          # fields marked. Write your overrides against it.
           ./fingerprint-node-full-@@VERSION@@-linux-x86_64-v3 --print-default-config
           ./fingerprint-node-full-@@VERSION@@-linux-x86_64-v3 node0.conf
           ```
 
           A committee is `n` identical `node-full` processes (`n >= 3f+1`, so 4 is the
           smallest), each given one HOCON config path.
-          [README](@@REPO_URL@@/blob/@@TAG@@/README.md#how-to-run) has a runnable
-          four-node example; [deploy/README](@@REPO_URL@@/blob/@@TAG@@/deploy/README.md)
+          [README](@@REPO_URL@@/blob/@@SHA@@/README.md#how-to-run) has a runnable
+          four-node example; [deploy/README](@@REPO_URL@@/blob/@@SHA@@/deploy/README.md)
           covers the container deployment — config layout, ports and volumes.
           EOF
           } > RELEASE_BODY.md
 
           sed -i \
             -e "s|@@TAG@@|${RELEASE_TAG}|g" \
-            -e "s|@@VERSION@@|${version}|g" \
+            -e "s|@@VERSION@@|${RELEASE_VERSION}|g" \
             -e "s|@@IMAGE@@|${IMAGE}|g" \
             -e "s|@@REPO_URL@@|${REPO_URL}|g" \
+            -e "s|@@SHA@@|${GIT_SHA}|g" \
             RELEASE_BODY.md
           echo "----- RELEASE_BODY.md -----"; cat RELEASE_BODY.md
 
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.resolve.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: ${{ needs.resolve.outputs.tag }}
           body_path: RELEASE_BODY.md
           files: dist/*
           fail_on_unmatched_files: true
-          # A pre-release (vX.Y.Z-rc1) is flagged as one and must NOT become the latest
-          # release — the same rule image-merge applies to :latest. GitHub rejects
-          # make_latest on a prerelease, so the two are computed from the one condition.
-          prerelease: ${{ contains(needs.resolve.outputs.tag, '-') }}
-          make_latest: ${{ !contains(needs.resolve.outputs.tag, '-') }}
+          prerelease: ${{ needs.resolve.outputs.is_stable != 'true' }}
+          make_latest: ${{ needs.resolve.outputs.is_stable == 'true' }}

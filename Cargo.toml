@@ -36,7 +36,7 @@ version = "0.22.0"
 edition = "2021"
 rust-version = "1.90.0"
 license = "GPL-3.0-only"
-repository = "https://github.com/psobn/pso-transaction-fingerprinting-research"
+repository = "https://github.com/outbe/fingerprint-service-next"
 
 [workspace.dependencies]
 # Threshold BLS / DKG / consensus spine (matches pso-chain-research pin)
