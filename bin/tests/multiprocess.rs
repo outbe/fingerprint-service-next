@@ -24,7 +24,7 @@ mod common;
 
 use std::time::Duration;
 
-use pilota::{Bytes, FastStr};
+use pilota::Bytes;
 use volo_grpc::Code;
 
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
@@ -72,10 +72,6 @@ const OPTS: ClusterOpts = ClusterOpts {
     metrics_base: Some(METRICS_BASE),
 };
 
-fn fp_data_v2(units: u64, settle: u64) -> pbv2::TransactionFingerprintData {
-    common::tx_data_v2(units, 340_000_000_000_000_000, settle)
-}
-
 /// Blinded-path fingerprint of a tx settled at `settle`; `None` if the node isn't answering yet.
 async fn try_fp(client: &common::Client, units: u64, settle: u64) -> Option<Vec<u8>> {
     tokio::time::timeout(
@@ -87,43 +83,27 @@ async fn try_fp(client: &common::Client, units: u64, settle: u64) -> Option<Vec<
     .ok()
 }
 
-/// Compute + claim a one-item batch under `ctx` (v2 dedup path): `(F, dedup_status,
-/// winning_context)`.
+/// Fingerprint + claim a one-item batch under `ctx` through the blinded path (signed by the
+/// e2e enclave: required by the L2-authenticated cluster, ignored by the unauthenticated one):
+/// `(F, dedup_status, winning_context, fs_epoch)`.
 async fn try_claim(
-    client: &FingerprintServiceClientV2,
+    client: &common::Client,
     units: u64,
     settle: u64,
     ctx: [u8; 32],
 ) -> Option<(Vec<u8>, pbv2::DedupStatus, Vec<u8>, u32)> {
-    // Signed by the e2e enclave: required by the L2-authenticated cluster, ignored by the
-    // unauthenticated one.
-    let req = common::signed_page(
-        &E2E_ENCLAVE_SEED,
-        E2E_ATTESTER,
-        ctx,
-        vec![pbv2::compute_batch_fingerprint_request::Item {
-            item_id: FastStr::new("x"),
-            transaction_data: Some(fp_data_v2(units, settle)),
-        }],
-    );
-    let resp = tokio::time::timeout(
+    let c = tokio::time::timeout(
         Duration::from_secs(25),
-        client.compute_batch_fingerprint(req),
+        client.claim(units, 340_000_000_000_000_000, settle, ctx),
     )
     .await
     .ok()?
     .ok()?;
-    let item = resp.into_inner().results.into_iter().next()?;
-    Some((
-        item.fingerprint?.fingerprint.to_vec(),
-        item.dedup_status,
-        item.winning_context.to_vec(),
-        item.fs_epoch,
-    ))
+    Some((c.f, c.status, c.winner, c.epoch))
 }
 
 async fn claim_until(
-    client: &FingerprintServiceClientV2,
+    client: &common::Client,
     units: u64,
     settle: u64,
     ctx: [u8; 32],
@@ -401,7 +381,8 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     let ctx_a = [0xAA_u8; 32];
     let ctx_b = [0xBB_u8; 32];
     let c0v2 = opts.client_v2(0);
-    let (f_a, status_a, _, epoch_a) = claim_until(&c0v2, 12, genesis, ctx_a, "first@node0").await;
+    let (f_a, status_a, _, epoch_a) =
+        claim_until(&opts.client(0), 12, genesis, ctx_a, "first@node0").await;
     assert!(
         matches!(
             status_a,
@@ -412,7 +393,7 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
 
     let c1v2 = opts.client_v2(1);
     let (f_b, status_b, winner, _) =
-        claim_until(&c1v2, 12, genesis, ctx_b, "duplicate@node1").await;
+        claim_until(&opts.client(1), 12, genesis, ctx_b, "duplicate@node1").await;
     assert_eq!(f_a, f_b, "same tx yields the same F on every node");
     assert_eq!(
         status_b,
@@ -424,34 +405,6 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         &ctx_a[..],
         "the winning cursor is node 0's first claim"
     );
-
-    // The blinded path lands on the same record: the fingerprint the client computes for this
-    // transaction, claimed through `ClaimBatch` under a third cursor, is a duplicate of node
-    // 0's raw-path claim.
-    let c1 = opts.client(1);
-    let f_blind: [u8; 32] = c1
-        .fingerprint(12, 340_000_000_000_000_000, genesis)
-        .await
-        .expect("blinded fingerprint")
-        .try_into()
-        .expect("F is 32 bytes");
-    assert_eq!(
-        f_blind.as_slice(),
-        f_a.as_slice(),
-        "both paths compute one F"
-    );
-    let claimed = c1
-        .blinded
-        .claim([0xCC_u8; 32], epoch_a, &[("x", f_blind)])
-        .await
-        .expect("ClaimBatch");
-    assert_eq!(claimed.results.len(), 1, "refused: {:?}", claimed.refusal);
-    assert_eq!(
-        claimed.results[0].dedup_status,
-        pbv2::DedupStatus::DEDUP_STATUS_DUPLICATE,
-        "a blinded claim of a raw-claimed transaction is a duplicate"
-    );
-    assert_eq!(claimed.results[0].winning_context.as_ref(), &ctx_a[..]);
 
     // Seal ctx_a on node 0, then RECOVER the sealed record via GetSealedBatch on a
     // DIFFERENT node (the read serves finalized state, so a lost SealBatch response is
@@ -660,18 +613,22 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         Code::PermissionDenied,
         "and on a different node too"
     );
-    // A claim page by the same enclave is refused too: both writes ride the same check.
-    let page = common::signed_page(
-        &E2E_ENCLAVE_SEED,
-        E2E_ATTESTER,
-        [0xC1; 32],
-        vec![pbv2::compute_batch_fingerprint_request::Item {
-            item_id: FastStr::new("x"),
-            transaction_data: Some(fp_data_v2(7_777, genesis)),
-        }],
-    );
-    let status = c0v2
-        .compute_batch_fingerprint(page)
+    // The same enclave can neither evaluate nor claim any more: every request rides the same
+    // check, and the evaluation is refused before a committee round is spent on it.
+    match opts
+        .client(0)
+        .claim(7_777, 340_000_000_000_000_000, genesis, [0xC1; 32])
+        .await
+    {
+        Err(common::ClaimFailure::Rpc(status)) => {
+            assert_eq!(status.code(), Code::PermissionDenied, "{status}")
+        }
+        other => panic!("an inactive deployment may not evaluate or claim, got {other:?}"),
+    }
+    let status = opts
+        .client(0)
+        .blinded
+        .claim([0xC1; 32], epoch_a, &[("x", f_a32)])
         .await
         .expect_err("an inactive deployment may not claim");
     assert_eq!(status.code(), Code::PermissionDenied);

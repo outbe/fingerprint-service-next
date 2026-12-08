@@ -57,7 +57,6 @@ for i in 0 1 2 3; do
 node        { seed = 7, size = 4, index = $i, base_port = 18100 }
 committee   { combine_timeout_ms = 8000 }
 dedup       { enabled = true, genesis_secs = 1758628800, block_interval_secs = 1 }
-fingerprint { financial_institution_id_schemes = ["dbc", "aba"] }
 enclaves    { authenticate = false }
 grpc        { listen = "127.0.0.1:1800$i" }
 log         { level = "info" }
@@ -127,7 +126,6 @@ is a startup error, never a silently defaulted one.
 | `mesh` | **mesh mode**: `listen`, `private_key_file`, `committee_peers`, `profile`, `allow_private_ips`, `bypass_ip_check` — declared identities and addresses, for a committee spread across hosts |
 | `committee` | `combine_timeout_ms`, DKG/reshare phase and agreement deadlines (no mesh-warmup knob: gen-0 boot DKGs are height-anchored, fail-safe keyring-driver rounds) |
 | `dedup` | `enabled`, `genesis_secs`, `block_interval_secs`, `blocks_per_epoch`, `reshare_interval_blocks` (`0` disables proactive resharing), `rollover_lead_days` (days of DKG lead before each new week opens; default `2`, `0` = **kill switch** back to single-epoch behavior), `active_generations` |
-| `fingerprint` | `financial_institution_id_schemes` — the accepted `{scheme}:{value}` identifier schemes, default `["dbc", "aba"]` |
 | `enclaves` | `authenticate` (true) — `false` switches the evaluation, claim and seal check off entirely, dev only, and is rejected next to `l2 { }` |
 | `l2` | `rpc_url` (required when present), `enclave_registry` (the PSO L2 predeploy), `cache_secs` (5), `max_stale_secs` (600), `boot_wait_secs` (30) — the enclave check's read of the co-located L2 node. **Presence selects it**; without it an authenticating node accepts no claim or seal |
 | `grpc` | `listen` |
@@ -142,14 +140,16 @@ is a deterministic function of it. With it, each host holds one key
 span hosts. Mixing the two is a hard startup error naming the offending key,
 not a silently ignored leftover.
 
-Whichever mode, every node must agree on `epoch` and on
-`financial_institution_id_schemes` (it gates what enters the canonical preimage,
-so a mismatch splits one institution across dedup buckets instead of failing
-loudly), plus — in mesh mode — a byte-identical `committee_peers` block, whose
-text each host stringifies into the generation-0 directory.
+Whichever mode, every node must agree on `epoch`, plus — in mesh mode — a
+byte-identical `committee_peers` block, whose text each host stringifies into the
+generation-0 directory. There is no accepted bank-identifier scheme set to agree
+on: the service never sees a transaction or its bank identifier (clients build
+and blind the preimage), so any `{scheme}:{value}` is fingerprintable, and a
+leftover `fingerprint { }` section is a startup error.
 
-**Who may claim and seal.** Both writes on the v2 surface — a claim page and a
-seal — are signed by a bank-data-provider enclave with its Ed25519 key. The node
+**Who may evaluate, claim and seal.** Every evaluation and write on the v2
+surface — an evaluate page, a fingerprint claim and a seal — is signed by a
+bank-data-provider enclave with its Ed25519 key. The node
 verifies the signature under the request's `enclave_pk`, then requires L2's
 `EnclaveRegistry` to know that key as an **active** deployment of the attester the
 request declares. L2 is what verified the enclave's SEV-SNP report when the
@@ -179,7 +179,7 @@ replicates carries the attester the admitting node established.
 | Crate | Role |
 |---|---|
 | `fp-core` | The crypto suite: threshold VOPRF over BLS12-381 (blinded points in G1, keys in G2, pairing verify), `F` as a BN254 scalar, ed25519 identities, the `n >= 3f+1` fault model |
-| `fp-canonical` | The deterministic canonical preimage — the exact bytes hashed to the curve, plus the accepted-scheme policy |
+| `fp-canonical` | The deterministic canonical preimage — the exact bytes hashed to the curve, under any `{scheme}:{value}` bank identifier |
 | `fp-node` | The `Evaluate` role: holds a per-epoch, per-generation share and returns shards for blinded points |
 | `fp-state` | The replicated state machines the log applies into: committee/directory/DKG management, the disk-resident dedup claim and seal store, and the unified state composing both |
 | `fp-consensus` | The always-on unified log: Simplex plus marshal, the DKG-agreement seam, and the proactive-reshare driver |
@@ -236,12 +236,11 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   and one verify, not one round per item.
 - **Consensus-ordered global dedup.** Each `(epoch, F)` is claimed at most once;
   retries under the same context are idempotent, and cross-node collisions
-  resolve first-wins by consensus order. A claim page is judged one key epoch at
-  a time: an epoch past its retention, or ahead of the network's clock, refuses
-  its own records (each answered with the refusal instead of a fingerprint) and
-  the page's other epochs are claimed. A node that has applied no block since
-  it started cannot judge an epoch yet, so it answers the page `UNAVAILABLE`
-  and the producer retries.
+  resolve first-wins by consensus order. Each evaluation and claim names one key
+  epoch: an epoch past its retention, or ahead of the network's clock, is
+  answered with the refusal and nothing evaluated or claimed. A node that has
+  applied no block since it started cannot judge an epoch yet, so it answers an
+  evaluation `UNAVAILABLE` and the producer retries.
 - **Two-step seal, with a committee certificate.** A batch's declared contents
   are bound to the records it actually won and finalized in the replicated
   store, and the committee threshold-signs the resulting handle with the
@@ -275,11 +274,12 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   outlives the shares that made it. A node asked for its part of a signature is
   handed a cursor, not a message: it signs the handle **its own state**
   establishes, or it does not answer.
-- **Authenticated claims and seals.** Only an active, attested enclave
-  deployment can claim fingerprints or seal a batch, and only in its own
-  attester's name. Each claim page and seal request carries an Ed25519
-  signature by the enclave over its own contents — the page's items, or the
-  seal's cursor, attempt id, count, fold and pool — and the service checks the
+- **Authenticated evaluations, claims and seals.** Only an active, attested
+  enclave deployment can have points evaluated, claim fingerprints or seal a
+  batch, and only in its own attester's name. Each evaluate page, claim and seal
+  request carries an Ed25519 signature by the enclave over its own contents —
+  the blinded points, the claimed fingerprints, or the seal's cursor, attempt id,
+  count, fold and pool — and the service checks the
   key against L2's enclave registry before anything reaches consensus. Holding
   the organisation's wallet key is not enough: it registers enclaves, it does not
   sign requests. The attester the enclave is registered to is recorded with the
@@ -294,8 +294,10 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   no restart and no config change.
 - **Day-derived epoch lifecycle.** An epoch's pending, live, and expired status
   follows from consensus height, and expired dedup buckets are destroyed.
-- **Configurable accepted schemes.** Which financial-institution identifier
-  schemes are fingerprintable is deployment config, validated at startup.
+- **Any bank-identifier scheme.** The service never sees a bank identifier, so
+  it keeps no accepted-scheme set: any `{scheme}:{value}` a producer puts in its
+  preimage is fingerprintable, including an aggregator's own institution id for
+  an account with no bank-issued one.
 - **Disk-resident dedup store.** Write-once, bounded-RAM storage with a
   per-bucket negative cache, so the claim set is not held in memory.
 

@@ -40,16 +40,15 @@ pub mod rng;
 pub mod seal;
 pub mod suite;
 
-pub use fp_canonical::enclave;
 pub use enclave::{
-    claim_page_message, evaluate_page_message, fingerprint_claim_message, seal_request_message,
-    verify_enclave_sig, EnclaveSigError, PageItem, ATTESTER_ADDRESS_LEN, BLINDED_POINT_LEN,
-    ENCLAVE_PK_LEN, ENCLAVE_SIG_LEN,
+    evaluate_page_message, fingerprint_claim_message, seal_request_message, verify_enclave_sig,
+    EnclaveSigError, ATTESTER_ADDRESS_LEN, BLINDED_POINT_LEN, ENCLAVE_PK_LEN, ENCLAVE_SIG_LEN,
 };
 pub use epoch::EpochStatus;
 pub use epoch_entry::EpochEntry;
 pub use error::Error;
 pub use field::{fr_from_be32, fr_to_be32};
+pub use fp_canonical::enclave;
 pub use rng::{csprng, try_csprng, ChaCha20Rng, CryptoRng};
 pub use seal::{handle_message, HANDLE_DOMAIN};
 pub use suite::{FpSuite, GroupKey, IdentityPublic, Point};

@@ -30,9 +30,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-pub use fp_config::{
-    DedupConfig, EnclavesConfig, FingerprintConfig, GrpcConfig, L2Config, LogConfig, MetricsConfig,
-};
+pub use fp_config::{DedupConfig, EnclavesConfig, GrpcConfig, L2Config, LogConfig, MetricsConfig};
 
 /// One validator process's config.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -50,10 +48,6 @@ pub struct Config {
     /// Dedup / FS-consensus knobs (`dedup { … }`).
     #[serde(default)]
     pub dedup: DedupConfig,
-    /// SRA-facing canonicalization policy (`fingerprint { … }`) — the accepted
-    /// financial-institution identifier schemes.
-    #[serde(default)]
-    pub fingerprint: FingerprintConfig,
     /// Whether claims and seals are authenticated (`enclaves { authenticate }`, default on).
     /// Authenticated with no `l2 { }` ⇒ no claim or seal is accepted (`PERMISSION_DENIED`).
     #[serde(default)]
@@ -346,8 +340,6 @@ impl Config {
         // A peer set above the cap PANICS inside the transport, so turn the operator-visible
         // case — a mesh declared larger than the cap allows — into a load error instead.
         cfg.validate_max_peers_per_set()?;
-        // Reject a malformed scheme list here rather than at the first request.
-        cfg.fingerprint.scheme_policy()?;
         // Reject an invalid calendar (epoch_len_secs not a positive multiple of 7) at load,
         // so the engine's `calendar()` reads can never fail on a booted node.
         cfg.dedup.calendar().map_err(|e| anyhow::anyhow!(e))?;
@@ -582,22 +574,16 @@ mod tests {
         assert_eq!(c.reshare_agreement_timeout_secs, 30);
     }
 
-    /// The `fingerprint { … }` section is optional (defaults to `dbc` + `aba`) and overrides
-    /// the accepted schemes when present.
+    /// The `fingerprint { … }` section is gone with the accepted-scheme policy: the service
+    /// sees no bank identifier, only blinded points, so it has no scheme to check. A config
+    /// that still carries it is a load error, not a silently ignored policy.
     #[test]
-    fn parses_financial_institution_id_schemes() {
+    fn the_retired_fingerprint_section_is_a_load_error() {
         let base = "node { seed = 7, size = 4, index = 2, base_port = 29000 }\n\
                     grpc { listen = \"127.0.0.1:53000\" }\n";
-        let cfg: Config = fp_config::load_str(base).unwrap();
-        assert_eq!(
-            cfg.fingerprint.financial_institution_id_schemes,
-            ["dbc", "aba"]
-        );
-
+        fp_config::load_str::<Config>(base).unwrap();
         let src = format!("{base}fingerprint {{ financial_institution_id_schemes = [\"dbc\"] }}\n");
-        let cfg: Config = fp_config::load_str(&src).unwrap();
-        let policy = cfg.fingerprint.scheme_policy().unwrap();
-        assert!(policy.accepts("dbc") && !policy.accepts("aba"));
+        fp_config::load_str::<Config>(&src).expect_err("fingerprint { } is retired");
     }
 
     /// A typo'd key must be a parse error, not a silent fall-through to the serde default —
@@ -1046,8 +1032,7 @@ mod tests {
             "reshare_interval_blocks",
             "rollover_lead_days",
             "active_generations",
-            // fingerprint / enclaves / grpc / log
-            "financial_institution_id_schemes",
+            // enclaves / grpc / log
             "authenticate",
             "level",
             // l2 { … } — documentation-only, commented out (presence selects the source)

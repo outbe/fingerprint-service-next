@@ -14,14 +14,12 @@ tls = ["volo-grpc/rustls", "volo/rustls"]
 volo = "0.12"
 volo-grpc = "0.12"
 pilota = "0.13"
-bs58 = "0.5"
 # OPRF + dedup vocabulary — type crates only (plan §3.5): the committee transport
 # (fp-p2p) and the state machine (fp-state) are adapted to this crate's seam traits
 # (`OprfBackend`, `DedupBackend`) by the binary at wiring time, keeping the
 # commonware storage/runtime and p2p subtrees out of this crate's normal cone.
 fp-proto = { path = "../fp-proto" }
 fp-core = { path = "../fp-core" }
-fp-canonical = { path = "../fp-canonical" }
 fp-types = { path = "../fp-types" }
 ark-bn254.workspace = true # `Fr` — the `OprfBackend` result element (fp-core already pulls it)
 thiserror.workspace = true
@@ -33,6 +31,9 @@ tokio = { version = "1", features = ["sync"] }
 futures = "0.3" # the Watch stream (unfold over a watch::Receiver)
 
 [dev-dependencies]
+# Test preimages and the calendar (`canonical`, `Calendar`): the service itself never builds a
+# preimage — the client does.
+fp-canonical = { path = "../fp-canonical" }
 commonware-utils.workspace = true # Participant, for the folded in-process reference gateway (tests)
 # In-process committee tests (`oprf.rs`) + `#[tokio::test]` servers. fp-state is dev-only:
 # the tests deal keys with `fp_state::management::dkg::LocalCommittee`.
