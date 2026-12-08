@@ -1,9 +1,9 @@
 name: Release
 
-# Manual release pipeline: resolve -> (release-binaries + image) -> github-release.
+# Manual release pipeline: resolve -> (release-binaries + image -> image-merge) -> github-release.
 #
 # Triggered manually via `workflow_dispatch` on any branch/commit:
-#   * linux/amd64 container image on GHCR (`ghcr.io/outbe/fingerprint-service-next`)
+#   * multi-arch (linux/amd64 + linux/arm64) container image on GHCR (`ghcr.io/outbe/fingerprint-service-next`)
 #   * linux x86-64-v3 release binaries (`node-full`, `cli`) + `SHA256SUMS`
 #   * GitHub Release with notes and attached binaries
 
@@ -135,41 +135,36 @@ jobs:
           retention-days: 7
 
   image:
-    name: Build and push image (linux/amd64)
+    name: Build image (${{ matrix.platform }})
     needs: [resolve]
-    runs-on: testnet-release-sgx
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: testnet-release-sgx
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
     env:
       IMAGE: ghcr.io/${{ github.repository }}
       # Container jobs can leave root-owned files in the runner's default checkout.
       # Keep this host-side Docker build in a dedicated directory that checkout owns.
       RELEASE_CHECKOUT: _release-image-source
     steps:
+      - name: Prepare platform tag
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
         with:
           path: ${{ env.RELEASE_CHECKOUT }}
           persist-credentials: false
-
-      - name: Compute image tags
-        id: tags
-        env:
-          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
-          IS_STABLE: ${{ needs.resolve.outputs.is_stable }}
-        run: |
-          set -euo pipefail
-          {
-            echo "tags<<EOF"
-            printf '%s:%s\n' "$IMAGE" "$RELEASE_VERSION"
-            if [ "$IS_STABLE" = "true" ]; then
-              majmin="$(printf '%s' "$RELEASE_VERSION" | cut -d. -f1-2)"
-              printf '%s:%s\n' "$IMAGE" "$majmin"
-              printf '%s:latest\n' "$IMAGE"
-            fi
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
 
       - id: meta
         uses: docker/metadata-action@v5
@@ -184,24 +179,110 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: ${{ env.RELEASE_CHECKOUT }}
           file: ${{ env.RELEASE_CHECKOUT }}/deploy/Dockerfile
-          platforms: linux/amd64
-          push: true
+          platforms: ${{ matrix.platform }}
           provenance: false
-          tags: ${{ steps.tags.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
-          cache-from: type=gha,scope=image-linux-amd64
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          cache-from: type=gha,scope=image-${{ env.PLATFORM_PAIR }}
           # ignore-error: the GHA cache backend intermittently fails the export; that must
           # not fail the release (the image push has already succeeded by then).
-          cache-to: type=gha,scope=image-linux-amd64,mode=max,ignore-error=true
+          cache-to: type=gha,scope=image-${{ env.PLATFORM_PAIR }},mode=max,ignore-error=true
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DIGEST" ]; then
+            echo "missing image digest from build step" >&2
+            exit 1
+          fi
+          rm -rf "${RUNNER_TEMP}/digests"
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  image-merge:
+    name: Publish multi-arch image
+    needs: [resolve, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - id: tags
+        env:
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          IS_STABLE: ${{ needs.resolve.outputs.is_stable }}
+        run: |
+          set -euo pipefail
+          list="${IMAGE}:${RELEASE_VERSION}"
+          if [ "$IS_STABLE" = "true" ]; then
+            majmin="$(printf '%s' "$RELEASE_VERSION" | cut -d. -f1-2)"
+            list="${list} ${IMAGE}:${majmin} ${IMAGE}:latest"
+          fi
+          {
+            printf 'list=%s\n' "$list"
+            printf 'first=%s\n' "${list%% *}"
+          } >> "$GITHUB_OUTPUT"
+          echo "image tags: $list"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push manifest list
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          TAGS: ${{ steps.tags.outputs.list }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          read -r -a tag_list <<< "$TAGS"
+          args=()
+          for t in "${tag_list[@]}"; do
+            args+=(-t "$t")
+          done
+          digests=(*)
+          if [ "${#digests[@]}" -eq 0 ]; then
+            echo "no image digests found to merge" >&2
+            exit 1
+          fi
+          for d in "${digests[@]}"; do
+            args+=("${IMAGE}@sha256:${d}")
+          done
+          docker buildx imagetools create "${args[@]}"
+
+      - name: Inspect
+        run: docker buildx imagetools inspect "${{ steps.tags.outputs.first }}"
 
   github-release:
     name: GitHub release
-    needs: [resolve, release-binaries, image]
+    needs: [resolve, release-binaries, image-merge]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -248,7 +329,7 @@ jobs:
           ## fingerprint-service-next @@TAG@@
 
           The Fingerprint Service node — `node-full` (committee member) and `cli` (operator tool) —
-          as Linux binaries and as a `linux/amd64` container image.
+          as Linux binaries and as a multi-arch (`amd64` + `arm64`) container image.
 
           ### Changes
 
@@ -271,7 +352,7 @@ jobs:
           sha256sum -c SHA256SUMS   # run in the directory you downloaded them into
           ```
 
-          ### Container image — GHCR (`linux/amd64`)
+          ### Container image — GHCR, multi-arch (`amd64` + `arm64`)
 
           Bundles both binaries; `node-full` is the entrypoint (override it for
           `cli`). The operator supplies the config at run time — nothing is baked in.
