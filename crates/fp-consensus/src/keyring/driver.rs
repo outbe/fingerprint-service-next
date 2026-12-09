@@ -228,6 +228,12 @@ impl<A: DkgAgreement> DkgAgreement for GatedAgreement<A> {
         }
         self.inner.agree(round, mine).await
     }
+
+    /// Learning proposes nothing, so there is nothing to gate: anything a boot round can
+    /// learn was itself proposed through this gate by a peer.
+    async fn learn(&self, round: u64) -> Result<QualifiedLogs<Suite>, AgreementError> {
+        self.inner.learn(round).await
+    }
 }
 
 /// One served epoch's live reshare chain: its newest installed generation, the height its

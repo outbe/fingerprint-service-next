@@ -24,7 +24,7 @@ use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt};
 
 use fp_core::csprng;
-use fp_state::management::{DkgAgreement, QualifiedLogs};
+use fp_state::management::{AgreementError, DkgAgreement, QualifiedLogs};
 
 use super::ceremony::{DkgError, DkgOutput, ShareStore};
 use super::frame::{digest32, DkgFrame, KeyLane};
@@ -542,6 +542,15 @@ where
     have
 }
 
+/// What [`phase_propose`] decided for one lane.
+pub(super) enum Proposal {
+    /// The proposable set reaches the finalize floor: submit it (it is already durable).
+    Submit(QualifiedLogs<Suite>),
+    /// The proposable set is below the finalize floor: submit nothing and learn the set
+    /// peers agree on. `shortfall` describes the gap, for the refusal if nothing is agreed.
+    Learn { shortfall: String },
+}
+
 /// Phase 4.5 (agree): settle the canonical qualified set.
 ///
 /// Propose one `(dealer, digest)` per dealer, sorted, EXCLUDING any dealer we
@@ -555,23 +564,28 @@ where
 ///
 /// **The propose choke point** (invariant (1): nothing pinned is unreconstructible OR
 /// unfinalizable). A log is proposable only if it is **durable** AND **statically
-/// finalizable**, checked in that order's inverse:
+/// finalizable**, and a set is proposable only if it reaches the **finalize floor**:
 ///
 /// * **finalizability** — every candidate is classified by [`log_unfinalizable`] and a
 ///   doomed log is dropped BEFORE it can be proposed: a pinned set is forever (S6), so
 ///   pinning a log finalize is guaranteed to reject (e.g. a degraded reshare where a
 ///   dropped player turned every dealer's deal into a reveal and the count crossed `f`)
-///   burns the round id for every retry — durability cannot make invalid bytes valid. If
-///   the drop leaves fewer proposable logs than `required_commitments` (the finalize
-///   floor), the round REFUSES to propose — loud, retryable, nothing pinned, exactly the
-///   persistence-refusal semantics. When nothing was dropped, a small (even empty)
-///   proposal still goes to the agreement unchanged: that is the resume path — a
-///   straggler that gathered nothing must still submit to LEARN an already-pinned set.
-/// * **durability** — every surviving log is persisted through the round's [`ShareStore`]
-///   BEFORE `agreement.agree` is invoked, so an agreement can only ever pin digests whose
-///   bytes this node holds durably; pinning digests that live only in round memory is the
-///   retry-poisoning defect this seam exists to kill. A persist failure refuses the
-///   proposal the same way.
+///   burns the round id for every retry — durability cannot make invalid bytes valid.
+/// * **the floor** — a set with fewer logs than `required_commitments` can never pass
+///   finalize either, whether logs were dropped or simply never arrived (a fast node whose
+///   gather deadline fired before a lagging pair produced their logs). Such a set is NEVER
+///   submitted: the lane returns [`Proposal::Learn`] and [`phase_agree`] waits, proposing
+///   nothing, for the set peers agree on — a lagging peer that gathered enough pins a full
+///   set, which this node adopts and finalizes (it still holds this attempt's player
+///   state). If nothing is agreed in time the round fails with
+///   [`DkgError::ProposeRefused`]: loud, retryable, nothing pinned. The same path serves a
+///   straggler that gathered nothing and only needs to LEARN an already-pinned set.
+/// * **durability** — every log of a set that IS submitted is persisted through the
+///   round's [`ShareStore`] BEFORE `agreement.agree` is invoked, so an agreement can only
+///   ever pin digests whose bytes this node holds durably; pinning digests that live only
+///   in round memory is the retry-poisoning defect this seam exists to kill. A persist
+///   failure refuses the proposal the same way. (A learning lane persists the pinned logs
+///   it holds once the set is known — see [`settle_pinned_transcripts`].)
 ///
 /// Bounded by construction: at most one single-variant log per committee dealer is ever
 /// persisted here (an equivocator's variants are excluded above, so a Byzantine dealer
@@ -587,7 +601,7 @@ pub(super) fn phase_propose<St>(
     store: &St,
     player_set: &Set<PublicKey>,
     required_commitments: usize,
-) -> Result<QualifiedLogs<Suite>, DkgError>
+) -> Result<Proposal, DkgError>
 where
     St: ShareStore,
 {
@@ -596,8 +610,7 @@ where
         .filter(|(_, variants)| variants.len() == 1)
         .map(|(pk, variants)| (pk.clone(), *variants.keys().next().expect("len == 1")))
         .collect();
-    // The finalizability half of the choke point: drop statically-unfinalizable logs, and
-    // refuse to propose at all if the drop sinks the set below the finalize floor.
+    // The finalizability half of the choke point: drop statically-unfinalizable logs.
     let mut dropped: Vec<(PublicKey, Unfinalizable)> = Vec::new();
     mine.retain(|(pk, digest)| {
         let (log, _) = have
@@ -620,16 +633,32 @@ where
             "dkg propose gate: dropped statically-unfinalizable dealer log(s) — pinning \
              them would burn the round for every retry"
         );
-        if mine.len() < required_commitments {
-            return Err(DkgError::ProposeRefused(format!(
+    }
+    // The floor half: a set below the finalize floor is never submitted, however it got
+    // there — this node learns the set its peers agree on instead.
+    if mine.len() < required_commitments {
+        let shortfall = if dropped.is_empty() {
+            format!(
+                "{} of {required_commitments} required dealer logs gathered",
+                mine.len()
+            )
+        } else {
+            format!(
                 "{} of {required_commitments} required dealer logs remain proposable after \
-                 dropping {} statically-unfinalizable log(s) ({}) — refusing to pin an \
-                 unfinalizable set (retry when the mesh heals)",
+                 dropping {} statically-unfinalizable log(s) ({})",
                 mine.len(),
                 dropped.len(),
                 offenders(&dropped),
-            )));
-        }
+            )
+        };
+        tracing::info!(
+            round,
+            proposable = mine.len(),
+            required = required_commitments,
+            "dkg propose gate: below the finalize floor — proposing nothing, learning the \
+             set peers agree on"
+        );
+        return Ok(Proposal::Learn { shortfall });
     }
     mine.sort_by(|a, b| a.0.cmp(&b.0));
     for (pk, digest) in &mine {
@@ -643,23 +672,34 @@ where
                 DkgError::Persistence(format!("persisting a proposable dealer log: {e}"))
             })?;
     }
-    Ok(mine)
+    Ok(Proposal::Submit(mine))
 }
 
-/// The agreement half of phase 4.5: settle one lane's canonical set from its (already
-/// durable, [`phase_propose`]) proposal.
+/// The agreement half of phase 4.5: settle one lane's canonical set — by submitting its
+/// (already durable, [`phase_propose`]) proposal, or, for a lane below the finalize floor,
+/// by learning the set peers agree on without proposing anything.
 pub(super) async fn phase_agree<A>(
     agreement: &A,
     round: u64,
-    mine: QualifiedLogs<Suite>,
+    proposal: Proposal,
 ) -> Result<QualifiedLogs<Suite>, DkgError>
 where
     A: DkgAgreement,
 {
-    agreement
-        .agree(round, mine)
-        .await
-        .map_err(|e| DkgError::Agreement(e.to_string()))
+    match proposal {
+        Proposal::Submit(mine) => agreement
+            .agree(round, mine)
+            .await
+            .map_err(|e| DkgError::Agreement(e.to_string())),
+        Proposal::Learn { shortfall } => match agreement.learn(round).await {
+            Ok(set) => Ok(set),
+            Err(AgreementError::Timeout(_)) => Err(DkgError::ProposeRefused(format!(
+                "{shortfall} and no set was agreed by peers in time — refusing to pin a set \
+                 below the finalize floor (retry when the mesh heals)"
+            ))),
+            Err(e) => Err(DkgError::Agreement(e.to_string())),
+        },
+    }
 }
 
 /// Refuse a round whose PINNED canonical set can never pass finalize — the resume-path
