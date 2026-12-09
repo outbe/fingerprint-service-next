@@ -25,6 +25,25 @@ pub(crate) fn reshare_due(height: u64, origin_height: u64, generation: u32, r: u
     ((height.saturating_sub(origin_height)) / r > generation as u64).then_some(generation + 1)
 }
 
+/// Whether a fresh-key round is **dead**: either lane's finalized agreement pins fewer dealer
+/// logs than the finalize `floor` (`None` = nothing pinned yet, alive).
+///
+/// Finalize needs `floor` valid logs out of the pinned set, so a smaller pin can never yield
+/// a key on any node, and a pin is forever (S6): the round id is burned for good, whoever
+/// pinned it. The verdict is a pure function of finalized state and a public constant, so
+/// every node reaches the same one; and a dead round never comes back to life, so nodes that
+/// read at slightly different heights still converge on the same next generation.
+pub(crate) fn fresh_round_dead(
+    oprf_pinned: Option<usize>,
+    att_pinned: Option<usize>,
+    floor: usize,
+) -> bool {
+    [oprf_pinned, att_pinned]
+        .into_iter()
+        .flatten()
+        .any(|pinned| pinned < floor)
+}
+
 /// The initial rollover cursor: `max(every boot chain) + 1`, floored by `next_epoch_floor`
 /// (see [`KeyringParams::next_epoch_floor`](super::driver::KeyringParams::next_epoch_floor)
 /// — a restart where a recovered-but-shareless epoch sits above every chain in `initial`
@@ -247,6 +266,59 @@ mod tests {
                 "h {height}, origin {origin}, gen {generation}: {note}"
             );
         }
+    }
+
+    /// The dead-round table (n = 4, floor = quorum = 3): a round is dead iff EITHER lane is
+    /// pinned below the floor; nothing pinned, or a pin at/above the floor, is alive.
+    #[test]
+    fn fresh_round_dead_table() {
+        const FLOOR: usize = 3;
+        let cases: &[(Option<usize>, Option<usize>, bool, &str)] = &[
+            // (oprf_pinned, att_pinned, want_dead, note)
+            (None, None, false, "nothing pinned yet: alive"),
+            (Some(3), Some(3), false, "both lanes at the floor: alive"),
+            (Some(4), Some(4), false, "full committee pinned: alive"),
+            (
+                Some(2),
+                Some(2),
+                true,
+                "a fast pair pinned its 2 logs: 2 of 3 on both lanes",
+            ),
+            (
+                Some(2),
+                None,
+                true,
+                "OPRF lane below the floor alone kills the round",
+            ),
+            (
+                None,
+                Some(1),
+                true,
+                "attestation lane below the floor alone kills the round",
+            ),
+            (
+                Some(4),
+                Some(2),
+                true,
+                "a full OPRF pin cannot save a dead attestation lane",
+            ),
+            (Some(0), None, true, "an empty pin is dead"),
+        ];
+        for &(oprf, att, want, note) in cases {
+            assert_eq!(fresh_round_dead(oprf, att, FLOOR), want, "{note}");
+        }
+    }
+
+    /// The finalize floor the driver uses is the ceremony's: for a fresh-key round it is the
+    /// dealer quorum of the committee (`ceremony.rs`'s `required_commitments` with no
+    /// previous sharing) — 3 of 4 under the suite's fault model.
+    #[test]
+    fn fresh_key_floor_is_the_dealer_quorum() {
+        use commonware_utils::Faults as _;
+        use fp_core::FpSuite;
+        type F = <fp_core::PsoFpV1 as FpSuite>::Faults;
+        assert_eq!(F::quorum(4u32), 3);
+        assert_eq!(F::quorum(7u32), 5);
     }
 
     /// The initial-cursor rule table: `max(next_epoch_floor, max(initial) + 1)` — a fresh

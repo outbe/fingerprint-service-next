@@ -12,12 +12,14 @@
 //! * every log it is about to **propose** is durable BEFORE the agreement is invoked (an
 //!   agreement can only pin digests whose bytes this node holds durably) AND statically
 //!   finalizable (see [`log_unfinalizable`](super::log_unfinalizable)) — a pin is forever
-//!   (S6), and no durability makes finalize accept a log carrying more than `f` reveals; if
-//!   dropping doomed logs sinks the proposable set below the round's finalize floor, the
-//!   round REFUSES to propose (loud, retryable, nothing pinned), and a round that resumes
-//!   under a set some pre-gate or Byzantine proposer already poisoned below that floor
-//!   fails with a diagnosable [`DkgError::PinnedUnfinalizable`] naming the offending
-//!   dealers, never by spinning on fetch/finalize retries that cannot succeed;
+//!   (S6), and no durability makes finalize accept a log carrying more than `f` reveals; a
+//!   proposable set below the round's finalize floor — logs dropped as doomed, or simply
+//!   not gathered before the deadline — is NEVER submitted: the node learns the set its
+//!   peers agree on instead, and the round REFUSES (loud, retryable, nothing pinned) if
+//!   none is agreed in time. A round that resumes under a set some pre-gate or Byzantine
+//!   proposer already pinned below that floor fails with a diagnosable
+//!   [`DkgError::PinnedUnfinalizable`] naming the offending dealers, never by spinning on
+//!   fetch/finalize retries that cannot succeed;
 //! * every **pinned** log it holds or **fetches** is durable before finalize;
 //! * a round entered under an already-pinned agreement **reloads** pinned logs from the
 //!   store and **serves** them to peers (memory first, then the store), so a pinned round
@@ -230,12 +232,13 @@ pub enum DkgError {
     /// lose, is exactly the state the persistence seam exists to prevent.
     #[error("dkg persistence: {0}")]
     Persistence(String),
-    /// The propose choke point dropped statically-unfinalizable dealer log(s) (invariant
-    /// (1)'s second clause: nothing pinned may be unfinalizable — see
-    /// [`log_unfinalizable`](super::log_unfinalizable)) and the remainder no longer reaches
-    /// the round's finalize floor. Loud and **retryable** with nothing pinned — the same
-    /// semantics as the persistence refusal: a later attempt on a healed mesh proposes a
-    /// fresh valid set for the same round id.
+    /// This node's proposable set is below the round's finalize floor — statically-
+    /// unfinalizable logs dropped (invariant (1)'s second clause: nothing pinned may be
+    /// unfinalizable — see [`log_unfinalizable`](super::log_unfinalizable)) or logs not
+    /// gathered in time — so it proposed nothing, and no peer got a set agreed before the
+    /// agreement deadline. Loud and **retryable** with nothing pinned on this node's behalf
+    /// — the same semantics as the persistence refusal: a later attempt on a healed mesh
+    /// proposes a fresh valid set for the same round id.
     #[error("dkg propose refused: {0}")]
     ProposeRefused(String),
     /// The round's PINNED canonical set cannot pass finalize: after excluding its
@@ -654,10 +657,10 @@ where
 
         // ----- Phase 4.5 (agree): settle each lane's canonical qualified set -----
         // The propose choke point (invariant (1)): `phase_propose` drops any
-        // statically-unfinalizable log — refusing to propose at all if that sinks the set
-        // below `required_commitments` — and persists every surviving log, on BOTH lanes,
-        // BEFORE either agreement is invoked, so a pinned set is always reconstructible AND
-        // finalizable even when the other lane's agreement fails.
+        // statically-unfinalizable log, never submits a set below `required_commitments`
+        // (such a lane learns the set its peers agree on instead), and persists every log it
+        // will submit, on BOTH lanes, BEFORE either agreement is invoked, so a pinned set is
+        // always reconstructible AND finalizable even when the other lane's agreement fails.
         let mine_oprf = phase_propose(
             oprf.ctx.round,
             &oprf.have,
@@ -676,18 +679,11 @@ where
             phase_agree(&agreement, oprf.ctx.round, mine_oprf),
             phase_agree(&agreement, att.ctx.round, mine_att),
         );
-        oprf.canonical = canonical_oprf?;
-        att.canonical = canonical_att?;
-        tracing::info!(
-            round,
-            agreed = oprf.canonical.len(),
-            att_agreed = att.canonical.len(),
-            phase_ms = mark.elapsed().as_millis() as u64,
-            "dkg phase 4.5 (agree via FS consensus) done"
-        );
-        mark = Instant::now();
-
-        for lane in [&mut oprf, &mut att] {
+        // Each lane is settled and guarded in turn, the OPRF lane first: a lane already pinned
+        // below the finalize floor is diagnosed (`PinnedUnfinalizable`, below) — and its
+        // pinned logs made durable — even when the other lane's agreement failed retryably.
+        for (lane, canonical) in [(&mut oprf, canonical_oprf), (&mut att, canonical_att)] {
+            lane.canonical = canonical?;
             // Settle the pinned transcripts against the store (the resume path): every pinned
             // log we already hold becomes durable (idempotent — covers a pinned variant we held
             // but did not propose), and every pinned log we lack is reloaded from the store —
@@ -708,6 +704,14 @@ where
                 lane.required_commitments,
             )?;
         }
+        tracing::info!(
+            round,
+            agreed = oprf.canonical.len(),
+            att_agreed = att.canonical.len(),
+            phase_ms = mark.elapsed().as_millis() as u64,
+            "dkg phase 4.5 (agree via FS consensus) done"
+        );
+        mark = Instant::now();
 
         // ----- Phase 5a (fetch): retrieve any agreed log we don't already hold -----
         let (fetched_oprf, fetched_att) = futures::join!(

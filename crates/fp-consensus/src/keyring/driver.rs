@@ -9,6 +9,7 @@ use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_p2p::{Receiver, Sender};
 use commonware_runtime::{Clock, Spawner};
 use commonware_utils::ordered::Set;
+use commonware_utils::Faults as _;
 
 use fp_canonical::Calendar;
 use fp_core::{FpSuite, PsoFpV1, Sharing};
@@ -127,6 +128,16 @@ struct BootRounds {
 /// enough that a cold-mesh boot converges within a couple of waves.
 const BOOT_RETRY_GRID: u64 = 64;
 
+/// The retry grid for a failed rollover round (see the rollover branch of
+/// [`KeyringDriver::run`]): after a failed attempt, the next one starts at the next multiple
+/// of this height above the failed attempt's trigger height. Every member triggered that
+/// attempt at the same height, so every member retries at the same height too — deals are
+/// one-shot, and a retry on each node's own "next ping after my round returned" (the old
+/// behavior) let members drift apart and deal into each other's dead phases. Comfortably
+/// longer in blocks than one failed round (settle + four phases + the agreement deadline +
+/// fetch), so every member is idle again when the wave arrives.
+const ROLLOVER_RETRY_GRID: u64 = 128;
+
 /// The retry grid for a failed successor-certification round (see
 /// [`KeyringDriver::certify_successors`]): a gather round is bounded by the combine timeout,
 /// so a short grid keeps a transient failure (peers still installing the new view) from
@@ -228,12 +239,24 @@ impl<A: DkgAgreement> DkgAgreement for GatedAgreement<A> {
         }
         self.inner.agree(round, mine).await
     }
+
+    /// Learning proposes nothing, so there is nothing to gate: anything a boot round can
+    /// learn was itself proposed through this gate by a peer.
+    async fn learn(&self, round: u64) -> Result<QualifiedLogs<Suite>, AgreementError> {
+        self.inner.learn(round).await
+    }
 }
 
 /// One served epoch's live reshare chain: its newest installed generation, the height its
 /// cadence is measured from, and the prior round's [`RoundOutput`] (the reshare seed).
 struct EpochChain {
     generation: u32,
+    /// The generation the epoch's chain started at — its first directory record: `0` for a
+    /// boot epoch, the first live fresh-key generation for a rolled-over one (`> 0` only when
+    /// an earlier rollover attempt was burned, see [`schedule::fresh_round_dead`]). The
+    /// reshare cadence counts generations from here. A restored chain records `0`: its true
+    /// start is not kept, and its cadence is already approximate (see `origin_height`).
+    first_generation: u32,
     /// The height the epoch's reshare cadence counts from: `0` for boot epochs; for a
     /// rolled-over epoch, the DETERMINISTIC first height of its trigger day (identical on
     /// every node — never the local completion height, which could skew cadences).
@@ -413,6 +436,7 @@ where
                     e,
                     EpochChain {
                         generation,
+                        first_generation: 0,
                         origin_height: 0,
                         prior: share,
                     },
@@ -449,6 +473,11 @@ where
         // once and held across retry attempts, so the new chain's reshare-cadence origin is
         // the window-opening block, not this node's local completion time.
         let mut rollover_origin: Option<u64> = None;
+        // Retry floor for a failed rollover round (see [`ROLLOVER_RETRY_GRID`]); `0` = none.
+        let mut rollover_retry_floor: u64 = 0;
+        // The finalize floor of a fresh-key round: the dealer quorum of the committee (the
+        // ceremony's `required_commitments` with no previous sharing).
+        let fresh_key_floor = <Suite as FpSuite>::Faults::quorum(params.node_set.len()) as usize;
         // Retry floor for a failed successor-certification round (grid-aligned like the boot
         // retries, so the committee re-attempts at the same height).
         let mut entry_floor: u64 = 0;
@@ -556,6 +585,39 @@ where
             //    pure trigger, one epoch per ping (a long stall catches up ping by ping).
             if schedule::rollover_due(day, next_epoch, lead) {
                 let epoch = next_epoch;
+                // The committee already finalized this epoch without us (our attempt failed
+                // while theirs completed): retrying cannot help — the pinned logs commit to
+                // dealings this attempt's memory no longer holds — so move on rather than
+                // retry this epoch forever and never reach the next one. This host holds no
+                // share for it: the same state a restart recovers into (`next_epoch_floor`),
+                // which a reshare round re-admits.
+                if fs_handle
+                    .directory()
+                    .await
+                    .is_some_and(|d| d.latest_generations().contains_key(&epoch))
+                {
+                    tracing::error!(
+                        epoch,
+                        "rollover: epoch {epoch} was finalized by the committee without this \
+                         node — it holds no share for it; moving on to the next epoch"
+                    );
+                    rollover_origin = None;
+                    rollover_retry_floor = 0;
+                    next_epoch += 1;
+                    phase.set_turn(Turn::Boot);
+                    continue;
+                }
+                // Retry wave alignment (see [`ROLLOVER_RETRY_GRID`]): after a failure, wait
+                // for the height every other member is waiting for too.
+                if height < rollover_retry_floor {
+                    phase.set_turn(Turn::Boot);
+                    continue;
+                }
+                // The round: the first generation whose agreement is not pinned below the
+                // finalize floor — decided from finalized state alone, so every member picks
+                // the same one (see [`schedule::fresh_round_dead`]).
+                let generation =
+                    Self::first_live_generation(&fs_handle, epoch, fresh_key_floor).await;
                 // Cadence origin = the first fresh ping inside the lead window (block-
                 // deterministic up to retry skew), held across retries — NOT this node's
                 // local completion height.
@@ -564,6 +626,7 @@ where
                     height,
                     day,
                     epoch,
+                    generation,
                     "rollover window open — driving the next epoch's DKG"
                 );
                 match Self::run_round(
@@ -574,7 +637,7 @@ where
                     &mut dkg,
                     &params,
                     epoch,
-                    0,
+                    generation,
                     None,
                     params.agreement_timeout,
                     0,
@@ -585,27 +648,35 @@ where
                         chains.insert(
                             epoch,
                             EpochChain {
-                                generation: 0,
+                                generation,
+                                first_generation: generation,
                                 origin_height,
                                 prior: share,
                             },
                         );
                         rollover_origin = None;
+                        rollover_retry_floor = 0;
                         next_epoch += 1;
                         tracing::info!(
                             epoch,
+                            generation,
                             "rollover complete — new epoch installed (Live at opens_day)"
                         );
                     }
                     None => {
-                        // Retryable (e.g. agreement timeout): the cursor stays, so the next ping
-                        // retries the SAME round number. The round is bounded, so we never hang.
-                        // If the failed attempt already PINNED its agreement, the retry completes
-                        // from the durable transcripts (the ceremony persisted every proposable/
-                        // pinned/fetched dealer log through its ShareStore before the pin; the
-                        // retry seeds its gather from that store and serves peers' fetches from
-                        // it) — the pinned logs no longer die with the attempt's round memory.
-                        tracing::warn!(epoch, "rollover round failed; retrying at the next ping");
+                        // Retryable: the cursor stays and the next attempt starts at the next
+                        // grid height, together with the rest of the committee. If this attempt
+                        // left its round pinned below the finalize floor, the next attempt reads
+                        // that from finalized state and moves to the next generation; a round
+                        // pinned at or above the floor is retried as is.
+                        rollover_retry_floor =
+                            (height / ROLLOVER_RETRY_GRID + 1) * ROLLOVER_RETRY_GRID;
+                        tracing::warn!(
+                            epoch,
+                            generation,
+                            retry_at_height = rollover_retry_floor,
+                            "rollover round failed; retrying at the next grid height"
+                        );
                     }
                 }
                 phase.set_turn(Turn::Boot);
@@ -619,8 +690,11 @@ where
                 None
             } else {
                 chains.iter().find_map(|(&e, chain)| {
-                    schedule::reshare_due(height, chain.origin_height, chain.generation, r)
-                        .map(|g| (e, g))
+                    // Counted from the chain's first generation, so a rolled-over epoch that
+                    // started above generation 0 keeps the same cadence as any other.
+                    let reshared = chain.generation.saturating_sub(chain.first_generation);
+                    schedule::reshare_due(height, chain.origin_height, reshared, r)
+                        .map(|_| (e, chain.generation + 1))
                 })
             };
             if let Some((epoch, generation)) = due {
@@ -707,6 +781,34 @@ where
             }
         }
         tracing::warn!("keyring driver: applied-height ping stream ended");
+    }
+
+    /// The first fresh-key generation of `epoch` whose round is not dead
+    /// ([`schedule::fresh_round_dead`]), read from finalized state: `0` unless an earlier
+    /// attempt's agreement was pinned below the finalize `floor` on either lane.
+    async fn first_live_generation(fs_handle: &FsMailbox<Suite>, epoch: u32, floor: usize) -> u32 {
+        let mut generation = 0;
+        loop {
+            let round = fp_types::key_round(epoch, generation);
+            let oprf = fs_handle.dkg_qualified(round).await.map(|set| set.len());
+            let att = fs_handle
+                .dkg_qualified(fp_types::att_round(round))
+                .await
+                .map(|set| set.len());
+            if !schedule::fresh_round_dead(oprf, att, floor) {
+                return generation;
+            }
+            tracing::warn!(
+                epoch,
+                generation,
+                oprf_pinned = ?oprf,
+                att_pinned = ?att,
+                floor,
+                "rollover: round {round} is pinned below the finalize floor — no node can ever \
+                 finalize it; moving to the next generation"
+            );
+            generation += 1;
+        }
     }
 
     /// One successor-certification pass: for every held chain `e` whose successor `e+1` has
@@ -881,6 +983,7 @@ where
                     epoch,
                     EpochChain {
                         generation: 0,
+                        first_generation: 0,
                         origin_height: 0,
                         prior: share,
                     },
