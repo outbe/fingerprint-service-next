@@ -27,10 +27,22 @@
 //!      `is_destroyed`, and node 0's own actor answers `UnknownEpoch`;
 //!   5. **Reshare of epoch 1**: generation 1 of the rolled-over epoch preserves its `PK_e`
 //!      (rollover keys join the normal proactive-reshare cadence).
+//!
+//! Two further [`Scenario`]s run the same network up to the boundary and the first reshare:
+//!
+//! * **A dead first attempt**: before the drivers start, `key_round(1, 0)` is pinned through
+//!   consensus to a 2-log set on both lanes — below the finalize floor of 3, the exact state
+//!   a committee is left in when two fast members pin before two lagging ones produce their
+//!   logs. No node can ever finalize that round, so the drivers must read that from finalized
+//!   state and roll epoch 1 at generation 1 instead, with one key every node agrees on.
+//! * **A lagging pair**: the keyring DKG frames between nodes 1 and 3 are dropped (consensus
+//!   keeps running between them), so the pair lags the rest of every ceremony by two phases.
+//!   The fast pair must learn the set the lagging pair pins instead of pinning its own short
+//!   one, so generation 0 completes on all four nodes.
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use commonware_codec::Encode;
 use commonware_consensus::simplex::scheme::ed25519 as ed_scheme;
@@ -40,6 +52,7 @@ use commonware_math::algebra::Random as _;
 mod common;
 
 use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
+use commonware_p2p::{LimitedSender, Recipients};
 use commonware_runtime::{deterministic, Clock, Quota, Runner, Spawner, Supervisor};
 use commonware_utils::ordered::Set;
 use futures::StreamExt as _;
@@ -99,18 +112,87 @@ const CH_KEYRING: u64 = 7;
 
 const PROBE: &[u8] = b"PSO-FP-v1 rollover probe";
 
+/// Which variant of the rollover network to run (see the module doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scenario {
+    /// The canonical acceptance bar: boot, roll, boundary, expiry, reshare.
+    Clean,
+    /// `key_round(1, 0)` is pinned below the finalize floor before the drivers start.
+    DeadFirstAttempt,
+    /// The keyring DKG frames between nodes 1 and 3 are dropped.
+    LaggingPair,
+}
+
+/// The node pair whose keyring DKG frames are dropped in [`Scenario::LaggingPair`].
+const LAGGING_PAIR: (usize, usize) = (1, 3);
+
 /// The canonical rollover acceptance bar (see the module doc for the asserted sequence).
 #[test]
 fn live_epoch_rollover_boots_rolls_and_expires() {
+    run(Scenario::Clean);
+}
+
+/// A rollover round pinned below the finalize floor is left behind: epoch 1 rolls at
+/// generation 1, on every node, with one key — no new genesis, no state surgery.
+#[test]
+fn live_rollover_moves_off_a_round_pinned_below_the_floor() {
+    run(Scenario::DeadFirstAttempt);
+}
+
+/// A lagging pair cannot make the fast pair pin a short set: generation 0 completes.
+#[test]
+fn live_rollover_lagging_pair_completes_generation_zero() {
+    run(Scenario::LaggingPair);
+}
+
+fn run(scenario: Scenario) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("commonware_consensus=warn,fp_consensus=debug,warn")
         .with_test_writer()
         .try_init();
     let executor = deterministic::Runner::timed(Duration::from_secs(1800));
-    executor.start(rollover_scenario);
+    executor.start(|context| rollover_scenario(context, scenario));
 }
 
-async fn rollover_scenario(mut context: deterministic::Context) {
+/// A DKG sender that silently drops every frame addressed to `blocked` (`None`: a plain
+/// pass-through) — a peer pair whose link is down for DKG traffic only.
+#[derive(Clone)]
+struct Severed<S> {
+    inner: S,
+    blocked: Option<ed25519::PublicKey>,
+    /// Every peer, to expand [`Recipients::All`].
+    peers: Vec<ed25519::PublicKey>,
+}
+
+impl<S: LimitedSender<PublicKey = ed25519::PublicKey>> LimitedSender for Severed<S> {
+    type PublicKey = ed25519::PublicKey;
+    type Checked<'a>
+        = S::Checked<'a>
+    where
+        Self: 'a;
+
+    fn check(
+        &mut self,
+        recipients: Recipients<ed25519::PublicKey>,
+    ) -> Result<Self::Checked<'_>, SystemTime> {
+        let Some(blocked) = self.blocked.clone() else {
+            return self.inner.check(recipients);
+        };
+        let kept: Vec<ed25519::PublicKey> = match recipients {
+            Recipients::All => self
+                .peers
+                .iter()
+                .filter(|p| **p != blocked)
+                .cloned()
+                .collect(),
+            Recipients::Some(list) => list.into_iter().filter(|p| *p != blocked).collect(),
+            Recipients::One(p) => [p].into_iter().filter(|p| *p != blocked).collect(),
+        };
+        self.inner.check(Recipients::Some(kept))
+    }
+}
+
+async fn rollover_scenario(mut context: deterministic::Context, scenario: Scenario) {
     let namespace = b"pso-fp-rollover-live".to_vec();
 
     // ---- identities: N peers, ONE per host (no separate gateway identity: node 0's own
@@ -478,9 +560,56 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         f_at.insert(e, f);
     }
 
+    // ---- Scenario::DeadFirstAttempt: the stuck state, recreated through consensus ----
+    // Generation 0 of epoch 1's rollover is pinned, on both lanes, to a 2-log set — below the
+    // finalize floor of 3, so no node can ever finalize it. The digests are never fetched:
+    // the drivers must decide from the pinned set's size alone.
+    let dead_round = fp_types::key_round(EPOCH_NEXT, 0);
+    if scenario == Scenario::DeadFirstAttempt {
+        let short: Vec<(ed25519::PublicKey, [u8; 32])> = node_pks[..2]
+            .iter()
+            .map(|pk| (pk.clone(), [0xAB; 32]))
+            .collect();
+        for round in [dead_round, fp_types::att_round(dead_round)] {
+            fs_handles[0].submit(FsCommand::AgreeQualifiedLogs {
+                round,
+                qualified: short.clone(),
+            });
+        }
+        assert!(
+            wait_for(&context, || async {
+                fs_handles[0].dkg_qualified(dead_round).await.is_some()
+                    && fs_handles[0]
+                        .dkg_qualified(fp_types::att_round(dead_round))
+                        .await
+                        .is_some()
+            })
+            .await,
+            "the below-floor pin never applied"
+        );
+        assert!(
+            current_day(&fs_handles[0]).await < canonical_window(EPOCH_NEXT).0 - LEAD_DAYS,
+            "the pin must land before the rollover window opens"
+        );
+    }
+
     // ---- start the keyring drivers (each drives its OWN host's mailbox) ----
     for idx in 0..N {
         let (ktx, krx) = keyrings[idx].take().unwrap();
+        let blocked = match (scenario, idx) {
+            (Scenario::LaggingPair, i) if i == LAGGING_PAIR.0 => {
+                Some(node_pks[LAGGING_PAIR.1].clone())
+            }
+            (Scenario::LaggingPair, i) if i == LAGGING_PAIR.1 => {
+                Some(node_pks[LAGGING_PAIR.0].clone())
+            }
+            _ => None,
+        };
+        let ktx = Severed {
+            inner: ktx,
+            blocked,
+            peers: node_pks.clone(),
+        };
         let handle = fs_handles[idx].clone();
         let mailbox = mailboxes[idx].clone();
         let params = KeyringParams {
@@ -540,11 +669,59 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         day_at_finalize < opens_next,
         "rollover must land BEFORE opens_day({EPOCH_NEXT}) = {opens_next}; landed on day {day_at_finalize}"
     );
+    // The generation epoch 1 rolled at: 1 when generation 0 was pinned below the floor.
+    let first_gen: u32 = if scenario == Scenario::DeadFirstAttempt {
+        1
+    } else {
+        0
+    };
     let dir = fs_handles[0].directory().await.expect("directory");
     let g0 = dir
-        .get_generation(EPOCH_NEXT, 0, opens_next)
-        .expect("epoch 1 gen-0 record");
+        .get_generation(EPOCH_NEXT, first_gen, opens_next)
+        .unwrap_or_else(|| panic!("epoch 1 record at generation {first_gen}"));
     let pk_next = g0.pk_e;
+    for (idx, handle) in fs_handles.iter().enumerate() {
+        assert!(
+            wait_for(&context, || async {
+                handle
+                    .directory()
+                    .await
+                    .is_some_and(|d| d.latest_generation(EPOCH_NEXT) == Some(first_gen))
+            })
+            .await,
+            "node {idx}: epoch 1 must roll at generation {first_gen}"
+        );
+    }
+    if first_gen > 0 {
+        assert!(
+            dir.get_generation(EPOCH_NEXT, 0, opens_next).is_none(),
+            "the dead generation 0 must never reach the directory"
+        );
+    }
+    // Whatever the scenario, every pinned set of the generation that rolled reaches the
+    // finalize floor on both lanes; a dead generation 0 keeps its short pin (S6).
+    let rolled = fp_types::key_round(EPOCH_NEXT, first_gen);
+    for round in [rolled, fp_types::att_round(rolled)] {
+        let pinned = fs_handles[0]
+            .dkg_qualified(round)
+            .await
+            .expect("rolled round pinned");
+        assert!(
+            pinned.len() >= 3,
+            "round {round} pinned below the floor: {}",
+            pinned.len()
+        );
+    }
+    if scenario == Scenario::DeadFirstAttempt {
+        assert_eq!(
+            fs_handles[0]
+                .dkg_qualified(dead_round)
+                .await
+                .map(|s| s.len()),
+            Some(2),
+            "the dead round's pin is forever"
+        );
+    }
     for &e in &boot_epochs {
         assert_ne!(
             pk_next.encode(),
@@ -634,6 +811,11 @@ async fn rollover_scenario(mut context: deterministic::Context) {
         f_cur, f_at[&EPOCH_CUR],
         "epoch 0's fingerprint drifted across the rollover"
     );
+    if scenario != Scenario::Clean {
+        // The rolled-over epoch joins the reshare cadence from the generation it rolled at.
+        assert_reshared(&context, &fs_handles[0], first_gen, &pk_next, opens_next).await;
+        return;
+    }
 
     // ---- Expiry (S4): past expires_day(0) = 27, the verdicts erase every node's epoch-0
     // share, the four DestructionAcks reach quorum(4) = 3 → is_destroyed, and node 0's own
@@ -681,22 +863,35 @@ async fn rollover_scenario(mut context: deterministic::Context) {
     );
 
     // ---- Reshare of e+1: generation 1 of the rolled-over epoch preserves its PK_e. ----
+    assert_reshared(&context, &fs_handles[0], first_gen, &pk_next, opens_next).await;
+}
+
+/// Wait for the first reshare of the rolled-over epoch — generation `first_gen + 1` — and
+/// check it preserves the epoch's `PK_e`.
+async fn assert_reshared<E: Clock>(
+    ctx: &E,
+    handle: &FsMailbox<Suite>,
+    first_gen: u32,
+    pk_next: &impl Encode,
+    opens_next: u64,
+) {
+    let next_gen = first_gen + 1;
     assert!(
-        wait_for(&context, || async {
-            fs_handles[0]
+        wait_for(ctx, || async {
+            handle
                 .directory()
                 .await
-                .is_some_and(|d| d.latest_generation(EPOCH_NEXT) >= Some(1))
+                .is_some_and(|d| d.latest_generation(EPOCH_NEXT) >= Some(next_gen))
         })
         .await,
-        "epoch 1 never resharded to generation 1"
+        "epoch 1 never resharded to generation {next_gen}"
     );
-    let dir = fs_handles[0].directory().await.expect("directory");
-    let g1 = dir
-        .get_generation(EPOCH_NEXT, 1, opens_next)
-        .expect("epoch 1 gen-1 record");
+    let dir = handle.directory().await.expect("directory");
+    let resharded = dir
+        .get_generation(EPOCH_NEXT, next_gen, opens_next)
+        .unwrap_or_else(|| panic!("epoch 1 gen-{next_gen} record"));
     assert_eq!(
-        g1.pk_e.encode(),
+        resharded.pk_e.encode(),
         pk_next.encode(),
         "reshare of epoch 1 CHANGED PK_e — k_e not preserved"
     );
