@@ -20,6 +20,7 @@
 use std::time::Duration;
 
 use commonware_runtime::Clock;
+use commonware_utils::channel::mpsc;
 use fp_core::PsoFpV1;
 use fp_state::fs::FsCommand;
 use fp_state::management::{AgreementError, DkgAgreement, QualifiedLogs};
@@ -70,7 +71,7 @@ impl<E: Clock> DkgAgreement for FsConsensusAgreement<E> {
     ) -> Result<QualifiedLogs<PsoFpV1>, AgreementError> {
         // Subscribe BEFORE submitting so no finalization ping slips between the submit and
         // the first wait.
-        let mut pings = match self.handle.subscribe().await {
+        let pings = match self.handle.subscribe().await {
             Some(p) => p,
             None => {
                 return Err(AgreementError::Abandoned(format!(
@@ -82,7 +83,32 @@ impl<E: Clock> DkgAgreement for FsConsensusAgreement<E> {
             round,
             qualified: mine,
         });
+        self.await_agreed(round, pings).await
+    }
 
+    async fn learn(&self, round: u64) -> Result<QualifiedLogs<PsoFpV1>, AgreementError> {
+        // The same wait as `agree`, with nothing submitted: only a set another node proposed
+        // can be agreed for this node to learn.
+        let pings = match self.handle.subscribe().await {
+            Some(p) => p,
+            None => {
+                return Err(AgreementError::Abandoned(format!(
+                    "FS consensus closed before DKG round {round}"
+                )))
+            }
+        };
+        self.await_agreed(round, pings).await
+    }
+}
+
+impl<E: Clock> FsConsensusAgreement<E> {
+    /// Wait for the finalized canonical set of `round`, re-checked on every applied-height
+    /// ping, bounded by the outer `timeout`.
+    async fn await_agreed(
+        &self,
+        round: u64,
+        mut pings: mpsc::Receiver<(u64, u64)>,
+    ) -> Result<QualifiedLogs<PsoFpV1>, AgreementError> {
         // Outer deadline: pinned once, re-polled each iteration. A boundary that never
         // finalizes returns a retryable `Timeout` instead of blocking on the ping stream
         // forever (a recurring reshare must not hang generation rollover on one hiccup).

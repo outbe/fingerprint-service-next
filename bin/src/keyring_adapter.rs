@@ -290,6 +290,15 @@ mod tests {
                 .or_insert(mine)
                 .clone())
         }
+
+        async fn learn(&self, round: u64) -> Result<QualifiedLogs<Suite>, AgreementError> {
+            self.pinned
+                .lock()
+                .unwrap()
+                .get(&round)
+                .cloned()
+                .ok_or(AgreementError::Timeout(round))
+        }
     }
 
     /// A per-test storage directory under the system temp dir (same idiom as

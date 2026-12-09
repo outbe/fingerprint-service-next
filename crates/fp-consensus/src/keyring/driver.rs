@@ -228,6 +228,23 @@ impl<A: DkgAgreement> DkgAgreement for GatedAgreement<A> {
         }
         self.inner.agree(round, mine).await
     }
+
+    /// A node learns when it gathered too few logs to propose — which, in an armed (boot)
+    /// round, is the gate's own refusal case. Refuse at once, as when that node submitted its
+    /// partial set, so the round retries a height later instead of waiting out the boot
+    /// agreement timeout for a set nobody may ever propose (every member below the gate
+    /// learns, so on a half-connected mesh nobody proposes at all). Recurring rounds
+    /// (`min_dealers == 0`) learn through the inner agreement.
+    async fn learn(&self, round: u64) -> Result<QualifiedLogs<Suite>, AgreementError> {
+        if self.min_dealers > 0 {
+            return Err(AgreementError::Abandoned(format!(
+                "boot gate: gathered fewer than {} dealer logs — refusing to propose a \
+                 partial gen-0 committee (retry when the mesh is fully connected)",
+                self.min_dealers
+            )));
+        }
+        self.inner.learn(round).await
+    }
 }
 
 /// One served epoch's live reshare chain: its newest installed generation, the height its
@@ -1043,5 +1060,34 @@ where
         sink.install_view(epoch, generation, sharing, att_sharing);
 
         Some(new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fp_state::management::LocalAgreement;
+
+    use super::*;
+
+    /// An armed (boot) gate refuses a learn at once instead of waiting on the inner
+    /// agreement; a passthrough gate (recurring rounds) learns through the inner one.
+    #[test]
+    fn boot_gate_refuses_a_learn_and_passthrough_delegates_it() {
+        let armed = GatedAgreement {
+            inner: LocalAgreement,
+            min_dealers: 4,
+        };
+        assert!(matches!(
+            futures::executor::block_on(armed.learn(7)),
+            Err(AgreementError::Abandoned(_))
+        ));
+        let passthrough = GatedAgreement {
+            inner: LocalAgreement,
+            min_dealers: 0,
+        };
+        assert!(matches!(
+            futures::executor::block_on(passthrough.learn(7)),
+            Err(AgreementError::Timeout(7))
+        ));
     }
 }
