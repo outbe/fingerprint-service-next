@@ -54,8 +54,9 @@ jobs:
       - name: Install base tooling
         run: |
           set -euxo pipefail
+          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
           apt-get update
-          apt-get install -y --no-install-recommends \
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3 shellcheck
           git config --system --add safe.directory '*'
@@ -108,8 +109,9 @@ jobs:
       - name: Install base tooling
         run: |
           set -euxo pipefail
+          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
           apt-get update
-          apt-get install -y --no-install-recommends \
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3
           git config --system --add safe.directory '*'
@@ -161,8 +163,9 @@ jobs:
       - name: Install base tooling
         run: |
           set -euxo pipefail
+          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
           apt-get update
-          apt-get install -y --no-install-recommends \
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3
           git config --system --add safe.directory '*'
@@ -198,8 +201,9 @@ jobs:
       - name: Install base tooling
         run: |
           set -euxo pipefail
+          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
           apt-get update
-          apt-get install -y --no-install-recommends \
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3
           git config --system --add safe.directory '*'
@@ -240,8 +244,9 @@ jobs:
       - name: Install base tooling
         run: |
           set -euxo pipefail
+          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
           apt-get update
-          apt-get install -y --no-install-recommends \
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3
           git config --system --add safe.directory '*'
@@ -281,8 +286,9 @@ jobs:
       - name: Install base tooling
         run: |
           set -euxo pipefail
+          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
           apt-get update
-          apt-get install -y --no-install-recommends \
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3
           git config --system --add safe.directory '*'
@@ -325,8 +331,9 @@ jobs:
       - name: Install base tooling
         run: |
           set -euxo pipefail
+          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
           apt-get update
-          apt-get install -y --no-install-recommends \
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3
           git config --system --add safe.directory '*'
@@ -414,8 +421,9 @@ jobs:
       - name: Install base tooling
         run: |
           set -euxo pipefail
+          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
           apt-get update
-          apt-get install -y --no-install-recommends \
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git curl ca-certificates xz-utils build-essential pkg-config \
             cmake clang zlib1g-dev python3
           git config --system --add safe.directory '*'
