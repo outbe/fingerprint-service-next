@@ -1,3 +1,4 @@
 self-hosted-runner:
   labels:
-    - testnet-release-sgx
+    - ci-heavy
+    - ci-light

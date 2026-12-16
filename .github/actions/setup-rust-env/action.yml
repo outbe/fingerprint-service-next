@@ -34,9 +34,15 @@ runs:
         fi
         test ! -e "$GITHUB_WORKSPACE/target"
         ln -s "$cache_dir/target" "$GITHUB_WORKSPACE/target"
+        cpus="$(nproc)"
+        build_jobs="$(( (cpus - 2) / 2 ))"
+        if (( build_jobs < 2 )); then
+          build_jobs=2
+        fi
         {
           printf 'CARGO_HOME=%s\n' "$cache_dir/cargo"
           printf 'CARGO_TARGET_DIR=%s\n' "$GITHUB_WORKSPACE/target"
+          printf 'CARGO_BUILD_JOBS=%s\n' "$build_jobs"
           printf 'MISE_DATA_DIR=%s\n' "$cache_dir/mise"
           printf 'RUSTUP_HOME=%s\n' "$cache_dir/rustup"
         } >> "$GITHUB_ENV"

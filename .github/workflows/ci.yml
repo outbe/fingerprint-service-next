@@ -9,9 +9,10 @@ name: CI
 # Aggregator job `ci` summarizes all required jobs for branch protection.
 #
 # Heavy Rust/E2E jobs run in `ubuntu:24.04` containers on Outbe's on-prem
-# `testnet-release-sgx` runner pool, sharing the host `outbe-rust-cache` Docker
+# `ci-heavy` runner pool, sharing the host `outbe-rust-cache` Docker
 # volume via `.github/actions/setup-rust-env` (isolated by repository ID and
 # per-job cache key, coordinated with the host cleanup timer via flock).
+# Lightweight jobs run on the dedicated self-hosted `ci-light` pool.
 
 on:
   pull_request:
@@ -37,7 +38,7 @@ jobs:
   # ------------------------------------------------------------------ #
   check:
     name: check (clippy, actionlint, buf lint)
-    runs-on: testnet-release-sgx
+    runs-on: ci-heavy
     container:
       image: ubuntu:24.04
       volumes:
@@ -91,7 +92,7 @@ jobs:
   test:
     name: standard suite
     needs: [check]
-    runs-on: testnet-release-sgx
+    runs-on: ci-heavy
     container:
       image: ubuntu:24.04
       volumes:
@@ -144,7 +145,7 @@ jobs:
   e2e-gate:
     name: I0 e2e gate (multi-node claim -> seal -> replay + TP compute)
     needs: [test]
-    runs-on: testnet-release-sgx
+    runs-on: ci-heavy
     container:
       image: ubuntu:24.04
       volumes:
@@ -181,7 +182,7 @@ jobs:
   mesh-gate:
     name: mesh gates (declared committee, IP + DNS)
     needs: [test]
-    runs-on: testnet-release-sgx
+    runs-on: ci-heavy
     container:
       image: ubuntu:24.04
       volumes:
@@ -223,7 +224,7 @@ jobs:
     name: production handshake profile (manual)
     needs: [test]
     if: github.event_name == 'workflow_dispatch'
-    runs-on: testnet-release-sgx
+    runs-on: ci-heavy
     container:
       image: ubuntu:24.04
       volumes:
@@ -262,7 +263,7 @@ jobs:
     name: throughput (manual)
     needs: [test]
     if: github.event_name == 'workflow_dispatch'
-    runs-on: testnet-release-sgx
+    runs-on: ci-heavy
     container:
       image: ubuntu:24.04
       volumes:
@@ -304,7 +305,7 @@ jobs:
   build:
     name: release build (linux x86-64-v3)
     needs: [e2e-gate, mesh-gate]
-    runs-on: testnet-release-sgx
+    runs-on: ci-heavy
     container:
       image: ubuntu:24.04
       volumes:
@@ -354,8 +355,12 @@ jobs:
   # ------------------------------------------------------------------ #
   supply-chain:
     name: supply chain
-    runs-on: ubuntu-24.04
+    runs-on: ci-light
+    timeout-minutes: 15
     steps:
+      - name: Isolate CARGO_HOME in runner temp
+        shell: bash
+        run: echo "CARGO_HOME=${RUNNER_TEMP}/cargo" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -378,7 +383,8 @@ jobs:
 
   typos:
     name: typos
-    runs-on: ubuntu-24.04
+    runs-on: ci-light
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -389,7 +395,7 @@ jobs:
 
   coverage:
     name: coverage
-    runs-on: testnet-release-sgx
+    runs-on: ci-heavy
     container:
       image: ubuntu:24.04
       volumes:
@@ -454,7 +460,8 @@ jobs:
   # Single required status check for branch protection.
   ci:
     name: ci
-    runs-on: ubuntu-24.04
+    runs-on: ci-light
+    timeout-minutes: 5
     if: always()
     needs: [check, test, e2e-gate, mesh-gate, build, typos, supply-chain]
     steps:
