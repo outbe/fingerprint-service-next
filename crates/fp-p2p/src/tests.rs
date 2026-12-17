@@ -1853,6 +1853,9 @@ struct SharedAgreement {
     inner: Arc<Mutex<AgreementInner>>,
     /// The attestation lane's agreement (`att_round`), pinned on its own like the real log.
     att: Arc<Mutex<AgreementInner>>,
+    /// How long `learn` waits for a peer's set to be pinned — the real agreement's outer
+    /// deadline. `None`: `learn` reads the lane once (a pin already on the log, or nothing).
+    learn_window: Option<(Arc<deterministic::Context>, Duration)>,
 }
 
 #[derive(Default)]
@@ -1872,6 +1875,24 @@ impl SharedAgreement {
                 canonical: Some(canonical),
             })),
             att: Arc::default(),
+            learn_window: None,
+        }
+    }
+
+    /// An empty shared agreement whose `learn` waits up to `window` (on `context`'s clock)
+    /// for a peer's set to be pinned, like the real agreement's bounded wait.
+    fn with_learn_window(context: &deterministic::Context, window: Duration) -> Self {
+        Self {
+            learn_window: Some((Arc::new(context.child("shared_agreement")), window)),
+            ..Self::default()
+        }
+    }
+
+    fn lane(&self, round: u64) -> &Arc<Mutex<AgreementInner>> {
+        if round & fp_types::ATT_LANE_BIT == 0 {
+            &self.inner
+        } else {
+            &self.att
         }
     }
 }
@@ -1882,14 +1903,31 @@ impl DkgAgreement for SharedAgreement {
         round: u64,
         mine: QualifiedLogs<PsoFpV1>,
     ) -> Result<QualifiedLogs<PsoFpV1>, fp_state::management::AgreementError> {
-        let lane = if round & fp_types::ATT_LANE_BIT == 0 {
-            &self.inner
-        } else {
-            &self.att
-        };
-        let mut g = lane.lock().unwrap();
+        let mut g = self.lane(round).lock().unwrap();
         g.submissions.push(mine.clone());
         Ok(g.canonical.get_or_insert(mine).clone())
+    }
+
+    async fn learn(
+        &self,
+        round: u64,
+    ) -> Result<QualifiedLogs<PsoFpV1>, fp_state::management::AgreementError> {
+        let deadline = self
+            .learn_window
+            .as_ref()
+            .map(|(clock, window)| (clock, clock.current() + *window));
+        loop {
+            let pinned = self.lane(round).lock().unwrap().canonical.clone();
+            if let Some(set) = pinned {
+                return Ok(set);
+            }
+            match deadline {
+                Some((clock, until)) if clock.current() < until => {
+                    clock.sleep(Duration::from_millis(50)).await;
+                }
+                _ => return Err(fp_state::management::AgreementError::Timeout(round)),
+            }
+        }
     }
 }
 
@@ -2536,6 +2574,13 @@ impl DkgAgreement for FailAgreement {
         &self,
         round: u64,
         _mine: QualifiedLogs<PsoFpV1>,
+    ) -> Result<QualifiedLogs<PsoFpV1>, fp_state::management::AgreementError> {
+        Err(fp_state::management::AgreementError::Timeout(round))
+    }
+
+    async fn learn(
+        &self,
+        round: u64,
     ) -> Result<QualifiedLogs<PsoFpV1>, fp_state::management::AgreementError> {
         Err(fp_state::management::AgreementError::Timeout(round))
     }
@@ -3364,6 +3409,210 @@ fn dkg_degraded_round_refuses_to_propose_then_heals() {
     });
 }
 
+/// Link every ordered pair of `peers` except the pairs listed in `cut` (both directions of
+/// each listed pair are left down).
+async fn link_all_except(oracle: &SimOracle, peers: &[ed25519::PublicKey], cut: &[(usize, usize)]) {
+    let link = Link {
+        latency: Duration::from_millis(10),
+        jitter: Duration::from_millis(1),
+        success_rate: commonware_utils::Probability::new(1, 1).unwrap(),
+    };
+    for a in 0..peers.len() {
+        for b in 0..peers.len() {
+            let is_cut = cut
+                .iter()
+                .any(|&(x, y)| (x, y) == (a, b) || (y, x) == (a, b));
+            if a != b && !is_cut {
+                oracle
+                    .add_link(peers[a].clone(), peers[b].clone(), link.clone())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+}
+
+/// A lagging pair must not let the fast pair pin a set below the finalize floor.
+///
+/// Shape (n = 4, `f = 1`, floor = quorum = 3): every link is up except the one between
+/// nodes 1 and 3, with equal phase timeouts everywhere. Nodes 1 and 3 never see each
+/// other's deal, so each waits out the full ack phase and then the full log phase (for the
+/// other's ack): their logs exist two phases after nodes 0 and 2 — whose gather deadline has
+/// passed by then — have gathered only `{0, 2}`. That is the timing that used to burn a
+/// round for good, reached deterministically from the missing link alone.
+///
+/// Before the floor rule, nodes 0 and 2 submitted their 2-log set, it pinned first, and
+/// every node failed with `PinnedUnfinalizable` — forever, for this round id. Now nodes 0
+/// and 2 submit NOTHING and learn: nodes 1 and 3 gather three logs each and submit, a 3+
+/// set pins, and all four nodes finalize the same key (node 1's share from dealer 3, and
+/// node 3's from dealer 1, ride the reveals — one each, within `f`).
+#[test]
+fn dkg_lagging_pair_never_pins_below_the_floor() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(120));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let keys: Vec<ed25519::PrivateKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context))
+            .collect();
+        let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
+        let oracle = sim_network(&mut context, &pks).await;
+        link_all_except(&oracle, &pks, &[(1, 3)]).await;
+
+        let timeout = Duration::from_secs(1);
+        // The learn window stands in for the agreement's outer deadline (production: 30 s
+        // against 5 s phases); the pair lags by two phases.
+        let agreement = SharedAgreement::with_learn_window(&context, 6 * timeout);
+        let stores: Vec<MemShareStore> = (0..n).map(|_| MemShareStore::default()).collect();
+        let round = fp_types::key_round(5, 0);
+        let results = run_committee_round(
+            &mut context,
+            &oracle,
+            &keys,
+            b"pso-fp-dkg-lagging-pair",
+            round,
+            0,
+            agreement.clone(),
+            &stores,
+            &vec![timeout; n],
+        )
+        .await;
+
+        for (i, r) in results.iter().enumerate() {
+            assert!(r.is_ok(), "node {i} must complete: {:?}", r.as_ref().err());
+        }
+        for (lane, inner) in [("oprf", &agreement.inner), ("att", &agreement.att)] {
+            let inner = inner.lock().unwrap();
+            assert_eq!(
+                inner.submissions.len(),
+                2,
+                "{lane}: only the lagging pair (which gathered 3 logs) may submit"
+            );
+            for s in &inner.submissions {
+                assert!(
+                    s.len() >= 3,
+                    "{lane}: a below-floor set was submitted: {}",
+                    s.len()
+                );
+            }
+            let canonical = inner.canonical.as_ref().expect("a set must pin");
+            assert!(
+                canonical.len() >= 3,
+                "{lane}: pinned below the floor: {}",
+                canonical.len()
+            );
+        }
+        let pk_e = *results[0].as_ref().unwrap().sharing.public();
+        for r in &results {
+            assert_eq!(*r.as_ref().unwrap().sharing.public(), pk_e, "fork");
+        }
+    });
+}
+
+/// A committee where nobody reaches the floor leaves the round clean, through the learn
+/// path.
+///
+/// Shape (n = 4): no links at all, so every node gathers only its own log (whose 3
+/// reveals > `f` also get it dropped as statically unfinalizable). Every lane is below the
+/// floor, so every node proposes nothing and waits out its learn window; nothing is ever
+/// agreed, and every node refuses with `ProposeRefused`: nothing submitted, nothing pinned,
+/// nothing persisted. A retry of the SAME round id on a healed mesh then pins a full set
+/// and completes — the round id is still usable after a refusal.
+#[test]
+fn dkg_isolated_committee_refuses_cleanly_then_retries_same_round() {
+    let executor = deterministic::Runner::timed(Duration::from_secs(120));
+    executor.start(|mut context| async move {
+        let n = 4usize;
+        let keys: Vec<ed25519::PrivateKey> = (0..n)
+            .map(|_| ed25519::PrivateKey::random(&mut context))
+            .collect();
+        let pks: Vec<ed25519::PublicKey> = keys.iter().map(|k| k.public_key()).collect();
+        let oracle = sim_network(&mut context, &pks).await;
+
+        let timeout = Duration::from_secs(1);
+        let agreement = SharedAgreement::with_learn_window(&context, 2 * timeout);
+        let stores: Vec<MemShareStore> = (0..n).map(|_| MemShareStore::default()).collect();
+        let round = fp_types::key_round(6, 0);
+        let namespace = b"pso-fp-dkg-isolated".to_vec();
+        let results = run_committee_round(
+            &mut context,
+            &oracle,
+            &keys,
+            &namespace,
+            round,
+            0,
+            agreement.clone(),
+            &stores,
+            &vec![timeout; n],
+        )
+        .await;
+        for (i, r) in results.iter().enumerate() {
+            match r {
+                Ok(_) => panic!("node {i} completed a round nobody could reach the floor in"),
+                Err(err) => assert!(
+                    matches!(err, DkgError::ProposeRefused(_)),
+                    "node {i}: expected a propose refusal, got: {err}"
+                ),
+            }
+        }
+        for (lane, inner) in [("oprf", &agreement.inner), ("att", &agreement.att)] {
+            let inner = inner.lock().unwrap();
+            assert!(
+                inner.submissions.is_empty(),
+                "{lane}: a below-floor set was submitted"
+            );
+            assert!(inner.canonical.is_none(), "{lane}: something pinned");
+        }
+        for (i, store) in stores.iter().enumerate() {
+            assert_eq!(store.log_count(round), 0, "node {i} persisted transcripts");
+            assert!(
+                store.persisted_shares().is_empty(),
+                "node {i} persisted a share"
+            );
+        }
+
+        // Heal and retry the same round id (fresh channel — attempt 1's readers are gone).
+        link_all(&oracle, &pks).await;
+        let retried = run_committee_round(
+            &mut context,
+            &oracle,
+            &keys,
+            &namespace,
+            round,
+            1,
+            agreement.clone(),
+            &stores,
+            &vec![timeout; n],
+        )
+        .await;
+        for (i, r) in retried.iter().enumerate() {
+            assert!(
+                r.is_ok(),
+                "healed retry: node {i} must complete: {:?}",
+                r.as_ref().err()
+            );
+        }
+        assert_eq!(
+            agreement
+                .inner
+                .lock()
+                .unwrap()
+                .canonical
+                .as_ref()
+                .map(Vec::len),
+            Some(n),
+            "the healed retry must pin the full set"
+        );
+        let pk_e = *retried[0].as_ref().unwrap().sharing.public();
+        for r in &retried {
+            assert_eq!(
+                *r.as_ref().unwrap().sharing.public(),
+                pk_e,
+                "healed retry forked"
+            );
+        }
+    });
+}
+
 /// Resume-onto-a-poisoned-pin fails diagnosably (dkg residual 1, test (iii)): a round
 /// whose PINNED set — from a pre-gate deployment or a Byzantine proposer — contains a
 /// statically-unfinalizable dealer log that sinks it below the finalize floor must fail
@@ -3472,12 +3721,13 @@ fn dkg_resume_onto_poisoned_pin_fails_diagnosably() {
             }
             other => panic!("expected the diagnosable PinnedUnfinalizable, got: {other}"),
         }
-        // Failed BEFORE any fetch spin or share: the straggler still submitted its empty
-        // resume proposal (learning the pin), and no share was ever persisted.
+        // Failed BEFORE any fetch spin or share: the straggler learned the pin WITHOUT
+        // submitting its empty set (a below-floor set is never proposed), and no share was
+        // ever persisted.
         assert_eq!(
             agreement.inner.lock().unwrap().submissions.len(),
-            1,
-            "the resume submits once"
+            0,
+            "the resume learns the pin without submitting"
         );
         assert!(
             store.persisted_shares().is_empty(),

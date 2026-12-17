@@ -19,7 +19,13 @@
 //!   reaches `opens_day(e_next) - rollover_lead_days`, run a **fresh-key** DKG for the next
 //!   settlement week (`k_{e+1}` is new — a rollover is a new key, never a reshare), submit
 //!   its `Finalize`, install the share into the share ring, and publish the pinned view
-//!   after a crossover grace. `rollover_lead_days = 0` is the kill switch.
+//!   after a crossover grace. `rollover_lead_days = 0` is the kill switch. The round is
+//!   `key_round(e_next, g)` for the first generation `g` that is not **dead**
+//!   (`schedule::fresh_round_dead`: an agreement pinned below the finalize floor, which no
+//!   node can ever finalize) — `0` unless an earlier attempt was burned — and the epoch's
+//!   first directory record carries that generation. A failed attempt is retried on a height
+//!   grid so the committee re-deals together, and an epoch the committee finalized without
+//!   this node is left behind (no share for it) rather than retried forever.
 //! - **Proactive reshare**: per epoch, every `R = reshare_interval_blocks` blocks measured
 //!   from that epoch's own chain origin, reshare to generation `g+1` (same `k_e`/`PK_e`/`F`,
 //!   refreshed shares) — the old driver's behavior, now origin-relative so concurrently

@@ -53,6 +53,21 @@ pub trait DkgAgreement: Send + Sync {
         round: u64,
         mine: QualifiedLogs<PsoFpV1>,
     ) -> impl Future<Output = Result<QualifiedLogs<PsoFpV1>, AgreementError>> + Send;
+
+    /// Learn the canonical set for `round` **without proposing one**: wait, under the same
+    /// outer deadline as [`agree`](Self::agree), for a set some other node proposed to be
+    /// agreed, and return it. A [`Timeout`](AgreementError::Timeout) means nothing was agreed
+    /// in time — retryable, and nothing was submitted on this node's behalf.
+    ///
+    /// This is the path for a node whose own proposable set is below the round's finalize
+    /// floor. An agreement is forever (S6), so proposing such a set would pin a round no node
+    /// can ever finalize; learning instead lets the node adopt a full set its peers pin (it
+    /// still holds this attempt's player state, so it can finalize over that set) and leaves
+    /// the round clean when nobody reaches the floor.
+    fn learn(
+        &self,
+        round: u64,
+    ) -> impl Future<Output = Result<QualifiedLogs<PsoFpV1>, AgreementError>> + Send;
 }
 
 /// The **test-support** no-op agreement: each node finalizes over **its own**
@@ -71,5 +86,10 @@ impl DkgAgreement for LocalAgreement {
         mine: QualifiedLogs<PsoFpV1>,
     ) -> Result<QualifiedLogs<PsoFpV1>, AgreementError> {
         Ok(mine)
+    }
+
+    /// There is no shared log to learn from: nothing is ever agreed by another node.
+    async fn learn(&self, round: u64) -> Result<QualifiedLogs<PsoFpV1>, AgreementError> {
+        Err(AgreementError::Timeout(round))
     }
 }
