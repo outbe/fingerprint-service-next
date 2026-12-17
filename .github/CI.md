@@ -29,7 +29,7 @@ The `ci` job aggregates every required check into a single status context for br
 
 Heavy Rust and E2E jobs run in `ubuntu:24.04` containers on Outbe's on-prem `ci-heavy` runner pool, mounting the host Docker volume `outbe-rust-cache` at `/__w/_outbe_rust_cache`. Lightweight checks (`supply-chain`, `typos`, `ci`, and release metadata/publishing steps) run on the dedicated `ci-light` pool.
 
-[`.github/actions/setup-rust-env/action.yml`](actions/setup-rust-env/action.yml) sets up per-job, per-ref cache directories under `/__w/_outbe_rust_cache/$GITHUB_REPOSITORY_ID/$cache_key` (`cargo/`, `target/`, `mise/`, `rustup/`), locks `.maintenance.lock` with `flock` to coordinate with the host cleanup timer (`.active-container` + `.last-used`), caps `CARGO_BUILD_JOBS` from host CPU count (`(nproc - 2) / 2`, minimum `2`), and installs the pinned toolchain from `mise.toml`.
+[`.github/actions/setup-rust-env/action.yml`](actions/setup-rust-env/action.yml) sets up per-job, per-ref cache directories under `/__w/_outbe_rust_cache/$GITHUB_REPOSITORY_ID/$cache_key` (`cargo/`, `target/`, `mise/`, `rustup/`), locks `.maintenance.lock` with `flock` to coordinate with the host cleanup timer (`.active-container` + `.last-used`), sets `CARGO_BUILD_JOBS` from `OUTBE_CARGO_BUILD_JOBS` when provided by the runner (falling back to `(nproc - 2) / 2`, minimum `2`), and installs the pinned toolchain from `mise.toml`.
 
 ## Releases
 

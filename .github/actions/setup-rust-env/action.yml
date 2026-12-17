@@ -34,10 +34,14 @@ runs:
         fi
         test ! -e "$GITHUB_WORKSPACE/target"
         ln -s "$cache_dir/target" "$GITHUB_WORKSPACE/target"
-        cpus="$(nproc)"
-        build_jobs="$(( (cpus - 2) / 2 ))"
-        if (( build_jobs < 2 )); then
-          build_jobs=2
+        if [[ "${OUTBE_CARGO_BUILD_JOBS:-}" =~ ^[1-9][0-9]*$ ]]; then
+          build_jobs="$OUTBE_CARGO_BUILD_JOBS"
+        else
+          cpus="$(nproc)"
+          build_jobs="$(( (cpus - 2) / 2 ))"
+          if (( build_jobs < 2 )); then
+            build_jobs=2
+          fi
         fi
         {
           printf 'CARGO_HOME=%s\n' "$cache_dir/cargo"
