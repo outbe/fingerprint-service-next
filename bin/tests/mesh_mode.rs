@@ -34,10 +34,7 @@ mod common;
 use std::path::Path;
 use std::time::Duration;
 
-use pilota::{Bytes, FastStr};
-
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
 use fp_bin::config::Config;
 use fp_bin::mesh::resolve;
@@ -101,41 +98,26 @@ async fn fp_until(
     panic!("{label}: never served a fingerprint");
 }
 
-/// Compute + claim a one-item batch under `ctx` (v2 dedup path).
+/// Fingerprint + claim a one-item batch under `ctx` through the blinded path: `(F,
+/// dedup_status, winning_context)`.
 async fn try_claim(
-    client: &FingerprintServiceClientV2,
+    client: &common::Client,
     units: u64,
     settle: u64,
     ctx: [u8; 32],
 ) -> Option<(Vec<u8>, pbv2::DedupStatus, Vec<u8>)> {
-    let req = pbv2::ComputeBatchFingerprintRequest {
-        transaction_batch: vec![pbv2::compute_batch_fingerprint_request::Item {
-            item_id: FastStr::new("x"),
-            transaction_data: Some(common::tx_data_v2(units, 340_000_000_000_000_000, settle)),
-        }],
-        loader_context: Bytes::copy_from_slice(&ctx),
-        page_sig: Bytes::new(),
-        attester: Bytes::new(),
-        enclave_pk: Bytes::new(),
-        _unknown_fields: Default::default(),
-    };
-    let resp = tokio::time::timeout(
+    let c = tokio::time::timeout(
         Duration::from_secs(25),
-        client.compute_batch_fingerprint(req),
+        client.claim(units, 340_000_000_000_000_000, settle, ctx),
     )
     .await
     .ok()?
     .ok()?;
-    let item = resp.into_inner().results.into_iter().next()?;
-    Some((
-        item.fingerprint?.fingerprint.to_vec(),
-        item.dedup_status,
-        item.winning_context.to_vec(),
-    ))
+    Some((c.f, c.status, c.winner))
 }
 
 async fn claim_until(
-    client: &FingerprintServiceClientV2,
+    client: &common::Client,
     units: u64,
     settle: u64,
     ctx: [u8; 32],
@@ -223,8 +205,8 @@ async fn a_declared_mesh_committee_boots_and_dedups_across_processes() {
     // different cursor on node 1's — a duplicate, resolved by the finalized consensus order.
     let ctx_a = [0xAA_u8; 32];
     let ctx_b = [0xBB_u8; 32];
-    let c0v2 = opts.client_v2(0);
-    let (f_a, status_a, _) = claim_until(&c0v2, 12, genesis, ctx_a, "first@node0").await;
+    let c0 = opts.client(0);
+    let (f_a, status_a, _) = claim_until(&c0, 12, genesis, ctx_a, "first@node0").await;
     assert!(
         matches!(
             status_a,
@@ -232,8 +214,8 @@ async fn a_declared_mesh_committee_boots_and_dedups_across_processes() {
         ),
         "ctx_a must hold F, got {status_a:?}"
     );
-    let c1v2 = opts.client_v2(1);
-    let (f_b, status_b, winner) = claim_until(&c1v2, 12, genesis, ctx_b, "duplicate@node1").await;
+    let c1 = opts.client(1);
+    let (f_b, status_b, winner) = claim_until(&c1, 12, genesis, ctx_b, "duplicate@node1").await;
     assert_eq!(f_a, f_b, "same tx yields the same F on every node");
     assert_eq!(
         status_b,

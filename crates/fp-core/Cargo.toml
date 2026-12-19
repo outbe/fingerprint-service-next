@@ -19,7 +19,7 @@ rand_core.workspace = true   # CryptoRng — the trait every RNG bound in `suite
 rand_chacha.workspace = true # ChaCha20Rng — the CSPRNG `csprng()` returns
 hex.workspace = true
 sha2.workspace = true
-# The enclave identity (`enclave`): strict Ed25519 verification of claim-page and seal
+# The enclave identity (`enclave`): strict Ed25519 verification of evaluate-page, claim and seal
 # signatures — the library the BDP enclave signs with.
 ed25519-dalek.workspace = true
 # Keccak-256 for the epoch directory entry's digest (`epoch_entry`).

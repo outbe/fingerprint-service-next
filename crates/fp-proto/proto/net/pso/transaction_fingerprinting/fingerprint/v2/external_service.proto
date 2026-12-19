@@ -2,18 +2,16 @@ syntax = "proto3";
 
 package net.pso.transaction_fingerprinting.fingerprint.v2;
 
-import "net/pso/transaction_fingerprinting/common/v1/money.proto";
 import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
 
 // v2 — the fingerprint service: the threshold OPRF, in-context dedup storage
 // (`loader_context`), the two-step seal (`SealBatch`), and the enclave signatures that
 // authenticate them.
 //
-// **Every write and every evaluation is authenticated.** A claim page
-// (`ComputeBatchFingerprint`), an evaluate page (`EvaluateBlinded`), a fingerprint claim
-// (`ClaimBatch`) and a seal (`SealBatch`) each carry `attester`, `enclave_pk` and an Ed25519
-// signature that are REQUIRED and VERIFIED before anything is evaluated or submitted to
-// consensus; a request that fails is
+// **Every write and every evaluation is authenticated.** An evaluate page
+// (`EvaluateBlinded`), a fingerprint claim (`ClaimBatch`) and a seal (`SealBatch`) each
+// carry `attester`, `enclave_pk` and an Ed25519 signature that are REQUIRED and VERIFIED
+// before anything is evaluated or submitted to consensus; a request that fails is
 // `PERMISSION_DENIED` (`EnclaveRejectedError`) and changes nothing. A request the service
 // cannot check because its view of L2 is unavailable or stale is `UNAVAILABLE`
 // (`EnclaveRegistryUnavailableError`) — retryable, never a verdict. Empty ⇒ absent.
@@ -28,44 +26,23 @@ import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
 // registration is what the service relies on.
 //
 // The signatures share the BDP's enclave signing domain — `"bdp-enclave-v1" ‖ tag ‖
-// body`, tag `0x16` for a claim page, `0x17` for a seal, `0x18` for an evaluate page and
-// `0x19` for a fingerprint claim — so none can be mistaken for another, or for any other
-// statement the enclave key makes. This is the cross-repo contract agreed
-// with the BDP (`bank-data-provider`, `docs/rfc/0015-batch-seal.md`).
+// body`, tag `0x17` for a seal, `0x18` for an evaluate page and `0x19` for a fingerprint
+// claim — so none can be mistaken for another, or for any other statement the enclave key
+// makes. `0x16` was the claim page of the removed raw path and is retired. This is the
+// cross-repo contract agreed with the BDP (`bank-data-provider`,
+// `docs/rfc/0015-batch-seal.md`).
+//
+// **The service never sees a transaction.** The client builds each transaction's
+// `canonical(tx)` itself and sends only blinded points (`EvaluateBlinded`), then the
+// fingerprints it derives from the answers (`ClaimBatch`). The raw path that sent each
+// record's fields in the clear (`ComputeBatchFingerprint`, tag `0x16`) is gone, and with it
+// the service's accepted-scheme set: there is no identifier on the wire for it to check.
 //
 // **What the seal returns.** The BDP configures no committee — no group key, no
 // hash-to-curve tag, no pin — so every sealed response carries the committee key the
 // handle was signed under — the attestation key of the sealed pool's own epoch — and the
 // tag it verifies under (see `SealBatchResponse`), plus that epoch's self-certifying
 // directory entry (`EpochEntry`), which ties the key to the chain of committees before it.
-
-// The raw debit/credit signal (spec-0001 §4.3).
-enum Direction {
-  DIRECTION_UNSPECIFIED = 0;
-  DIRECTION_DEBIT = 1;   // money out
-  DIRECTION_CREDIT = 2;  // money in
-}
-
-message TransactionFingerprintData {
-  // Self-describing `{scheme}:{value}` bank identifier; the network accepts a
-  // configured scheme set (`fingerprint.financial_institution_id_schemes`, default `dbc` + `aba`).
-  string bank_identifier = 1;
-
-  // Amount of transaction (non signed).
-  net.pso.transaction_fingerprinting.common.v1.Money amount = 10;
-
-  // Settlement (booking/value) date as UTC Unix seconds; key epoch + worldwide_day
-  // derive from it. MUST be the settlement date, never the initiation date.
-  uint64 settlement_date = 20;
-
-  // Raw debit/credit direction.
-  Direction direction = 30;
-}
-
-message Fingerprint {
-  bytes fingerprint = 1;
-  string compact_fingerprint = 2;
-}
 
 // The dedup outcome of recording a computed F into the replicated store, in the
 // batch's loader_context (decided by the finalized consensus order).
@@ -76,105 +53,6 @@ enum DedupStatus {
   DEDUP_STATUS_IDEMPOTENT = 3;   // re-claimed under the *same* context (retry)
 }
 
-message ComputeBatchFingerprintRequest {
-  message Item {
-    string item_id = 1;
-    TransactionFingerprintData transaction_data = 10;
-  }
-
-  repeated Item transaction_batch = 10;
-
-  // The per-batch start cursor (a 32-byte opaque value identifying one SRA's one
-  // batch attempt). Each computed F is recorded/deduplicated in this context via
-  // consensus and the response carries the first/duplicate outcome.
-  bytes loader_context = 20;
-
-  // Field 30 held an early request signature whose name said "the caller's own process
-  // signed this". Reserved so it cannot come back meaning something else. A producer still
-  // sending 30 is unaffected — v2 is generated with `keep_unknown_fields`, so the bytes land
-  // in the unknown-field set instead of erroring.
-  reserved 30;
-
-  // REQUIRED. The enclave's 64-byte Ed25519 signature over this page — what authorises the
-  // claim. Wrong length ⇒ `INVALID_ARGUMENT`. (Plain `bytes`, not proto3 `optional`, which
-  // the pilota codegen drops; empty-means-absent matches `loader_context` above.)
-  //
-  // **Signed bytes (frozen — the producer must match bit-exactly):**
-  //
-  //     "bdp-enclave-v1" ‖ 0x16 ‖ attester(20) ‖ loader_context(32) ‖ u32le(n)
-  //       ‖ for each item, in request order:
-  //           lp(item_id) ‖ lp(bank_identifier) ‖ u32le(currency) ‖ u64le(units)
-  //           ‖ u64le(atto) ‖ u64le(settlement_date) ‖ u8(direction)
-  //
-  // where `lp(x) = u32le(len(x)) ‖ x`, `currency` and `direction` are the proto enum
-  // numbers, and an absent `transaction_data` or `amount` contributes its proto3 defaults
-  // (empty string, zero). The values are the request's own, exactly as sent — no
-  // bank-identifier normalisation and no scheme policy — so the producer never has to
-  // reproduce the service's canonicalisation to sign a page.
-  //
-  // **Verified before the page is claimed.** The signature must verify under `enclave_pk`,
-  // and `enclave_pk` must be an active L2 deployment of `attester` (see the file header). A
-  // failure is `PERMISSION_DENIED` with an `EnclaveRejectedError` detail and nothing is
-  // claimed.
-  bytes page_sig = 31;
-
-  // Field 32 was `attester_sig`, a secp256k1 signature by the organisation's attester key
-  // that was carried and never verified. Pages are signed by the enclave (`page_sig`).
-  reserved 32;
-  reserved "attester_sig";
-
-  // REQUIRED. The 20-byte Ethereum address of the attester the request claims to be —
-  // the identity L2's `AttesterRegistry` lists. Empty or not-20-bytes ⇒ `INVALID_ARGUMENT`.
-  // It must equal the attester L2's `EnclaveRegistry` records for `enclave_pk`.
-  bytes attester = 33;
-
-  // REQUIRED. The 32-byte Ed25519 public key of the enclave that signed `page_sig` — the
-  // key L2's `EnclaveRegistry` is keyed by. Empty or not-32-bytes ⇒ `INVALID_ARGUMENT`.
-  bytes enclave_pk = 34;
-}
-
-message ComputeBatchFingerprintResponse {
-  message ItemFingerprint {
-    // Why the service refused to claim an item: a fact about the item's key epoch, judged by
-    // the claim rule on the consensus clock — never about the item itself, and never about
-    // the rest of the page.
-    enum ClaimRefusal {
-      CLAIM_REFUSAL_UNSPECIFIED = 0;  // not refused: the item was fingerprinted and claimed
-      // The item's epoch is past its retention: it settled more than three epochs before the
-      // network's current one (the epoch's last day, genesis day 7e + 27, has passed), and the
-      // epoch's keys are erased. Final for the item.
-      CLAIM_REFUSAL_EPOCH_EXPIRED = 1;
-      // The item's epoch is beyond the network's current epoch plus one: it settled later
-      // than the network's clock allows. Transient — the item becomes claimable once the
-      // network's clock reaches its epoch.
-      CLAIM_REFUSAL_EPOCH_AHEAD = 2;
-    }
-
-    string item_id = 1;
-    // Unset when the item is refused (`refusal`).
-    Fingerprint fingerprint = 10;
-    // The dedup outcome of recording this F. `DEDUP_STATUS_UNSPECIFIED` when the item is
-    // refused: nothing was claimed.
-    DedupStatus dedup_status = 20;
-    // When DUPLICATE: the loader_context that already holds this F.
-    bytes winning_context = 21;
-    // The key epoch this item's settlement date selected — the `(loader_context, fs_epoch)`
-    // claim pool the claim landed in. A seal is per pool: a batch whose items settled in two
-    // epochs is sealed once per `fs_epoch` (`SealBatchRequest.fs_epoch`), so the producer
-    // groups its won records by this value. Set on a refused item too: the epoch refused.
-    uint32 fs_epoch = 22;
-    // Set when the service refused to claim this item. The page's items are judged one key
-    // epoch at a time: an epoch the claim rule refuses refuses its own items, each answered
-    // with this value and no fingerprint, and the page's other epochs are claimed normally.
-    // A refused item was not fingerprinted, is not in any claim pool, and contributes nothing
-    // to a seal.
-    ClaimRefusal refusal = 23;
-  }
-
-  // One result per request item. Order is not guaranteed.
-  repeated ItemFingerprint results = 1;
-}
-
 // Finalize a sealed batch (the BDP-attested aggregates). The enclave's signature is
 // verified FIRST — an unauthenticated request is `PERMISSION_DENIED` and never sealed —
 // and the batch is then recorded as sealed in the replicated store once finalized through
@@ -182,9 +60,9 @@ message ComputeBatchFingerprintResponse {
 message SealBatchRequest {
   bytes loader_context = 1;  // the batch cursor being sealed
   // REQUIRED. The claim pool being sealed: the `fs_epoch` the sealed records' claims were
-  // made under (`ComputeBatchFingerprintResponse.ItemFingerprint.fs_epoch`). A cursor whose
-  // records settled in two epochs holds two pools and is sealed once per pool; `count` and
-  // `f_fold` range over that pool alone, and the value is inside `enclave_sig`.
+  // made under (`ClaimBatchRequest.fs_epoch`). A cursor whose records settled in two epochs
+  // holds two pools and is sealed once per pool; `count` and `f_fold` range over that pool
+  // alone, and the value is inside `enclave_sig`.
   uint32 fs_epoch = 15;
   uint64 count = 4;          // BDP-attested record count, over the `fs_epoch` pool
 
@@ -221,8 +99,8 @@ message SealBatchRequest {
   bytes f_fold = 5;
 
   // OPTIONAL enclave attestation over the seal (identity milestone — carried now,
-  // NOT verified yet). Empty ⇒ absent. (Plain `bytes`; see the note in
-  // ComputeBatchFingerprintRequest on why not proto3 `optional`.)
+  // NOT verified yet). Empty ⇒ absent. (Plain `bytes`, not proto3 `optional`, which the
+  // pilota codegen drops.)
   bytes attestation = 10;
 
   // Field 11 held an early request signature under a misleading name. Reserved so it cannot
@@ -674,26 +552,15 @@ message ClaimBatchResponse {
 }
 
 /**
- * v2 trust-surface fingerprint service: compute + in-context dedup + two-step seal.
+ * v2 trust-surface fingerprint service: in-context dedup of client-computed fingerprints +
+ * two-step seal.
  *
  * INVALID_ARGUMENT - when the input data is wrong
- * PERMISSION_DENIED - when a claim page's or seal's enclave signature does not authenticate
- * UNAVAILABLE - when the service cannot currently check an enclave against L2, or (on a
- *   claim page) has applied no block since it started
- * ABORTED - when the computation, dedup, or seal could not complete
+ * PERMISSION_DENIED - when a claim's or seal's enclave signature does not authenticate
+ * UNAVAILABLE - when the service cannot currently check an enclave against L2
+ * ABORTED - when the dedup or seal could not complete
  */
 service FingerprintService {
-  // Compute a batch of fingerprints AND record/deduplicate each F in the batch's
-  // loader_context via consensus, returning the first/duplicate outcome per item, after
-  // authenticating the enclave that signed the page. Items whose key epoch the claim rule
-  // refuses (past its retention, or ahead of the clock) come back with
-  // `ItemFingerprint.refusal` set, and the page is not failed.
-  //
-  // PERMISSION_DENIED - the page signature does not authenticate an active enclave of `attester`
-  // UNAVAILABLE (ConsensusClockUnavailableError) - this node has applied no block since it
-  //   started, so it has no consensus day to judge the page's key epochs on; retry the page
-  rpc ComputeBatchFingerprint(ComputeBatchFingerprintRequest) returns (ComputeBatchFingerprintResponse);
-
   // Record/deduplicate fingerprints the client computed through `EvaluateBlinded`, in the
   // batch's `(loader_context, fs_epoch)` pool via consensus, after authenticating the
   // enclave that signed the claim. A refused `fs_epoch` is answered in

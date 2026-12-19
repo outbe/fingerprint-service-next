@@ -2,17 +2,14 @@
 //!
 //! `node-full` reads the bin crate's single
 //! top-level `Config` (`node { }` identity, `committee { }` timing, plus the sections
-//! defined here: `dedup { }`, `fingerprint { }`, `grpc { }`, `log { }`). Everything
-//! reusable (the dedup / FS-consensus knobs, the accepted financial-institution identifier schemes, the
-//! enclave check — `enclaves { }` and `l2 { }` — the gRPC listener, the log level) lives in this
-//! crate, and the node loads via [`load`] (HOCON, not TOML).
+//! defined here: `dedup { }`, `grpc { }`, `log { }`). Everything reusable (the dedup /
+//! FS-consensus knobs, the enclave check — `enclaves { }` and `l2 { }` — the gRPC listener, the
+//! log level) lives in this crate, and the node loads via [`load`] (HOCON, not TOML).
 
 use std::net::SocketAddr;
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-
-use fp_canonical::{SchemePolicy, DEFAULT_SCHEMES};
 
 /// The dedup + FS-consensus plane knobs (shared cluster-wide).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -105,51 +102,12 @@ impl Default for DedupConfig {
     }
 }
 
-/// The SRA-facing canonicalization policy (`fingerprint { … }`), applied to the raw
-/// `ComputeBatchFingerprint` page.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FingerprintConfig {
-    /// Bank-identifier schemes accepted as fingerprintable — the `{scheme}` half of a
-    /// `{scheme}:{value}` identifier (spec-0001 §4.1). Anything else takes the exception
-    /// path. Defaults to [`DEFAULT_SCHEMES`] (`dbc`, `aba`).
-    ///
-    /// **Every node on a network MUST carry the same list**: it gates what enters
-    /// `canonical(tx)`, so a mismatch silently splits one bank across dedup buckets
-    /// rather than failing loudly.
-    #[serde(default = "FingerprintConfig::default_financial_institution_id_schemes")]
-    pub financial_institution_id_schemes: Vec<String>,
-}
-
-impl Default for FingerprintConfig {
-    fn default() -> Self {
-        Self {
-            financial_institution_id_schemes: Self::default_financial_institution_id_schemes(),
-        }
-    }
-}
-
-impl FingerprintConfig {
-    /// Default accepted financial-institution identifier schemes ([`DEFAULT_SCHEMES`] —
-    /// `dbc`, `aba`).
-    fn default_financial_institution_id_schemes() -> Vec<String> {
-        DEFAULT_SCHEMES.iter().map(|s| s.to_string()).collect()
-    }
-
-    /// The validated [`SchemePolicy`] — errors on an empty list or a malformed entry, so
-    /// a mistyped config fails at startup instead of rejecting every transaction.
-    pub fn scheme_policy(&self) -> anyhow::Result<SchemePolicy> {
-        SchemePolicy::new(&self.financial_institution_id_schemes)
-            .map_err(|e| anyhow::anyhow!("fingerprint.financial_institution_id_schemes: {e}"))
-    }
-}
-
-/// Whether claim pages and seals are authenticated (`enclaves { authenticate = … }`).
+/// Whether claims, evaluations and seals are authenticated (`enclaves { authenticate = … }`).
 ///
-/// Both writes on the v2 surface are signed by a BDP enclave, and a node checks each one
-/// against L2's `EnclaveRegistry` (`l2 { }`): the signature must verify under the request's
-/// `enclave_pk`, and that key must be an active deployment of the attester the request
-/// declares. There is no config-listed set of enclaves — a key written into a config file would
+/// Every evaluation and write on the v2 surface is signed by a BDP enclave, and a node checks
+/// each one against L2's `EnclaveRegistry` (`l2 { }`): the signature must verify under the
+/// request's `enclave_pk`, and that key must be an active deployment of the attester the
+/// request declares. There is no config-listed set of enclaves — a key written into a config file would
 /// skip every check L2 makes (the SEV-SNP report, the measurement allowlist, the TCB floor,
 /// revoked chips) and could only be revoked by editing every node.
 ///
@@ -165,8 +123,9 @@ impl FingerprintConfig {
 #[serde(deny_unknown_fields)]
 pub struct EnclavesConfig {
     /// Whether claims and seals are authenticated at all (default `true`). `false` skips the
-    /// signatures AND the registry: a seal's declared `attester` is recorded as-is and a claim
-    /// page's identity fields are ignored. **Dev only** — every write is anonymous.
+    /// signatures AND the registry: a seal's declared `attester` is recorded as-is and the
+    /// identity fields of an evaluation or a claim are ignored. **Dev only** — every write is
+    /// anonymous.
     #[serde(default = "EnclavesConfig::default_authenticate")]
     pub authenticate: bool,
 }
@@ -416,8 +375,6 @@ mod tests {
         #[serde(default)]
         dedup: DedupConfig,
         #[serde(default)]
-        fingerprint: FingerprintConfig,
-        #[serde(default)]
         enclaves: EnclavesConfig,
         #[serde(default)]
         l2: Option<L2Config>,
@@ -446,38 +403,6 @@ mod tests {
         assert_eq!(s.dedup.blocks_per_epoch, 1_000_000);
         // Whole [log] section omitted → LogConfig::default().
         assert_eq!(s.log.level, "info");
-    }
-
-    /// `fingerprint.financial_institution_id_schemes` overrides the accepted set; an omitted section (or key)
-    /// keeps the `dbc` + `aba` default.
-    #[test]
-    fn hocon_financial_institution_id_schemes() {
-        let s: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }, fingerprint { financial_institution_id_schemes = ["dbc", "BIC"] }"#).unwrap();
-        let policy = s.fingerprint.scheme_policy().unwrap();
-        assert!(policy.accepts("bic"), "configured schemes are lowercased");
-        assert!(
-            !policy.accepts("aba"),
-            "the default set is replaced, not extended"
-        );
-
-        let d: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap();
-        assert_eq!(
-            d.fingerprint.financial_institution_id_schemes,
-            ["dbc", "aba"]
-        );
-        let policy = d.fingerprint.scheme_policy().unwrap();
-        assert!(policy.accepts("dbc") && policy.accepts("aba"));
-    }
-
-    /// An empty or malformed list is a config error, surfaced with the offending key.
-    #[test]
-    fn empty_financial_institution_id_schemes_is_an_error() {
-        let s: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }, fingerprint { financial_institution_id_schemes = [] }"#).unwrap();
-        let err = s.fingerprint.scheme_policy().unwrap_err().to_string();
-        assert!(
-            err.contains("fingerprint.financial_institution_id_schemes"),
-            "error should name the key, got: {err}"
-        );
     }
 
     /// `enclaves { }` holds one switch, on unless written off; the retired attester list is a
@@ -611,10 +536,6 @@ mod tests {
         assert_eq!(dedup.reshare_interval_blocks, 0);
         assert_eq!(dedup.rollover_lead_days, 2);
         assert_eq!(dedup.active_generations, 3);
-        assert_eq!(
-            FingerprintConfig::default().financial_institution_id_schemes,
-            ["dbc", "aba"]
-        );
         assert!(
             EnclavesConfig::default().authenticate,
             "claims and seals are authenticated unless switched off"

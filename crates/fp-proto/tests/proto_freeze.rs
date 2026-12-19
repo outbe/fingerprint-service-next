@@ -190,9 +190,24 @@ const FROZEN: &[(&str, &str)] = &[
     //     fingerprints the client computed), with `EpochRefusal` and their request/response
     //     messages. Signed under enclave-domain tags `0x18` and `0x19`. Additive.
     //   * `fingerprint.v1` is removed; the header no longer describes v2 relative to it.
+    //
+    // Re-pinned (10): the raw path is removed — the service evaluates only blinded points, and
+    // never sees a transaction.
+    //   * `rpc ComputeBatchFingerprint` REMOVED, with `ComputeBatchFingerprintRequest` /
+    //     `ComputeBatchFingerprintResponse` and the messages only they used:
+    //     `TransactionFingerprintData`, `Fingerprint` and `Direction`. The page sent each
+    //     record's bank identifier, amount, date and direction in the clear; a producer now
+    //     builds `canonical(tx)` itself and uses `EvaluateBlinded` + `ClaimBatch`.
+    //   * The claim page's enclave-domain tag `0x16` is retired (stated in the header).
+    //   * With no identifier on the wire, the accepted-scheme set is gone too: the
+    //     `TransactionFingerprintData.bank_identifier` comment that named
+    //     `fingerprint.financial_institution_id_schemes` goes with its message.
+    //   * The `money.proto` import is dropped (nothing references `Money` any more); the file
+    //     itself is unchanged and stays pinned.
+    //   * Comments that pointed at the raw messages now point at `ClaimBatchRequest`.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "37184f3da5eaa512022ac178748fa425952fa362af77ceb95a4ba244f4b5bcc0",
+        "463cb347a11d3ad5be0f6e2b78a815842ebc3abbf77182f003ec03b8df3e71b2",
     ),
 ];
 
