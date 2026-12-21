@@ -310,6 +310,112 @@ impl L2Config {
 pub struct GrpcConfig {
     /// `host:port` the `FingerprintService` binds.
     pub listen: SocketAddr,
+    /// Optional `host:port` for the TLS 1.3 mutually-authenticated BDP listener (`fp-authorization`).
+    #[serde(default)]
+    pub tls_listen: Option<SocketAddr>,
+}
+
+/// Outbe L1 contracts configuration (`l1 { ... }`): `EnclaveRegistry` (`0x...EE17`),
+/// `FsCommitteeRegistry` (`0x...EE18`), and `FsSnapshot` (`0x...EE19`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct L1Config {
+    /// L1 JSON-RPC endpoint (`http://` or `https://`).
+    pub rpc_url: String,
+    /// Expected L1 chain ID bound in BDP SNP `REPORT_DATA`.
+    #[serde(default = "L1Config::default_chain_id")]
+    pub chain_id: u64,
+    /// `IEnclaveRegistry` contract address (default `0x000000000000000000000000000000000000EE17`).
+    #[serde(default = "L1Config::default_enclave_registry")]
+    pub enclave_registry: String,
+    /// `IFsCommitteeRegistry` contract address (default `0x000000000000000000000000000000000000EE18`).
+    #[serde(default = "L1Config::default_committee_registry")]
+    pub committee_registry: String,
+    /// `IFsSnapshot` contract address (default `0x000000000000000000000000000000000000EE19`).
+    #[serde(default = "L1Config::default_snapshot_contract")]
+    pub snapshot_contract: String,
+    /// Maximum age (in finalized L1 blocks) accepted for a BDP SNP report block challenge.
+    #[serde(default = "L1Config::default_max_block_age")]
+    pub max_block_age: u64,
+    /// Cache TTL in seconds for `EnclaveRegistry` and `FsCommitteeRegistry` reads.
+    #[serde(default = "L1Config::default_cache_secs")]
+    pub cache_secs: u64,
+    /// Maximum staleness horizon in seconds when L1 RPC is unreachable.
+    #[serde(default = "L1Config::default_max_stale_secs")]
+    pub max_stale_secs: u64,
+}
+
+impl L1Config {
+    fn default_chain_id() -> u64 {
+        1
+    }
+    fn default_enclave_registry() -> String {
+        "0x000000000000000000000000000000000000EE17".to_string()
+    }
+    fn default_committee_registry() -> String {
+        "0x000000000000000000000000000000000000EE18".to_string()
+    }
+    fn default_snapshot_contract() -> String {
+        "0x000000000000000000000000000000000000EE19".to_string()
+    }
+    fn default_max_block_age() -> u64 {
+        128
+    }
+    fn default_cache_secs() -> u64 {
+        5
+    }
+    fn default_max_stale_secs() -> u64 {
+        600
+    }
+
+    fn parse_addr(field: &str, raw: &str) -> anyhow::Result<[u8; 20]> {
+        let digits = raw
+            .strip_prefix("0x")
+            .or_else(|| raw.strip_prefix("0X"))
+            .unwrap_or(raw);
+        let bytes = hex::decode(digits)
+            .map_err(|e| anyhow::anyhow!("l1.{field}: `{raw}` is not hex ({e})"))?;
+        bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("l1.{field}: `{raw}` is not a 20-byte address"))
+    }
+
+    /// Parsed `EnclaveRegistry` address.
+    pub fn enclave_registry_address(&self) -> anyhow::Result<[u8; 20]> {
+        Self::parse_addr("enclave_registry", &self.enclave_registry)
+    }
+
+    /// Parsed `FsCommitteeRegistry` address.
+    pub fn committee_registry_address(&self) -> anyhow::Result<[u8; 20]> {
+        Self::parse_addr("committee_registry", &self.committee_registry)
+    }
+
+    /// Parsed `FsSnapshot` address.
+    pub fn snapshot_contract_address(&self) -> anyhow::Result<[u8; 20]> {
+        Self::parse_addr("snapshot_contract", &self.snapshot_contract)
+    }
+
+    /// Validate URL, addresses, and cache/stale bounds.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let url = url::Url::parse(&self.rpc_url)
+            .map_err(|e| anyhow::anyhow!("l1.rpc_url: `{}` is not a URL ({e})", self.rpc_url))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            anyhow::bail!("l1.rpc_url must be http or https");
+        }
+        if url.host().is_none() {
+            anyhow::bail!("l1.rpc_url has no host");
+        }
+        self.enclave_registry_address()?;
+        self.committee_registry_address()?;
+        self.snapshot_contract_address()?;
+        if self.cache_secs < 1 {
+            anyhow::bail!("l1.cache_secs must be at least 1");
+        }
+        if self.max_stale_secs <= self.cache_secs {
+            anyhow::bail!("l1.max_stale_secs must be greater than l1.cache_secs");
+        }
+        Ok(())
+    }
 }
 
 /// The Prometheus scrape listener.

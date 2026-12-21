@@ -48,10 +48,19 @@
 use std::time::Duration;
 
 mod abi;
+mod l1;
+mod l1_abi;
 mod registry;
+mod releases;
 mod rpc;
 
+pub use l1::{
+    L1AdmissionAdapter, L1CheckpointHead, L1ContractsClient, L1Options,
+    DEFAULT_L1_COMMITTEE_REGISTRY, DEFAULT_L1_ENCLAVE_REGISTRY, DEFAULT_L1_SNAPSHOT_CONTRACT,
+};
 pub use registry::{L2EnclaveRegistry, Probe};
+pub use releases::{BinaryStatus, ReleaseAllowlist, TeePlatform};
+pub use rpc::L1BlockHeader;
 
 /// The `EnclaveRegistry` native precompile address on Outbe — the default for
 /// `l2.enclave_registry`.

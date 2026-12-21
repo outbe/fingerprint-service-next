@@ -31,7 +31,8 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 pub use fp_config::{
-    DedupConfig, EnclavesConfig, FingerprintConfig, GrpcConfig, L2Config, LogConfig, MetricsConfig,
+    DedupConfig, EnclavesConfig, FingerprintConfig, GrpcConfig, L1Config, L2Config, LogConfig,
+    MetricsConfig,
 };
 
 /// One validator process's config.
@@ -63,6 +64,10 @@ pub struct Config {
     /// `EnclaveRegistry`. See [`Config::enclave_source`].
     #[serde(default)]
     pub l2: Option<L2Config>,
+    /// Optional Outbe L1 contracts configuration (`l1 { … }`) for `EnclaveRegistry`,
+    /// `FsCommitteeRegistry`, `FsSnapshot` anti-rollback, and TLS 1.3 mutual auth.
+    #[serde(default)]
+    pub l1: Option<L1Config>,
     /// The gRPC front door (`grpc { … }`).
     pub grpc: GrpcConfig,
     /// The Prometheus scrape endpoint (`metrics { … }`). Absent ⇒ not served.
@@ -355,6 +360,9 @@ impl Config {
         // operator's typo must be a boot failure, not a production request refused for a reason
         // invisible from the config file.
         cfg.enclave_source()?;
+        if let Some(l1) = &cfg.l1 {
+            l1.validate()?;
+        }
         Ok(cfg)
     }
 

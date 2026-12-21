@@ -86,6 +86,10 @@ thiserror = "2.0"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde_json = "1"
 url = "2"
+aws-lc-rs = "1.19"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+rustls-pki-types = "1"
 
 # Dev builds are sized for disk, not debugger comfort: no incremental cache
 # (set CARGO_INCREMENTAL=1 to opt back in) and line-table debuginfo only.

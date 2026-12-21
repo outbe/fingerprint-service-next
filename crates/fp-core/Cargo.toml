@@ -26,6 +26,8 @@ ed25519-dalek.workspace = true
 sha3.workspace = true
 # EIP-2537 coordinates for the epoch entry (`epoch_entry`): decompress through blst directly.
 blst.workspace = true
+# AMD SEV-SNP P-384 / RSA-PSS certificate chain & report signature verification (`snp`).
+aws-lc-rs.workspace = true
 thiserror.workspace = true
 # The enclave signed-message layouts (`enclave`), shared with clients.
 fp-canonical = { path = "../fp-canonical" }

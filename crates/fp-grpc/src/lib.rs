@@ -42,6 +42,7 @@ mod oprf;
 pub mod oprf_backend;
 mod server;
 mod service;
+pub mod tls_auth;
 
 pub use dedup::{DedupBackend, DedupBackendError, SignedEpochEntry};
 pub use enclave::{EnclaveRegistry, EnclaveStatus, LookupFuture, NoEnclaves, RegistryUnavailable};

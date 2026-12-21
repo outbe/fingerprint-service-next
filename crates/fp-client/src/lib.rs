@@ -18,6 +18,8 @@ use std::net::SocketAddr;
 mod blinded;
 #[cfg(feature = "blind")]
 pub use blinded::{BlindedClient, Signer, Transaction};
+#[cfg(feature = "blind")]
+pub mod tls_auth;
 
 /// The canonical transaction preimage and the epoch calendar.
 pub use fp_canonical as canonical;

@@ -61,6 +61,7 @@ commonware-runtime = { version = "2026.11.0", features = ["test-utils"] }
 volo-grpc = "0.12"
 # The e2e stand-in for the L2 node reads and answers JSON-RPC (`tests/common`).
 serde_json.workspace = true
+sha3.workspace = true
 
 # Inherit [workspace.lints]. Without this the table at the workspace root
 # applies to nothing.

@@ -24,6 +24,10 @@ ark-ff.workspace = true
 bytes = "1"
 rand_core.workspace = true
 sha2.workspace = true
+sha3.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+tracing = "0.1"
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -34,6 +34,18 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 const GET_BLOCK: &str = "eth_getBlockByNumber";
 const ETH_CALL: &str = "eth_call";
+const CHAIN_ID: &str = "eth_chainId";
+
+/// Minimal finalized block header fields read from L1 JSON-RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct L1BlockHeader {
+    /// Block height.
+    pub number: u64,
+    /// Canonical 32-byte block hash.
+    pub hash: [u8; 32],
+    /// Block Unix timestamp in seconds.
+    pub timestamp: u64,
+}
 
 /// A JSON-RPC 2.0 client bound to one endpoint.
 #[derive(Debug)]
@@ -75,6 +87,30 @@ impl JsonRpcClient {
     pub(crate) async fn finalized_height(&self) -> Result<u64, L2Error> {
         let result = self.call(GET_BLOCK, json!(["finalized", false])).await?;
         decode_block_number(&result)
+    }
+
+    /// The L1 chain ID (`eth_chainId`).
+    pub(crate) async fn chain_id(&self) -> Result<u64, L2Error> {
+        let result = self.call(CHAIN_ID, json!([])).await?;
+        decode_hex_u64(&result, CHAIN_ID)
+    }
+
+    /// The latest finalized block header (`number`, `hash`, `timestamp`).
+    pub(crate) async fn finalized_block(&self) -> Result<L1BlockHeader, L2Error> {
+        let result = self.call(GET_BLOCK, json!(["finalized", false])).await?;
+        decode_block_header(&result)?
+            .ok_or_else(|| L2Error::Decode {
+                method: GET_BLOCK,
+                reason: "the node has no finalized block yet".into(),
+            })
+    }
+
+    /// A specific block header by height, or `None` if the node does not have it.
+    pub(crate) async fn block_by_number(&self, height: u64) -> Result<Option<L1BlockHeader>, L2Error> {
+        let result = self
+            .call(GET_BLOCK, json!([format!("{height:#x}"), false]))
+            .await?;
+        decode_block_header(&result)
     }
 
     /// `eth_call` of `data` against `to` at block `height`; the return data.
@@ -247,6 +283,56 @@ fn decode_block_number(result: &Value) -> Result<u64, L2Error> {
         method: GET_BLOCK,
         reason: format!("block number `{number}`: {e}"),
     })
+}
+
+fn decode_hex_u64(val: &Value, method: &'static str) -> Result<u64, L2Error> {
+    let text = val.as_str().ok_or_else(|| L2Error::Decode {
+        method,
+        reason: "expected 0x-hex quantity string".into(),
+    })?;
+    let digits = text.strip_prefix("0x").ok_or_else(|| L2Error::Decode {
+        method,
+        reason: format!("quantity `{text}` is not 0x-hex"),
+    })?;
+    u64::from_str_radix(digits, 16).map_err(|e| L2Error::Decode {
+        method,
+        reason: format!("quantity `{text}`: {e}"),
+    })
+}
+
+fn decode_block_header(result: &Value) -> Result<Option<L1BlockHeader>, L2Error> {
+    if result.is_null() {
+        return Ok(None);
+    }
+    let number = decode_block_number(result)?;
+    let hash_str = result
+        .get("hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| L2Error::Decode {
+            method: GET_BLOCK,
+            reason: "the block carries no `hash`".into(),
+        })?;
+    let hash_hex = hash_str.strip_prefix("0x").ok_or_else(|| L2Error::Decode {
+        method: GET_BLOCK,
+        reason: format!("block hash `{hash_str}` is not 0x-hex"),
+    })?;
+    let hash_vec = hex::decode(hash_hex).map_err(|e| L2Error::Decode {
+        method: GET_BLOCK,
+        reason: format!("block hash `{hash_str}`: {e}"),
+    })?;
+    let hash: [u8; 32] = hash_vec.try_into().map_err(|_| L2Error::Decode {
+        method: GET_BLOCK,
+        reason: format!("block hash `{hash_str}` is not 32 bytes"),
+    })?;
+    let timestamp = match result.get("timestamp") {
+        Some(v) => decode_hex_u64(v, GET_BLOCK)?,
+        None => 0,
+    };
+    Ok(Some(L1BlockHeader {
+        number,
+        hash,
+        timestamp,
+    }))
 }
 
 /// `eth_call`'s `0x`-hex return data.

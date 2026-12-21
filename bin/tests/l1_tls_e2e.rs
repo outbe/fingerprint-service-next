@@ -1,0 +1,290 @@
+//! Full-stack e2e test wiring `fp-bin::l1_tls` + `L1ContractsClient` (mock L1 JSON-RPC
+//! serving `EnclaveRegistry`, `FsCommitteeRegistry`, `FsSnapshot`, and finalized blocks)
+//! + `SnapshotStore` (62h/10m Merkle checkpoints & anti-rollback) + TLS 1.3 `FsSessionAuthorizer`
+//! + `fp-client::tls_auth::TlsAuthSession`.
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, RwLock};
+
+use serde_json::{json, Value};
+use sha3::{Digest, Keccak256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use fp_bin::l1_tls::{
+    build_l1_client, build_tls_authorizer, is_rollback_error, sync_and_verify_anti_rollback,
+};
+use fp_client::tls_auth::{
+    BdpAttestationBundle, SessionResponse, TlsAuthClientError, TlsAuthSession,
+};
+use fp_config::L1Config;
+use fp_core::attestation::compute_report_data;
+use fp_core::enclave::enclave_public_key;
+use fp_core::snp::test_fixture::SnpTestPki;
+use fp_core::snp::{SnpGuestPolicy, SnpPolicyRequirements, SnpTcbVersion, SNP_MEASUREMENT_LEN};
+use fp_state::snapshot::{SnapshotStore, SNAPSHOT_WINDOW_SECS};
+
+fn sel(sig: &str) -> [u8; 4] {
+    let h = Keccak256::digest(sig.as_bytes());
+    [h[0], h[1], h[2], h[3]]
+}
+
+struct MockL1 {
+    chain_id: u64,
+    finalized_height: u64,
+    blocks: HashMap<u64, ([u8; 32], u64)>,
+    binary_statuses: HashMap<([u8; 48], [u8; 32]), u8>,
+    committee_members: Vec<[u8; 32]>,
+    latest_checkpoint: (u64, [u8; 32], u64),
+}
+
+async fn spawn_mock_l1(state: Arc<Mutex<MockL1>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let state = state.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = match sock.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                let req: Value = serde_json::from_str(body).unwrap_or(json!({}));
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let params = req.get("params").and_then(Value::as_array);
+
+                let result = {
+                    let st = state.lock().unwrap();
+                    match method {
+                        "eth_chainId" => json!(format!("{:#x}", st.chain_id)),
+                        "eth_getBlockByNumber" => {
+                            let tag = params
+                                .and_then(|p| p.first())
+                                .and_then(Value::as_str)
+                                .unwrap_or("finalized");
+                            let height = if tag == "finalized" {
+                                Some(st.finalized_height)
+                            } else {
+                                tag.strip_prefix("0x")
+                                    .and_then(|h| u64::from_str_radix(h, 16).ok())
+                            };
+                            match height.and_then(|h| st.blocks.get(&h).map(|v| (h, *v))) {
+                                Some((h, (hash, ts))) => json!({
+                                    "number": format!("{h:#x}"),
+                                    "hash": format!("0x{}", hex::encode(hash)),
+                                    "timestamp": format!("{ts:#x}"),
+                                }),
+                                None => Value::Null,
+                            }
+                        }
+                        "eth_call" => {
+                            let data_hex = params
+                                .and_then(|p| p.first())
+                                .and_then(|obj| obj.get("data"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("0x");
+                            let data = hex::decode(data_hex.trim_start_matches("0x"))
+                                .unwrap_or_default();
+                            let s: [u8; 4] = data.get(..4).unwrap_or(&[0; 4]).try_into().unwrap();
+                            if s == sel("getBinaryStatus(uint8,bytes,bytes32)") {
+                                let mut binary_hash = [0u8; 32];
+                                binary_hash.copy_from_slice(&data[4 + 64..4 + 96]);
+                                let mut meas = [0u8; 48];
+                                meas.copy_from_slice(&data[4 + 128..4 + 176]);
+                                let status = *st
+                                    .binary_statuses
+                                    .get(&(meas, binary_hash))
+                                    .unwrap_or(&0);
+                                let mut word = [0u8; 32];
+                                word[31] = status;
+                                json!(format!("0x{}", hex::encode(word)))
+                            } else if s == sel("fsCommitteeRevision()") {
+                                let mut word = [0u8; 32];
+                                word[31] = 1;
+                                json!(format!("0x{}", hex::encode(word)))
+                            } else if s == sel("fsCommitteeMembers()") {
+                                let mut out = Vec::new();
+                                let mut off = [0u8; 32];
+                                off[31] = 0x20;
+                                let mut len = [0u8; 32];
+                                len[24..32].copy_from_slice(
+                                    &(st.committee_members.len() as u64).to_be_bytes(),
+                                );
+                                out.extend_from_slice(&off);
+                                out.extend_from_slice(&len);
+                                for m in &st.committee_members {
+                                    out.extend_from_slice(m);
+                                }
+                                json!(format!("0x{}", hex::encode(out)))
+                            } else if s == sel("lastCheckpoint()") {
+                                let mut out = [0u8; 96];
+                                out[24..32].copy_from_slice(&st.latest_checkpoint.0.to_be_bytes());
+                                out[32..64].copy_from_slice(&st.latest_checkpoint.1);
+                                out[88..96].copy_from_slice(&st.latest_checkpoint.2.to_be_bytes());
+                                json!(format!("0x{}", hex::encode(out)))
+                            } else {
+                                json!("0x")
+                            }
+                        }
+                        _ => Value::Null,
+                    }
+                };
+                let resp_body = serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result,
+                }))
+                .unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&resp_body).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn full_stack_l1_contracts_tls13_and_anti_rollback_enforcement() {
+    let pki = SnpTestPki::generate();
+    let node_seed = [0x33u8; 32];
+    let node_pk = enclave_public_key(&node_seed);
+    let enclave_seed = [0x44u8; 32];
+    let enclave_pk = enclave_public_key(&enclave_seed);
+    let meas = [0xAAu8; SNP_MEASUREMENT_LEN];
+    let bin_ok = [0x11u8; 32];
+    let block_hash = [0x99u8; 32];
+    let chain_id = 9991u64;
+
+    let mut store = SnapshotStore::new();
+    store
+        .record_batch([0xC0; 32], [0xD0; 32], &[[0x01; 32], [0x02; 32]])
+        .expect("record");
+    let cp1 = store
+        .finalize_window(1_700_000_000, |h| (h.to_vec(), vec![0xBB; 96]))
+        .expect("cp1");
+
+    let mut blocks = HashMap::new();
+    blocks.insert(500, (block_hash, 1_700_000_000));
+    let mut binary_statuses = HashMap::new();
+    binary_statuses.insert((meas, bin_ok), 1);
+
+    let mock_state = Arc::new(Mutex::new(MockL1 {
+        chain_id,
+        finalized_height: 500,
+        blocks,
+        binary_statuses,
+        committee_members: vec![node_pk],
+        latest_checkpoint: (cp1.checkpoint.cp_seq, cp1.cp_hash, cp1.checkpoint.timestamp),
+    }));
+    let rpc_url = spawn_mock_l1(mock_state.clone()).await;
+
+    let l1_cfg = L1Config {
+        rpc_url,
+        chain_id,
+        enclave_registry: "0x000000000000000000000000000000000000EE17".into(),
+        committee_registry: "0x000000000000000000000000000000000000EE18".into(),
+        snapshot_contract: "0x000000000000000000000000000000000000EE19".into(),
+        max_block_age: 64,
+        cache_secs: 1,
+        max_stale_secs: 60,
+    };
+    let l1_client = build_l1_client(&l1_cfg).expect("build l1 client");
+    let serving_blocked = Arc::new(AtomicBool::new(false));
+
+    // 1. Anti-rollback check passes when L1 matches local checkpoint cp1.
+    sync_and_verify_anti_rollback(&l1_client, &mut store, &serving_blocked)
+        .await
+        .expect("matching checkpoint passes");
+
+    // 2. Start TLS 1.3 authorizer wired directly to L1ContractsClient.
+    let authz = build_tls_authorizer(
+        &l1_cfg,
+        l1_client.clone(),
+        &node_seed,
+        Some(pki.ark_der.clone()),
+        SnpPolicyRequirements::default(),
+        serving_blocked.clone(),
+    )
+    .expect("build authorizer");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(authz.serve_listener(listener));
+
+    // 3. Client fetches active committee from L1 FsCommitteeRegistry and connects over TLS 1.3!
+    let (_, active_members) = l1_client.active_committee_members().await.expect("committee");
+    let committee = Arc::new(RwLock::new(active_members));
+
+    let report_data = compute_report_data(chain_id, 500, &block_hash, &enclave_pk, &bin_ok);
+    let snp_report = pki.sign_report(
+        meas,
+        report_data,
+        SnpGuestPolicy(0),
+        SnpTcbVersion {
+            boot_loader: 3,
+            tee: 0,
+            snp: 14,
+            microcode: 209,
+        },
+        0,
+    );
+    let bundle = BdpAttestationBundle {
+        snp_report,
+        ark_der: pki.ark_der.clone(),
+        ask_der: pki.ask_der.clone(),
+        vcek_der: pki.vcek_der.clone(),
+        chain_id,
+        block_height: 500,
+        block_hash,
+        enclave_sk_seed: enclave_seed,
+        enclave_pk,
+        rm_digest: bin_ok,
+        attester: [0xA7; 20],
+    };
+
+    let mut session = TlsAuthSession::connect(addr, committee.clone(), &bundle)
+        .await
+        .expect("TLS 1.3 mutual auth succeeds against L1");
+    assert_eq!(
+        session.ping().await.expect("ping"),
+        SessionResponse::Pong {
+            enclave_pk,
+            fs_node_pk: node_pk,
+        }
+    );
+
+    // 4. Simulate L1 FsSnapshot shadow-fork divergence (different last_cp_hash at cp_seq 1)
+    //    => anti-rollback trips serving_blocked and TLS 1.3 immediately refuses new connections!
+    let _cp2 = store
+        .finalize_window(
+            1_700_000_000 + SNAPSHOT_WINDOW_SECS,
+            |h| (h.to_vec(), vec![0xBB; 96]),
+        )
+        .expect("cp2");
+    mock_state.lock().unwrap().latest_checkpoint = (1, [0xEE; 32], 1_700_000_000);
+
+    let err = sync_and_verify_anti_rollback(&l1_client, &mut store, &serving_blocked)
+        .await
+        .expect_err("shadow-fork must trigger rollback error");
+    assert!(is_rollback_error(&err));
+
+    let rejected = TlsAuthSession::connect(addr, committee, &bundle)
+        .await
+        .err()
+        .expect("blocked node must reject TLS session");
+    assert!(matches!(
+        rejected,
+        TlsAuthClientError::AuthRejected { ref code, .. } if code == "SERVING_BLOCKED"
+    ));
+}

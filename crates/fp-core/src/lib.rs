@@ -30,6 +30,7 @@
 //! only ever evaluates caller-supplied points; `s_e` only ever signs server-hashed
 //! statements — seal handles and epoch directory entries, under [`FpSuite::DST_SEAL`].
 
+pub mod attestation;
 pub mod epoch;
 pub mod epoch_entry;
 pub mod error;
@@ -38,7 +39,9 @@ pub mod oprf;
 pub mod primitive;
 pub mod rng;
 pub mod seal;
+pub mod snp;
 pub mod suite;
+pub mod x509_ed25519;
 
 pub use fp_canonical::enclave;
 pub use enclave::{
