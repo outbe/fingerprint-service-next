@@ -1,10 +1,8 @@
 //! Parser and in-memory allowlist for `releases.json`.
 //!
 //! Supports both:
-//! - The compact accumulated genesis format vendored in
-//!   `outbe-chain-reforge/fingerprint/crates/enclaveregistry/data/releases.json` (`67cf90d`),
-//!   with top-level `measurements` (each carrying its own allowed `binaries` SHA-256 list)
-//!   and top-level `binaries` (`{ name, sha256 }`).
+//! - The compact `{ "environments": [...] }` format, where each environment
+//!   lists its SNP launch measurements and the binaries allowed for each one.
 //! - The raw upstream `bdp-release-registry-index` format (`{ "releases": [...] }`), where
 //!   multiple BDP releases (e.g. `v8.1.2` and `v9.0.0`) share the same VM `launch_measurement`
 //!   while carrying distinct binary SHA-256 digests.
@@ -47,30 +45,36 @@ pub enum TeePlatform {
     Snp = 1,
 }
 
-/// Compact accumulated format vendored in `outbe-chain-reforge` (`enclaveregistry/data/releases.json`).
+/// Compact format grouping binaries by sets of launch measurements.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CompactReleases {
-    measurements: Vec<CompactMeasurementEntry>,
-    binaries: Vec<CompactBinaryEntry>,
+struct EnvironmentsIndex {
+    environments: Vec<EnvironmentEntry>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CompactMeasurementEntry {
+struct EnvironmentEntry {
+    id: String,
+    release_version: String,
+    measurements: Vec<EnvironmentMeasurement>,
+    binaries: Vec<EnvironmentBinary>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvironmentMeasurement {
     platform: String,
-    measurement: String,
-    #[allow(dead_code)]
-    label: String,
-    binaries: Vec<String>,
+    hash: String,
+    #[serde(rename = "label")]
+    _label: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CompactBinaryEntry {
-    #[allow(dead_code)]
+struct EnvironmentBinary {
     name: String,
-    sha256: String,
+    hash: String,
 }
 
 /// Raw upstream `bdp-release-registry-index` format.
@@ -115,6 +119,38 @@ fn decode_sha256_hex(hex_str: &str, ctx: &str) -> Result<[u8; 32], String> {
         .map_err(|v: Vec<u8>| format!("{ctx}: binary sha256 must be 32 bytes, got {}", v.len()))
 }
 
+fn decode_environment_hash<const N: usize>(hash: &str, ctx: &str) -> Result<[u8; N], String> {
+    if hash.len() != N * 2
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(format!(
+            "{ctx}: expected {} lowercase hex characters",
+            N * 2
+        ));
+    }
+    let mut bytes = [0; N];
+    hex::decode_to_slice(hash, &mut bytes).map_err(|e| format!("{ctx}: invalid hash: {e}"))?;
+    if bytes == [0; N] {
+        return Err(format!("{ctx}: zero hash"));
+    }
+    Ok(bytes)
+}
+
+fn object_entries<'a>(
+    entry: &'a serde_json::Value,
+    field: &str,
+) -> Result<&'a [serde_json::Value], String> {
+    let entries = entry[field]
+        .as_array()
+        .ok_or_else(|| format!("releases.json: {field} must be an array"))?;
+    if !entries.iter().all(serde_json::Value::is_object) {
+        return Err(format!("releases.json: {field} entries must be objects"));
+    }
+    Ok(entries)
+}
+
 /// In-memory `(measurement, binary_hash)` allowlist seeded from `releases.json` or governance updates.
 #[derive(Debug, Clone, Default)]
 pub struct ReleaseAllowlist {
@@ -125,8 +161,8 @@ pub struct ReleaseAllowlist {
 }
 
 impl ReleaseAllowlist {
-    /// Parse a `releases.json` document (auto-detecting either the compact accumulated
-    /// `{ "measurements", "binaries" }` format or the raw `{ "releases" }` format) and seed
+    /// Parse a `releases.json` document (auto-detecting the compact
+    /// `{ "environments" }` format or the raw `{ "releases" }` format) and seed
     /// every allowed SNP `(measurement, binary_sha256)` pair as [`BinaryStatus::Allowed`].
     pub fn from_releases_json(json_str: &str) -> Result<Self, String> {
         let value: serde_json::Value =
@@ -135,72 +171,80 @@ impl ReleaseAllowlist {
             return Err("parse releases.json: expected JSON object".to_string());
         };
 
-        if obj.contains_key("measurements") && !obj.contains_key("releases") {
-            let compact: CompactReleases = serde_json::from_value(value)
-                .map_err(|e| format!("parse compact releases.json: {e}"))?;
-            Self::from_compact(compact)
+        if obj.contains_key("environments") {
+            // Serde also accepts positional arrays for structs in JSON.
+            for env in object_entries(&value, "environments")? {
+                object_entries(env, "measurements")?;
+                object_entries(env, "binaries")?;
+            }
+            let index: EnvironmentsIndex = serde_json::from_str(json_str)
+                .map_err(|e| format!("parse environments releases.json: {e}"))?;
+            Self::from_environments(index)
         } else if obj.contains_key("releases") {
             let index: ReleasesIndex = serde_json::from_value(value)
                 .map_err(|e| format!("parse raw releases.json: {e}"))?;
             Self::from_raw(index)
         } else {
             Err(
-                "parse releases.json: expected compact {\"measurements\", \"binaries\"} or raw {\"releases\"} format"
+                "parse releases.json: expected compact {\"environments\"} or raw {\"releases\"} format"
                     .to_string(),
             )
         }
     }
 
-    fn from_compact(compact: CompactReleases) -> Result<Self, String> {
-        let mut allowed_hashes = HashSet::with_capacity(compact.binaries.len());
-        for b in &compact.binaries {
-            let hash = decode_sha256_hex(&b.sha256, &format!("binary {}", b.name))?;
-            if hash == [0u8; 32] {
-                return Err(format!("binary {}: zero sha256 hash", b.name));
-            }
-            if !allowed_hashes.insert(hash) {
-                return Err(format!("binary {}: duplicate sha256 hash", b.name));
-            }
+    fn from_environments(index: EnvironmentsIndex) -> Result<Self, String> {
+        if index.environments.is_empty() {
+            return Err("releases.json has no environments".to_string());
         }
 
         let mut out = Self::default();
-        let mut used_hashes = HashSet::with_capacity(allowed_hashes.len());
-        let mut saw_non_snp = false;
+        let mut ids = HashSet::new();
+        let mut measurement_sets = HashSet::new();
+        for env in &index.environments {
+            if env.id.trim().is_empty() {
+                return Err("environment id is empty".to_string());
+            }
+            let ctx = format!("environment {}", env.id);
+            if !ids.insert(&env.id) {
+                return Err(format!("{ctx}: duplicate id"));
+            }
+            if env.release_version.trim().is_empty() {
+                return Err(format!("{ctx}: release_version is empty"));
+            }
 
-        for m in &compact.measurements {
-            if !m.platform.eq_ignore_ascii_case("snp") {
-                saw_non_snp = true;
-                continue;
-            }
-            let ctx = format!("measurement {}", m.measurement);
-            let arr = decode_measurement_hex(&m.measurement, &ctx)?;
-            if !out.measurements.insert(arr) {
-                return Err(format!("{ctx}: duplicate measurement"));
-            }
-            if m.binaries.is_empty() {
-                return Err(format!("{ctx}: measurement has no allowed binaries"));
-            }
-            let mut seen = HashSet::with_capacity(m.binaries.len());
-            for b_hex in &m.binaries {
-                let hash = decode_sha256_hex(b_hex, &ctx)?;
-                if !allowed_hashes.contains(&hash) {
+            let mut measurements = HashSet::with_capacity(env.measurements.len());
+            for m in &env.measurements {
+                if m.platform != "snp" {
                     return Err(format!(
-                        "{ctx}: binary sha256 {b_hex} not declared in top-level binaries"
+                        "{ctx}: unsupported measurement platform {}",
+                        m.platform
                     ));
                 }
-                if !seen.insert(hash) {
-                    return Err(format!("{ctx}: duplicate binary sha256 {b_hex}"));
+                let hash =
+                    decode_environment_hash(&m.hash, &format!("{ctx} measurement {}", m.hash))?;
+                if !measurements.insert(hash) {
+                    return Err(format!("{ctx}: duplicate measurement hash {}", m.hash));
                 }
-                used_hashes.insert(hash);
-                out.binaries.insert((arr, hash), BinaryStatus::Allowed);
             }
-        }
 
-        if out.measurements.is_empty() {
-            return Err("compact releases.json has no SNP measurements".to_string());
-        }
-        if !saw_non_snp && used_hashes.len() != allowed_hashes.len() {
-            return Err("compact releases.json contains unreferenced binary hash".to_string());
+            let mut binaries = HashSet::with_capacity(env.binaries.len());
+            for b in &env.binaries {
+                let hash = decode_environment_hash(&b.hash, &format!("{ctx} binary {}", b.name))?;
+                if !binaries.insert(hash) {
+                    return Err(format!("{ctx}: duplicate binary hash {}", b.hash));
+                }
+                for &measurement in &measurements {
+                    out.binaries
+                        .insert((measurement, hash), BinaryStatus::Allowed);
+                }
+            }
+            out.measurements.extend(&measurements);
+
+            let mut measurement_set: Vec<_> = measurements.into_iter().collect();
+            measurement_set.sort_unstable();
+            if !measurement_sets.insert(measurement_set) {
+                return Err(format!("{ctx}: duplicate measurement set"));
+            }
         }
 
         Ok(out)
@@ -277,7 +321,7 @@ impl ReleaseAllowlist {
     }
 
     /// Number of releases parsed from a raw `releases.json` index
-    /// (`0` for the compact accumulated format, which does not enumerate individual releases).
+    /// (`0` for the compact environments format, which does not enumerate individual releases).
     pub fn release_count(&self) -> usize {
         self.release_count
     }
@@ -292,51 +336,40 @@ impl ReleaseAllowlist {
 mod tests {
     use super::*;
 
-    const SAMPLE_COMPACT_RELEASES_JSON: &str = r#"{
-      "measurements": [
-        {
-          "platform": "snp",
-          "measurement": "0e2c1c8f1ac8c42e0334192c5ce2c809b8a9a6f43c746e474b0da355819f05064ee89318297a837b6fbcb3f0133a207e",
-          "label": "bdp v9.0.0 · kata-qemu-snp 3.25.0 · small · 2 vCPU · EPYC-v4 · qemu · features 0x1 · OVMF d9bbf4c9279c",
-          "binaries": [
-            "00be2990c60e0945ec1225ad726d081b6577181a736893eb2ae7dd1096121a3a",
-            "0a96804d9e19891d34f44b937065cc1fa85f0f523f38091342fe7c54a37d3da4",
-            "511807f4a242afe781279c23ab6ffad121ece2346caa794520da49855c7c47ac"
-          ]
-        },
-        {
-          "platform": "snp",
-          "measurement": "20f3511f258c00c796ad3f2f855aef6ab02c8b721af86708110c698f3abb409295801e12ec9c88b4150db4e7c2f08d42",
-          "label": "bdp v9.0.0 · small · 2 vCPU · EPYC-Milan · qemu · features 0x1 · OVMF a50b4bca32ad",
-          "binaries": [
-            "00be2990c60e0945ec1225ad726d081b6577181a736893eb2ae7dd1096121a3a",
-            "511807f4a242afe781279c23ab6ffad121ece2346caa794520da49855c7c47ac"
-          ]
-        },
-        {
-          "platform": "snp",
-          "measurement": "28fa05cdc73783cb51547ad88beb1e1ee57f51c568e7d49b3cbec256a0b39e657a95f5d001f16d29f55eb1667d5216a7",
-          "label": "bdp v5.1.1 · large · 4 vCPU · EPYC-Genoa · qemu · features 0x1 · OVMF e6f2503719f6",
-          "binaries": [
-            "0a96804d9e19891d34f44b937065cc1fa85f0f523f38091342fe7c54a37d3da4"
-          ]
-        }
-      ],
-      "binaries": [
-        {
-          "name": "nondev/plaid-server",
-          "sha256": "511807f4a242afe781279c23ab6ffad121ece2346caa794520da49855c7c47ac"
-        },
-        {
-          "name": "nondev/teller-server",
-          "sha256": "00be2990c60e0945ec1225ad726d081b6577181a736893eb2ae7dd1096121a3a"
-        },
-        {
-          "name": "nondev/teller-server",
-          "sha256": "0a96804d9e19891d34f44b937065cc1fa85f0f523f38091342fe7c54a37d3da4"
-        }
-      ]
-    }"#;
+    fn environments_fixture() -> serde_json::Value {
+        let measurement = |byte| {
+            serde_json::json!({
+                "platform": "snp",
+                "hash": hex::encode([byte; 48]),
+                "label": "BDP SNP measurement",
+            })
+        };
+        let binary = |name, byte| {
+            serde_json::json!({
+                "name": name,
+                "hash": hex::encode([byte; 32]),
+            })
+        };
+        serde_json::json!({
+            "environments": [
+                {
+                    "id": "bdp-3",
+                    "release_version": "3.0.0",
+                    "measurements": [measurement(0x11u8), measurement(0x22)],
+                    "binaries": [
+                        binary("nondev/plaid-server", 0x44u8),
+                        binary("nondev/teller-server", 0x55),
+                    ],
+                },
+                {
+                    "id": "bdp-5",
+                    "release_version": "5.1.3",
+                    "measurements": [measurement(0x33), measurement(0x11)],
+                    "binaries": [binary("nondev/plaid-server", 0x66)],
+                },
+            ],
+        })
+    }
 
     const SAMPLE_RELEASES_JSON: &str = r#"{
       "format": "bdp-release-registry-index",
@@ -384,143 +417,150 @@ mod tests {
     }
 
     #[test]
-    fn parses_compact_accumulated_releases_json_with_per_measurement_isolation() {
-        let mut list = ReleaseAllowlist::from_releases_json(SAMPLE_COMPACT_RELEASES_JSON)
-            .expect("parse compact accumulated releases.json");
+    fn parses_environments_and_allows_binaries_only_for_their_measurements() {
+        let list = ReleaseAllowlist::from_releases_json(&environments_fixture().to_string())
+            .expect("parse environments releases.json");
         assert_eq!(list.release_count(), 0);
         assert_eq!(list.measurement_count(), 3);
 
-        let m_shared = measurement_bytes(
-            "0e2c1c8f1ac8c42e0334192c5ce2c809b8a9a6f43c746e474b0da355819f05064ee89318297a837b6fbcb3f0133a207e",
-        );
-        let m_v9 = measurement_bytes(
-            "20f3511f258c00c796ad3f2f855aef6ab02c8b721af86708110c698f3abb409295801e12ec9c88b4150db4e7c2f08d42",
-        );
-        let m_v5 = measurement_bytes(
-            "28fa05cdc73783cb51547ad88beb1e1ee57f51c568e7d49b3cbec256a0b39e657a95f5d001f16d29f55eb1667d5216a7",
-        );
+        let shared = [0x11; 48];
+        let bdp_3 = [0x22; 48];
+        let bdp_5 = [0x33; 48];
 
-        let b_v9_plaid =
-            sha256_bytes("511807f4a242afe781279c23ab6ffad121ece2346caa794520da49855c7c47ac");
-        let b_v9_teller =
-            sha256_bytes("00be2990c60e0945ec1225ad726d081b6577181a736893eb2ae7dd1096121a3a");
-        let b_v5_teller =
-            sha256_bytes("0a96804d9e19891d34f44b937065cc1fa85f0f523f38091342fe7c54a37d3da4");
-
-        // Shared measurement allows binaries from both v5.1.1 and v9.0.0.
-        assert!(list.is_binary_allowed(&m_shared, &b_v9_plaid));
-        assert!(list.is_binary_allowed(&m_shared, &b_v9_teller));
-        assert!(list.is_binary_allowed(&m_shared, &b_v5_teller));
-
-        // v9-only measurement allows v9 binaries and isolates out v5 binaries.
-        assert!(list.is_binary_allowed(&m_v9, &b_v9_plaid));
-        assert!(list.is_binary_allowed(&m_v9, &b_v9_teller));
+        for binary in [[0x44; 32], [0x55; 32]] {
+            assert!(list.is_binary_allowed(&shared, &binary));
+            assert!(list.is_binary_allowed(&bdp_3, &binary));
+            assert_eq!(
+                list.get_binary_status(&bdp_5, &binary),
+                BinaryStatus::Unknown
+            );
+        }
+        let binary = [0x66; 32];
+        assert!(list.is_binary_allowed(&shared, &binary));
+        assert!(list.is_binary_allowed(&bdp_5, &binary));
         assert_eq!(
-            list.get_binary_status(&m_v9, &b_v5_teller),
+            list.get_binary_status(&bdp_3, &binary),
             BinaryStatus::Unknown
         );
-
-        // v5-only measurement allows v5 binary and isolates out v9 binaries.
-        assert!(list.is_binary_allowed(&m_v5, &b_v5_teller));
-        assert_eq!(
-            list.get_binary_status(&m_v5, &b_v9_plaid),
-            BinaryStatus::Unknown
-        );
-        assert_eq!(
-            list.get_binary_status(&m_v5, &b_v9_teller),
-            BinaryStatus::Unknown
-        );
-
-        // Revoking a binary on one measurement does not affect other measurements.
-        list.revoke_binary(m_shared, b_v5_teller);
-        assert_eq!(
-            list.get_binary_status(&m_shared, &b_v5_teller),
-            BinaryStatus::Revoked
-        );
-        assert!(list.is_binary_allowed(&m_v5, &b_v5_teller));
-        assert!(list.is_binary_allowed(&m_shared, &b_v9_plaid));
-
-        // Revoking a measurement revokes its binaries without affecting other measurements.
-        list.revoke_measurement(m_v9);
-        assert_eq!(
-            list.get_binary_status(&m_v9, &b_v9_plaid),
-            BinaryStatus::Revoked
-        );
-        assert!(!list.is_measurement_allowed(&m_v9));
-        assert!(list.is_binary_allowed(&m_shared, &b_v9_plaid));
     }
 
     #[test]
-    fn rejects_invalid_compact_releases_schema() {
-        // Unknown top-level field (matches `#[serde(deny_unknown_fields)]` in 67cf90d).
-        let unknown_field = r#"{
-          "extra": true,
-          "measurements": [],
-          "binaries": []
-        }"#;
-        assert!(ReleaseAllowlist::from_releases_json(unknown_field).is_err());
+    fn rejects_invalid_environment_fields() {
+        use serde_json::json;
 
-        // Undeclared binary hash referenced by a measurement.
-        let undeclared_binary = r#"{
-          "measurements": [
-            {
-              "platform": "snp",
-              "measurement": "0e2c1c8f1ac8c42e0334192c5ce2c809b8a9a6f43c746e474b0da355819f05064ee89318297a837b6fbcb3f0133a207e",
-              "label": "bdp v9.0.0",
-              "binaries": ["511807f4a242afe781279c23ab6ffad121ece2346caa794520da49855c7c47ac"]
-            }
-          ],
-          "binaries": []
-        }"#;
-        assert!(ReleaseAllowlist::from_releases_json(undeclared_binary).is_err());
+        for (field, value, expected_error) in [
+            ("/environments", json!([]), "no environments"),
+            ("/environments/0/id", json!(""), "id is empty"),
+            (
+                "/environments/0/release_version",
+                json!(""),
+                "release_version is empty",
+            ),
+            ("/environments/1/id", json!("bdp-3"), "duplicate id"),
+            (
+                "/environments/0/measurements/0/platform",
+                json!("tdx"),
+                "unsupported measurement platform",
+            ),
+            (
+                "/environments/0/measurements/0/hash",
+                json!("00".repeat(48)),
+                "zero hash",
+            ),
+            (
+                "/environments/0/measurements/0/hash",
+                json!("11".repeat(47)),
+                "96 lowercase hex",
+            ),
+            (
+                "/environments/0/measurements/0/hash",
+                json!("AA".repeat(48)),
+                "96 lowercase hex",
+            ),
+            (
+                "/environments/0/binaries/0/hash",
+                json!("00".repeat(32)),
+                "zero hash",
+            ),
+            (
+                "/environments/0/binaries/0/hash",
+                json!("44".repeat(33)),
+                "64 lowercase hex",
+            ),
+            (
+                "/environments/0/binaries/0/hash",
+                json!("gg".repeat(32)),
+                "64 lowercase hex",
+            ),
+        ] {
+            let mut fixture = environments_fixture();
+            *fixture.pointer_mut(field).unwrap() = value;
+            let error = ReleaseAllowlist::from_releases_json(&fixture.to_string()).unwrap_err();
+            assert!(error.contains(expected_error), "{field}: {error}");
+        }
+    }
 
-        // Unreferenced binary hash in top-level `binaries`.
-        let unreferenced_binary = r#"{
-          "measurements": [
-            {
-              "platform": "snp",
-              "measurement": "0e2c1c8f1ac8c42e0334192c5ce2c809b8a9a6f43c746e474b0da355819f05064ee89318297a837b6fbcb3f0133a207e",
-              "label": "bdp v9.0.0",
-              "binaries": ["511807f4a242afe781279c23ab6ffad121ece2346caa794520da49855c7c47ac"]
-            }
-          ],
-          "binaries": [
-            {
-              "name": "nondev/plaid-server",
-              "sha256": "511807f4a242afe781279c23ab6ffad121ece2346caa794520da49855c7c47ac"
-            },
-            {
-              "name": "nondev/teller-server",
-              "sha256": "00be2990c60e0945ec1225ad726d081b6577181a736893eb2ae7dd1096121a3a"
-            }
-          ]
-        }"#;
-        assert!(ReleaseAllowlist::from_releases_json(unreferenced_binary).is_err());
+    #[test]
+    fn rejects_unknown_environment_fields_at_each_level() {
+        for path in [
+            "",
+            "/environments/0",
+            "/environments/0/measurements/0",
+            "/environments/0/binaries/0",
+        ] {
+            let mut fixture = environments_fixture();
+            fixture.pointer_mut(path).unwrap()["extra"] = serde_json::json!(true);
+            let error = ReleaseAllowlist::from_releases_json(&fixture.to_string()).unwrap_err();
+            assert!(error.contains("unknown field"), "{path}: {error}");
+        }
+    }
 
-        // Duplicate measurement entry.
-        let dup_measurement = r#"{
-          "measurements": [
-            {
-              "platform": "snp",
-              "measurement": "0e2c1c8f1ac8c42e0334192c5ce2c809b8a9a6f43c746e474b0da355819f05064ee89318297a837b6fbcb3f0133a207e",
-              "label": "bdp v9.0.0",
-              "binaries": ["511807f4a242afe781279c23ab6ffad121ece2346caa794520da49855c7c47ac"]
-            },
-            {
-              "platform": "snp",
-              "measurement": "0e2c1c8f1ac8c42e0334192c5ce2c809b8a9a6f43c746e474b0da355819f05064ee89318297a837b6fbcb3f0133a207e",
-              "label": "bdp v9.0.0 dup",
-              "binaries": ["511807f4a242afe781279c23ab6ffad121ece2346caa794520da49855c7c47ac"]
-            }
-          ],
-          "binaries": [
-            {
-              "name": "nondev/plaid-server",
-              "sha256": "511807f4a242afe781279c23ab6ffad121ece2346caa794520da49855c7c47ac"
-            }
-          ]
-        }"#;
-        assert!(ReleaseAllowlist::from_releases_json(dup_measurement).is_err());
+    #[test]
+    fn rejects_positional_array_entries_in_environments() {
+        use serde_json::json;
+
+        for (path, value) in [
+            ("/environments/0", json!(["env", "3.0.0", [], []])),
+            (
+                "/environments/0/measurements/0",
+                json!(["snp", "11".repeat(48), "SNP"]),
+            ),
+            (
+                "/environments/0/binaries/0",
+                json!(["nondev/plaid-server", "44".repeat(32)]),
+            ),
+        ] {
+            let mut fixture = environments_fixture();
+            *fixture.pointer_mut(path).unwrap() = value;
+            let error = ReleaseAllowlist::from_releases_json(&fixture.to_string()).unwrap_err();
+            assert!(error.contains("entries must be objects"), "{path}: {error}");
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_hashes_within_an_environment() {
+        for (entries, expected_error) in [
+            ("measurements", "duplicate measurement hash"),
+            ("binaries", "duplicate binary hash"),
+        ] {
+            let mut fixture = environments_fixture();
+            let entries = &mut fixture["environments"][0][entries];
+            entries[1]["hash"] = entries[0]["hash"].clone();
+            let error = ReleaseAllowlist::from_releases_json(&fixture.to_string()).unwrap_err();
+            assert!(error.contains(expected_error), "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_measurement_sets_in_different_orders() {
+        let mut fixture = environments_fixture();
+        let environments = fixture["environments"].as_array_mut().unwrap();
+        let mut measurements = environments[0]["measurements"].clone();
+        measurements.as_array_mut().unwrap().reverse();
+        measurements[0]["label"] = serde_json::json!("Different label");
+        environments[1]["measurements"] = measurements;
+        let error = ReleaseAllowlist::from_releases_json(&fixture.to_string()).unwrap_err();
+        assert!(error.contains("duplicate measurement set"), "{error}");
     }
 
     #[test]
