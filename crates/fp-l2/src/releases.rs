@@ -75,6 +75,7 @@ struct EnvironmentMeasurement {
 struct EnvironmentBinary {
     name: String,
     hash: String,
+    release_version: String,
 }
 
 /// Raw upstream `bdp-release-registry-index` format.
@@ -229,7 +230,11 @@ impl ReleaseAllowlist {
 
             let mut binaries = HashSet::with_capacity(env.binaries.len());
             for b in &env.binaries {
-                let hash = decode_environment_hash(&b.hash, &format!("{ctx} binary {}", b.name))?;
+                let binary_ctx = format!("{ctx} binary {}", b.name);
+                if b.release_version.trim().is_empty() {
+                    return Err(format!("{binary_ctx}: release_version is empty"));
+                }
+                let hash = decode_environment_hash(&b.hash, &binary_ctx)?;
                 if !binaries.insert(hash) {
                     return Err(format!("{ctx}: duplicate binary hash {}", b.hash));
                 }
@@ -344,10 +349,11 @@ mod tests {
                 "label": "BDP SNP measurement",
             })
         };
-        let binary = |name, byte| {
+        let binary = |name, byte, release_version| {
             serde_json::json!({
                 "name": name,
                 "hash": hex::encode([byte; 32]),
+                "release_version": release_version,
             })
         };
         serde_json::json!({
@@ -357,15 +363,15 @@ mod tests {
                     "release_version": "3.0.0",
                     "measurements": [measurement(0x11u8), measurement(0x22)],
                     "binaries": [
-                        binary("nondev/plaid-server", 0x44u8),
-                        binary("nondev/teller-server", 0x55),
+                        binary("nondev/plaid-server", 0x44u8, "3.0.0"),
+                        binary("nondev/teller-server", 0x55, "3.0.0"),
                     ],
                 },
                 {
                     "id": "bdp-5",
                     "release_version": "5.1.3",
                     "measurements": [measurement(0x33), measurement(0x11)],
-                    "binaries": [binary("nondev/plaid-server", 0x66)],
+                    "binaries": [binary("nondev/plaid-server", 0x66, "5.1.3")],
                 },
             ],
         })
@@ -501,6 +507,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_empty_or_missing_binary_release_version() {
+        let mut fixture = environments_fixture();
+        for version in ["", " \t\n"] {
+            fixture["environments"][0]["binaries"][0]["release_version"] =
+                serde_json::json!(version);
+            let error = ReleaseAllowlist::from_releases_json(&fixture.to_string()).unwrap_err();
+            assert!(
+                error.contains("binary nondev/plaid-server: release_version is empty"),
+                "{error}"
+            );
+        }
+
+        fixture["environments"][0]["binaries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("release_version");
+        let error = ReleaseAllowlist::from_releases_json(&fixture.to_string()).unwrap_err();
+        assert!(error.contains("missing field `release_version`"), "{error}");
+    }
+
+    #[test]
     fn rejects_unknown_environment_fields_at_each_level() {
         for path in [
             "",
@@ -527,7 +554,7 @@ mod tests {
             ),
             (
                 "/environments/0/binaries/0",
-                json!(["nondev/plaid-server", "44".repeat(32)]),
+                json!(["nondev/plaid-server", "44".repeat(32), "3.0.0"]),
             ),
         ] {
             let mut fixture = environments_fixture();
