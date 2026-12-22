@@ -257,8 +257,8 @@ cmd_deploy() {
   # Verify the VM is strictly stopped and never booted before substituting hda.img.
   local info_resp found running status boot_progress events_len
   info_resp="$(prpc_post "GetInfo" "$(jq -n --arg id "$vm_id" '{id: $id}')")"
-  found="$(jq -r '.found // false' <<< "$info_resp")"
-  running="$(jq -r '.info.running // true' <<< "$info_resp")"
+  found="$(jq -r 'if .found == true then "true" else "false" end' <<< "$info_resp")"
+  running="$(jq -r 'if .info.running == false then "false" else "true" end' <<< "$info_resp")"
   status="$(jq -r '.info.status // ""' <<< "$info_resp")"
   boot_progress="$(jq -r '.info.boot_progress // ""' <<< "$info_resp")"
   events_len="$(jq -r '(.info.events // []) | length' <<< "$info_resp")"
@@ -371,7 +371,7 @@ cmd_shutdown() {
     local i info running status
     for (( i = 0; i < wait_secs; i++ )); do
       info="$(prpc_post "GetInfo" "$(jq -n --arg id "$resolved" '{id: $id}')")"
-      running="$(jq -r '.info.running // false' <<< "$info")"
+      running="$(jq -r 'if .info.running == false then "false" else "true" end' <<< "$info")"
       status="$(jq -r '.info.status // ""' <<< "$info")"
       if [ "$running" = "false" ] && { [ "$status" = "exited" ] || [ "$status" = "stopped" ]; }; then
         log "VM ${resolved} reached status=${status}"
@@ -440,7 +440,7 @@ cmd_remove() {
   local resolved info running
   resolved="$(resolve_vm_id "$name" "$vm_id")"
   info="$(prpc_post "GetInfo" "$(jq -n --arg id "$resolved" '{id: $id}')")"
-  running="$(jq -r '.info.running // false' <<< "$info")"
+  running="$(jq -r 'if .info.running == false then "false" else "true" end' <<< "$info")"
   if [ "$running" = "true" ]; then
     if [ "$force" = "true" ]; then
       prpc_post "StopVm" "$(jq -n --arg id "$resolved" '{id: $id}')" >/dev/null
