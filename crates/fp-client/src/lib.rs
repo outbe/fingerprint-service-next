@@ -54,4 +54,3 @@ pub fn connect_v2(caller: &'static str, addr: SocketAddr) -> FingerprintClient {
         .address(addr)
         .build()
 }
-

@@ -163,7 +163,8 @@ pub fn verify_session_pop(
     snp_report_bytes: &[u8],
     pop_sig: &[u8; 64],
 ) -> Result<(), AttestationError> {
-    let vk = VerifyingKey::from_bytes(enclave_pk).map_err(|_| AttestationError::InvalidPublicKey)?;
+    let vk =
+        VerifyingKey::from_bytes(enclave_pk).map_err(|_| AttestationError::InvalidPublicKey)?;
     let sig = Signature::from_bytes(pop_sig);
     let report_hash = hash_snp_report(snp_report_bytes);
     let msg = session_pop_message(fs_node_pk, fs_nonce, tls_exporter, &report_hash);
@@ -184,13 +185,8 @@ mod tests {
         let enclave_pk = [0x22u8; 32];
         let rm_digest = [0x33u8; 32];
 
-        let preimage = report_data_preimage(
-            chain_id,
-            block_height,
-            &block_hash,
-            &enclave_pk,
-            &rm_digest,
-        );
+        let preimage =
+            report_data_preimage(chain_id, block_height, &block_hash, &enclave_pk, &rm_digest);
         assert_eq!(preimage.len(), 136);
         assert_eq!(&preimage[0..24], b"outbe-bdp-attestation-v1");
         assert_eq!(&preimage[24..32], &chain_id.to_be_bytes());
@@ -199,24 +195,31 @@ mod tests {
         assert_eq!(&preimage[72..104], &enclave_pk);
         assert_eq!(&preimage[104..136], &rm_digest);
 
-        let digest = compute_report_data(
-            chain_id,
-            block_height,
-            &block_hash,
-            &enclave_pk,
-            &rm_digest,
-        );
+        let digest =
+            compute_report_data(chain_id, block_height, &block_hash, &enclave_pk, &rm_digest);
         let expected: [u8; 64] = Sha512::digest(preimage).into();
         assert_eq!(digest, expected);
 
         // Changing any single field changes REPORT_DATA.
         assert_ne!(
             digest,
-            compute_report_data(chain_id + 1, block_height, &block_hash, &enclave_pk, &rm_digest)
+            compute_report_data(
+                chain_id + 1,
+                block_height,
+                &block_hash,
+                &enclave_pk,
+                &rm_digest
+            )
         );
         assert_ne!(
             digest,
-            compute_report_data(chain_id, block_height + 1, &block_hash, &enclave_pk, &rm_digest)
+            compute_report_data(
+                chain_id,
+                block_height + 1,
+                &block_hash,
+                &enclave_pk,
+                &rm_digest
+            )
         );
         let mut alt_rm = rm_digest;
         alt_rm[31] ^= 0x01;
@@ -230,7 +233,9 @@ mod tests {
     #[test]
     fn session_pop_sign_verify_and_tamper_detection() {
         let enclave_sk = [0x5Au8; 32];
-        let enclave_pk = SigningKey::from_bytes(&enclave_sk).verifying_key().to_bytes();
+        let enclave_pk = SigningKey::from_bytes(&enclave_sk)
+            .verifying_key()
+            .to_bytes();
         let fs_node_pk = [0xA1u8; 32];
         let fs_nonce = [0xB2u8; 32];
         let tls_exporter = [0xC3u8; 32];
@@ -245,9 +250,22 @@ mod tests {
         assert_eq!(&msg[84..116], &tls_exporter);
         assert_eq!(&msg[116..148], &report_hash);
 
-        let pop = sign_session_pop(&enclave_sk, &fs_node_pk, &fs_nonce, &tls_exporter, &snp_report);
-        verify_session_pop(&enclave_pk, &fs_node_pk, &fs_nonce, &tls_exporter, &snp_report, &pop)
-            .expect("valid PoP");
+        let pop = sign_session_pop(
+            &enclave_sk,
+            &fs_node_pk,
+            &fs_nonce,
+            &tls_exporter,
+            &snp_report,
+        );
+        verify_session_pop(
+            &enclave_pk,
+            &fs_node_pk,
+            &fs_nonce,
+            &tls_exporter,
+            &snp_report,
+            &pop,
+        )
+        .expect("valid PoP");
 
         // Wrong tls_exporter (MITM) is rejected.
         let mut bad_exporter = tls_exporter;

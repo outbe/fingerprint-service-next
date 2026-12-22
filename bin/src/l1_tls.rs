@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use fp_config::L1Config;
 use fp_core::snp::SnpPolicyRequirements;
-use fp_grpc::tls_auth::FsSessionAuthorizer;
+use fp_grpc::tls_auth::{build_grpc_service, FsSessionAuthorizer};
+use fp_grpc::{DedupBackend, FingerprintService, HealthReporter, OprfBackend};
 use fp_l2::{L1AdmissionAdapter, L1ContractsClient, L1Options};
 use fp_state::snapshot::{RollbackError, SnapshotStore};
 
@@ -51,6 +52,42 @@ pub fn build_tls_authorizer(
         serving_blocked,
     )
     .map_err(|e| anyhow::anyhow!("build TLS 1.3 session authorizer: {e}"))
+}
+
+/// Build the node's TLS 1.3 [`FsSessionAuthorizer`] wired directly to the Volo HTTP/2 gRPC
+/// services (`EvaluationService`, `FingerprintService`, and `grpc.health.v1.Health`).
+///
+/// After `AuthResponse::Accepted`, clients that begin an HTTP/2 connection preface (`PRI `)
+/// transition the same `TlsStream` directly into HTTP/2 gRPC serving with per-request
+/// revocation and anti-rollback checks.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tls_authorizer_with_grpc<B: OprfBackend, D: DedupBackend>(
+    cfg: &L1Config,
+    l1_client: Arc<L1ContractsClient>,
+    fs_node_sk_seed: &[u8; 32],
+    trusted_ark_der: Option<Vec<u8>>,
+    snp_policy: SnpPolicyRequirements,
+    serving_blocked: Arc<AtomicBool>,
+    fingerprint: FingerprintService<B, D>,
+    health: HealthReporter,
+) -> anyhow::Result<Arc<FsSessionAuthorizer>> {
+    let admission = Arc::new(L1AdmissionAdapter::new(
+        l1_client,
+        cfg.chain_id,
+        cfg.max_block_age,
+    ));
+    let grpc_service = build_grpc_service(fingerprint, health);
+    FsSessionAuthorizer::new_with_grpc(
+        fs_node_sk_seed,
+        cfg.chain_id,
+        trusted_ark_der,
+        snp_policy,
+        admission,
+        Duration::from_secs(60),
+        serving_blocked,
+        grpc_service,
+    )
+    .map_err(|e| anyhow::anyhow!("build TLS 1.3 gRPC session authorizer: {e}"))
 }
 
 /// Synchronize `FsSnapshot.latestCheckpoint()` from L1 and run the anti-rollback self-check

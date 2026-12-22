@@ -12,6 +12,12 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use http::header::{CONTENT_TYPE, TE};
+use http::HeaderValue;
+use http_body_util::{BodyExt as _, Full};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use pilota::pb::Message as PbMessage;
+use pilota::Bytes;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::verify_tls13_signature;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -21,9 +27,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
+use volo_grpc::{Code, Status};
 
 use fp_core::attestation::{sign_session_pop, FS_NONCE_LEN, TLS_EXPORTER_LABEL, TLS_EXPORTER_LEN};
 use fp_core::x509_ed25519::extract_ed25519_pubkey_from_cert;
+use fp_proto::grpc::health::v1::{HealthCheckRequest, HealthCheckResponse};
+use fp_proto::net::pso::transaction_fingerprinting::fingerprint::v2;
 
 const MAX_AUTH_FRAME_BYTES: usize = 256 * 1024;
 
@@ -127,7 +136,9 @@ impl ServerCertVerifier for CommitteeCertVerifier {
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&fs_node_pk);
         if !allowed {
-            return Err(TlsError::InvalidCertificate(CertificateError::UnknownIssuer));
+            return Err(TlsError::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            ));
         }
         *self
             .verified_peer_pk
@@ -270,8 +281,7 @@ impl TlsAuthSession {
             .await
             .map_err(|e| TlsAuthClientError::Connect(e.to_string()))?;
         let connector = TlsConnector::from(Arc::new(client_cfg));
-        let server_name = ServerName::try_from("outbe-fs.local")
-            .expect("static valid DNS name");
+        let server_name = ServerName::try_from("outbe-fs.local").expect("static valid DNS name");
         let mut tls = connector
             .connect(server_name, tcp)
             .await
@@ -363,6 +373,279 @@ impl TlsAuthSession {
         .await?;
         read_frame(&mut self.stream).await
     }
+
+    /// Consume the session wrapper and return the underlying post-`Accepted` TLS 1.3 stream.
+    ///
+    /// Useful for callers (such as BDP) that attach their own HTTP/2 gRPC transport directly
+    /// onto the authenticated `TlsStream`.
+    pub fn into_tls_stream(self) -> TlsStream<TcpStream> {
+        self.stream
+    }
+
+    /// Transition this already-authenticated TLS 1.3 stream directly into an HTTP/2 gRPC
+    /// connection (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`) for calling Fingerprint Service RPCs.
+    pub async fn into_grpc_client(self) -> Result<TlsAuthGrpcClient, TlsAuthClientError> {
+        let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .handshake::<_, Full<Bytes>>(TokioIo::new(self.stream))
+            .await
+            .map_err(|e| TlsAuthClientError::Wire(format!("HTTP/2 handshake failed: {e}")))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(TlsAuthGrpcClient {
+            sender,
+            fs_node_pk: self.fs_node_pk,
+            enclave_pk: self.enclave_pk,
+            tls_exporter: self.tls_exporter,
+        })
+    }
+}
+
+/// Reusable connector that establishes mutually-authenticated TLS 1.3 + HTTP/2 gRPC sessions
+/// against FS committee nodes.
+///
+/// Reuses the portable [`BdpAttestationBundle`] across connections while performing a fresh
+/// `fs_nonce` + `tls_exporter` `PoP` handshake on every new connection.
+#[derive(Debug, Clone)]
+pub struct TlsAuthGrpcConnector {
+    active_committee: Arc<RwLock<HashSet<[u8; 32]>>>,
+    bundle: BdpAttestationBundle,
+}
+
+impl TlsAuthGrpcConnector {
+    /// Create a connector backed by the L1 `FsCommitteeRegistry` key set and a fresh
+    /// portable [`BdpAttestationBundle`].
+    pub fn new(
+        active_committee: Arc<RwLock<HashSet<[u8; 32]>>>,
+        bundle: BdpAttestationBundle,
+    ) -> Self {
+        Self {
+            active_committee,
+            bundle,
+        }
+    }
+
+    /// Replace the portable [`BdpAttestationBundle`] (for example after refreshing the L1
+    /// block challenge).
+    pub fn update_bundle(&mut self, bundle: BdpAttestationBundle) {
+        self.bundle = bundle;
+    }
+
+    /// Connect to `addr`, complete TLS 1.3 + SNP/PoP mutual auth, and return a ready HTTP/2
+    /// gRPC client running over that same `TlsStream`.
+    pub async fn connect(&self, addr: SocketAddr) -> Result<TlsAuthGrpcClient, TlsAuthClientError> {
+        TlsAuthSession::connect(addr, self.active_committee.clone(), &self.bundle)
+            .await?
+            .into_grpc_client()
+            .await
+    }
+}
+
+/// HTTP/2 gRPC client running directly on top of a mutually-authenticated TLS 1.3 `TlsStream`.
+#[derive(Clone)]
+pub struct TlsAuthGrpcClient {
+    sender: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+    fs_node_pk: [u8; 32],
+    enclave_pk: [u8; 32],
+    tls_exporter: [u8; TLS_EXPORTER_LEN],
+}
+
+impl TlsAuthGrpcClient {
+    /// Connect to `addr`, complete TLS 1.3 + SNP/PoP mutual auth, and transition the same
+    /// `TlsStream` directly into HTTP/2 gRPC.
+    pub async fn connect(
+        addr: SocketAddr,
+        active_committee: Arc<RwLock<HashSet<[u8; 32]>>>,
+        bundle: &BdpAttestationBundle,
+    ) -> Result<Self, TlsAuthClientError> {
+        TlsAuthSession::connect(addr, active_committee, bundle)
+            .await?
+            .into_grpc_client()
+            .await
+    }
+
+    /// Verified FS node public key (`fs_node_pk`) of the peer.
+    pub fn fs_node_pk(&self) -> [u8; 32] {
+        self.fs_node_pk
+    }
+
+    /// Authenticated BDP enclave public key bound to this TLS 1.3 session.
+    pub fn enclave_pk(&self) -> [u8; 32] {
+        self.enclave_pk
+    }
+
+    /// 32-byte RFC 8446 TLS 1.3 exporter value bound to this session.
+    pub fn tls_exporter(&self) -> [u8; TLS_EXPORTER_LEN] {
+        self.tls_exporter
+    }
+
+    /// Execute a unary gRPC call over the authenticated HTTP/2 connection.
+    pub async fn unary<Req, Resp>(&self, path: &str, request: Req) -> Result<Resp, Status>
+    where
+        Req: PbMessage,
+        Resp: PbMessage + Default,
+    {
+        let mut linked = pilota::LinkedBytes::new();
+        request
+            .encode(&mut linked)
+            .map_err(|e| Status::internal(format!("encode gRPC request: {e}")))?;
+        let payload = linked.concat().freeze();
+        let len_u32 = u32::try_from(payload.len())
+            .map_err(|_| Status::resource_exhausted("gRPC request exceeds u32 length"))?;
+
+        let mut frame = Vec::with_capacity(5 + payload.len());
+        frame.push(0u8); // uncompressed gRPC frame
+        frame.extend_from_slice(&len_u32.to_be_bytes());
+        frame.extend_from_slice(&payload);
+
+        let uri = http::Uri::builder()
+            .scheme("https")
+            .authority("outbe-fs.local")
+            .path_and_query(path)
+            .build()
+            .map_err(|e| Status::invalid_argument(format!("invalid gRPC path {path}: {e}")))?;
+
+        let http_req = http::Request::builder()
+            .method(http::Method::POST)
+            .version(http::Version::HTTP_2)
+            .uri(uri)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/grpc"))
+            .header(TE, HeaderValue::from_static("trailers"))
+            .body(Full::new(Bytes::from(frame)))
+            .map_err(|e| Status::internal(format!("build HTTP/2 gRPC request: {e}")))?;
+
+        let mut sender = self.sender.clone();
+        sender
+            .ready()
+            .await
+            .map_err(|e| Status::unavailable(format!("HTTP/2 connection not ready: {e}")))?;
+        let resp = sender
+            .send_request(http_req)
+            .await
+            .map_err(|e| Status::unavailable(format!("HTTP/2 gRPC send failed: {e}")))?;
+
+        if let Some(status) = Status::from_header_map(resp.headers()) {
+            if status.code() != Code::Ok {
+                return Err(status);
+            }
+        }
+
+        let collected = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| Status::internal(format!("read HTTP/2 gRPC response body: {e}")))?;
+        if let Some(trailers) = collected.trailers() {
+            if let Some(status) = Status::from_header_map(trailers) {
+                if status.code() != Code::Ok {
+                    return Err(status);
+                }
+            }
+        }
+
+        let data = collected.to_bytes();
+        if data.len() < 5 {
+            return Err(Status::internal(format!(
+                "truncated gRPC response frame ({} bytes)",
+                data.len()
+            )));
+        }
+        if data[0] != 0 {
+            return Err(Status::unimplemented(
+                "compressed gRPC response frames are not supported by TlsAuthGrpcClient",
+            ));
+        }
+        let msg_len = u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize;
+        if data.len() < 5 + msg_len {
+            return Err(Status::internal(format!(
+                "truncated gRPC message body: expected {msg_len} bytes, got {}",
+                data.len() - 5
+            )));
+        }
+        let msg_bytes = data.slice(5..5 + msg_len);
+        Resp::decode(msg_bytes)
+            .map_err(|e| Status::internal(format!("decode gRPC response protobuf: {e}")))
+    }
+
+    /// Call `EvaluationService.EvaluateBlinded`.
+    pub async fn evaluate_blinded(
+        &self,
+        request: v2::EvaluateBlindedRequest,
+    ) -> Result<v2::EvaluateBlindedResponse, Status> {
+        self.unary(
+            "/net.pso.transaction_fingerprinting.fingerprint.v2.EvaluationService/EvaluateBlinded",
+            request,
+        )
+        .await
+    }
+
+    /// Call `FingerprintService.ComputeBatchFingerprint`.
+    pub async fn compute_batch_fingerprint(
+        &self,
+        request: v2::ComputeBatchFingerprintRequest,
+    ) -> Result<v2::ComputeBatchFingerprintResponse, Status> {
+        self.unary(
+            "/net.pso.transaction_fingerprinting.fingerprint.v2.FingerprintService/ComputeBatchFingerprint",
+            request,
+        )
+        .await
+    }
+
+    /// Call `FingerprintService.ClaimBatch`.
+    pub async fn claim_batch(
+        &self,
+        request: v2::ClaimBatchRequest,
+    ) -> Result<v2::ClaimBatchResponse, Status> {
+        self.unary(
+            "/net.pso.transaction_fingerprinting.fingerprint.v2.FingerprintService/ClaimBatch",
+            request,
+        )
+        .await
+    }
+
+    /// Call `FingerprintService.SealBatch`.
+    pub async fn seal_batch(
+        &self,
+        request: v2::SealBatchRequest,
+    ) -> Result<v2::SealBatchResponse, Status> {
+        self.unary(
+            "/net.pso.transaction_fingerprinting.fingerprint.v2.FingerprintService/SealBatch",
+            request,
+        )
+        .await
+    }
+
+    /// Call `FingerprintService.GetSealedBatch`.
+    pub async fn get_sealed_batch(
+        &self,
+        request: v2::GetSealedBatchRequest,
+    ) -> Result<v2::GetSealedBatchResponse, Status> {
+        self.unary(
+            "/net.pso.transaction_fingerprinting.fingerprint.v2.FingerprintService/GetSealedBatch",
+            request,
+        )
+        .await
+    }
+
+    /// Call `FingerprintService.GetEpoch`.
+    pub async fn get_epoch(
+        &self,
+        request: v2::GetEpochRequest,
+    ) -> Result<v2::GetEpochResponse, Status> {
+        self.unary(
+            "/net.pso.transaction_fingerprinting.fingerprint.v2.FingerprintService/GetEpoch",
+            request,
+        )
+        .await
+    }
+
+    /// Call `grpc.health.v1.Health/Check`.
+    pub async fn health_check(
+        &self,
+        request: HealthCheckRequest,
+    ) -> Result<HealthCheckResponse, Status> {
+        self.unary("/grpc.health.v1.Health/Check", request).await
+    }
 }
 
 async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
@@ -393,7 +676,9 @@ async fn read_frame<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
         .map_err(|e| TlsAuthClientError::Wire(e.to_string()))?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > MAX_AUTH_FRAME_BYTES {
-        return Err(TlsAuthClientError::Wire(format!("invalid frame length {len}")));
+        return Err(TlsAuthClientError::Wire(format!(
+            "invalid frame length {len}"
+        )));
     }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)

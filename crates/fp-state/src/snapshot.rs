@@ -223,7 +223,8 @@ pub fn sign_checkpoint_tip(
     tip_hash: &[u8; 32],
 ) -> CommitteeSignature {
     let sk = SigningKey::from_bytes(member_sk_seed);
-    let digest = checkpoint_signing_digest(chain_id, fs_snapshot_addr, committee_revision, tip_hash);
+    let digest =
+        checkpoint_signing_digest(chain_id, fs_snapshot_addr, committee_revision, tip_hash);
     let sig = sk.sign(&digest).to_bytes();
     CommitteeSignature {
         public_key: sk.verifying_key().to_bytes(),
@@ -245,7 +246,8 @@ pub fn verify_checkpoint_quorum(
     if total_members == 0 || sigs.len() < quorum {
         return false;
     }
-    let digest = checkpoint_signing_digest(chain_id, fs_snapshot_addr, committee_revision, tip_hash);
+    let digest =
+        checkpoint_signing_digest(chain_id, fs_snapshot_addr, committee_revision, tip_hash);
     for pair in sigs.windows(2) {
         if pair[0].public_key >= pair[1].public_key {
             return false; // must be strictly ascending (sorted & distinct)
@@ -649,8 +651,8 @@ impl SnapshotStore {
 
         for (&seq, win) in &self.finalized {
             let too_old = win.signed_cp.checkpoint.timestamp < cutoff_ts;
-            let over_cap = self.finalized.len().saturating_sub(to_evict.len())
-                > SNAPSHOT_RETENTION_WINDOWS;
+            let over_cap =
+                self.finalized.len().saturating_sub(to_evict.len()) > SNAPSHOT_RETENTION_WINDOWS;
             if too_old || over_cap {
                 to_evict.push(seq);
             } else {
@@ -875,7 +877,10 @@ mod tests {
         let err = store
             .verify_l1_checkpoint(1, wrong_hash)
             .expect_err("hash mismatch");
-        assert!(matches!(err, RollbackError::CheckpointHashMismatch { cp_seq: 1, .. }));
+        assert!(matches!(
+            err,
+            RollbackError::CheckpointHashMismatch { cp_seq: 1, .. }
+        ));
         assert!(store.is_serving_blocked());
         assert!(matches!(
             store.record_batch([0x01; 32], [0x02; 32], &[[0x03; 32]]),

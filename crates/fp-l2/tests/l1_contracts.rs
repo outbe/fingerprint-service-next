@@ -81,18 +81,16 @@ async fn start_mock_l1(state: Arc<Mutex<MockL1State>>) -> String {
                                 .and_then(|obj| obj.get("data"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("0x");
-                            let data = hex::decode(data_hex.trim_start_matches("0x"))
-                                .unwrap_or_default();
+                            let data =
+                                hex::decode(data_hex.trim_start_matches("0x")).unwrap_or_default();
                             let s: [u8; 4] = data.get(..4).unwrap_or(&[0; 4]).try_into().unwrap();
                             if s == sel("getBinaryStatus(uint8,bytes,bytes32)") {
                                 let mut binary_hash = [0u8; 32];
                                 binary_hash.copy_from_slice(&data[4 + 64..4 + 96]);
                                 let mut meas = [0u8; 48];
                                 meas.copy_from_slice(&data[4 + 128..4 + 176]);
-                                let status = *st
-                                    .binary_statuses
-                                    .get(&(meas, binary_hash))
-                                    .unwrap_or(&0);
+                                let status =
+                                    *st.binary_statuses.get(&(meas, binary_hash)).unwrap_or(&0);
                                 let mut word = [0u8; 32];
                                 word[31] = status;
                                 json!(format!("0x{}", hex::encode(word)))
@@ -203,7 +201,10 @@ async fn l1_contracts_client_reads_enclave_committee_snapshot_and_blocks() {
     assert_eq!(epoch, 5);
     assert_eq!(members.len(), 2);
     assert!(client.is_active_committee_member(&node_1).await.unwrap());
-    assert!(!client.is_active_committee_member(&rogue_node).await.unwrap());
+    assert!(!client
+        .is_active_committee_member(&rogue_node)
+        .await
+        .unwrap());
 
     // 3. FsSnapshot lastCheckpoint
     assert_eq!(

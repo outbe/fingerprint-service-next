@@ -28,28 +28,126 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rand_core::Rng as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
+use tower::util::BoxCloneSyncService;
+use tower::ServiceExt as _;
 use tracing::{debug, warn};
+use volo_grpc::body::BoxBody;
+use volo_grpc::server::{MetaService, Router, ServiceBuilder};
+use volo_grpc::tracing::DefaultProvider;
+use volo_grpc::Status;
 
 use fp_core::attestation::{
     compute_report_data, verify_session_pop, FS_NONCE_LEN, TLS_EXPORTER_LABEL, TLS_EXPORTER_LEN,
 };
-use fp_core::snp::{
-    verify_snp_report, AmdCertChain, SnpPolicyRequirements, SNP_MEASUREMENT_LEN,
-};
+use fp_core::snp::{verify_snp_report, AmdCertChain, SnpPolicyRequirements, SNP_MEASUREMENT_LEN};
 use fp_core::x509_ed25519::generate_ed25519_tls_identity;
 
+use crate::dedup::DedupBackend;
 use crate::enclave::RegistryUnavailable;
+use crate::grpc::health::v1::HealthServer;
+use crate::health::HealthReporter;
+use crate::net::pso::transaction_fingerprinting::fingerprint::v2::EvaluationServiceServer as EvaluationServer;
+use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceServer as FingerprintServer;
+use crate::oprf_backend::OprfBackend;
+use crate::FingerprintService;
 
 /// Maximum wire frame size (256 KiB).
 pub const MAX_AUTH_FRAME_BYTES: usize = 256 * 1024;
+
+/// First 4 bytes of the standard 24-byte HTTP/2 client connection preface
+/// (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`).
+pub const HTTP2_PREFACE_PREFIX: [u8; 4] = *b"PRI ";
+
+/// HTTP/2 header injected onto every gRPC request carrying the hex-encoded 32-byte
+/// `enclave_pk` authenticated during the TLS 1.3 SNP/PoP prelude.
+pub const AUTHENTICATED_ENCLAVE_PK_HEADER: &str = "x-outbe-enclave-pk";
+
+/// Type-erased HTTP/2 gRPC router service served after `AuthResponse::Accepted` when the
+/// client transitions the `TlsStream` to HTTP/2.
+pub type GrpcHttpService =
+    BoxCloneSyncService<hyper::Request<BoxBody>, hyper::Response<BoxBody>, Status>;
+
+/// Build a Volo HTTP/2 gRPC [`GrpcHttpService`] mounting `EvaluationService`,
+/// `FingerprintService`, and `grpc.health.v1.Health` for use with [`FsSessionAuthorizer`].
+pub fn build_grpc_service<B: OprfBackend, D: DedupBackend>(
+    fingerprint: FingerprintService<B, D>,
+    health: HealthReporter,
+) -> GrpcHttpService {
+    let router = Router::new()
+        .add_service(ServiceBuilder::new(EvaluationServer::new(fingerprint.clone())).build())
+        .add_service(ServiceBuilder::new(FingerprintServer::new(fingerprint)).build())
+        .add_service(ServiceBuilder::new(HealthServer::new(health)).build());
+    BoxCloneSyncService::new(MetaService::new(router, DefaultProvider))
+}
+
+/// An `AsyncRead + AsyncWrite + Unpin` wrapper that replays an initial prefix buffer
+/// (such as `b"PRI "`) before delegating reads to the inner stream `S`.
+pub struct PrefixedIo<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S> PrefixedIo<S> {
+    /// Wrap `inner` so that `prefix` is yielded first before any bytes from `inner`.
+    pub fn new(prefix: impl Into<Vec<u8>>, inner: S) -> Self {
+        Self {
+            prefix: prefix.into(),
+            pos: 0,
+            inner,
+        }
+    }
+
+    /// Consume the wrapper and return the inner stream.
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let remaining = &self.prefix[self.pos..];
+            let to_copy = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..to_copy]);
+            self.pos += to_copy;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 /// Errors returned while verifying an L1 block challenge `(chain_id, block_height, block_hash)`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -287,6 +385,7 @@ pub struct FsSessionAuthorizer {
     nonces: NonceStore,
     serving_blocked: Arc<AtomicBool>,
     tls_acceptor: TlsAcceptor,
+    grpc_service: Option<GrpcHttpService>,
 }
 
 impl FsSessionAuthorizer {
@@ -299,6 +398,58 @@ impl FsSessionAuthorizer {
         admission: Arc<dyn BinaryAdmissionPolicy>,
         nonce_ttl: Duration,
         serving_blocked: Arc<AtomicBool>,
+    ) -> Result<Arc<Self>, String> {
+        Self::build(
+            fs_node_sk_seed,
+            expected_chain_id,
+            trusted_ark_der,
+            snp_policy,
+            admission,
+            nonce_ttl,
+            serving_blocked,
+            None,
+        )
+    }
+
+    /// Build a TLS 1.3-only server authorizer with an attached HTTP/2 gRPC service router.
+    ///
+    /// After [`AuthResponse::Accepted`], if the client begins an HTTP/2 connection preface
+    /// (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`), the same `TlsStream` transitions directly into
+    /// HTTP/2 gRPC serving against `grpc_service` with per-request revocation and
+    /// anti-rollback checks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_grpc(
+        fs_node_sk_seed: &[u8; 32],
+        expected_chain_id: u64,
+        trusted_ark_der: Option<Vec<u8>>,
+        snp_policy: SnpPolicyRequirements,
+        admission: Arc<dyn BinaryAdmissionPolicy>,
+        nonce_ttl: Duration,
+        serving_blocked: Arc<AtomicBool>,
+        grpc_service: GrpcHttpService,
+    ) -> Result<Arc<Self>, String> {
+        Self::build(
+            fs_node_sk_seed,
+            expected_chain_id,
+            trusted_ark_der,
+            snp_policy,
+            admission,
+            nonce_ttl,
+            serving_blocked,
+            Some(grpc_service),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        fs_node_sk_seed: &[u8; 32],
+        expected_chain_id: u64,
+        trusted_ark_der: Option<Vec<u8>>,
+        snp_policy: SnpPolicyRequirements,
+        admission: Arc<dyn BinaryAdmissionPolicy>,
+        nonce_ttl: Duration,
+        serving_blocked: Arc<AtomicBool>,
+        grpc_service: Option<GrpcHttpService>,
     ) -> Result<Arc<Self>, String> {
         let (cert_der, pkcs8_der, fs_node_pk) = generate_ed25519_tls_identity(fs_node_sk_seed);
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -321,6 +472,7 @@ impl FsSessionAuthorizer {
             nonces: NonceStore::new(nonce_ttl),
             serving_blocked,
             tls_acceptor: TlsAcceptor::from(Arc::new(server_cfg)),
+            grpc_service,
         }))
     }
 
@@ -466,7 +618,7 @@ impl FsSessionAuthorizer {
     }
 
     async fn handle_connection(
-        &self,
+        self: Arc<Self>,
         tcp: tokio::net::TcpStream,
         peer: SocketAddr,
     ) -> Result<(), String> {
@@ -519,11 +671,37 @@ impl FsSessionAuthorizer {
             }
         };
 
-        // Session-bound operation loop.
+        // Peek the first 4 bytes after `Accepted`:
+        // - `b"PRI "` begins the standard HTTP/2 client connection preface, so transition
+        //   this same TLS 1.3 stream directly into HTTP/2 gRPC serving.
+        // - Otherwise treat the 4 bytes as the `u32be` length of the first legacy JSON frame.
+        let mut first_four = [0u8; 4];
+        if tls.read_exact(&mut first_four).await.is_err() {
+            return Ok(());
+        }
+
+        if first_four == HTTP2_PREFACE_PREFIX {
+            let Some(grpc_service) = self.grpc_service.clone() else {
+                return Err("HTTP/2 gRPC service not configured on TLS authorizer".into());
+            };
+            let prefixed = PrefixedIo::new(first_four, tls);
+            return self
+                .serve_http2_grpc(prefixed, peer, session, grpc_service)
+                .await;
+        }
+
+        // Legacy u32be-framed JSON session-bound operation loop (`Ping` / `SignedPayload`).
+        let mut pending_len = Some(first_four);
         loop {
-            let req: SessionRequest = match read_frame(&mut tls).await {
-                Ok(r) => r,
-                Err(_) => break,
+            let req: SessionRequest = match pending_len.take() {
+                Some(len_buf) => match read_frame_with_len(&mut tls, len_buf).await {
+                    Ok(r) => r,
+                    Err(_) => break,
+                },
+                None => match read_frame(&mut tls).await {
+                    Ok(r) => r,
+                    Err(_) => break,
+                },
             };
 
             if let Err(err) = self.check_session_still_allowed(&session).await {
@@ -574,6 +752,76 @@ impl FsSessionAuthorizer {
         }
         Ok(())
     }
+
+    async fn serve_http2_grpc(
+        self: Arc<Self>,
+        io: PrefixedIo<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>,
+        peer: SocketAddr,
+        session: AuthenticatedSession,
+        grpc_service: GrpcHttpService,
+    ) -> Result<(), String> {
+        let peer_header = peer.to_string().parse::<http::HeaderValue>().ok();
+        let enclave_pk_header = http::HeaderValue::from_str(&hex::encode(session.enclave_pk))
+            .expect("hex-encoded enclave_pk is valid ASCII header value");
+
+        let svc =
+            hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                let authz = self.clone();
+                let session = session.clone();
+                let mut grpc_service = grpc_service.clone();
+                let peer_header = peer_header.clone();
+                let enclave_pk_header = enclave_pk_header.clone();
+                async move {
+                    // Enforce live revocation & anti-rollback before every gRPC RPC.
+                    if let Err(err) = authz.check_session_still_allowed(&session).await {
+                        let status = match err {
+                            SessionAuthError::RegistryUnavailable(msg) => {
+                                Status::unavailable(format!("enclave registry unavailable: {msg}"))
+                            }
+                            SessionAuthError::ServingBlocked => {
+                                Status::unavailable("serving blocked by anti-rollback check")
+                            }
+                            other => Status::permission_denied(other.to_string()),
+                        };
+                        return Ok::<hyper::Response<BoxBody>, std::convert::Infallible>(
+                            status.to_http(),
+                        );
+                    }
+
+                    // Propagate authenticated session identity (overwriting any untrusted header).
+                    req.headers_mut().insert(
+                        http::header::HeaderName::from_static(AUTHENTICATED_ENCLAVE_PK_HEADER),
+                        enclave_pk_header,
+                    );
+                    if let Some(peer_val) = peer_header {
+                        req.headers_mut()
+                            .entry(volo_grpc::metadata::HEADER_TRANS_REMOTE_ADDR)
+                            .or_insert(peer_val);
+                    }
+                    req.extensions_mut().insert(session);
+
+                    let boxed_req = req.map(volo_grpc::body::boxed);
+                    let resp = match grpc_service.ready().await {
+                        Ok(ready_svc) => match tower::Service::call(ready_svc, boxed_req).await {
+                            Ok(resp) => resp,
+                            Err(status) => status.to_http(),
+                        },
+                        Err(status) => status.to_http(),
+                    };
+                    Ok(resp)
+                }
+            });
+
+        let mut h2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+        h2.timer(TokioTimer::new())
+            .initial_stream_window_size(1024 * 1024)
+            .initial_connection_window_size(1024 * 1024)
+            .max_header_list_size(16 << 20);
+
+        h2.serve_connection(TokioIo::new(io), svc)
+            .await
+            .map_err(|e| format!("HTTP/2 gRPC connection error: {e}"))
+    }
 }
 
 fn error_code(err: &SessionAuthError) -> &'static str {
@@ -616,6 +864,13 @@ pub async fn read_frame<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
     r.read_exact(&mut len_buf)
         .await
         .map_err(|e| format!("read frame len: {e}"))?;
+    read_frame_with_len(r, len_buf).await
+}
+
+async fn read_frame_with_len<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
+    r: &mut R,
+    len_buf: [u8; 4],
+) -> Result<T, String> {
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > MAX_AUTH_FRAME_BYTES {
         return Err(format!("invalid frame length: {len}"));
@@ -625,4 +880,36 @@ pub async fn read_frame<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
         .await
         .map_err(|e| format!("read frame body: {e}"))?;
     serde_json::from_slice(&buf).map_err(|e| format!("decode frame: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prefixed_io_replays_prefix_then_delegates_reads_and_writes() {
+        let (mut client, server) = tokio::io::duplex(64);
+        client
+            .write_all(b"* HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut prefixed = PrefixedIo::new(*b"PRI ", server);
+        // Read smaller than prefix first (2 bytes).
+        let mut head = [0u8; 2];
+        prefixed.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"PR");
+
+        // Read remaining prefix + inner payload.
+        let mut rest = [0u8; 22];
+        prefixed.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"I * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+        // Writes pass straight through to the inner stream.
+        prefixed.write_all(b"pong").await.unwrap();
+        prefixed.flush().await.unwrap();
+        let mut out = [0u8; 4];
+        client.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"pong");
+    }
 }

@@ -98,15 +98,17 @@ impl JsonRpcClient {
     /// The latest finalized block header (`number`, `hash`, `timestamp`).
     pub(crate) async fn finalized_block(&self) -> Result<L1BlockHeader, L2Error> {
         let result = self.call(GET_BLOCK, json!(["finalized", false])).await?;
-        decode_block_header(&result)?
-            .ok_or_else(|| L2Error::Decode {
-                method: GET_BLOCK,
-                reason: "the node has no finalized block yet".into(),
-            })
+        decode_block_header(&result)?.ok_or_else(|| L2Error::Decode {
+            method: GET_BLOCK,
+            reason: "the node has no finalized block yet".into(),
+        })
     }
 
     /// A specific block header by height, or `None` if the node does not have it.
-    pub(crate) async fn block_by_number(&self, height: u64) -> Result<Option<L1BlockHeader>, L2Error> {
+    pub(crate) async fn block_by_number(
+        &self,
+        height: u64,
+    ) -> Result<Option<L1BlockHeader>, L2Error> {
         let result = self
             .call(GET_BLOCK, json!([format!("{height:#x}"), false]))
             .await?;

@@ -93,17 +93,10 @@ pub fn extract_ed25519_pubkey_from_cert(cert_der: &[u8]) -> Result<[u8; 32], X50
 
     let mut cur = tbs_body;
     if cur.first() == Some(&0xA0) {
-        let (_, _, next) =
-            read_any_tlv(cur).ok_or(X509Ed25519Error::MalformedDer("version"))?;
+        let (_, _, next) = read_any_tlv(cur).ok_or(X509Ed25519Error::MalformedDer("version"))?;
         cur = next;
     }
-    for field in [
-        "serialNumber",
-        "signature",
-        "issuer",
-        "validity",
-        "subject",
-    ] {
+    for field in ["serialNumber", "signature", "issuer", "validity", "subject"] {
         let (_, _, next) = read_any_tlv(cur).ok_or(X509Ed25519Error::MalformedDer(field))?;
         cur = next;
     }
@@ -111,15 +104,16 @@ pub fn extract_ed25519_pubkey_from_cert(cert_der: &[u8]) -> Result<[u8; 32], X50
         read_tlv(cur, 0x30).ok_or(X509Ed25519Error::MalformedDer("subjectPublicKeyInfo"))?;
     let (_, alg_body, spki_rest) =
         read_tlv(spki_body, 0x30).ok_or(X509Ed25519Error::MalformedDer("spki algorithm"))?;
-    let (_, oid, _) =
-        read_tlv(alg_body, 0x06).ok_or(X509Ed25519Error::MalformedDer("spki OID"))?;
+    let (_, oid, _) = read_tlv(alg_body, 0x06).ok_or(X509Ed25519Error::MalformedDer("spki OID"))?;
     if oid != OID_ED25519 {
         return Err(X509Ed25519Error::NotEd25519);
     }
     let (_, key_bits, _) =
         read_tlv(spki_rest, 0x03).ok_or(X509Ed25519Error::MalformedDer("spki BIT STRING"))?;
     if key_bits.is_empty() || key_bits[0] != 0 {
-        return Err(X509Ed25519Error::MalformedDer("spki BIT STRING unused bits"));
+        return Err(X509Ed25519Error::MalformedDer(
+            "spki BIT STRING unused bits",
+        ));
     }
     let raw = &key_bits[1..];
     raw.try_into()

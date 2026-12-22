@@ -91,18 +91,16 @@ async fn spawn_mock_l1(state: Arc<Mutex<MockL1>>) -> String {
                                 .and_then(|obj| obj.get("data"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("0x");
-                            let data = hex::decode(data_hex.trim_start_matches("0x"))
-                                .unwrap_or_default();
+                            let data =
+                                hex::decode(data_hex.trim_start_matches("0x")).unwrap_or_default();
                             let s: [u8; 4] = data.get(..4).unwrap_or(&[0; 4]).try_into().unwrap();
                             if s == sel("getBinaryStatus(uint8,bytes,bytes32)") {
                                 let mut binary_hash = [0u8; 32];
                                 binary_hash.copy_from_slice(&data[4 + 64..4 + 96]);
                                 let mut meas = [0u8; 48];
                                 meas.copy_from_slice(&data[4 + 128..4 + 176]);
-                                let status = *st
-                                    .binary_statuses
-                                    .get(&(meas, binary_hash))
-                                    .unwrap_or(&0);
+                                let status =
+                                    *st.binary_statuses.get(&(meas, binary_hash)).unwrap_or(&0);
                                 let mut word = [0u8; 32];
                                 word[31] = status;
                                 json!(format!("0x{}", hex::encode(word)))
@@ -223,7 +221,10 @@ async fn full_stack_l1_contracts_tls13_and_anti_rollback_enforcement() {
     tokio::spawn(authz.serve_listener(listener));
 
     // 3. Client fetches active committee from L1 FsCommitteeRegistry and connects over TLS 1.3!
-    let (_, active_members) = l1_client.active_committee_members().await.expect("committee");
+    let (_, active_members) = l1_client
+        .active_committee_members()
+        .await
+        .expect("committee");
     let committee = Arc::new(RwLock::new(active_members));
 
     let report_data = compute_report_data(chain_id, 500, &block_hash, &enclave_pk, &bin_ok);
@@ -267,10 +268,9 @@ async fn full_stack_l1_contracts_tls13_and_anti_rollback_enforcement() {
     // 4. Simulate L1 FsSnapshot shadow-fork divergence (different last_cp_hash at cp_seq 1)
     //    => anti-rollback trips serving_blocked and TLS 1.3 immediately refuses new connections!
     let _cp2 = store
-        .finalize_window(
-            1_700_000_000 + SNAPSHOT_WINDOW_SECS,
-            |h| (h.to_vec(), vec![0xBB; 96]),
-        )
+        .finalize_window(1_700_000_000 + SNAPSHOT_WINDOW_SECS, |h| {
+            (h.to_vec(), vec![0xBB; 96])
+        })
         .expect("cp2");
     mock_state.lock().unwrap().latest_checkpoint = (1, [0xEE; 32], 1_700_000_000);
 
@@ -287,4 +287,218 @@ async fn full_stack_l1_contracts_tls13_and_anti_rollback_enforcement() {
         rejected,
         TlsAuthClientError::AuthRejected { ref code, .. } if code == "SERVING_BLOCKED"
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_stack_l1_tls13_transitions_directly_into_http2_grpc() {
+    use fp_bin::l1_tls::build_tls_authorizer_with_grpc;
+    use fp_client::tls_auth::TlsAuthGrpcClient;
+    use fp_grpc::grpc::health::v1::health_check_response::ServingStatus;
+    use fp_grpc::grpc::health::v1::HealthCheckRequest;
+    use fp_grpc::health::OVERALL;
+    use fp_grpc::{
+        DedupBackend, DedupBackendError, FingerprintService, HandleCertificate, HealthReporter,
+        OprfBackend, OprfBackendError, SignedEpochEntry,
+    };
+    use fp_types::dedup::{ClaimCheck, ClaimEntry, ClaimOutcome, LoaderContext};
+    use pilota::FastStr;
+
+    struct StubOprf;
+    impl OprfBackend for StubOprf {
+        async fn fingerprint_batch(
+            &self,
+            epoch: u32,
+            _: Vec<Vec<u8>>,
+        ) -> Result<Vec<ark_bn254::Fr>, OprfBackendError> {
+            Err(OprfBackendError::UnknownEpoch { epoch })
+        }
+        async fn evaluate_blinded(
+            &self,
+            epoch: u32,
+            _: Vec<fp_core::Point<fp_core::PsoFpV1>>,
+        ) -> Result<Vec<fp_core::Point<fp_core::PsoFpV1>>, OprfBackendError> {
+            Err(OprfBackendError::UnknownEpoch { epoch })
+        }
+        async fn sign_seal_handle(
+            &self,
+            _: [u8; 32],
+            _: u32,
+            _: [u8; 32],
+            _: Vec<u8>,
+        ) -> Result<HandleCertificate, OprfBackendError> {
+            unreachable!()
+        }
+    }
+
+    struct StubDedup;
+    impl DedupBackend for StubDedup {
+        async fn claim_refusal(&self, _: u32) -> Result<ClaimCheck, DedupBackendError> {
+            Ok(ClaimCheck::Claimable)
+        }
+        async fn claim(
+            &self,
+            _: u32,
+            _: Vec<ClaimEntry>,
+        ) -> Result<Vec<ClaimOutcome>, DedupBackendError> {
+            Ok(Vec::new())
+        }
+        async fn seal(
+            &self,
+            _: LoaderContext,
+            _: u32,
+            _: u64,
+            _: [u8; 32],
+            _: [u8; 20],
+            _: [u8; 32],
+        ) -> Result<fp_types::dedup::SealHandle, DedupBackendError> {
+            unreachable!()
+        }
+        async fn certify(
+            &self,
+            _: LoaderContext,
+            _: u32,
+            _: [u8; 32],
+            _: [u8; 96],
+            _: [u8; 48],
+        ) -> Result<fp_types::dedup::SealHandle, DedupBackendError> {
+            unreachable!()
+        }
+        async fn get_sealed_batch(
+            &self,
+            _: LoaderContext,
+            _: u32,
+            _: Option<[u8; 32]>,
+        ) -> Result<Option<fp_types::dedup::SealRecord>, DedupBackendError> {
+            Ok(None)
+        }
+        async fn get_epoch(&self, _: u32) -> Result<Option<SignedEpochEntry>, DedupBackendError> {
+            Ok(None)
+        }
+    }
+
+    let pki = SnpTestPki::generate();
+    let node_seed = [0x55u8; 32];
+    let node_pk = enclave_public_key(&node_seed);
+    let enclave_seed = [0x66u8; 32];
+    let enclave_pk = enclave_public_key(&enclave_seed);
+    let meas = [0xBBu8; SNP_MEASUREMENT_LEN];
+    let bin_ok = [0x22u8; 32];
+    let block_hash = [0x88u8; 32];
+    let chain_id = 9991u64;
+
+    let mut blocks = HashMap::new();
+    blocks.insert(600, (block_hash, 1_700_000_000));
+    let mut binary_statuses = HashMap::new();
+    binary_statuses.insert((meas, bin_ok), 1);
+
+    let mock_state = Arc::new(Mutex::new(MockL1 {
+        chain_id,
+        finalized_height: 600,
+        blocks,
+        binary_statuses,
+        committee_members: vec![node_pk],
+        latest_checkpoint: (0, [0u8; 32], 0),
+    }));
+    let rpc_url = spawn_mock_l1(mock_state.clone()).await;
+
+    let l1_cfg = L1Config {
+        rpc_url,
+        chain_id,
+        enclave_registry: "0x000000000000000000000000000000000000EE17".into(),
+        committee_registry: "0x000000000000000000000000000000000000EE18".into(),
+        snapshot_contract: "0x000000000000000000000000000000000000EE19".into(),
+        max_block_age: 64,
+        cache_secs: 1,
+        max_stale_secs: 60,
+    };
+    let l1_client = build_l1_client(&l1_cfg).expect("build l1 client");
+    let serving_blocked = Arc::new(AtomicBool::new(false));
+    let health = HealthReporter::full();
+    health.set(OVERALL, true);
+
+    let authz = build_tls_authorizer_with_grpc(
+        &l1_cfg,
+        l1_client.clone(),
+        &node_seed,
+        Some(pki.ark_der.clone()),
+        SnpPolicyRequirements::default(),
+        serving_blocked,
+        FingerprintService::new(StubOprf, StubDedup),
+        health,
+    )
+    .expect("build authorizer with gRPC");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(authz.serve_listener(listener));
+
+    let (_, active_members) = l1_client
+        .active_committee_members()
+        .await
+        .expect("committee");
+    let committee = Arc::new(RwLock::new(active_members));
+
+    let report_data = compute_report_data(chain_id, 600, &block_hash, &enclave_pk, &bin_ok);
+    let snp_report = pki.sign_report(
+        meas,
+        report_data,
+        SnpGuestPolicy(0),
+        SnpTcbVersion {
+            boot_loader: 3,
+            tee: 0,
+            snp: 14,
+            microcode: 209,
+        },
+        0,
+    );
+    let bundle = BdpAttestationBundle {
+        snp_report,
+        ark_der: pki.ark_der.clone(),
+        ask_der: pki.ask_der.clone(),
+        vcek_der: pki.vcek_der.clone(),
+        chain_id,
+        block_height: 600,
+        block_hash,
+        enclave_sk_seed: enclave_seed,
+        enclave_pk,
+        rm_digest: bin_ok,
+        attester: [0xA7; 20],
+    };
+
+    let grpc = TlsAuthGrpcClient::connect(addr, committee, &bundle)
+        .await
+        .expect("TLS 1.3 + HTTP/2 gRPC connect");
+    let hc = grpc
+        .health_check(HealthCheckRequest {
+            service: FastStr::new(OVERALL),
+        })
+        .await
+        .expect("Health/Check over L1 TLS+HTTP/2");
+    assert_eq!(hc.status, ServingStatus::SERVING);
+
+    // GetEpoch reaches FingerprintService and returns NotFound for unknown epoch (proving gRPC dispatch).
+    let err = grpc
+        .get_epoch(fp_client::v2::GetEpochRequest {
+            epoch: 9999,
+            _unknown_fields: Default::default(),
+        })
+        .await
+        .expect_err("unknown epoch");
+    assert_eq!(err.code(), volo_grpc::Code::NotFound);
+
+    // Revoke (meas, bin_ok) on mock L1 and let the 1s cache expire => next gRPC call on the same
+    // open HTTP/2 stream is rejected!
+    mock_state
+        .lock()
+        .unwrap()
+        .binary_statuses
+        .insert((meas, bin_ok), 2);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let err = grpc
+        .health_check(HealthCheckRequest {
+            service: FastStr::new(OVERALL),
+        })
+        .await
+        .expect_err("revoked binary must be rejected on open HTTP/2 stream");
+    assert_eq!(err.code(), volo_grpc::Code::PermissionDenied);
 }

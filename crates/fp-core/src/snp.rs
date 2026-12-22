@@ -96,7 +96,16 @@ impl SnpTcbVersion {
 
     /// Encode back to the 64-bit little-endian TCB representation.
     pub const fn to_u64(self) -> u64 {
-        u64::from_le_bytes([self.boot_loader, self.tee, 0, 0, 0, 0, self.snp, self.microcode])
+        u64::from_le_bytes([
+            self.boot_loader,
+            self.tee,
+            0,
+            0,
+            0,
+            0,
+            self.snp,
+            self.microcode,
+        ])
     }
 
     /// Returns `true` when every SVN component is at least `min`.
@@ -268,9 +277,7 @@ impl SnpReport {
             return Err(SnpError::PolicyRejected("guest debug flag is enabled"));
         }
         if req.require_no_migrate_ma && self.policy.migrate_ma() {
-            return Err(SnpError::PolicyRejected(
-                "guest migrate_ma flag is enabled",
-            ));
+            return Err(SnpError::PolicyRejected("guest migrate_ma flag is enabled"));
         }
         if !self.reported_tcb.meets_floor(&req.min_tcb) {
             return Err(SnpError::TcbBelowFloor {
@@ -558,9 +565,27 @@ pub mod test_fixture {
                 EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, vcek_doc.as_ref())
                     .expect("vcek kp");
 
-            let ark_der = build_p384_cert("AMD-Test-ARK", "AMD-Test-ARK", ark_kp.public_key().as_ref(), &ark_kp, &rng);
-            let ask_der = build_p384_cert("AMD-Test-ARK", "AMD-Test-ASK", ask_kp.public_key().as_ref(), &ark_kp, &rng);
-            let vcek_der = build_p384_cert("AMD-Test-ASK", "AMD-Test-VCEK", vcek_kp.public_key().as_ref(), &ask_kp, &rng);
+            let ark_der = build_p384_cert(
+                "AMD-Test-ARK",
+                "AMD-Test-ARK",
+                ark_kp.public_key().as_ref(),
+                &ark_kp,
+                &rng,
+            );
+            let ask_der = build_p384_cert(
+                "AMD-Test-ARK",
+                "AMD-Test-ASK",
+                ask_kp.public_key().as_ref(),
+                &ark_kp,
+                &rng,
+            );
+            let vcek_der = build_p384_cert(
+                "AMD-Test-ASK",
+                "AMD-Test-VCEK",
+                vcek_kp.public_key().as_ref(),
+                &ask_kp,
+                &rng,
+            );
 
             Self {
                 ark_der,
@@ -682,7 +707,15 @@ pub mod test_fixture {
         ]);
         let spki = der_seq(&[spki_alg, der_bit_string(subject_pub)]);
 
-        let tbs = der_seq(&[version, serial, sig_alg.clone(), issuer, validity, subject, spki]);
+        let tbs = der_seq(&[
+            version,
+            serial,
+            sig_alg.clone(),
+            issuer,
+            validity,
+            subject,
+            spki,
+        ]);
         let sig = issuer_kp.sign(rng, &tbs).expect("sign cert");
         der_seq(&[tbs, sig_alg, der_bit_string(sig.as_ref())])
     }
@@ -761,7 +794,12 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            verify_snp_report(&ok_report, &pki.cert_chain(), Some(&pki.ark_der), &strict_tcb),
+            verify_snp_report(
+                &ok_report,
+                &pki.cert_chain(),
+                Some(&pki.ark_der),
+                &strict_tcb
+            ),
             Err(SnpError::TcbBelowFloor { .. })
         ));
 
