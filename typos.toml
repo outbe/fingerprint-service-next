@@ -24,6 +24,8 @@ extend-ignore-re = [
   # ISO 4217 alphabetic codes. currency.proto is the full enumeration, so a
   # three-letter code there is data, not a word.
   "CURRENCY_[A-Z]{3}",
+  # e2fsprogs disk formatting binary (`mke2fs`), not a typo for "make".
+  "\\bmke2fs\\b",
 ]
 
 [default.extend-words]
@@ -46,3 +48,5 @@ nd = "nd"
 # "the directory's canonical window" — identifiers cannot carry an apostrophe,
 # so this spelling is deliberate and appears in several of them.
 directorys = "directorys"
+# dstack VM disk filename (`hda.img`) and variable names (`target_hda`).
+hda = "hda"
