@@ -115,7 +115,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$OUTPUT_DIR" ] || { usage >&2; die "--output is required"; }
-[ ! -e "$OUTPUT_DIR" ] && [ ! -L "$OUTPUT_DIR" ] || die "output directory already exists: ${OUTPUT_DIR}"
+if [ -e "$OUTPUT_DIR" ] || [ -L "$OUTPUT_DIR" ]; then die "output directory already exists: ${OUTPUT_DIR}"; fi
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive integer (got ${JOBS})"
 
 # Parse and validate flavors.
