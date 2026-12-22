@@ -74,8 +74,8 @@ jobs:
           # Base tooling installs shellcheck above, so actionlint also lints embedded run blocks.
           "${RUNNER_TEMP}/actionlint" -color
 
-      - name: shellcheck (scripts/ci)
-        run: shellcheck scripts/ci/*.sh
+      - name: shellcheck (scripts/ci and deploy/vm-image)
+        run: shellcheck scripts/ci/*.sh deploy/vm-image/scripts/*.sh deploy/vm-image/overlay/usr/local/bin/*.sh
 
       - uses: ./.github/actions/setup-rust-env
         with:
