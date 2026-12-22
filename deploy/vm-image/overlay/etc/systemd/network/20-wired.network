@@ -1,0 +1,13 @@
+# Managed by Fingerprint Service VM image overlay (static IPv4 configured by fp-vm-boot).
+[Match]
+Name=en* eth*
+
+[Link]
+RequiredForOnline=no
+ActivationPolicy=up
+
+[Network]
+DHCP=no
+IPv6AcceptRA=no
+LinkLocalAddressing=no
+ConfigureWithoutCarrier=yes

@@ -9,6 +9,8 @@ extend-exclude = [
   "Cargo.lock",
   "*.lock",
   "**/*.json",
+  # Immutable SHA-256-pinned upstream dstack patches.
+  "deploy/vm-image/patches/*.patch",
 ]
 
 [default]

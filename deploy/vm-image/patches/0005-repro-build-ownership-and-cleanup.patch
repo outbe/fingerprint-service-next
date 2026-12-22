@@ -1,0 +1,46 @@
+From: outbe-vm-dev <dev@outbe.network>
+Subject: [PATCH 5/5] Preserve mounted output ownership and clean mkosi tools
+
+Derive the final artifact ownership from the output mount as observed by
+the container instead of assuming that the host UID maps unchanged through
+Docker. This keeps rootful, rootless, and user-namespace-remapped builds
+writable by the invoking host user.
+
+Also remove mkosi's restrictive tools tree while still inside the privileged
+container so the caller can reliably remove its temporary build checkout.
+
+--- a/os/mkosi/repro-build/entrypoint.sh
++++ b/os/mkosi/repro-build/entrypoint.sh
+@@ -10,8 +10,8 @@ set -euo pipefail
+ SRC=${DSTACK_SRC_DIR:?source mount required}
+ OUT=${DSTACK_BUILD_DIR:?build mount required}
+ ACTION=${DSTACK_ACTION:-image}
+-HOST_UID=${DSTACK_HOST_UID:-0}
+-HOST_GID=${DSTACK_HOST_GID:-0}
++TARGET_UID=$(stat -c %u "$OUT")
++TARGET_GID=$(stat -c %g "$OUT")
+ 
+ # Hand the artifacts back even when the build fails, so a partial tree is still
+ # inspectable without sudo.
+@@ -19,8 +19,7 @@ HOST_GID=${DSTACK_HOST_GID:-0}
+ # shellcheck disable=SC2317  # reached through the EXIT trap below
+ cleanup() {
+-    if [ "$HOST_UID" != 0 ]; then
+-        chown -R "$HOST_UID:$HOST_GID" "$OUT" 2>/dev/null || true
+-    fi
++    rm -rf "$SRC/os/mkosi/mkosi.tools" 2>/dev/null || true
++    chown -R "$TARGET_UID:$TARGET_GID" "$OUT" 2>/dev/null || true
+ }
+ trap cleanup EXIT
+ 
+--- a/os/mkosi/repro-build/repro-build.sh
++++ b/os/mkosi/repro-build/repro-build.sh
+@@ -114,8 +114,6 @@ workspace_fs=$(stat -f -c %T "$WORKSPACE")
+     -e "DSTACK_SRC_DIR=$REPO_ROOT" \
+     -e "DSTACK_BUILD_DIR=$BUILD_DIR" \
+     -e "DSTACK_ACTION=$ACTION" \
+-    -e "DSTACK_HOST_UID=$(id -u)" \
+-    -e "DSTACK_HOST_GID=$(id -g)" \
+     -e "FLAVORS=${FLAVORS:-prod}" \
+     ${JOBS:+-e "JOBS=$JOBS"} \
+     -e GIT_CONFIG_COUNT=1 \

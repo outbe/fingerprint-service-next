@@ -1,0 +1,18 @@
+[Unit]
+Description=Bind-mount Fingerprint Service persistent data directory with noexec,nosuid,nodev
+Requires=dstack-prepare.service
+After=dstack-prepare.service
+Before=fp-vm-boot.service
+PartOf=fp-node.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/mount --bind /dstack/persistent/fp /opt/fp
+ExecStart=/usr/bin/mount -o remount,bind,noexec,nosuid,nodev /opt/fp
+ExecStop=/usr/bin/umount /opt/fp
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=fp-node.target

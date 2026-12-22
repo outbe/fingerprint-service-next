@@ -1,0 +1,31 @@
+[Unit]
+Description=Fingerprint Service Committee Node
+After=network-online.target fp-vm-boot.service
+Wants=network-online.target
+Requires=fp-vm-boot.service
+PartOf=fp-node.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=fs
+Group=fs
+WorkingDirectory=/opt/fp
+Environment=FP_STORAGE_DIR=/opt/fp/data
+ExecStart=/usr/local/bin/node-full /opt/fp/node.conf
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillMode=mixed
+KillSignal=SIGTERM
+SuccessExitStatus=143 SIGTERM
+UMask=0077
+LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/fp/data
+
+[Install]
+WantedBy=fp-node.target
