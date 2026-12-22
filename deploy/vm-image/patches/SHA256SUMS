@@ -1,0 +1,5 @@
+da37103205ac55ea2c1d52d1c6f490cfd63fb043ba2f01c5d3d0c27f998dee82  0001-unencrypted-ext4-data-disk.patch
+bdfe6cc672621696f4c20ceddfd51d0528d64abf5172d6ab775b3d6b5a57ae9f  0002-sev-crate-8-report-version-5.patch
+d97dc640ed27e7b9263c481f523f5aafb470d00efac4bd73d4f2137fc155738f  0003-squashfs-root-mode-0755.patch
+eaaa79522b654c8d4bc262baf369700360147c757b81edf135e2fa803409c22a  0004-repro-build-load-and-env.patch
+d96a1a5562c5a95990af4f737e3af85419e42a399ba52e54a3138e22b6d1de6b  0005-repro-build-ownership-and-cleanup.patch

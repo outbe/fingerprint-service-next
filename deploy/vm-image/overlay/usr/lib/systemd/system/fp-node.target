@@ -1,0 +1,4 @@
+[Unit]
+Description=Fingerprint Service CVM stack
+Requires=fp-data-mount.service fp-vm-boot.service fp-node.service
+After=fp-data-mount.service fp-vm-boot.service fp-node.service

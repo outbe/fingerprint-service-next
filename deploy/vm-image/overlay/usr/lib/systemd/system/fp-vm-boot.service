@@ -1,0 +1,21 @@
+[Unit]
+Description=Fingerprint Service VM data disk verification and static network boot
+Requires=fp-data-mount.service
+After=local-fs.target systemd-networkd.service fp-data-mount.service
+PartOf=fp-node.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/fp-vm-boot.sh
+StandardOutput=journal+console
+StandardError=journal+console
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/fp /run/systemd/network
+
+[Install]
+WantedBy=fp-node.target
