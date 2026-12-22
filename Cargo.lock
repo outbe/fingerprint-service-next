@@ -2159,7 +2159,6 @@ name = "fp-grpc"
 version = "0.22.0"
 dependencies = [
  "ark-bn254",
- "bs58",
  "commonware-codec",
  "commonware-math",
  "commonware-utils",

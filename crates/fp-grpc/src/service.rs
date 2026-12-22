@@ -1,22 +1,23 @@
-//! The **v2** trust-surface [`FingerprintService`]: compute + in-context dedup +
-//! two-step seal. Per `ComputeBatchFingerprint` it builds the spec-0001
-//! `canonical(tx)`, drives the OPRF to `F`, and records/deduplicates each `F` in the
-//! batch's `loader_context` through consensus (returning the first/duplicate
-//! outcome, or a per-record refusal for an epoch the claim rule refuses — and `UNAVAILABLE`
-//! while the node has applied no block since it started, so has no day to judge an epoch
-//! on); `SealBatch`
-//! finalizes the batch, binding its declared `count` and `f_fold` to the cursor's finalized
-//! claim pool. **Both are authenticated** as an active BDP enclave of the
-//! attester they declare. Error handling mirrors the BDP pattern via `crate::error`.
+//! The **v2** trust-surface [`FingerprintService`]: blinded evaluation + in-context dedup +
+//! two-step seal. `EvaluateBlinded` runs the committee's threshold OPRF over points the client
+//! blinded, so this service never sees a transaction, its `canonical(tx)` or its fingerprint
+//! before the client claims it; `ClaimBatch` records/deduplicates each `F` the client derived in
+//! the batch's `(loader_context, fs_epoch)` pool through consensus (returning the
+//! first/duplicate outcome, or a whole-request refusal for an epoch the claim rule refuses);
+//! `SealBatch` finalizes the batch, binding its declared `count` and `f_fold` to the cursor's
+//! finalized claim pool. **Each is authenticated** as an active BDP enclave of the attester it
+//! declares. Error handling mirrors the BDP pattern via `crate::error`.
 //!
-//! ## Who may claim and seal
+//! ## Who may evaluate, claim and seal
 //!
-//! Each write carries `attester`, `enclave_pk` and an Ed25519 signature (`page_sig` on a claim
-//! page, `enclave_sig` on a seal), and each is checked **before anything is submitted to
-//! consensus** (`FingerprintService::authenticate`):
+//! Each request carries `attester`, `enclave_pk` and an Ed25519 signature (`page_sig` on an
+//! evaluate page, `claim_sig` on a claim, `enclave_sig` on a seal), and each is checked
+//! **before any committee work is spent or anything is submitted to consensus**
+//! (`FingerprintService::authenticate`):
 //!
 //! 1. the signature verifies under `enclave_pk` over the bytes rebuilt from the request's own
-//!    fields ([`fp_core::claim_page_message`] / [`fp_core::seal_request_message`]);
+//!    fields ([`fp_core::evaluate_page_message`] / [`fp_core::fingerprint_claim_message`] /
+//!    [`fp_core::seal_request_message`]);
 //! 2. the [`EnclaveRegistry`](crate::EnclaveRegistry) — L2's `EnclaveRegistry`, in production
 //!    — knows `enclave_pk` as an **active** deployment;
 //! 3. that deployment's attester **equals** the request's `attester`.
@@ -30,8 +31,9 @@
 //! **Every committee signing round on this surface sits behind that check.** Certification runs
 //! only on the seal path, after the seal has authenticated — including on an idempotent
 //! replay, which re-enters through the same gate — so no unauthenticated request can make this
-//! node gather, hash to the curve, or sign; and no unauthenticated request can make it claim,
-//! so the OPRF work of a claim page is spent only on a page a registered enclave signed.
+//! node gather, hash to the curve, or sign; and no unauthenticated request can make it
+//! evaluate or claim, so the OPRF work of an evaluate page is spent only on a page a registered
+//! enclave signed.
 //! `GetSealedBatch` needs no enclave precisely because it does none of those things: it is a
 //! local read of finalized state.
 //!
@@ -87,50 +89,44 @@
 //! entry, signed by the epoch before it. `GetEpoch` serves any epoch's entry, so a consumer
 //! walks the chain from epoch 0 and needs no committee configuration beyond epoch 0's key.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pilota::{Bytes, FastStr};
 use tracing::{debug, info, warn};
 use volo_grpc::{Request, Response, Status};
 
-use fp_canonical::{Calendar, SchemePolicy};
 use fp_core::epoch_entry::g1_to_eip2537;
 use fp_core::oprf::decode_points;
 use fp_core::{
-    claim_page_message, evaluate_page_message, fingerprint_claim_message, fr_from_be32, fr_to_be32,
-    handle_message, seal_request_message, verify_enclave_sig, FpSuite, PageItem, PsoFpV1,
-    BLINDED_POINT_LEN,
+    evaluate_page_message, fingerprint_claim_message, fr_from_be32, fr_to_be32, handle_message,
+    seal_request_message, verify_enclave_sig, FpSuite, PsoFpV1, BLINDED_POINT_LEN,
 };
 use fp_types::dedup::{
     ClaimCheck, ClaimEntry, ClaimRefusal, ClaimStatus, LoaderContext, SealCertificate, SealRecord,
     SealState,
 };
 
-use crate::convert::{fingerprint_parts, fixed, fixed32, preimage_from, require_loader_context};
+use crate::convert::{fixed, fixed32, require_loader_context};
 use crate::dedup::{DedupBackend, DedupBackendError, SignedEpochEntry};
 use crate::enclave::{EnclaveRegistry, EnclaveStatus, NoEnclaves};
 use crate::error::{fp_error_to_status, invalid_argument, FpError};
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2 as pb;
 use crate::oprf_backend::{OprfBackend, OprfBackendError};
 
-/// The v2 service: computes fingerprints over any [`OprfBackend`] AND
-/// records/deduplicates them (in the batch's `loader_context`) via any
-/// [`DedupBackend`], plus finalizes seals. Cheap to clone (backends behind `Arc`).
+/// The v2 service: evaluates client-blinded points over any [`OprfBackend`] AND
+/// records/deduplicates the fingerprints clients derive from them (in the batch's
+/// `loader_context`) via any [`DedupBackend`], plus finalizes seals. Cheap to clone (backends
+/// behind `Arc`).
 pub struct FingerprintService<B, D> {
     oprf: Arc<B>,
     dedup: Arc<D>,
-    schemes: Arc<SchemePolicy>,
-    /// The deployment calendar (`dedup.genesis_secs` + `dedup.epoch_len_secs`) — the
-    /// settlement-timestamp → key-epoch mapping.
-    calendar: Calendar,
     /// Which enclaves may claim and seal here. Defaults to [`NoEnclaves`] — a service that was
     /// never told where its enclaves come from cannot authenticate one, and failing closed is
     /// the only safe reading of a missing source.
     enclaves: Arc<dyn EnclaveRegistry>,
     /// Whether claims and seals are authenticated at all. `false` (dev only) skips the
-    /// signature and the registry: a seal's declared `attester` is taken at its word, and a
-    /// claim page's identity fields are ignored.
+    /// signature and the registry: a seal's declared `attester` is taken at its word, and the
+    /// identity fields of an evaluation or a claim are ignored.
     authenticate: bool,
 }
 
@@ -139,8 +135,6 @@ impl<B, D> Clone for FingerprintService<B, D> {
         Self {
             oprf: self.oprf.clone(),
             dedup: self.dedup.clone(),
-            schemes: self.schemes.clone(),
-            calendar: self.calendar,
             enclaves: self.enclaves.clone(),
             authenticate: self.authenticate,
         }
@@ -148,21 +142,16 @@ impl<B, D> Clone for FingerprintService<B, D> {
 }
 
 impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
-    /// Build the service over a committee backend + a dedup backend, accepting the
-    /// default financial-institution identifier schemes ([`SchemePolicy::default`]).
+    /// Build the service over a committee backend + a dedup backend.
     pub fn new(oprf: B, dedup: D) -> Self {
         Self::from_arc(Arc::new(oprf), dedup)
     }
 
     /// Build over an already-shared OPRF backend.
-    /// The calendar defaults to production days at genesis 0; production wiring sets the
-    /// deployment calendar via [`Self::with_calendar`].
     pub fn from_arc(oprf: Arc<B>, dedup: D) -> Self {
         Self {
             oprf,
             dedup: Arc::new(dedup),
-            schemes: Arc::new(SchemePolicy::default()),
-            calendar: Calendar::production(0),
             enclaves: Arc::new(NoEnclaves),
             authenticate: true,
         }
@@ -185,36 +174,6 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
     pub fn without_enclave_authentication(mut self) -> Self {
         self.authenticate = false;
         self
-    }
-
-    /// Accept the given financial-institution identifier schemes instead of the default set — the
-    /// configured (`fingerprint.financial_institution_id_schemes`) policy. Must match every other node
-    /// on the network.
-    pub fn with_scheme_policy(mut self, schemes: SchemePolicy) -> Self {
-        self.schemes = Arc::new(schemes);
-        self
-    }
-
-    /// Use the deployment calendar (`dedup.genesis_secs` + `dedup.epoch_len_secs`) —
-    /// epochs are genesis-relative, so every node (and every client picking a `PK_e`)
-    /// must use the same calendar.
-    pub fn with_calendar(mut self, calendar: Calendar) -> Self {
-        self.calendar = calendar;
-        self
-    }
-
-    /// The accepted-scheme policy this service enforces.
-    pub fn scheme_policy(&self) -> &SchemePolicy {
-        &self.schemes
-    }
-
-    fn to_fingerprint(be: [u8; 32]) -> pb::Fingerprint {
-        let (fingerprint, compact_fingerprint) = fingerprint_parts(be);
-        pb::Fingerprint {
-            fingerprint,
-            compact_fingerprint,
-            _unknown_fields: Default::default(),
-        }
     }
 
     /// The directory entry of `pool_epoch` — the epoch whose key made `certificate` — for a
@@ -330,7 +289,7 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
         }
     }
 
-    /// Authenticate a claim page or a seal as an active enclave of `attester`: verify
+    /// Authenticate an evaluate page, a claim or a seal as an active enclave of `attester`: verify
     /// `signature` under `enclave_pk` over `message` (the bytes rebuilt from the request), then
     /// require the registry to know `enclave_pk` as an **active** deployment of **that**
     /// attester.
@@ -412,57 +371,6 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
             ClaimCheck::Refused(refusal) => Ok(Some(refusal)),
         }
     }
-
-    /// Authenticate a claim page (`ComputeBatchFingerprint`): the identity fields' shape, then
-    /// [`Self::authenticate`] over the page bytes rebuilt from the request **as decoded** —
-    /// before any normalisation, so the producer never has to reproduce it.
-    ///
-    /// Only the two enum numbers are checked for range here, and only because they enter the
-    /// signed bytes at fixed width: `direction` is one byte there, so an out-of-range value
-    /// would otherwise alias an in-range one under the same signature.
-    async fn authenticate_page(
-        &self,
-        ctx: LoaderContext,
-        request: &pb::ComputeBatchFingerprintRequest,
-    ) -> Result<(), FpError> {
-        let attester = fixed::<20>(request.attester.as_ref(), "attester")?;
-        let enclave_pk = fixed::<32>(request.enclave_pk.as_ref(), "enclave_pk")?;
-        let signature = fixed::<64>(request.page_sig.as_ref(), "page_sig")?;
-        let items = request
-            .transaction_batch
-            .iter()
-            .map(page_item)
-            .collect::<Result<Vec<_>, _>>()?;
-        let message = claim_page_message(&attester, ctx.as_bytes(), items.into_iter());
-        self.authenticate(
-            "ComputeBatchFingerprint",
-            &attester,
-            &enclave_pk,
-            &message,
-            &signature,
-        )
-        .await
-    }
-}
-
-/// One request item as the claim-page signature covers it: the raw values, proto3 defaults for
-/// an absent `transaction_data` or `amount` (the item is refused later, as unfingerprintable).
-fn page_item(item: &pb::compute_batch_fingerprint_request::Item) -> Result<PageItem<'_>, FpError> {
-    let data = item.transaction_data.as_ref();
-    let amount = data.and_then(|d| d.amount.as_ref());
-    let currency = amount.map_or(0, |a| a.currency.inner());
-    let direction = data.map_or(0, |d| d.direction.inner());
-    Ok(PageItem {
-        item_id: item.item_id.as_ref(),
-        bank_identifier: data.map_or("", |d| d.bank_identifier.as_ref()),
-        currency: u32::try_from(currency)
-            .map_err(|_| FpError::InvalidArgument("currency out of range".into()))?,
-        units: amount.map_or(0, |a| a.units),
-        atto: amount.map_or(0, |a| a.atto),
-        settlement_date: data.map_or(0, |d| d.settlement_date),
-        direction: u8::try_from(direction)
-            .map_err(|_| FpError::InvalidArgument("direction out of range".into()))?,
-    })
 }
 
 /// The wire form of a stored certificate: `(group_key, dst, handle_sig)`, all empty for the
@@ -515,29 +423,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The wire claim-refusal enum.
-type ClaimRefusalPb = pb::compute_batch_fingerprint_response::item_fingerprint::ClaimRefusal;
-
-/// The answer for an item whose key epoch the claim rule refused: no fingerprint, no dedup
-/// outcome (nothing was claimed), the refused epoch, and why.
-fn refused_item(
-    item_id: FastStr,
-    epoch: u32,
-    refusal: ClaimRefusal,
-) -> pb::compute_batch_fingerprint_response::ItemFingerprint {
-    pb::compute_batch_fingerprint_response::ItemFingerprint {
-        item_id,
-        fingerprint: None,
-        dedup_status: pb::DedupStatus::DEDUP_STATUS_UNSPECIFIED,
-        winning_context: Bytes::new(),
-        fs_epoch: epoch,
-        refusal: match refusal {
-            ClaimRefusal::EpochExpired => ClaimRefusalPb::CLAIM_REFUSAL_EPOCH_EXPIRED,
-            ClaimRefusal::EpochAhead => ClaimRefusalPb::CLAIM_REFUSAL_EPOCH_AHEAD,
-        },
-    }
-}
-
 /// The wire form of a whole-request epoch refusal.
 fn epoch_refusal(refusal: ClaimRefusal) -> pb::EpochRefusal {
     match refusal {
@@ -568,160 +453,6 @@ fn dedup_status(status: &ClaimStatus) -> (pb::DedupStatus, Bytes) {
 }
 
 impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintService<B, D> {
-    async fn compute_batch_fingerprint(
-        &self,
-        req: Request<pb::ComputeBatchFingerprintRequest>,
-    ) -> Result<Response<pb::ComputeBatchFingerprintResponse>, Status> {
-        let inner = req.into_inner();
-        // v2 always dedups: the batch cursor is required.
-        let ctx =
-            require_loader_context(inner.loader_context.as_ref()).map_err(fp_error_to_status)?;
-        // Every page claims, so every page is authenticated — before a single preimage is built
-        // or a committee round spent on it.
-        if self.authenticate {
-            self.authenticate_page(ctx, &inner)
-                .await
-                .map_err(fp_error_to_status)?;
-        }
-        let batch = inner.transaction_batch;
-        debug!(items = batch.len(), "gRPC v2 ComputeBatchFingerprint");
-
-        // Build every preimage, grouping by key epoch so each epoch is one committee
-        // fan-out round (the gateway combines all its points at once).
-        let mut by_epoch: BTreeMap<u32, Vec<(FastStr, Vec<u8>)>> = BTreeMap::new();
-        for item in &batch {
-            let data = item
-                .transaction_data
-                .as_ref()
-                .ok_or_else(|| invalid_argument("transaction_data missing"))?;
-            let (epoch, preimage) = preimage_from(
-                &self.schemes,
-                &self.calendar,
-                data.bank_identifier.as_ref(),
-                data.amount.as_ref(),
-                data.settlement_date,
-                data.direction.inner(),
-            )
-            .map_err(fp_error_to_status)?;
-            by_epoch
-                .entry(epoch)
-                .or_default()
-                .push((item.item_id.clone(), preimage));
-        }
-
-        let mut results = Vec::with_capacity(batch.len());
-        for (epoch, items) in by_epoch {
-            // C1 per record: an epoch the claim rule refuses — past its retention, or ahead of
-            // the network's clock — refuses its own items and nothing else, and the page's other
-            // epochs are claimed. The read judges the day of the last block this node applied,
-            // which lags the applying block's. Only its *expired* verdict is final: the clock
-            // only moves forward, so the apply would refuse that epoch too, and asking first
-            // spends no committee work on a key that may be erased already.
-            //
-            // A node that has applied no block since it started has no day to judge on, and it
-            // must not go on to the OPRF as if the epoch were claimable: an erased epoch's key
-            // would answer `KeyUnavailable`, which a producer takes as final. It answers
-            // `UNAVAILABLE` instead — the page is retried, and the node's next block gives it a
-            // day.
-            let read = self
-                .epoch_read("ComputeBatchFingerprint", epoch)
-                .await
-                .map_err(fp_error_to_status)?;
-            if read == Some(ClaimRefusal::EpochExpired) {
-                debug!(
-                    epoch,
-                    items = items.len(),
-                    "v2 ComputeBatchFingerprint: epoch expired"
-                );
-                results.extend(
-                    items
-                        .into_iter()
-                        .map(|(id, _)| refused_item(id, epoch, ClaimRefusal::EpochExpired)),
-                );
-                continue;
-            }
-            let (ids, preimages): (Vec<FastStr>, Vec<Vec<u8>>) = items.into_iter().unzip();
-            let fingerprints = match self.oprf.fingerprint_batch(epoch, preimages).await {
-                Ok(fingerprints) => fingerprints,
-                // An *ahead* verdict from a lagging read is not final — a node catching up
-                // judges a day the network has left — so the epoch is evaluated and claimed, and
-                // the apply decides. Only when the committee has no key for it yet is the read's
-                // verdict the answer: the claim could not be made, and a key not dealt yet is
-                // what an epoch ahead of the clock looks like.
-                Err(OprfBackendError::UnknownEpoch { .. })
-                    if read == Some(ClaimRefusal::EpochAhead) =>
-                {
-                    debug!(
-                        epoch,
-                        items = ids.len(),
-                        "v2 ComputeBatchFingerprint: epoch ahead, no key yet"
-                    );
-                    results.extend(
-                        ids.into_iter()
-                            .map(|id| refused_item(id, epoch, ClaimRefusal::EpochAhead)),
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    warn!(epoch, error = %e, "v2 ComputeBatchFingerprint OPRF failed");
-                    return Err(fp_error_to_status(FpError::from(e)));
-                }
-            };
-            let fps: Vec<[u8; 32]> = fingerprints.iter().map(fr_to_be32).collect();
-
-            // Record/deduplicate this epoch's F's in context (submit → await
-            // finalization). `claim` returns exactly one outcome per entry in entry
-            // order, so `ids` / `fps` / `applied` are index-aligned — map POSITIONALLY.
-            // We must NOT key the outcome by F: two items in one batch can share an F
-            // (identical tx fields), and the store reports them distinctly (the first
-            // Claimed, the second Idempotent under the same cursor). An F-keyed map
-            // would collapse those two into one entry and mis-report both.
-            let entries: Vec<ClaimEntry> = fps.iter().map(|f| ClaimEntry::new(*f, ctx)).collect();
-            let applied = match self.dedup.claim(epoch, entries).await {
-                Ok(applied) => applied,
-                // The read above judged the last applied block; the claim applied on a later
-                // one, whose day may have crossed the epoch's bound since. The rule is the
-                // apply's, so its refusal is answered exactly as the read's would have been.
-                Err(DedupBackendError::ClaimRefused { refusal, .. }) => {
-                    debug!(
-                        epoch,
-                        ?refusal,
-                        items = ids.len(),
-                        "v2 ComputeBatchFingerprint: claim refused"
-                    );
-                    results.extend(ids.into_iter().map(|id| refused_item(id, epoch, refusal)));
-                    continue;
-                }
-                Err(e) => {
-                    warn!(epoch, error = %e, "v2 ComputeBatchFingerprint dedup failed");
-                    return Err(fp_error_to_status(FpError::from(e)));
-                }
-            };
-            debug_assert_eq!(
-                applied.len(),
-                fps.len(),
-                "dedup returns one outcome per entry"
-            );
-
-            for ((item_id, f), outcome) in ids.into_iter().zip(fps).zip(applied) {
-                let (status, winning_context) = dedup_status(&outcome.status);
-                results.push(pb::compute_batch_fingerprint_response::ItemFingerprint {
-                    item_id,
-                    fingerprint: Some(Self::to_fingerprint(f)),
-                    dedup_status: status,
-                    winning_context,
-                    // The pool this claim landed in — what the BDP names when it seals.
-                    fs_epoch: epoch,
-                    refusal: ClaimRefusalPb::CLAIM_REFUSAL_UNSPECIFIED,
-                });
-            }
-        }
-        Ok(Response::new(pb::ComputeBatchFingerprintResponse {
-            results,
-            _unknown_fields: Default::default(),
-        }))
-    }
-
     /// `ClaimBatch`: authenticate the enclave, then record the fingerprints it computed in the
     /// `(loader_context, fs_epoch)` pool through consensus.
     ///
@@ -1109,7 +840,6 @@ mod tests {
 
     use crate::dedup::{DedupBackend, DedupBackendError, NoDedup, SignedEpochEntry};
     use crate::enclave::{LookupFuture, RegistryUnavailable};
-    use crate::net::pso::transaction_fingerprinting::common::v1 as common;
     use crate::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintService as _;
     use crate::oprf::InProcessOprf;
     use fp_core::epoch_entry::{g1_from_eip2537, g2_to_eip2537, EpochEntry};
@@ -1217,51 +947,7 @@ mod tests {
         FingerprintService::new(oprf(), dedup).with_enclave_registry(registry())
     }
 
-    /// The claim-page item exactly as the producer signs it — restated here from the wire
-    /// fields, NOT taken from the handler's own mapping, so the handler's mapping is tested.
-    fn signed_item(item: &pb::compute_batch_fingerprint_request::Item) -> PageItem<'_> {
-        let data = item
-            .transaction_data
-            .as_ref()
-            .expect("test items carry data");
-        let amount = data.amount.as_ref().expect("test items carry an amount");
-        PageItem {
-            item_id: item.item_id.as_ref(),
-            bank_identifier: data.bank_identifier.as_ref(),
-            currency: amount.currency.inner() as u32,
-            units: amount.units,
-            atto: amount.atto,
-            settlement_date: data.settlement_date,
-            direction: data.direction.inner() as u8,
-        }
-    }
-
-    /// A claim page signed by `seed`'s enclave, declaring `attester`, over its own items.
-    fn signed_page(
-        seed: &[u8; 32],
-        attester: [u8; 20],
-        ctx: [u8; 32],
-        items: Vec<pb::compute_batch_fingerprint_request::Item>,
-    ) -> pb::ComputeBatchFingerprintRequest {
-        let message = claim_page_message(&attester, &ctx, items.iter().map(signed_item));
-        pb::ComputeBatchFingerprintRequest {
-            transaction_batch: items,
-            loader_context: Bytes::copy_from_slice(&ctx),
-            page_sig: Bytes::copy_from_slice(&sign_as_enclave(seed, &message)),
-            attester: Bytes::copy_from_slice(&attester),
-            enclave_pk: Bytes::copy_from_slice(&enclave_public_key(seed)),
-            _unknown_fields: Default::default(),
-        }
-    }
-
-    /// The honest page: the test enclave, for its own attester, under `CTX`.
-    fn honest_page(
-        items: Vec<pb::compute_batch_fingerprint_request::Item>,
-    ) -> pb::ComputeBatchFingerprintRequest {
-        signed_page(&ENCLAVE_SEED, ATTESTER, CTX, items)
-    }
-
-    /// A service whose registry knows the test enclave (so a correctly signed page claims).
+    /// A service whose registry knows the test enclave (so a correctly signed request passes).
     fn claiming_service(dedup: MockDedup) -> FingerprintService<InProcessOprf, MockDedup> {
         FingerprintService::new(oprf(), dedup).with_enclave_registry(registry())
     }
@@ -1709,513 +1395,9 @@ mod tests {
         InProcessOprf::from_dealt(EPOCH_V1, &dealt)
     }
 
-    fn item(id: &str, units: u64) -> pb::compute_batch_fingerprint_request::Item {
-        item_at(id, units, SECS_V1)
-    }
-
-    /// An item settled at `settlement_date` (so in that instant's key epoch).
-    fn item_at(
-        id: &str,
-        units: u64,
-        settlement_date: u64,
-    ) -> pb::compute_batch_fingerprint_request::Item {
-        pb::compute_batch_fingerprint_request::Item {
-            item_id: FastStr::new(id),
-            transaction_data: Some(pb::TransactionFingerprintData {
-                bank_identifier: FastStr::new("dbc:GB:NWBK"),
-                amount: Some(common::Money {
-                    currency: common::Currency::CURRENCY_GBP,
-                    units,
-                    atto: 0,
-                    _unknown_fields: Default::default(),
-                }),
-                settlement_date,
-                direction: pb::Direction::DIRECTION_DEBIT,
-                _unknown_fields: Default::default(),
-            }),
-        }
-    }
-
-    // v2 compute_batch maps each dedup outcome to the wire (DedupStatus, winning_context).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_maps_dedup_outcomes() {
-        let winner = LoaderContext::new([0x77; 32]);
-        // Distinct units ⇒ distinct F, so each item maps to its own scripted status.
-        let svc = claiming_service(MockDedup::new([
-            ClaimStatus::Claimed,
-            ClaimStatus::Duplicate {
-                winning_ctx: winner,
-            },
-            ClaimStatus::Idempotent,
-        ]));
-        let req = honest_page(vec![item("a", 11), item("b", 22), item("c", 33)]);
-        let resp = svc
-            .compute_batch_fingerprint(Request::new(req))
-            .await
-            .expect("v2 batch")
-            .into_inner();
-        let by_id: HashMap<_, _> = resp
-            .results
-            .into_iter()
-            .map(|r| (r.item_id.to_string(), r))
-            .collect();
-        assert_eq!(by_id["a"].dedup_status, pb::DedupStatus::DEDUP_STATUS_FIRST);
-        assert_eq!(
-            by_id["b"].dedup_status,
-            pb::DedupStatus::DEDUP_STATUS_DUPLICATE
-        );
-        assert_eq!(
-            by_id["b"].winning_context.as_ref(),
-            winner.as_bytes(),
-            "duplicate echoes winning cursor"
-        );
-        assert_eq!(
-            by_id["c"].dedup_status,
-            pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT
-        );
-        assert!(
-            by_id["a"].winning_context.is_empty(),
-            "first claim has no winner"
-        );
-    }
-
-    // Two items in ONE batch sharing an F (identical tx fields ⇒ identical F) must keep
-    // DISTINCT dedup verdicts by position — the first Claimed (FIRST), the second
-    // Idempotent (IDEMPOTENT). A regression to an F-keyed map would collapse both to the
-    // last verdict; this pins the positional mapping.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_same_fingerprint_items_do_not_collapse() {
-        let svc = claiming_service(MockDedup::new([
-            ClaimStatus::Claimed,
-            ClaimStatus::Idempotent,
-        ]));
-        let req = honest_page(vec![item("a", 11), item("b", 11)]); // same units ⇒ same F
-        let resp = svc
-            .compute_batch_fingerprint(Request::new(req))
-            .await
-            .expect("v2 batch")
-            .into_inner();
-        let by_id: HashMap<_, _> = resp
-            .results
-            .iter()
-            .map(|r| (r.item_id.to_string(), r))
-            .collect();
-        assert_eq!(by_id["a"].dedup_status, pb::DedupStatus::DEDUP_STATUS_FIRST);
-        assert_eq!(
-            by_id["b"].dedup_status,
-            pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT
-        );
-        assert_eq!(
-            by_id["a"].fingerprint.as_ref().unwrap().fingerprint,
-            by_id["b"].fingerprint.as_ref().unwrap().fingerprint,
-            "same tx ⇒ same F on both items"
-        );
-    }
-
-    /// The settlement instant four epochs before `SECS_V1` — an epoch this test committee holds
-    /// no key for, which a refused epoch must never need.
-    const SECS_OLD: u64 = SECS_V1 - 28 * 86_400;
+    /// An epoch four before `EPOCH_V1` — one this test committee holds no key for, which a
+    /// refused epoch must never need.
     const EPOCH_OLD: u32 = EPOCH_V1 - 4;
-
-    // C1 per record: an epoch the claim rule refuses refuses its own items — each with the
-    // refusal, no fingerprint, no dedup outcome and the refused epoch — and the page's other
-    // epoch is claimed normally. The refused epoch spends no OPRF round (the committee holds
-    // no key for it, so a round would have failed the page) and submits no claim.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_refuses_an_expired_epoch_per_record_and_claims_the_rest() {
-        assert_eq!(fp_canonical::epoch_of(SECS_OLD, 0), EPOCH_OLD);
-        let mock = MockDedup::new([ClaimStatus::Claimed])
-            .refusing_on_read(EPOCH_OLD, ClaimRefusal::EpochExpired);
-        let claimed = mock.claimed.clone();
-        let svc = claiming_service(mock);
-        let req = honest_page(vec![
-            item_at("old-1", 11, SECS_OLD),
-            item("new", 22),
-            item_at("old-2", 33, SECS_OLD),
-        ]);
-        let resp = svc
-            .compute_batch_fingerprint(Request::new(req))
-            .await
-            .expect("the page is answered, not failed")
-            .into_inner();
-        let by_id: HashMap<_, _> = resp
-            .results
-            .iter()
-            .map(|r| (r.item_id.to_string(), r))
-            .collect();
-        assert_eq!(by_id.len(), 3, "one result per item");
-        for id in ["old-1", "old-2"] {
-            let r = by_id[id];
-            assert_eq!(
-                r.refusal,
-                ClaimRefusalPb::CLAIM_REFUSAL_EPOCH_EXPIRED,
-                "{id}"
-            );
-            assert!(
-                r.fingerprint.is_none(),
-                "{id}: a refused item has no fingerprint"
-            );
-            assert_eq!(
-                r.dedup_status,
-                pb::DedupStatus::DEDUP_STATUS_UNSPECIFIED,
-                "{id}"
-            );
-            assert!(r.winning_context.is_empty(), "{id}");
-            assert_eq!(r.fs_epoch, EPOCH_OLD, "{id}: the refused epoch");
-        }
-        let new = by_id["new"];
-        assert_eq!(new.refusal, ClaimRefusalPb::CLAIM_REFUSAL_UNSPECIFIED);
-        assert!(new.fingerprint.is_some());
-        assert_eq!(new.dedup_status, pb::DedupStatus::DEDUP_STATUS_FIRST);
-        assert_eq!(new.fs_epoch, EPOCH_V1);
-        assert_eq!(
-            *claimed.lock().unwrap(),
-            vec![EPOCH_V1],
-            "only the claimable epoch reached consensus"
-        );
-    }
-
-    // The read judges the last applied block, the claim a later one: an epoch that crossed its
-    // bound in between is refused by the apply, and that refusal is answered per record exactly
-    // as the read's would have been — here as ahead of the clock.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_answers_a_refused_claim_per_record() {
-        let svc = claiming_service(
-            MockDedup::new([]).refusing_on_claim(EPOCH_V1, ClaimRefusal::EpochAhead),
-        );
-        let req = honest_page(vec![item("a", 11), item("b", 22)]);
-        let resp = svc
-            .compute_batch_fingerprint(Request::new(req))
-            .await
-            .expect("the page is answered, not failed")
-            .into_inner();
-        assert_eq!(resp.results.len(), 2);
-        for r in &resp.results {
-            assert_eq!(r.refusal, ClaimRefusalPb::CLAIM_REFUSAL_EPOCH_AHEAD);
-            assert!(
-                r.fingerprint.is_none(),
-                "nothing was claimed, so nothing is returned"
-            );
-            assert_eq!(r.dedup_status, pb::DedupStatus::DEDUP_STATUS_UNSPECIFIED);
-            assert_eq!(r.fs_epoch, EPOCH_V1);
-        }
-    }
-
-    // The read judges the last block THIS node applied, which lags the network on a node that
-    // is catching up: its *ahead* verdict is not final. An epoch the committee can evaluate is
-    // evaluated and claimed, and the apply decides — here it accepts the claim.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_claims_an_epoch_a_lagging_read_calls_ahead() {
-        let mock = MockDedup::new([ClaimStatus::Claimed])
-            .refusing_on_read(EPOCH_V1, ClaimRefusal::EpochAhead);
-        let claimed = mock.claimed.clone();
-        let svc = claiming_service(mock);
-        let resp = svc
-            .compute_batch_fingerprint(Request::new(honest_page(vec![item("a", 11)])))
-            .await
-            .expect("the page is answered")
-            .into_inner();
-        let r = &resp.results[0];
-        assert_eq!(r.refusal, ClaimRefusalPb::CLAIM_REFUSAL_UNSPECIFIED);
-        assert!(r.fingerprint.is_some());
-        assert_eq!(r.dedup_status, pb::DedupStatus::DEDUP_STATUS_FIRST);
-        assert_eq!(
-            *claimed.lock().unwrap(),
-            vec![EPOCH_V1],
-            "the apply decided"
-        );
-    }
-
-    // An epoch the read calls ahead AND the committee holds no key for yet cannot be claimed
-    // at all: its items carry the read's verdict, and the page's other epoch is claimed.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_refuses_an_ahead_epoch_with_no_key_per_record() {
-        const SECS_AHEAD: u64 = SECS_V1 + 14 * 86_400;
-        let epoch_ahead = fp_canonical::epoch_of(SECS_AHEAD, 0);
-        assert!(epoch_ahead > EPOCH_V1);
-        let mock = MockDedup::new([ClaimStatus::Claimed])
-            .refusing_on_read(epoch_ahead, ClaimRefusal::EpochAhead);
-        let claimed = mock.claimed.clone();
-        let svc = claiming_service(mock);
-        let resp = svc
-            .compute_batch_fingerprint(Request::new(honest_page(vec![
-                item_at("ahead", 11, SECS_AHEAD),
-                item("now", 22),
-            ])))
-            .await
-            .expect("the page is answered, not failed")
-            .into_inner();
-        let by_id: HashMap<_, _> = resp
-            .results
-            .iter()
-            .map(|r| (r.item_id.to_string(), r))
-            .collect();
-        let ahead = by_id["ahead"];
-        assert_eq!(ahead.refusal, ClaimRefusalPb::CLAIM_REFUSAL_EPOCH_AHEAD);
-        assert!(ahead.fingerprint.is_none());
-        assert_eq!(
-            ahead.dedup_status,
-            pb::DedupStatus::DEDUP_STATUS_UNSPECIFIED
-        );
-        assert_eq!(ahead.fs_epoch, epoch_ahead);
-        assert_eq!(
-            by_id["now"].dedup_status,
-            pb::DedupStatus::DEDUP_STATUS_FIRST
-        );
-        assert_eq!(
-            *claimed.lock().unwrap(),
-            vec![EPOCH_V1],
-            "only the evaluable epoch reached consensus"
-        );
-    }
-
-    // An epoch the claim rule does NOT refuse but this committee holds no key for is still a
-    // failed page (`KeyUnavailable`): the refusal is the claim rule's verdict alone, never a
-    // guess from a missing key.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_without_a_key_for_a_claimable_epoch_still_fails() {
-        let svc = claiming_service(MockDedup::new([]));
-        let status = svc
-            .compute_batch_fingerprint(Request::new(honest_page(vec![item_at(
-                "old", 11, SECS_OLD,
-            )])))
-            .await
-            .expect_err("no key, no refusal");
-        assert_eq!(status.code(), Code::FailedPrecondition);
-    }
-
-    // A node that has applied no block since it started has no day to judge an epoch on, so it
-    // answers the page `UNAVAILABLE` (retryable, typed) BEFORE any OPRF round — not the
-    // `FAILED_PRECONDITION` an erased epoch's missing key would give, which a producer takes as
-    // final — and claims nothing. Once it has a day (the mock's default), the same page gets
-    // the claim rule's answer again: here, the claimable-but-keyless epoch's `KeyUnavailable`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_before_the_first_applied_block_is_unavailable() {
-        let page = || honest_page(vec![item_at("old", 11, SECS_OLD), item("now", 22)]);
-        let mock = MockDedup::new([]).before_the_first_block();
-        let claimed = mock.claimed.clone();
-        let svc = claiming_service(mock);
-        let status = svc
-            .compute_batch_fingerprint(Request::new(page()))
-            .await
-            .expect_err("no applied day, no answer yet");
-        assert_eq!(status.code(), Code::Unavailable);
-        assert!(
-            String::from_utf8_lossy(status.details()).contains("ConsensusClockUnavailableError"),
-            "the typed detail says why"
-        );
-        assert!(claimed.lock().unwrap().is_empty(), "nothing was claimed");
-
-        let svc = claiming_service(MockDedup::new([]));
-        let status = svc
-            .compute_batch_fingerprint(Request::new(page()))
-            .await
-            .expect_err("a day, but no key for the old epoch");
-        assert_eq!(status.code(), Code::FailedPrecondition);
-    }
-
-    // v2 requires a loader_context (it always dedups) — empty is rejected.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_requires_loader_context() {
-        let svc = claiming_service(MockDedup::new([]));
-        let req = pb::ComputeBatchFingerprintRequest {
-            loader_context: Bytes::new(),
-            ..honest_page(vec![item("a", 11)])
-        };
-        let status = svc
-            .compute_batch_fingerprint(Request::new(req))
-            .await
-            .expect_err("must reject");
-        assert_eq!(status.code(), Code::InvalidArgument);
-    }
-
-    // The page's identity fields are REQUIRED and fixed-width. A missing or mis-sized one is
-    // INVALID_ARGUMENT (a shape problem, named) — and nothing is claimed: `MockDedup::new([])`
-    // has no scripted outcome, so a claim reaching it would panic the test.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_requires_well_formed_identity_fields() {
-        type Mutate = fn(&mut pb::ComputeBatchFingerprintRequest);
-        let cases: [(&str, Mutate); 6] = [
-            ("missing attester", |r| r.attester = Bytes::new()),
-            ("missing enclave_pk", |r| r.enclave_pk = Bytes::new()),
-            ("missing page_sig", |r| r.page_sig = Bytes::new()),
-            ("short attester", |r| {
-                r.attester = Bytes::copy_from_slice(&[0xA7; 19])
-            }),
-            ("short enclave_pk", |r| {
-                r.enclave_pk = Bytes::copy_from_slice(&[1; 31])
-            }),
-            ("long page_sig", |r| {
-                r.page_sig = Bytes::copy_from_slice(&[0; 65])
-            }),
-        ];
-        for (case, mutate) in cases {
-            let registry = registry();
-            let lookups = registry.lookups.clone();
-            let svc =
-                FingerprintService::new(oprf(), MockDedup::new([])).with_enclave_registry(registry);
-            let mut req = honest_page(vec![item("a", 11)]);
-            mutate(&mut req);
-            let status = svc
-                .compute_batch_fingerprint(Request::new(req))
-                .await
-                .expect_err("must reject");
-            assert_eq!(status.code(), Code::InvalidArgument, "{case}");
-            assert_eq!(lookups.load(Ordering::SeqCst), 0, "{case}: no L2 read");
-        }
-    }
-
-    // A page whose items were altered after signing — a field, the order, the number — does
-    // not verify, and is refused before the registry is even asked: a forged page costs this
-    // node neither an L2 read nor a committee round.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_refuses_a_tampered_page() {
-        type Mutate = fn(&mut pb::ComputeBatchFingerprintRequest);
-        let cases: [(&str, Mutate); 7] = [
-            ("units", |r| {
-                r.transaction_batch[0]
-                    .transaction_data
-                    .as_mut()
-                    .unwrap()
-                    .amount
-                    .as_mut()
-                    .unwrap()
-                    .units += 1
-            }),
-            ("bank_identifier", |r| {
-                r.transaction_batch[0]
-                    .transaction_data
-                    .as_mut()
-                    .unwrap()
-                    .bank_identifier = FastStr::new("dbc:GB:BARC")
-            }),
-            ("item_id", |r| {
-                r.transaction_batch[0].item_id = FastStr::new("z")
-            }),
-            ("order", |r| r.transaction_batch.swap(0, 1)),
-            ("dropped item", |r| {
-                r.transaction_batch.pop();
-            }),
-            ("loader_context", |r| {
-                r.loader_context = Bytes::copy_from_slice(&[0x44; 32])
-            }),
-            ("attester", |r| {
-                r.attester = Bytes::copy_from_slice(&OTHER_ATTESTER)
-            }),
-        ];
-        for (field, mutate) in cases {
-            let registry = registry();
-            let lookups = registry.lookups.clone();
-            let svc =
-                FingerprintService::new(oprf(), MockDedup::new([])).with_enclave_registry(registry);
-            let mut req = honest_page(vec![item("a", 11), item("b", 22)]);
-            mutate(&mut req);
-            let status = svc
-                .compute_batch_fingerprint(Request::new(req))
-                .await
-                .expect_err("must refuse");
-            assert_eq!(status.code(), Code::PermissionDenied, "tampered {field}");
-            assert_eq!(lookups.load(Ordering::SeqCst), 0, "{field}: no L2 read");
-        }
-    }
-
-    // A correctly signed page is still refused unless the registry vouches for its key, AS an
-    // active deployment, OF the attester the page declares. Each refusal is the whole point of
-    // one of the three checks.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_refuses_an_enclave_the_registry_does_not_vouch_for() {
-        let registry =
-            || registry().with(&OTHER_SEED, EnclaveStatus::Inactive { attester: ATTESTER });
-        let cases = [
-            (
-                "unregistered key",
-                StaticRegistry::default(),
-                honest_page(vec![item("a", 11)]),
-            ),
-            (
-                "inactive deployment",
-                registry(),
-                signed_page(&OTHER_SEED, ATTESTER, CTX, vec![item("a", 11)]),
-            ),
-            (
-                // Self-consistently signed for OTHER_ATTESTER by an enclave of ATTESTER: an
-                // enclave may only ever speak for its own organisation.
-                "another attester's name",
-                registry(),
-                signed_page(&ENCLAVE_SEED, OTHER_ATTESTER, CTX, vec![item("a", 11)]),
-            ),
-        ];
-        for (case, registry, req) in cases {
-            let svc =
-                FingerprintService::new(oprf(), MockDedup::new([])).with_enclave_registry(registry);
-            let status = svc
-                .compute_batch_fingerprint(Request::new(req))
-                .await
-                .expect_err("must refuse");
-            assert_eq!(status.code(), Code::PermissionDenied, "{case}");
-        }
-        // ...and with NO registry at all (the `NoEnclaves` default) the honest page is refused
-        // too: a node that was never told where its enclaves come from fails closed.
-        let bare = FingerprintService::new(oprf(), MockDedup::new([]));
-        let status = bare
-            .compute_batch_fingerprint(Request::new(honest_page(vec![item("a", 11)])))
-            .await
-            .expect_err("must refuse");
-        assert_eq!(status.code(), Code::PermissionDenied, "no registry");
-    }
-
-    // A registry that cannot answer is UNAVAILABLE — retryable — never PERMISSION_DENIED: the
-    // producer gives up on a denial, and this node's view of L2 being down says nothing about
-    // the page. Nothing is claimed either way.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_is_unavailable_while_the_registry_is() {
-        let svc = FingerprintService::new(oprf(), MockDedup::new([]))
-            .with_enclave_registry(StaticRegistry::down());
-        let status = svc
-            .compute_batch_fingerprint(Request::new(honest_page(vec![item("a", 11)])))
-            .await
-            .expect_err("must not claim");
-        assert_eq!(status.code(), Code::Unavailable);
-    }
-
-    // Only the enum numbers are range-checked before the signature, and only because they
-    // enter the signed bytes at fixed width: a `direction` past one byte would otherwise alias
-    // an in-range one under the same signature.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_refuses_an_enum_number_the_signed_bytes_cannot_hold() {
-        let svc = claiming_service(MockDedup::new([]));
-        let mut req = honest_page(vec![item("a", 11)]);
-        req.transaction_batch[0]
-            .transaction_data
-            .as_mut()
-            .unwrap()
-            .direction = pb::Direction::from(257);
-        let status = svc
-            .compute_batch_fingerprint(Request::new(req))
-            .await
-            .expect_err("must reject");
-        assert_eq!(status.code(), Code::InvalidArgument);
-    }
-
-    // `enclaves { authenticate = false }`: an UNSIGNED page with no identity at all claims.
-    // The registry is not consulted (the service still holds the `NoEnclaves` default).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_batch_skips_the_enclave_check_when_authentication_is_off() {
-        let svc = FingerprintService::new(oprf(), MockDedup::new([ClaimStatus::Claimed]))
-            .without_enclave_authentication();
-        let req = pb::ComputeBatchFingerprintRequest {
-            page_sig: Bytes::new(),
-            attester: Bytes::new(),
-            enclave_pk: Bytes::new(),
-            ..honest_page(vec![item("a", 11)])
-        };
-        let resp = svc
-            .compute_batch_fingerprint(Request::new(req))
-            .await
-            .expect("unsigned page claimed")
-            .into_inner();
-        assert_eq!(resp.results.len(), 1);
-    }
 
     // v2 seal_batch echoes the finalized handle AND extracts the wire fields correctly
     // (cursor, count, f_fold, attester, seal_id) — verified via the captured backend args,
@@ -2763,10 +1945,10 @@ mod tests {
             "a signature over another seal_id authorises nothing here"
         );
 
-        // A claim-page signature is never a seal authorisation: the tags differ.
-        let page = honest_page(vec![item("a", 11)]);
+        // A fingerprint-claim signature is never a seal authorisation: the tags differ.
+        let claim = signed_claim(EPOCH_V1, &[("a", fr_to_be32(&fr_from_be32(&[0x11; 32])))]);
         let mut req = honest_seal();
-        req.enclave_sig = page.page_sig;
+        req.enclave_sig = claim.claim_sig;
         let svc = sealing_service(MockDedup::new([]));
         assert_eq!(
             svc.seal_batch(Request::new(req))
@@ -2774,7 +1956,7 @@ mod tests {
                 .expect_err("must refuse")
                 .code(),
             Code::PermissionDenied,
-            "a page signature authorises no seal"
+            "a claim signature authorises no seal"
         );
     }
 
@@ -3139,12 +2321,22 @@ mod tests {
         epoch: u32,
         points: &[[u8; 48]],
     ) -> pb::EvaluateBlindedRequest {
-        let message = evaluate_page_message(CHAIN_ID, &ATTESTER, epoch, points.iter());
+        evaluation_by(seed, ATTESTER, epoch, points)
+    }
+
+    /// An evaluate page signed by `seed`'s enclave, declaring `attester`, over `points`.
+    fn evaluation_by(
+        seed: &[u8; 32],
+        attester: [u8; 20],
+        epoch: u32,
+        points: &[[u8; 48]],
+    ) -> pb::EvaluateBlindedRequest {
+        let message = evaluate_page_message(CHAIN_ID, &attester, epoch, points.iter());
         pb::EvaluateBlindedRequest {
             l2_chain_id: CHAIN_ID,
             fs_epoch: epoch,
             blinded: points.iter().map(|p| Bytes::copy_from_slice(p)).collect(),
-            attester: Bytes::copy_from_slice(&ATTESTER),
+            attester: Bytes::copy_from_slice(&attester),
             enclave_pk: Bytes::copy_from_slice(&enclave_public_key(seed)),
             page_sig: Bytes::copy_from_slice(&sign_as_enclave(seed, &message)),
             _unknown_fields: Default::default(),
@@ -3153,9 +2345,20 @@ mod tests {
 
     /// A fingerprint claim signed by the test enclave over `items`, under `CTX`.
     fn signed_claim(epoch: u32, items: &[(&str, [u8; 32])]) -> pb::ClaimBatchRequest {
+        claim_by(&ENCLAVE_SEED, ATTESTER, epoch, items)
+    }
+
+    /// A fingerprint claim signed by `seed`'s enclave, declaring `attester`, over `items`,
+    /// under `CTX`.
+    fn claim_by(
+        seed: &[u8; 32],
+        attester: [u8; 20],
+        epoch: u32,
+        items: &[(&str, [u8; 32])],
+    ) -> pb::ClaimBatchRequest {
         let message = fingerprint_claim_message(
             CHAIN_ID,
-            &ATTESTER,
+            &attester,
             &CTX,
             epoch,
             items.iter().map(|(id, f)| (*id, f)),
@@ -3171,9 +2374,9 @@ mod tests {
                     fingerprint: Bytes::copy_from_slice(f),
                 })
                 .collect(),
-            attester: Bytes::copy_from_slice(&ATTESTER),
-            enclave_pk: Bytes::copy_from_slice(&enclave_public_key(&ENCLAVE_SEED)),
-            claim_sig: Bytes::copy_from_slice(&sign_as_enclave(&ENCLAVE_SEED, &message)),
+            attester: Bytes::copy_from_slice(&attester),
+            enclave_pk: Bytes::copy_from_slice(&enclave_public_key(seed)),
+            claim_sig: Bytes::copy_from_slice(&sign_as_enclave(seed, &message)),
             _unknown_fields: Default::default(),
         }
     }
@@ -3207,7 +2410,8 @@ mod tests {
             .collect()
     }
 
-    /// The canonical preimage of [`item`]`(_, units)`.
+    /// The canonical preimage of the test transaction: a GBP debit of `units` at
+    /// `dbc:GB:NWBK`, settled at `SECS_V1`.
     fn preimage(units: u64) -> Vec<u8> {
         fp_canonical::canonical(
             "dbc:GB:NWBK",
@@ -3220,32 +2424,22 @@ mod tests {
         .unwrap()
     }
 
-    // The load-bearing equivalence: a fingerprint the client computes through the blinded
-    // path is the fingerprint the raw path computes for the same transaction, and both paths
-    // submit the SAME claim entry for it — which is what makes them dedup against each other.
+    // The load-bearing equivalence: the fingerprint a client computes through the blinded path
+    // is the committee's own `F` of the same preimage — the value this service has always
+    // recorded for that transaction — and the claim submits exactly that entry. Fingerprints
+    // already in the store keep deduplicating against new claims.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_blinded_path_submits_the_raw_paths_claim() {
-        let dedup = MockDedup::new([ClaimStatus::Claimed, ClaimStatus::Idempotent]);
+    async fn a_blinded_fingerprint_is_the_committees_fingerprint_of_the_preimage() {
+        let dedup = MockDedup::new([ClaimStatus::Claimed]);
         let submitted = dedup.claimed_entries.clone();
         let svc = claiming_service(dedup);
-        let raw = svc
-            .compute_batch_fingerprint(Request::new(honest_page(vec![item("a", 11)])))
-            .await
-            .expect("raw path")
-            .into_inner();
-        let raw_f = raw.results[0]
-            .fingerprint
-            .as_ref()
-            .unwrap()
-            .fingerprint
-            .clone();
 
         let fps = blinded_fingerprints(&svc, &[preimage(11)]).await;
-        assert_eq!(
-            fps[0].as_slice(),
-            raw_f.as_ref(),
-            "same tx ⇒ same F on both paths"
-        );
+        let direct = oprf()
+            .fingerprint_batch(EPOCH_V1, vec![preimage(11)])
+            .await
+            .expect("the committee evaluates the preimage itself");
+        assert_eq!(fps[0], fr_to_be32(&direct[0]), "same tx ⇒ same F");
 
         let resp = svc
             .claim_batch(Request::new(signed_claim(EPOCH_V1, &[("a", fps[0])])))
@@ -3257,17 +2451,11 @@ mod tests {
         assert_eq!(resp.results[0].item_id, "a");
         assert_eq!(
             resp.results[0].dedup_status,
-            pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT
-        );
-        let submitted = submitted.lock().unwrap();
-        assert_eq!(submitted.len(), 2);
-        assert_eq!(
-            submitted[0], submitted[1],
-            "one entry, whichever path claimed it"
+            pb::DedupStatus::DEDUP_STATUS_FIRST
         );
         assert_eq!(
-            submitted[1],
-            ClaimEntry::new(fps[0], LoaderContext::new(CTX))
+            *submitted.lock().unwrap(),
+            vec![ClaimEntry::new(fps[0], LoaderContext::new(CTX))]
         );
     }
 
@@ -3544,40 +2732,228 @@ mod tests {
         assert_eq!(resp.refusal, pb::EpochRefusal::EPOCH_REFUSAL_AHEAD);
     }
 
-    // The configured scheme policy and calendar reach the raw page: a policy that does not
-    // list the item's scheme refuses it, and a calendar whose genesis is one epoch later
-    // selects the previous key epoch (which this committee does not hold).
+    // Each dedup outcome reaches the wire: FIRST, DUPLICATE with the cursor that holds the
+    // fingerprint, IDEMPOTENT — and only a duplicate names a winner.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_configured_scheme_policy_and_calendar_reach_the_raw_page() {
-        let page = || Request::new(honest_page(vec![item("a", 11)]));
-
-        let bic_only = claiming_service(MockDedup::new([]))
-            .with_scheme_policy(SchemePolicy::new(["bic"]).unwrap());
-        let status = bic_only
-            .compute_batch_fingerprint(page())
+    async fn claim_batch_maps_every_dedup_outcome() {
+        let winner = LoaderContext::new([0x77; 32]);
+        let svc = claiming_service(MockDedup::new([
+            ClaimStatus::Claimed,
+            ClaimStatus::Duplicate {
+                winning_ctx: winner,
+            },
+            ClaimStatus::Idempotent,
+        ]));
+        let f = |b| fr_to_be32(&fr_from_be32(&[b; 32]));
+        let resp = svc
+            .claim_batch(Request::new(signed_claim(
+                EPOCH_V1,
+                &[("a", f(0x11)), ("b", f(0x12)), ("c", f(0x13))],
+            )))
             .await
-            .unwrap_err();
-        assert_eq!(status.code(), Code::InvalidArgument);
+            .expect("claim")
+            .into_inner();
+        let statuses: Vec<_> = resp.results.iter().map(|r| r.dedup_status).collect();
+        assert_eq!(
+            statuses,
+            [
+                pb::DedupStatus::DEDUP_STATUS_FIRST,
+                pb::DedupStatus::DEDUP_STATUS_DUPLICATE,
+                pb::DedupStatus::DEDUP_STATUS_IDEMPOTENT,
+            ]
+        );
+        assert!(
+            resp.results[0].winning_context.is_empty(),
+            "first: no winner"
+        );
+        assert_eq!(
+            resp.results[1].winning_context.as_ref(),
+            winner.as_bytes(),
+            "a duplicate echoes the winning cursor"
+        );
+        assert!(resp.results[2].winning_context.is_empty());
+    }
 
-        let dedup = MockDedup::new([ClaimStatus::Claimed]);
-        let claimed = dedup.claimed.clone();
-        let default_calendar = claiming_service(dedup);
-        default_calendar
-            .compute_batch_fingerprint(page())
-            .await
-            .expect("claims");
-        assert_eq!(*claimed.lock().unwrap(), vec![EPOCH_V1]);
+    // An epoch the claim rule does NOT refuse but this committee holds no key for is a failed
+    // evaluation (`KeyUnavailable`): a refusal is the claim rule's verdict alone, never a guess
+    // from a missing key. A node with no applied block answers `UNAVAILABLE` with its typed
+    // detail instead, before any committee round — not the `FAILED_PRECONDITION` a producer
+    // takes as final.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evaluate_without_a_key_or_a_day_fails_as_such() {
+        let good: [u8; 48] = PsoFpV1::compress(&PsoFpV1::h1(b"x")).try_into().unwrap();
+        let page = || Request::new(signed_evaluation(&ENCLAVE_SEED, EPOCH_OLD, &[good]));
 
-        let later_genesis = claiming_service(MockDedup::new([]))
-            .with_calendar(Calendar::production(fp_canonical::EPOCH_LEN_SECS));
-        let status = later_genesis
-            .compute_batch_fingerprint(page())
-            .await
-            .unwrap_err();
+        let svc = claiming_service(MockDedup::new([]));
+        let status = svc.evaluate_blinded(page()).await.unwrap_err();
         assert_eq!(
             status.code(),
             Code::FailedPrecondition,
-            "epoch EPOCH_V1 - 1: no key"
+            "no key, no refusal"
         );
+
+        let cold = claiming_service(MockDedup::new([]).before_the_first_block());
+        let status = cold.evaluate_blinded(page()).await.unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        assert!(
+            String::from_utf8_lossy(status.details()).contains("ConsensusClockUnavailableError"),
+            "the typed detail says why"
+        );
+    }
+
+    // The identity fields and the claim's cursor are REQUIRED and fixed-width. A missing or
+    // mis-sized one is INVALID_ARGUMENT (a shape problem, named), asked of no registry, and
+    // nothing is evaluated or claimed: `MockDedup::new([])` has no scripted outcome.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_blinded_requests_require_well_formed_identity_fields() {
+        let good: [u8; 48] = PsoFpV1::compress(&PsoFpV1::h1(b"x")).try_into().unwrap();
+        let f = fr_to_be32(&fr_from_be32(&[0x11; 32]));
+        let service = || {
+            let registry = registry();
+            let lookups = registry.lookups.clone();
+            let svc =
+                FingerprintService::new(oprf(), MockDedup::new([])).with_enclave_registry(registry);
+            (svc, lookups)
+        };
+
+        type Evaluation = fn(&mut pb::EvaluateBlindedRequest);
+        let evaluations: [(&str, Evaluation); 5] = [
+            ("missing attester", |r| r.attester = Bytes::new()),
+            ("missing enclave_pk", |r| r.enclave_pk = Bytes::new()),
+            ("missing page_sig", |r| r.page_sig = Bytes::new()),
+            ("short attester", |r| {
+                r.attester = Bytes::copy_from_slice(&[0xA7; 19])
+            }),
+            ("long page_sig", |r| {
+                r.page_sig = Bytes::copy_from_slice(&[0; 65])
+            }),
+        ];
+        for (case, mutate) in evaluations {
+            let (svc, lookups) = service();
+            let mut req = signed_evaluation(&ENCLAVE_SEED, EPOCH_V1, &[good]);
+            mutate(&mut req);
+            let status = svc.evaluate_blinded(Request::new(req)).await.unwrap_err();
+            assert_eq!(status.code(), Code::InvalidArgument, "evaluation: {case}");
+            assert_eq!(lookups.load(Ordering::SeqCst), 0, "{case}: no L2 read");
+        }
+
+        type Claim = fn(&mut pb::ClaimBatchRequest);
+        let claims: [(&str, Claim); 6] = [
+            ("missing loader_context", |r| {
+                r.loader_context = Bytes::new()
+            }),
+            ("missing attester", |r| r.attester = Bytes::new()),
+            ("missing enclave_pk", |r| r.enclave_pk = Bytes::new()),
+            ("missing claim_sig", |r| r.claim_sig = Bytes::new()),
+            ("short enclave_pk", |r| {
+                r.enclave_pk = Bytes::copy_from_slice(&[1; 31])
+            }),
+            ("long claim_sig", |r| {
+                r.claim_sig = Bytes::copy_from_slice(&[0; 65])
+            }),
+        ];
+        for (case, mutate) in claims {
+            let (svc, lookups) = service();
+            let mut req = signed_claim(EPOCH_V1, &[("a", f)]);
+            mutate(&mut req);
+            let status = svc.claim_batch(Request::new(req)).await.unwrap_err();
+            assert_eq!(status.code(), Code::InvalidArgument, "claim: {case}");
+            assert_eq!(lookups.load(Ordering::SeqCst), 0, "{case}: no L2 read");
+        }
+    }
+
+    // A correctly signed request is still refused unless the registry vouches for its key, AS
+    // an active deployment, OF the attester the request declares; and a node with no registry
+    // at all (the `NoEnclaves` default) fails closed. Each refusal is the whole point of one of
+    // the checks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_blinded_requests_refuse_an_enclave_the_registry_does_not_vouch_for() {
+        let good: [u8; 48] = PsoFpV1::compress(&PsoFpV1::h1(b"x")).try_into().unwrap();
+        let f = fr_to_be32(&fr_from_be32(&[0x11; 32]));
+        let vouching =
+            || registry().with(&OTHER_SEED, EnclaveStatus::Inactive { attester: ATTESTER });
+        /// `(case, registry, signer, declared attester)`.
+        type Case = (&'static str, Option<StaticRegistry>, [u8; 32], [u8; 20]);
+        let cases: [Case; 4] = [
+            (
+                "unregistered key",
+                Some(StaticRegistry::default()),
+                ENCLAVE_SEED,
+                ATTESTER,
+            ),
+            (
+                "inactive deployment",
+                Some(vouching()),
+                OTHER_SEED,
+                ATTESTER,
+            ),
+            // Self-consistently signed for OTHER_ATTESTER by an enclave of ATTESTER: an enclave
+            // may only ever speak for its own organisation.
+            (
+                "another attester's name",
+                Some(vouching()),
+                ENCLAVE_SEED,
+                OTHER_ATTESTER,
+            ),
+            ("no registry", None, ENCLAVE_SEED, ATTESTER),
+        ];
+        for (case, registry, seed, attester) in cases {
+            let dedup = MockDedup::new([]);
+            let claimed = dedup.claimed.clone();
+            let svc = FingerprintService::new(oprf(), dedup);
+            let svc = match registry {
+                Some(registry) => svc.with_enclave_registry(registry),
+                None => svc,
+            };
+            let status = svc
+                .evaluate_blinded(Request::new(evaluation_by(
+                    &seed,
+                    attester,
+                    EPOCH_V1,
+                    &[good],
+                )))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), Code::PermissionDenied, "evaluation: {case}");
+            let status = svc
+                .claim_batch(Request::new(claim_by(
+                    &seed,
+                    attester,
+                    EPOCH_V1,
+                    &[("a", f)],
+                )))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), Code::PermissionDenied, "claim: {case}");
+            assert!(
+                claimed.lock().unwrap().is_empty(),
+                "{case}: nothing claimed"
+            );
+        }
+    }
+
+    // A registry that cannot answer is UNAVAILABLE — retryable — never PERMISSION_DENIED: the
+    // producer gives up on a denial, and this node's view of L2 being down says nothing about
+    // the request. Nothing is evaluated or claimed either way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_blinded_requests_are_unavailable_while_the_registry_is() {
+        let good: [u8; 48] = PsoFpV1::compress(&PsoFpV1::h1(b"x")).try_into().unwrap();
+        let f = fr_to_be32(&fr_from_be32(&[0x11; 32]));
+        let svc = FingerprintService::new(oprf(), MockDedup::new([]))
+            .with_enclave_registry(StaticRegistry::down());
+        let status = svc
+            .evaluate_blinded(Request::new(signed_evaluation(
+                &ENCLAVE_SEED,
+                EPOCH_V1,
+                &[good],
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        let status = svc
+            .claim_batch(Request::new(signed_claim(EPOCH_V1, &[("a", f)])))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
     }
 }

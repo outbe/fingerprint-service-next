@@ -1,8 +1,9 @@
 //! 5-node throughput + fault-tolerance load test — the "100 batches × 1000 tx / sec" goal.
 //!
 //! Spawns N=5 real `node-full` OS processes, boots the distributed DKG, then drives
-//! concurrent **full compute+dedup** batch claims (each request = `BATCH` unique tx →
-//! distributed OPRF `F` + a dedup `ClaimBatch` finalized by the dedup Simplex) and
+//! concurrent **full evaluate+dedup** batch claims (each batch = `BATCH` unique tx, blinded
+//! by the client → one distributed `EvaluateBlinded` round → unblinded `F`s → one dedup
+//! `ClaimBatch` finalized by the dedup Simplex) and
 //! measures sustained throughput. Then it **kills 1 node** — the maximum a 5-node
 //! `N3f1` committee tolerates (4 live = the quorum/`t`) — and verifies the service keeps
 //! serving, measuring the post-fault rate.
@@ -36,10 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pilota::{Bytes, FastStr};
-
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
 use common::ClusterOpts;
 
@@ -80,34 +78,50 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// tx per `ComputeBatchFingerprint` call — env-tunable via `FP_TP_BATCH` (default 1000). Each
-/// batch is ONE OPRF round + ONE consensus claim, so smaller batches amortize those fixed
+/// tx per batch — env-tunable via `FP_TP_BATCH` (default 1000). Each batch is ONE
+/// `EvaluateBlinded` round + ONE consensus claim, so smaller batches amortize those fixed
 /// per-round costs over fewer tx (lower tx/s); larger batches amortize over more.
 fn batch() -> u64 {
     env_u64("FP_TP_BATCH", 1_000)
 }
 
-fn tx_data_v2(units: u64, settle: u64) -> pbv2::TransactionFingerprintData {
-    common::tx_data_v2(units, 0, settle)
-}
-
-/// A `batch()`-item request of unique tx (units `base..base+batch()`) claimed under `ctx`
-/// (v2 dedup path).
-fn batch_req(base: u64, settle: u64, ctx: [u8; 32]) -> pbv2::ComputeBatchFingerprintRequest {
-    let transaction_batch = (0..batch())
-        .map(|j| pbv2::compute_batch_fingerprint_request::Item {
-            item_id: FastStr::new(format!("{}", base + j)),
-            transaction_data: Some(tx_data_v2(base + j, settle)),
+/// Fingerprint `batch()` unique tx (units `base..base+batch()`) through the blinded path — one
+/// `EvaluateBlinded` round, since they share a settlement instant and so a key epoch — and
+/// claim them under `ctx` in one `ClaimBatch`: the number of items claimed.
+async fn claim_batch(
+    c: &common::Client,
+    base: u64,
+    settle: u64,
+    ctx: [u8; 32],
+) -> Result<u64, String> {
+    let txs: Vec<_> = (0..batch())
+        .map(|j| fp_client::Transaction {
+            bank_identifier: "dbc:GB:NWBK",
+            currency: 826,
+            units: base + j,
+            atto: 0,
+            direction: fp_canonical::Direction::Debit,
+            settlement_secs: settle,
         })
         .collect();
-    pbv2::ComputeBatchFingerprintRequest {
-        transaction_batch,
-        loader_context: Bytes::copy_from_slice(&ctx),
-        page_sig: Bytes::new(),
-        attester: Bytes::new(),
-        enclave_pk: Bytes::new(),
-        _unknown_fields: Default::default(),
-    }
+    let answers = c
+        .blinded
+        .fingerprint_transactions(&c.calendar, &txs)
+        .await
+        .map_err(|e| e.to_string())?;
+    let epoch = answers[0].0;
+    let ids: Vec<String> = (0..batch()).map(|j| format!("{}", base + j)).collect();
+    let items = ids
+        .iter()
+        .zip(&answers)
+        .map(|(id, (_, f))| f.map(|f| (id.as_str(), f)).map_err(|r| format!("{r:?}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let resp = c
+        .blinded
+        .claim(ctx, epoch, &items)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(resp.results.len() as u64)
 }
 
 /// A single blinded-path fingerprint, surfacing the failure reason (so a boot that
@@ -122,38 +136,21 @@ async fn probe(c: &common::Client, settle: u64) -> Result<usize, String> {
 
 /// One claim of a single tx under `ctx` → its dedup status (for the correctness check).
 async fn claim_one(
-    c: &FingerprintServiceClientV2,
+    c: &common::Client,
     units: u64,
     settle: u64,
     ctx: [u8; 32],
 ) -> Option<pbv2::DedupStatus> {
-    let resp = tokio::time::timeout(
-        Duration::from_secs(30),
-        c.compute_batch_fingerprint(batch_req_one(units, settle, ctx)),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    Some(resp.into_inner().results.into_iter().next()?.dedup_status)
-}
-
-fn batch_req_one(units: u64, settle: u64, ctx: [u8; 32]) -> pbv2::ComputeBatchFingerprintRequest {
-    pbv2::ComputeBatchFingerprintRequest {
-        transaction_batch: vec![pbv2::compute_batch_fingerprint_request::Item {
-            item_id: FastStr::new(format!("{units}")),
-            transaction_data: Some(tx_data_v2(units, settle)),
-        }],
-        loader_context: Bytes::copy_from_slice(&ctx),
-        page_sig: Bytes::new(),
-        attester: Bytes::new(),
-        enclave_pk: Bytes::new(),
-        _unknown_fields: Default::default(),
-    }
+    let claimed = tokio::time::timeout(Duration::from_secs(30), c.claim(units, 0, settle, ctx))
+        .await
+        .ok()?
+        .ok()?;
+    Some(claimed.status)
 }
 
 /// Shared load state across the worker pool.
 struct Load {
-    clients: Vec<FingerprintServiceClientV2>,
+    clients: Vec<common::Client>,
     dead: Vec<AtomicBool>,
     settle: u64, // the settlement every generated tx carries (the cluster's genesis → epoch 0)
     units: AtomicU64, // global unique-tx cursor (every tx is a fresh FIRST claim)
@@ -189,15 +186,13 @@ async fn run_phase(load: Arc<Load>, concurrency: u64, secs: u64) -> (u64, u64, D
                     }
                 }
                 let base = load.units.fetch_add(batch(), Ordering::Relaxed);
-                let req = batch_req(base, load.settle, ctx);
                 match tokio::time::timeout(
                     Duration::from_secs(30),
-                    load.clients[node].compute_batch_fingerprint(req),
+                    claim_batch(&load.clients[node], base, load.settle, ctx),
                 )
                 .await
                 {
-                    Ok(Ok(resp)) => {
-                        let n = resp.into_inner().results.len() as u64;
+                    Ok(Ok(n)) => {
                         load.claimed.fetch_add(n, Ordering::Relaxed);
                     }
                     _ => {
@@ -280,7 +275,7 @@ async fn throughput_100_batches_1000_tx_kill_one_of_five() {
     const CANARY: u64 = 42;
     const CTX_A: [u8; 32] = [0xA1; 32];
     const CTX_B: [u8; 32] = [0xB2; 32];
-    let canary = claim_one(&opts.client_v2(0), CANARY, genesis, CTX_A).await;
+    let canary = claim_one(&opts.client(0), CANARY, genesis, CTX_A).await;
     assert!(
         matches!(
             canary,
@@ -292,7 +287,7 @@ async fn throughput_100_batches_1000_tx_kill_one_of_five() {
     );
 
     let load = Arc::new(Load {
-        clients: (0..N).map(|i| opts.client_v2(i)).collect(),
+        clients: (0..N).map(|i| opts.client(i)).collect(),
         dead: (0..N).map(|_| AtomicBool::new(false)).collect(),
         settle: genesis,
         units: AtomicU64::new(1_000_000),
@@ -301,7 +296,7 @@ async fn throughput_100_batches_1000_tx_kill_one_of_five() {
     });
 
     // Phase 1 — all 5 nodes live: measure peak sustained throughput.
-    eprintln!("[phase1] driving full compute+dedup load, {concurrency} workers, {phase_secs}s, all {N} nodes…");
+    eprintln!("[phase1] driving full evaluate+dedup load, {concurrency} workers, {phase_secs}s, all {N} nodes…");
     let (tx1, err1, el1) = run_phase(load.clone(), concurrency, phase_secs).await;
     let rate1 = report("phase1 (5/5 live)", tx1, err1, el1);
     assert!(tx1 > 0, "no claims finalized with all {N} nodes up");

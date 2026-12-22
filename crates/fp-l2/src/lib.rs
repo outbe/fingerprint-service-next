@@ -1,7 +1,7 @@
 //! **The L2 read**: the enclave deployments behind [`fp_grpc::EnclaveRegistry`], looked up in
 //! the co-located PSO L2 node's finalized `EnclaveRegistry` contract over JSON-RPC.
 //!
-//! Every claim page and seal names the enclave key that signed it. This crate answers "is that
+//! Every evaluate page, claim and seal names the enclave key that signed it. This crate answers "is that
 //! key an active deployment, and of which attester?" by reading L2 — the only place the answer
 //! exists, because L2 is what verified the enclave's SEV-SNP report when the deployment was
 //! registered, and what keeps the deployment's status, its attester's standing, the

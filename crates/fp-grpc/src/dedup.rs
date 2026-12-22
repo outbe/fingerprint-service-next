@@ -51,8 +51,8 @@ pub enum DedupBackendError {
     Failed(String),
     /// The claim rule refused the whole claim into `fs_epoch` on the applying block's day —
     /// the epoch is past its retention, or ahead of the network's clock. Deterministic on every
-    /// node, like [`Self::Failed`], but typed: it is a fact about the page's records in that
-    /// epoch, which `ComputeBatchFingerprint` reports per record, not a failed request.
+    /// node, like [`Self::Failed`], but typed: it is a fact about the claim's records in that
+    /// epoch, which `ClaimBatch` reports as the request's refusal, not a failed request.
     #[error("claim into fs_epoch {fs_epoch} refused: {refusal:?}")]
     ClaimRefused {
         /// The refused epoch.

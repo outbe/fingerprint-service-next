@@ -25,10 +25,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pilota::{Bytes, FastStr};
-
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
 use common::ClusterOpts;
 
@@ -140,10 +137,6 @@ impl Scratch {
 
 // ----- gRPC helpers (the same shapes `multiprocess.rs` uses) -----
 
-fn fp_data_v2(units: u64, settle: u64) -> pbv2::TransactionFingerprintData {
-    common::tx_data_v2(units, 340_000_000_000_000_000, settle)
-}
-
 /// One blinded-path fingerprint of a tx settled at `settle`; `None` if the node is not
 /// answering yet.
 async fn try_fp(client: &common::Client, units: u64, settle: u64) -> Option<Vec<u8>> {
@@ -169,37 +162,22 @@ async fn fp_until(opts: &ClusterOpts, i: usize, units: u64, secs: u64, label: &s
     panic!("{label}: node {i} never answered a compute within {secs}s");
 }
 
-/// Compute + claim a one-item batch under `ctx` (the v2 dedup path).
+/// Fingerprint + claim a one-item batch under `ctx` through the blinded path: `(F,
+/// dedup_status, winning_context)`.
 async fn try_claim(
-    client: &FingerprintServiceClientV2,
+    client: &common::Client,
     units: u64,
     settle: u64,
     ctx: [u8; 32],
 ) -> Option<(Vec<u8>, pbv2::DedupStatus, Vec<u8>)> {
-    let req = pbv2::ComputeBatchFingerprintRequest {
-        transaction_batch: vec![pbv2::compute_batch_fingerprint_request::Item {
-            item_id: FastStr::new("x"),
-            transaction_data: Some(fp_data_v2(units, settle)),
-        }],
-        loader_context: Bytes::copy_from_slice(&ctx),
-        page_sig: Bytes::new(),
-        attester: Bytes::new(),
-        enclave_pk: Bytes::new(),
-        _unknown_fields: Default::default(),
-    };
-    let resp = tokio::time::timeout(
+    let c = tokio::time::timeout(
         Duration::from_secs(25),
-        client.compute_batch_fingerprint(req),
+        client.claim(units, 340_000_000_000_000_000, settle, ctx),
     )
     .await
     .ok()?
     .ok()?;
-    let item = resp.into_inner().results.into_iter().next()?;
-    Some((
-        item.fingerprint?.fingerprint.to_vec(),
-        item.dedup_status,
-        item.winning_context.to_vec(),
-    ))
+    Some((c.f, c.status, c.winner))
 }
 
 async fn claim_until(
@@ -209,7 +187,7 @@ async fn claim_until(
     ctx: [u8; 32],
     label: &str,
 ) -> (Vec<u8>, pbv2::DedupStatus, Vec<u8>) {
-    let client = opts.client_v2(i);
+    let client = opts.client(i);
     for _ in 0..40 {
         if let Some(r) = try_claim(&client, units, opts.genesis_secs, ctx).await {
             return r;

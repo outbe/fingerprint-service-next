@@ -56,7 +56,6 @@ mesh      { listen, private_key_file, committee_peers, ... }    # MESH mode (mul
 node      { seed, size, base_port }                             # SEED mode (devnet, one box)
 committee { combine_timeout_ms, ... }
 dedup     { enabled, genesis_secs, block_interval_secs, ... }   # genesis_secs: EVERY node (epochs count from it)
-fingerprint { financial_institution_id_schemes = ["dbc", "aba"] }
 grpc      { listen = "0.0.0.0:PORT" }
 metrics   { listen = "127.0.0.1:PORT" }                         # optional: Prometheus GET /metrics, unauthenticated
 log       { level = "info" }
@@ -68,11 +67,9 @@ next to a `mesh { }` block is a hard load error naming the key, not a silently i
 A config that half-derives and half-declares its identities is precisely how a committee ends up
 in two mutually-unauthenticated halves whose only symptom is a `debug!` log.
 
-`fingerprint.financial_institution_id_schemes` is the set of `{scheme}:{value}` identifier schemes the
-node accepts as fingerprintable (default `dbc` + `aba`); anything else is rejected as
-`INVALID_ARGUMENT` (the exception path), and an empty or malformed list fails at startup. It must be
-identical on every host in **both** modes — it gates what enters `canonical(tx)`, so a mismatch silently
-splits one institution across dedup buckets instead of failing loudly.
+There is no `fingerprint { }` section: the node never sees a transaction or its bank identifier
+(clients build and blind the preimage), so it keeps no accepted-scheme set, and a config that still
+carries the section fails to load. Remove it when upgrading.
 
 ### Seed mode — a single-box devnet, and the default
 

@@ -68,10 +68,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use pilota::{Bytes, FastStr};
-
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
-use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::FingerprintServiceClient as FingerprintServiceClientV2;
 
 use fp_bin::config::Config;
 use fp_bin::mesh::{resolve, MeshProfile, P2pPolicy};
@@ -174,41 +171,26 @@ async fn fp_until(
     }
 }
 
-/// Compute + claim a one-item batch under `ctx` (v2 dedup path).
+/// Fingerprint + claim a one-item batch under `ctx` through the blinded path: `(F,
+/// dedup_status, winning_context)`.
 async fn try_claim(
-    client: &FingerprintServiceClientV2,
+    client: &common::Client,
     units: u64,
     settle: u64,
     ctx: [u8; 32],
 ) -> Option<(Vec<u8>, pbv2::DedupStatus, Vec<u8>)> {
-    let req = pbv2::ComputeBatchFingerprintRequest {
-        transaction_batch: vec![pbv2::compute_batch_fingerprint_request::Item {
-            item_id: FastStr::new("x"),
-            transaction_data: Some(common::tx_data_v2(units, 340_000_000_000_000_000, settle)),
-        }],
-        loader_context: Bytes::copy_from_slice(&ctx),
-        page_sig: Bytes::new(),
-        attester: Bytes::new(),
-        enclave_pk: Bytes::new(),
-        _unknown_fields: Default::default(),
-    };
-    let resp = tokio::time::timeout(
+    let c = tokio::time::timeout(
         Duration::from_secs(25),
-        client.compute_batch_fingerprint(req),
+        client.claim(units, 340_000_000_000_000_000, settle, ctx),
     )
     .await
     .ok()?
     .ok()?;
-    let item = resp.into_inner().results.into_iter().next()?;
-    Some((
-        item.fingerprint?.fingerprint.to_vec(),
-        item.dedup_status,
-        item.winning_context.to_vec(),
-    ))
+    Some((c.f, c.status, c.winner))
 }
 
 async fn claim_until(
-    client: &FingerprintServiceClientV2,
+    client: &common::Client,
     units: u64,
     settle: u64,
     ctx: [u8; 32],
@@ -358,8 +340,7 @@ async fn the_production_handshake_profile_converges_on_shared_loopback() {
     // log, i.e. the whole clique authenticated despite the per-IP handshake quota.
     let ctx_a = [0xAA_u8; 32];
     let ctx_b = [0xBB_u8; 32];
-    let (f_a, status_a, _) =
-        claim_until(&opts.client_v2(0), 12, genesis, ctx_a, "first@node0").await;
+    let (f_a, status_a, _) = claim_until(&opts.client(0), 12, genesis, ctx_a, "first@node0").await;
     assert!(
         matches!(
             status_a,
@@ -368,7 +349,7 @@ async fn the_production_handshake_profile_converges_on_shared_loopback() {
         "ctx_a must hold F, got {status_a:?}"
     );
     let (f_b, status_b, winner) =
-        claim_until(&opts.client_v2(1), 12, genesis, ctx_b, "duplicate@node1").await;
+        claim_until(&opts.client(1), 12, genesis, ctx_b, "duplicate@node1").await;
     assert_eq!(f_a, f_b, "same tx yields the same F on every node");
     assert_eq!(
         status_b,

@@ -1,6 +1,6 @@
 //! Shared scaffolding for the multi-process e2e tests (`multiprocess.rs`, `throughput.rs`):
-//! spawn a cluster of `node-full` OS processes from per-node HOCON configs, kill it on drop, and build gRPC clients /
-//! transaction payloads against it. Each test states its own numbers via [`ClusterOpts`];
+//! spawn a cluster of `node-full` OS processes from per-node HOCON configs, kill it on drop, and build gRPC clients
+//! that fingerprint and claim through the blinded path against it. Each test states its own numbers via [`ClusterOpts`];
 //! nothing here decides ports, sizes, or timeouts.
 
 // `mod common;` compiles this file separately into EVERY test binary, so anything one of them
@@ -14,9 +14,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use pilota::FastStr;
-
-use fp_grpc::net::pso::transaction_fingerprinting::common::v1 as pbc;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
 use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::{
     FingerprintServiceClient as FingerprintServiceClientV2,
@@ -42,43 +39,6 @@ pub const E2E_ATTESTER: [u8; 20] = [0xA7; 20];
 /// The Ed25519 public key of [`E2E_ENCLAVE_SEED`].
 pub fn e2e_enclave_pk() -> [u8; 32] {
     fp_core::enclave::enclave_public_key(&E2E_ENCLAVE_SEED)
-}
-
-/// A v2 claim page over `items` under `ctx`, signed by `seed`'s enclave for `attester` — the
-/// producer's side of the page contract, built from the items' own wire values.
-pub fn signed_page(
-    seed: &[u8; 32],
-    attester: [u8; 20],
-    ctx: [u8; 32],
-    items: Vec<pbv2::compute_batch_fingerprint_request::Item>,
-) -> pbv2::ComputeBatchFingerprintRequest {
-    let page = items.iter().map(|item| {
-        let data = item
-            .transaction_data
-            .as_ref()
-            .expect("e2e items carry data");
-        let amount = data.amount.as_ref().expect("e2e items carry an amount");
-        fp_core::PageItem {
-            item_id: item.item_id.as_ref(),
-            bank_identifier: data.bank_identifier.as_ref(),
-            currency: amount.currency.inner() as u32,
-            units: amount.units,
-            atto: amount.atto,
-            settlement_date: data.settlement_date,
-            direction: data.direction.inner() as u8,
-        }
-    });
-    let message = fp_core::claim_page_message(&attester, &ctx, page);
-    pbv2::ComputeBatchFingerprintRequest {
-        transaction_batch: items,
-        loader_context: pilota::Bytes::copy_from_slice(&ctx),
-        page_sig: pilota::Bytes::copy_from_slice(&fp_core::enclave::sign_as_enclave(
-            seed, &message,
-        )),
-        attester: pilota::Bytes::copy_from_slice(&attester),
-        enclave_pk: pilota::Bytes::copy_from_slice(&fp_core::enclave::enclave_public_key(seed)),
-        _unknown_fields: Default::default(),
-    }
 }
 
 /// A stand-in for the co-located L2 node's JSON-RPC port: answers
@@ -442,7 +402,8 @@ impl ClusterOpts {
         }
     }
 
-    /// v2 (dedup + seal) gRPC client for node `i`.
+    /// The raw v2 gRPC client for node `i` — for the seal and its reads; claims go through
+    /// [`Self::client`].
     pub fn client_v2(&self, i: usize) -> FingerprintServiceClientV2 {
         let addr: SocketAddr = ([127, 0, 0, 1], self.grpc_base + i as u16).into();
         FingerprintServiceClientBuilderV2::new(self.client_name)
@@ -778,7 +739,6 @@ pub fn spawn_mesh_cluster_with(dir: &Path, opts: &ClusterOpts, mesh: &MeshOpts) 
                  {cluster_block}}}\n\
                  committee {{ combine_timeout_ms = {} }}\n\
                  dedup {{ {dedup} }}\n\
-                 fingerprint {{ financial_institution_id_schemes = [\"dbc\", \"aba\"] }}\n\
                  {enclave_source}\
                  grpc {{ listen = \"127.0.0.1:{}\" }}\n\
                  {metrics}\
@@ -843,26 +803,70 @@ impl Client {
             Err(status) => Err(format!("rpc error: {status}")),
         }
     }
-}
 
-/// The canonical test transaction (a GBP debit at `dbc:GB:NWBK`) in the v2 message shape,
-/// parameterized on the fields the tests vary — used by the raw claim path.
-pub fn tx_data_v2(
-    units: u64,
-    atto: u64,
-    settlement_date: u64,
-) -> fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::TransactionFingerprintData {
-    use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2 as pbv2;
-    pbv2::TransactionFingerprintData {
-        bank_identifier: FastStr::new("dbc:GB:NWBK"),
-        amount: Some(pbc::Money {
-            currency: pbc::Currency::CURRENCY_GBP,
+    /// Fingerprint the canonical test transaction through the blinded path and claim it under
+    /// `ctx` as item `"x"` (`ClaimBatch`, signed as the e2e enclave), in the key epoch its
+    /// settlement instant selects.
+    pub async fn claim(
+        &self,
+        units: u64,
+        atto: u64,
+        settlement_date: u64,
+        ctx: [u8; 32],
+    ) -> Result<Claimed, ClaimFailure> {
+        let tx = fp_client::Transaction {
+            bank_identifier: "dbc:GB:NWBK",
+            currency: 826,
             units,
             atto,
-            _unknown_fields: Default::default(),
-        }),
-        settlement_date,
-        direction: pbv2::Direction::DIRECTION_DEBIT,
-        _unknown_fields: Default::default(),
+            direction: fp_canonical::Direction::Debit,
+            settlement_secs: settlement_date,
+        };
+        let answers = self
+            .blinded
+            .fingerprint_transactions(&self.calendar, &[tx])
+            .await
+            .map_err(|e| ClaimFailure::Rpc(Box::new(e)))?;
+        let (epoch, f) = match answers[0] {
+            (epoch, Ok(f)) => (epoch, f),
+            (epoch, Err(refusal)) => return Err(ClaimFailure::Refused(epoch, refusal)),
+        };
+        let resp = self
+            .blinded
+            .claim(ctx, epoch, &[("x", f)])
+            .await
+            .map_err(|e| ClaimFailure::Rpc(Box::new(e)))?;
+        if resp.refusal != pbv2::EpochRefusal::EPOCH_REFUSAL_UNSPECIFIED {
+            return Err(ClaimFailure::Refused(epoch, resp.refusal));
+        }
+        let item = resp
+            .results
+            .into_iter()
+            .next()
+            .ok_or(ClaimFailure::Refused(epoch, resp.refusal))?;
+        Ok(Claimed {
+            f: f.to_vec(),
+            status: item.dedup_status,
+            winner: item.winning_context.to_vec(),
+            epoch,
+        })
     }
+}
+
+/// One claimed item: its fingerprint, the dedup outcome, the cursor that holds it when a
+/// duplicate (empty otherwise), and the key epoch — the `(ctx, fs_epoch)` pool it landed in.
+#[derive(Debug, Clone)]
+pub struct Claimed {
+    pub f: Vec<u8>,
+    pub status: pbv2::DedupStatus,
+    pub winner: Vec<u8>,
+    pub epoch: u32,
+}
+
+/// Why [`Client::claim`] claimed nothing: an RPC failed (either call), or the service refused
+/// the transaction's key epoch.
+#[derive(Debug)]
+pub enum ClaimFailure {
+    Rpc(Box<volo_grpc::Status>),
+    Refused(u32, pbv2::EpochRefusal),
 }
