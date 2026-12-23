@@ -52,7 +52,7 @@ const LEAF_DOMAIN: &[u8] = b"outbe-fs-snapshot-leaf-v1";
 const EMPTY_DOMAIN: &[u8] = b"outbe-fs-snapshot-empty-v1";
 const SNAPSHOT_SIG_DOMAIN: &[u8] = b"outbe.fs.snapshot.v1";
 
-/// Maximum Merkle proof depth accepted by `IFsSnapshot.verifyInclusion`.
+/// Maximum Merkle proof depth accepted by `IFsSnapshot.fsCheckpointLeafIncluded`.
 pub const MAX_MERKLE_PROOF_SIBLINGS: usize = 64;
 
 /// Identifier of an accepted context/leaf inside the windowed dedup index `HM[F] => ID`.
@@ -147,14 +147,14 @@ impl SnapshotLeaf {
     }
 }
 
-/// A 10-minute checkpoint header `CP_k`.
+/// A 10-minute checkpoint header `CP_k` encoded as Solidity `IFsSnapshot.FsCheckpoint`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Checkpoint {
-    /// Monotonic checkpoint sequence number (starts at 1; 0 is the empty genesis sentinel).
+    /// Solidity `sequence`. Starts at 1, with 0 reserved for the empty genesis sentinel.
     pub cp_seq: u64,
-    /// Hash of the immediately preceding checkpoint (`[0; 32]` for `cp_seq == 1`).
+    /// Solidity `parentHash`, the preceding checkpoint hash (`[0; 32]` for `cp_seq == 1`).
     pub prev_cp_hash: [u8; 32],
-    /// Merkle root of the 10-minute window `MT_k`.
+    /// Solidity `windowRoot`, the Merkle root of the 10-minute window `MT_k`.
     pub window_mt_root: [u8; 32],
     /// Consensus timestamp (Unix seconds) at window close.
     pub timestamp: u64,
@@ -164,7 +164,7 @@ impl Checkpoint {
     /// Canonical Keccak-256 hash matching `outbe-chain-reforge`'s `IFsSnapshot`:
     ///
     /// ```text
-    /// keccak256(abi.encode(uint64(cpSeq), bytes32(prevCpHash), bytes32(windowMtRoot), uint64(timestamp)))
+    /// keccak256(abi.encode(uint64(sequence), bytes32(parentHash), bytes32(windowRoot), uint64(timestamp)))
     /// ```
     pub fn hash(&self) -> [u8; 32] {
         let mut abi_buf = [0u8; 128];
@@ -176,8 +176,8 @@ impl Checkpoint {
     }
 }
 
-/// Compute the 32-byte committee signing digest for `IFsSnapshot.submitCheckpoints`
-/// (exact match with `outbe-chain-reforge` commit `92c8199`):
+/// Compute the 32-byte committee signing digest for `IFsSnapshot.submitFsCheckpoints`
+/// (exact match with `outbe-chain-reforge` commit `41a9c564`):
 ///
 /// ```text
 /// keccak256(abi.encode(
@@ -205,10 +205,10 @@ pub fn checkpoint_signing_digest(
 }
 
 /// One committee member's Ed25519 signature over [`checkpoint_signing_digest`]
-/// matching `IFsSnapshot.CommitteeSignature`.
+/// matching `IFsSnapshot.FsCommitteeSignature`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitteeSignature {
-    /// Raw 32-byte Ed25519 public key (sorted ascending in `submitCheckpoints`).
+    /// Raw 32-byte Ed25519 public key (sorted ascending in `submitFsCheckpoints`).
     pub public_key: [u8; 32],
     /// Raw 64-byte Ed25519 signature.
     pub signature: [u8; 64],
@@ -333,7 +333,7 @@ pub enum RollbackError {
     LocalBehindOutbe {
         /// Node's latest local checkpoint sequence.
         local_seq: u64,
-        /// Outbe `FsSnapshot.latestCheckpoint()` sequence.
+        /// Outbe `FsSnapshot.lastFsCheckpoint()` sequence.
         outbe_seq: u64,
     },
     /// Outbe's checkpoint hash disagrees with this node's local checkpoint hash (shadow-fork).
@@ -352,7 +352,7 @@ pub enum RollbackError {
     },
 }
 
-/// Leaf hash for `IFsSnapshot.verifyInclusion`: `keccak256(0x00 || leaf32)`.
+/// Leaf hash for `IFsSnapshot.fsCheckpointLeafIncluded`: `keccak256(0x00 || leaf32)`.
 fn hash_merkle_leaf(leaf: &[u8; 32]) -> [u8; 32] {
     let mut buf = [0u8; 33];
     buf[0] = 0x00;
@@ -360,7 +360,7 @@ fn hash_merkle_leaf(leaf: &[u8; 32]) -> [u8; 32] {
     Keccak256::digest(buf).into()
 }
 
-/// Internal node hash for `IFsSnapshot.verifyInclusion`: `keccak256(0x01 || left32 || right32)`.
+/// Internal node hash for `IFsSnapshot.fsCheckpointLeafIncluded`: `keccak256(0x01 || left32 || right32)`.
 fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let mut buf = [0u8; 65];
     buf[0] = 0x01;
@@ -394,7 +394,7 @@ pub fn compute_merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
 }
 
 /// Build a bottom-up Merkle inclusion proof for `leaf_index` in `leaves`, matching
-/// `IFsSnapshot.verifyInclusion`.
+/// `IFsSnapshot.fsCheckpointLeafIncluded`.
 pub fn build_merkle_proof(
     cp_seq: u64,
     leaves: &[[u8; 32]],
@@ -441,7 +441,7 @@ pub fn build_merkle_proof(
     })
 }
 
-/// Verify a [`MerkleProof`] against its claimed `root` using `IFsSnapshot.verifyInclusion` rules:
+/// Verify a [`MerkleProof`] against its claimed `root` using `IFsSnapshot.fsCheckpointLeafIncluded` rules:
 /// `acc = keccak256(0x00 || leaf)`, then for each sibling `keccak256(0x01 || left || right)`.
 pub fn verify_merkle_proof(proof: &MerkleProof) -> bool {
     if proof.leaf_count == 0
@@ -706,7 +706,7 @@ impl SnapshotStore {
             .collect()
     }
 
-    /// Anti-rollback self-check against Outbe `FsSnapshot.latestCheckpoint()`.
+    /// Anti-rollback self-check against Outbe `FsSnapshot.lastFsCheckpoint()`.
     ///
     /// Verifies that:
     /// 1. Outbe is not ahead of this node's local finalized checkpoint history (`LocalBehindOutbe`), and

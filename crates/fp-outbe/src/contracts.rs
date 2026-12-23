@@ -4,7 +4,7 @@
 //!   `(platform, measurement, binary_hash)`, with TTL caching and an optional `releases.json` fallback.
 //! - `IFsCommitteeRegistry` (`0x...EE18`) provides active FS node public keys (`fs_node_pk`)
 //!   used by TLS 1.3 server verification and committee checks.
-//! - `IFsSnapshot` (`0x...EE19`) provides `(last_cp_seq, last_cp_hash)` for the anti-rollback self-check.
+//! - `IFsSnapshot` (`0x...EE19`) provides `(sequence, checkpoint_hash)` for the anti-rollback self-check.
 //!
 //! The client also verifies finalized Outbe blocks for SNP challenges.
 
@@ -21,7 +21,7 @@ use fp_grpc::RegistryUnavailable;
 
 use crate::abi;
 use crate::outbe_abi;
-use crate::releases::{BinaryStatus, ReleaseAllowlist, TeePlatform};
+use crate::releases::{BinaryHashStatus, ReleaseAllowlist, TeePlatform};
 use crate::rpc::{JsonRpcClient, OutbeBlockHeader};
 use crate::OutbeError;
 
@@ -76,21 +76,21 @@ impl OutbeOptions {
     }
 }
 
-/// Latest checkpoint state recorded on Outbe in `FsSnapshot.lastCheckpoint()`.
+/// Latest checkpoint state recorded on Outbe in `FsSnapshot.lastFsCheckpoint()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutbeCheckpointHead {
     /// Last finalized checkpoint sequence number recorded on Outbe.
-    pub last_cp_seq: u64,
+    pub sequence: u64,
     /// Last finalized checkpoint hash recorded on Outbe.
-    pub last_cp_hash: [u8; 32],
+    pub checkpoint_hash: [u8; 32],
     /// Unix timestamp (seconds) of the last finalized checkpoint recorded on Outbe.
     pub timestamp: u64,
 }
 
 /// Cached entry for a `(measurement, binary_hash)` query.
 #[derive(Debug, Clone, Copy)]
-struct CachedBinaryStatus {
-    status: BinaryStatus,
+struct CachedBinaryHashStatus {
+    status: BinaryHashStatus,
     fetched_at: Instant,
 }
 
@@ -102,7 +102,7 @@ struct CachedCommittee {
     fetched_at: Instant,
 }
 
-type BinaryCacheMap = HashMap<([u8; 48], [u8; 32]), CachedBinaryStatus>;
+type BinaryCacheMap = HashMap<([u8; 48], [u8; 32]), CachedBinaryHashStatus>;
 
 /// Unified Outbe contracts client for `EnclaveRegistry`, `FsCommitteeRegistry`, `FsSnapshot`,
 /// and finalized block challenge verification.
@@ -203,13 +203,13 @@ impl OutbeContractsClient {
         Ok(header)
     }
 
-    /// Query `IEnclaveRegistry.getBinaryStatus(Platform.Snp, measurement, binary_hash)`
+    /// Query `IEnclaveRegistry.binaryHashStatus(Platform.Snp, measurement, binary_hash)`
     /// with TTL caching and stale-while-error fallback bounded by `max_stale`.
     pub async fn get_binary_status(
         &self,
         measurement: &[u8; 48],
         binary_hash: &[u8; 32],
-    ) -> Result<BinaryStatus, OutbeError> {
+    ) -> Result<BinaryHashStatus, OutbeError> {
         let key = (*measurement, *binary_hash);
         let cached = self
             .binary_cache
@@ -227,13 +227,13 @@ impl OutbeContractsClient {
             .await
         {
             Ok(status) => {
-                if status != BinaryStatus::Unknown {
+                if status != BinaryHashStatus::Unknown {
                     self.binary_cache
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .insert(
                             key,
-                            CachedBinaryStatus {
+                            CachedBinaryHashStatus {
                                 status,
                                 fetched_at: Instant::now(),
                             },
@@ -256,16 +256,16 @@ impl OutbeContractsClient {
         }
     }
 
-    /// Query `IEnclaveRegistry.isBinaryAllowed(Platform.Snp, measurement, binary_hash)` via cached status.
+    /// Determine whether the binary is allowed using the cached `binaryHashStatus` lookup.
     pub async fn is_binary_allowed(
         &self,
         measurement: &[u8; 48],
         binary_hash: &[u8; 32],
     ) -> Result<bool, OutbeError> {
-        Ok(self.get_binary_status(measurement, binary_hash).await? == BinaryStatus::Allowed)
+        Ok(self.get_binary_status(measurement, binary_hash).await? == BinaryHashStatus::Allowed)
     }
 
-    /// Direct uncached `eth_call` to `IEnclaveRegistry.isBinaryAllowed(Platform.Snp, measurement, binary_hash)`.
+    /// Direct uncached `eth_call` to `IEnclaveRegistry.binaryHashAllowed(Platform.Snp, measurement, binary_hash)`.
     pub async fn is_binary_allowed_direct(
         &self,
         measurement: &[u8; 48],
@@ -273,7 +273,7 @@ impl OutbeContractsClient {
     ) -> Result<bool, OutbeError> {
         let height = self.rpc.finalized_height().await?;
         let calldata = outbe_abi::encode_platform_measurement_binary(
-            outbe_abi::sel_is_binary_allowed(),
+            outbe_abi::sel_binary_hash_allowed(),
             TeePlatform::Snp,
             measurement,
             binary_hash,
@@ -282,17 +282,17 @@ impl OutbeContractsClient {
             .rpc
             .eth_call(&self.enclave_registry, &calldata, height)
             .await?;
-        abi::decode_bool(&data, "EnclaveRegistry.isBinaryAllowed")
+        abi::decode_bool(&data, "EnclaveRegistry.binaryHashAllowed")
     }
 
     async fn read_binary_status_outbe(
         &self,
         measurement: &[u8; 48],
         binary_hash: &[u8; 32],
-    ) -> Result<BinaryStatus, OutbeError> {
+    ) -> Result<BinaryHashStatus, OutbeError> {
         let height = self.rpc.finalized_height().await?;
         let calldata = outbe_abi::encode_platform_measurement_binary(
-            outbe_abi::sel_get_binary_status(),
+            outbe_abi::sel_binary_hash_status(),
             TeePlatform::Snp,
             measurement,
             binary_hash,
@@ -301,14 +301,14 @@ impl OutbeContractsClient {
             .rpc
             .eth_call(&self.enclave_registry, &calldata, height)
             .await?;
-        outbe_abi::decode_binary_status(&data)
+        outbe_abi::decode_binary_hash_status(&data)
     }
 
-    /// Query `IEnclaveRegistry.isMeasurementAllowed(Platform.Snp, measurement)`.
+    /// Query `IEnclaveRegistry.measurementAllowed(Platform.Snp, measurement)`.
     pub async fn is_measurement_allowed(&self, measurement: &[u8; 48]) -> Result<bool, OutbeError> {
         let height = self.rpc.finalized_height().await?;
         let calldata = outbe_abi::encode_platform_measurement(
-            outbe_abi::sel_is_measurement_allowed(),
+            outbe_abi::sel_measurement_allowed(),
             TeePlatform::Snp,
             measurement,
         );
@@ -316,11 +316,12 @@ impl OutbeContractsClient {
             .rpc
             .eth_call(&self.enclave_registry, &calldata, height)
             .await?;
-        abi::decode_bool(&data, "EnclaveRegistry.isMeasurementAllowed")
+        abi::decode_bool(&data, "EnclaveRegistry.measurementAllowed")
     }
 
     /// Query `IEnclaveRegistry.measurementCount()`.
-    pub async fn measurement_count(&self) -> Result<u64, OutbeError> {
+    pub async fn measurement_count(&self) -> Result<u32, OutbeError> {
+        const METHOD: &str = "EnclaveRegistry.measurementCount";
         let height = self.rpc.finalized_height().await?;
         let data = self
             .rpc
@@ -330,7 +331,11 @@ impl OutbeContractsClient {
                 height,
             )
             .await?;
-        abi::decode_u64(&data, "EnclaveRegistry.measurementCount")
+        let count = abi::decode_u64(&data, METHOD)?;
+        u32::try_from(count).map_err(|_| OutbeError::Decode {
+            method: METHOD,
+            reason: format!("count {count} does not fit uint32"),
+        })
     }
 
     /// Fetch and cache the active FS committee member public keys (`fs_node_pk`) from
@@ -385,7 +390,7 @@ impl OutbeContractsClient {
         Ok(members.contains(fs_node_pk))
     }
 
-    /// Direct uncached `eth_call` to `IFsCommitteeRegistry.isFsCommitteeMember(bytes32)`.
+    /// Direct uncached `eth_call` to `IFsCommitteeRegistry.fsCommitteeMember(bytes32)`.
     pub async fn is_active_committee_member_direct(
         &self,
         fs_node_pk: &[u8; 32],
@@ -395,11 +400,11 @@ impl OutbeContractsClient {
             .rpc
             .eth_call(
                 &self.committee_registry,
-                &abi::call_bytes32(outbe_abi::sel_is_fs_committee_member(), fs_node_pk),
+                &abi::call_bytes32(outbe_abi::sel_fs_committee_member(), fs_node_pk),
                 height,
             )
             .await?;
-        abi::decode_bool(&data, "FsCommitteeRegistry.isFsCommitteeMember")
+        abi::decode_bool(&data, "FsCommitteeRegistry.fsCommitteeMember")
     }
 
     async fn read_committee_outbe(&self) -> Result<(u64, HashSet<[u8; 32]>), OutbeError> {
@@ -429,39 +434,42 @@ impl OutbeContractsClient {
         Ok((revision, list.into_iter().collect()))
     }
 
-    /// Query `IFsSnapshot.lastCheckpoint()` on Outbe for anti-rollback verification.
+    /// Query `IFsSnapshot.lastFsCheckpoint()` on Outbe for anti-rollback verification.
     pub async fn latest_snapshot_checkpoint(&self) -> Result<OutbeCheckpointHead, OutbeError> {
         let height = self.rpc.finalized_height().await?;
         let data = self
             .rpc
             .eth_call(
                 &self.snapshot_contract,
-                &abi::call_no_args(outbe_abi::sel_last_checkpoint()),
+                &abi::call_no_args(outbe_abi::sel_last_fs_checkpoint()),
                 height,
             )
             .await?;
-        let (last_cp_seq, last_cp_hash, timestamp) = outbe_abi::decode_last_checkpoint(&data)?;
+        let (sequence, checkpoint_hash, timestamp) = outbe_abi::decode_last_fs_checkpoint(&data)?;
         Ok(OutbeCheckpointHead {
-            last_cp_seq,
-            last_cp_hash,
+            sequence,
+            checkpoint_hash,
             timestamp,
         })
     }
 
-    /// Query `IFsSnapshot.isValidRoot(uint64 cpSeq, bytes32 windowMtRoot)` on Outbe.
+    /// Query `IFsSnapshot.fsCheckpointRootValid(uint64 sequence, bytes32 windowRoot)` on Outbe.
     pub async fn is_valid_snapshot_root(
         &self,
-        cp_seq: u64,
-        window_mt_root: &[u8; 32],
+        sequence: u64,
+        window_root: &[u8; 32],
     ) -> Result<bool, OutbeError> {
         let height = self.rpc.finalized_height().await?;
-        let calldata =
-            outbe_abi::encode_u64_bytes32(outbe_abi::sel_is_valid_root(), cp_seq, window_mt_root);
+        let calldata = outbe_abi::encode_u64_bytes32(
+            outbe_abi::sel_fs_checkpoint_root_valid(),
+            sequence,
+            window_root,
+        );
         let data = self
             .rpc
             .eth_call(&self.snapshot_contract, &calldata, height)
             .await?;
-        abi::decode_bool(&data, "FsSnapshot.isValidRoot")
+        abi::decode_bool(&data, "FsSnapshot.fsCheckpointRootValid")
     }
 
     /// Check the local `releases.json` seed allowlist if configured.

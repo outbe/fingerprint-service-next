@@ -94,7 +94,7 @@ async fn spawn_mock_outbe(state: Arc<Mutex<MockOutbe>>) -> String {
                             let data =
                                 hex::decode(data_hex.trim_start_matches("0x")).unwrap_or_default();
                             let s: [u8; 4] = data.get(..4).unwrap_or(&[0; 4]).try_into().unwrap();
-                            if s == sel("getBinaryStatus(uint8,bytes,bytes32)") {
+                            if s == sel("binaryHashStatus(uint8,bytes,bytes32)") {
                                 let mut binary_hash = [0u8; 32];
                                 binary_hash.copy_from_slice(&data[4 + 64..4 + 96]);
                                 let mut meas = [0u8; 48];
@@ -122,7 +122,7 @@ async fn spawn_mock_outbe(state: Arc<Mutex<MockOutbe>>) -> String {
                                     out.extend_from_slice(m);
                                 }
                                 json!(format!("0x{}", hex::encode(out)))
-                            } else if s == sel("lastCheckpoint()") {
+                            } else if s == sel("lastFsCheckpoint()") {
                                 let mut out = [0u8; 96];
                                 out[24..32].copy_from_slice(&st.latest_checkpoint.0.to_be_bytes());
                                 out[32..64].copy_from_slice(&st.latest_checkpoint.1);
@@ -265,7 +265,7 @@ async fn full_stack_outbe_contracts_tls13_and_anti_rollback_enforcement() {
         }
     );
 
-    // 4. Simulate Outbe FsSnapshot shadow-fork divergence (different last_cp_hash at cp_seq 1)
+    // 4. Simulate Outbe FsSnapshot shadow-fork divergence (different checkpoint_hash at cp_seq 1)
     //    => anti-rollback trips serving_blocked and TLS 1.3 immediately refuses new connections!
     let _cp2 = store
         .finalize_window(1_700_000_000 + SNAPSHOT_WINDOW_SECS, |h| {

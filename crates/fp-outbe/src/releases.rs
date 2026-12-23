@@ -14,7 +14,7 @@ use serde::Deserialize;
 /// Status of a `(platform, measurement, binary_hash)` tuple in `EnclaveRegistry`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
-pub enum BinaryStatus {
+pub enum BinaryHashStatus {
     /// Never registered.
     Unknown = 0,
     /// Registered and active.
@@ -23,8 +23,8 @@ pub enum BinaryStatus {
     Revoked = 2,
 }
 
-impl BinaryStatus {
-    /// Decode from the Solidity `IEnclaveRegistry.BinaryStatus` enum value.
+impl BinaryHashStatus {
+    /// Decode from the Solidity `IEnclaveRegistry.BinaryHashStatus` enum value.
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Self::Unknown),
@@ -157,14 +157,14 @@ fn object_entries<'a>(
 pub struct ReleaseAllowlist {
     measurements: HashSet<[u8; 48]>,
     revoked_measurements: HashSet<[u8; 48]>,
-    binaries: HashMap<([u8; 48], [u8; 32]), BinaryStatus>,
+    binaries: HashMap<([u8; 48], [u8; 32]), BinaryHashStatus>,
     release_count: usize,
 }
 
 impl ReleaseAllowlist {
     /// Parse a `releases.json` document (auto-detecting the compact
     /// `{ "environments" }` format or the raw `{ "releases" }` format) and seed
-    /// every allowed SNP `(measurement, binary_sha256)` pair as [`BinaryStatus::Allowed`].
+    /// every allowed SNP `(measurement, binary_sha256)` pair as [`BinaryHashStatus::Allowed`].
     pub fn from_releases_json(json_str: &str) -> Result<Self, String> {
         let value: serde_json::Value =
             serde_json::from_str(json_str).map_err(|e| format!("parse releases.json: {e}"))?;
@@ -240,7 +240,7 @@ impl ReleaseAllowlist {
                 }
                 for &measurement in &measurements {
                     out.binaries
-                        .insert((measurement, hash), BinaryStatus::Allowed);
+                        .insert((measurement, hash), BinaryHashStatus::Allowed);
                 }
             }
             out.measurements.extend(&measurements);
@@ -274,7 +274,7 @@ impl ReleaseAllowlist {
             for b in &rel.binaries {
                 let hash = decode_sha256_hex(&b.sha256, &ctx)?;
                 for &m in &rel_measurements {
-                    out.binaries.insert((m, hash), BinaryStatus::Allowed);
+                    out.binaries.insert((m, hash), BinaryHashStatus::Allowed);
                 }
             }
         }
@@ -286,13 +286,13 @@ impl ReleaseAllowlist {
         self.revoked_measurements.remove(&measurement);
         self.measurements.insert(measurement);
         self.binaries
-            .insert((measurement, binary_hash), BinaryStatus::Allowed);
+            .insert((measurement, binary_hash), BinaryHashStatus::Allowed);
     }
 
     /// Revoke a specific `(measurement, binary_hash)` pair.
     pub fn revoke_binary(&mut self, measurement: [u8; 48], binary_hash: [u8; 32]) {
         self.binaries
-            .insert((measurement, binary_hash), BinaryStatus::Revoked);
+            .insert((measurement, binary_hash), BinaryHashStatus::Revoked);
     }
 
     /// Revoke an entire VM launch measurement (all binaries under it become `Revoked`).
@@ -300,24 +300,24 @@ impl ReleaseAllowlist {
         self.revoked_measurements.insert(measurement);
     }
 
-    /// Query status matching `IEnclaveRegistry.getBinaryStatus`.
+    /// Query status matching `IEnclaveRegistry.binaryHashStatus`.
     pub fn get_binary_status(
         &self,
         measurement: &[u8; 48],
         binary_hash: &[u8; 32],
-    ) -> BinaryStatus {
+    ) -> BinaryHashStatus {
         match self.binaries.get(&(*measurement, *binary_hash)).copied() {
-            Some(BinaryStatus::Allowed) if self.revoked_measurements.contains(measurement) => {
-                BinaryStatus::Revoked
+            Some(BinaryHashStatus::Allowed) if self.revoked_measurements.contains(measurement) => {
+                BinaryHashStatus::Revoked
             }
             Some(s) => s,
-            None => BinaryStatus::Unknown,
+            None => BinaryHashStatus::Unknown,
         }
     }
 
     /// Query whether `(measurement, binary_hash)` is currently allowed.
     pub fn is_binary_allowed(&self, measurement: &[u8; 48], binary_hash: &[u8; 32]) -> bool {
-        self.get_binary_status(measurement, binary_hash) == BinaryStatus::Allowed
+        self.get_binary_status(measurement, binary_hash) == BinaryHashStatus::Allowed
     }
 
     /// Query whether `measurement` is active (registered and not revoked).
@@ -438,7 +438,7 @@ mod tests {
             assert!(list.is_binary_allowed(&bdp_3, &binary));
             assert_eq!(
                 list.get_binary_status(&bdp_5, &binary),
-                BinaryStatus::Unknown
+                BinaryHashStatus::Unknown
             );
         }
         let binary = [0x66; 32];
@@ -446,7 +446,7 @@ mod tests {
         assert!(list.is_binary_allowed(&bdp_5, &binary));
         assert_eq!(
             list.get_binary_status(&bdp_3, &binary),
-            BinaryStatus::Unknown
+            BinaryHashStatus::Unknown
         );
     }
 
@@ -607,16 +607,19 @@ mod tests {
         assert!(list.is_binary_allowed(&m, &b9));
         assert!(list.is_binary_allowed(&m, &b8));
         assert!(!list.is_binary_allowed(&m, &unknown));
-        assert_eq!(list.get_binary_status(&m, &unknown), BinaryStatus::Unknown);
+        assert_eq!(
+            list.get_binary_status(&m, &unknown),
+            BinaryHashStatus::Unknown
+        );
 
         // Revoking v8.1.2 binary leaves v9.0.0 allowed.
         list.revoke_binary(m, b8);
-        assert_eq!(list.get_binary_status(&m, &b8), BinaryStatus::Revoked);
+        assert_eq!(list.get_binary_status(&m, &b8), BinaryHashStatus::Revoked);
         assert!(list.is_binary_allowed(&m, &b9));
 
         // Revoking measurement revokes v9.0.0 as well.
         list.revoke_measurement(m);
-        assert_eq!(list.get_binary_status(&m, &b9), BinaryStatus::Revoked);
+        assert_eq!(list.get_binary_status(&m, &b9), BinaryHashStatus::Revoked);
         assert!(!list.is_measurement_allowed(&m));
     }
 }

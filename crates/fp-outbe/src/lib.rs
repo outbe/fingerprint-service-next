@@ -60,7 +60,7 @@ pub use contracts::{
     DEFAULT_OUTBE_SNAPSHOT_CONTRACT,
 };
 pub use registry::{OutbeEnclaveRegistry, Probe};
-pub use releases::{BinaryStatus, ReleaseAllowlist, TeePlatform};
+pub use releases::{BinaryHashStatus, ReleaseAllowlist, TeePlatform};
 pub use rpc::OutbeBlockHeader;
 
 /// The `EnclaveRegistry` native precompile address on Outbe — the default for

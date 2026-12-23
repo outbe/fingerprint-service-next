@@ -91,7 +91,7 @@ pub fn build_tls_authorizer_with_grpc<B: OprfBackend, D: DedupBackend>(
     .map_err(|e| anyhow::anyhow!("build TLS 1.3 gRPC session authorizer: {e}"))
 }
 
-/// Synchronize `FsSnapshot.latestCheckpoint()` from Outbe and run the anti-rollback self-check
+/// Synchronize `FsSnapshot.lastFsCheckpoint()` from Outbe and run the anti-rollback self-check
 /// against `snapshot_store`.
 ///
 /// On rollback or shadow-fork divergence, sets `serving_blocked = true` so the TLS 1.3
@@ -104,8 +104,8 @@ pub async fn sync_and_verify_anti_rollback(
     let head = outbe_client
         .latest_snapshot_checkpoint()
         .await
-        .map_err(|e| anyhow::anyhow!("read Outbe FsSnapshot.latestCheckpoint: {e}"))?;
-    if let Err(err) = snapshot_store.verify_outbe_checkpoint(head.last_cp_seq, head.last_cp_hash) {
+        .map_err(|e| anyhow::anyhow!("read Outbe FsSnapshot.lastFsCheckpoint: {e}"))?;
+    if let Err(err) = snapshot_store.verify_outbe_checkpoint(head.sequence, head.checkpoint_hash) {
         serving_blocked.store(true, Ordering::Release);
         return Err(anyhow::Error::new(err));
     }
