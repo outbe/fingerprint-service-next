@@ -264,7 +264,7 @@ cmd_deploy() {
   events_len="$(jq -r '(.info.events // []) | length' <<< "$info_resp")"
 
   [ "$found" = "true" ] || die "GetInfo did not find newly created VM ${vm_id}"
-  if [ "$running" != "false" ] || [ "$status" != "stopped" ] || [ -n "$boot_progress" ] || [ "$events_len" -ne 0 ]; then
+  if [ "$running" != "false" ] || [ "$status" != "stopped" ] || [ -n "$boot_progress" ] || [ "$events_len" != "0" ]; then
     die "refusing hda.img replacement on VM ${vm_id} (running=${running}, status=${status}, boot_progress=${boot_progress}, events=${events_len})"
   fi
 
