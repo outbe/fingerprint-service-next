@@ -1941,14 +1941,14 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let d = dealt(0xA1);
             {
-                let mut s = open(context.child("l1"), "lost").await;
+                let mut s = open(context.child("outbe"), "lost").await;
                 s.apply(finalize(&d), 1, day_at(1)).await.unwrap();
                 s.sync().await.unwrap();
             }
             // The metadata partition is lost (a bad disk, a stray `rm`, a half-restored backup).
             context.remove("lost_ckpt", None).await.unwrap();
 
-            let err = Store::open(context.child("l2"), cfg("lost"))
+            let err = Store::open(context.child("outbe_registry"), cfg("lost"))
                 .await
                 .unwrap()
                 .recover(2)

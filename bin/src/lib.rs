@@ -25,9 +25,9 @@ pub mod engine;
 pub mod fs_adapter;
 pub mod keyfile;
 pub mod keyring_adapter;
-pub mod l1_tls;
 pub mod mesh;
 pub mod oprf_adapter;
+pub mod outbe_tls;
 pub mod sharefile;
 pub mod telemetry;
 

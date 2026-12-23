@@ -48,7 +48,7 @@ Package `net.pso.transaction_fingerprinting.fingerprint.v2`
 
   The pre-plan `cfold` / `total_c` are **gone** (numbers 2/3 reserved). Both ranged over `C`,
   which the FS does not hold, so it could neither recompute nor refute them — only relay them. The
-  batch's amount aggregate is computed in the BDP enclave and reaches L2 through the enclave's
+  batch's amount aggregate is computed in the BDP enclave and reaches Outbe through the enclave's
   per-batch quote, so the FS is not in that path. A producer still sending them is unaffected: v2
   is generated with `keep_unknown_fields`, so the bytes land in the unknown-field set.
 - **`GetSealedBatch`** — read a seal attempt's finalized record by `(loader_context,

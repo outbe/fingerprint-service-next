@@ -50,7 +50,7 @@ use crate::fs_store::{FsMailbox, FsStore};
 use crate::genesis::fs_genesis_block;
 use crate::rotation::Rotor;
 
-/// The Simplex/marshal certificate scheme (ed25519), same validator set as L2.
+/// The Simplex/marshal certificate scheme (ed25519), same validator set as Outbe.
 pub(crate) type Sch = ed_scheme::Scheme;
 /// The consensus context carried inline in each block (so the `Deferred` automaton can
 /// recover + match it on restart / Byzantine-withhold certification).

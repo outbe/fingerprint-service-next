@@ -2042,8 +2042,8 @@ dependencies = [
  "fp-consensus",
  "fp-core",
  "fp-grpc",
- "fp-l2",
  "fp-node",
+ "fp-outbe",
  "fp-p2p",
  "fp-state",
  "fp-types",
@@ -2205,7 +2205,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "fp-l2"
+name = "fp-node"
+version = "0.22.0"
+dependencies = [
+ "commonware-codec",
+ "commonware-cryptography",
+ "commonware-math",
+ "commonware-parallel",
+ "commonware-utils",
+ "fp-core",
+ "fp-state",
+ "hex",
+ "rand 0.10.4",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fp-outbe"
 version = "0.22.0"
 dependencies = [
  "ark-bn254",
@@ -2223,22 +2239,6 @@ dependencies = [
  "tracing",
  "url",
  "volo-grpc",
-]
-
-[[package]]
-name = "fp-node"
-version = "0.22.0"
-dependencies = [
- "commonware-codec",
- "commonware-cryptography",
- "commonware-math",
- "commonware-parallel",
- "commonware-utils",
- "fp-core",
- "fp-state",
- "hex",
- "rand 0.10.4",
- "thiserror 2.0.21",
 ]
 
 [[package]]

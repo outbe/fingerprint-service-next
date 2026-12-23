@@ -1704,7 +1704,7 @@ impl<S: FpSuite, E: StoreContext> DedupState<S, E> {
     }
 
     /// The per-bucket root — a test guard on bucket recovery/eviction. The public read is
-    /// [`Self::committed_root`] (the fold over these); a per-bucket L2 read surface will be
+    /// [`Self::committed_root`] (the fold over these); a per-bucket Outbe read surface will be
     /// designed with the Phase 7 `PoolSum` work, not exposed speculatively.
     #[cfg(test)]
     pub(crate) fn bucket_root(&self, fs_epoch: u32) -> Option<[u8; 32]> {

@@ -137,8 +137,8 @@ pub enum BootError {
     /// internal invariant, not an operator error.
     #[error(transparent)]
     InvariantViolated(anyhow::Error),
-    /// `l2 { }` is configured and the L2 node did not answer the enclave-registry probe within
-    /// `l2.boot_wait_secs` — refusing to start beats coming up healthy and answering
+    /// `outbe_registry { }` is configured and the Outbe node did not answer the enclave-registry probe within
+    /// `outbe_registry.boot_wait_secs` — refusing to start beats coming up healthy and answering
     /// `UNAVAILABLE` to every claim and seal.
     #[error(transparent)]
     RegistryUnavailable(anyhow::Error),
@@ -1281,9 +1281,9 @@ impl BootComplete {
 ///
 /// One seam (`fp_grpc::EnclaveRegistry`), three outcomes:
 ///
-/// * `l2 { }` — [`fp_l2::L2EnclaveRegistry`]: look keys up in the co-located L2 node's
-///   finalized `EnclaveRegistry`. **Fail fast**: the boot probes L2 (a finalized block, and the
-///   contract at the configured address) and waits up to `l2.boot_wait_secs` for it to answer,
+/// * `outbe_registry { }` — [`fp_outbe::OutbeEnclaveRegistry`]: look keys up in the co-located Outbe node's
+///   finalized `EnclaveRegistry`. **Fail fast**: the boot probes Outbe (a finalized block, and the
+///   contract at the configured address) and waits up to `outbe_registry.boot_wait_secs` for it to answer,
 ///   because a node that comes up without a working source passes its health check and answers
 ///   `UNAVAILABLE` to every claim and seal.
 /// * no source — `NoEnclaves`: no claims or seals at all, a misconfiguration an
@@ -1293,7 +1293,7 @@ impl BootComplete {
 ///
 /// The source is re-derived here rather than threaded down from `Config::load` so the phase
 /// that installs it is the phase that names it; `Config::enclave_source` is side-effect free
-/// and already validated once, so the only errors this can add are the L2 client build and
+/// and already validated once, so the only errors this can add are the Outbe client build and
 /// the probe.
 async fn install_enclave_registry(
     core: &Core,
@@ -1313,41 +1313,41 @@ async fn install_enclave_registry(
             );
             Ok(None)
         }
-        EnclaveSource::L2(l2) => {
-            let registry = fp_l2::L2EnclaveRegistry::new(&fp_l2::L2Options {
-                rpc_url: l2.rpc_url.clone(),
-                enclave_registry: l2
+        EnclaveSource::OutbeRegistry(outbe_registry) => {
+            let registry = fp_outbe::OutbeEnclaveRegistry::new(&fp_outbe::OutbeRegistryOptions {
+                rpc_url: outbe_registry.rpc_url.clone(),
+                enclave_registry: outbe_registry
                     .enclave_registry_address()
                     .map_err(BootError::ConfigRejected)?,
-                cache_ttl: l2.cache_ttl(),
-                max_stale: l2.max_stale(),
+                cache_ttl: outbe_registry.cache_ttl(),
+                max_stale: outbe_registry.max_stale(),
             })
             .map_err(|e| BootError::ConfigRejected(anyhow::anyhow!(e)))?;
             let probe = registry
-                .wait_until_reachable(l2.boot_wait())
+                .wait_until_reachable(outbe_registry.boot_wait())
                 .await
                 .map_err(|e| {
                     BootError::RegistryUnavailable(anyhow::anyhow!(
-                        "the L2 enclave registry at {} did not answer within \
-                         l2.boot_wait_secs = {}s ({e}) — refusing to start rather than \
+                        "the Outbe enclave registry at {} did not answer within \
+                         outbe_registry.boot_wait_secs = {}s ({e}) — refusing to start rather than \
                          serving UNAVAILABLE to every claim and seal. Is the node up and its \
                          JSON-RPC port reachable, does it have a finalized block, and does \
-                         l2.enclave_registry = {} name the EnclaveRegistry contract?",
+                         outbe_registry.enclave_registry = {} name the EnclaveRegistry contract?",
                         registry.rpc_url(),
-                        l2.boot_wait_secs,
-                        l2.enclave_registry,
+                        outbe_registry.boot_wait_secs,
+                        outbe_registry.enclave_registry,
                     ))
                 })?;
             tracing::info!(
-                source = "l2",
+                source = "outbe_registry",
                 rpc_url = %registry.rpc_url(),
-                enclave_registry = %l2.enclave_registry,
+                enclave_registry = %outbe_registry.enclave_registry,
                 finalized_height = probe.finalized_height,
                 registrations = probe.enclave_count,
-                cache_secs = l2.cache_secs,
-                max_stale_secs = l2.max_stale_secs,
+                cache_secs = outbe_registry.cache_secs,
+                max_stale_secs = outbe_registry.max_stale_secs,
                 boot_ms = core.boot_ms(),
-                "enclave registry installed — claims and seals are authenticated against L2"
+                "enclave registry installed — claims and seals are authenticated against Outbe"
             );
             Ok(Some(registry))
         }
@@ -1356,7 +1356,7 @@ async fn install_enclave_registry(
                 tracing::warn!(
                     "dedup is enabled but no enclave source is configured — every claim page \
                      and SealBatch will be refused PERMISSION_DENIED until this node is told \
-                     where its enclaves come from (`l2 {{ }}`)"
+                     where its enclaves come from (`outbe_registry {{ }}`)"
                 );
             }
             tracing::info!(
@@ -1420,8 +1420,8 @@ impl Serving {
             .into());
         };
         // The enclaves this node accepts claims and seals from, and where it learns them. With
-        // `l2 { }` configured this is also a BOOT GATE: no answer to the probe inside
-        // `l2.boot_wait_secs` and the node refuses to start.
+        // `outbe_registry { }` configured this is also a BOOT GATE: no answer to the probe inside
+        // `outbe_registry.boot_wait_secs` and the node refuses to start.
         let enclaves = match install_enclave_registry(&core).await {
             Ok(enclaves) => enclaves,
             Err(e) => {

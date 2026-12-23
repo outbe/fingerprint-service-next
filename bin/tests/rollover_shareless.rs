@@ -58,7 +58,7 @@ const BASE: ClusterOpts = ClusterOpts {
     log_to_files: true,       // the serving state is observed through the node's own log
     rust_log: Some("warn,node_full=info,fp_bin=info,fp_consensus=info"),
     client_name: "fp-ro-shareless",
-    l2_rpc_port: None,
+    outbe_rpc_port: None,
     metrics_base: None,
 };
 

@@ -22,9 +22,9 @@ pub const CONTEXT_LEN: usize = 32;
 /// FS treats it purely as an equality token (spec `FR-6`/`FR-7`): two claims of the
 /// same `(fs_epoch, F)` under the *same* `loader_context` are the same claim
 /// (idempotent `ok`); under a *different* one they collide (duplicate). The FS
-/// **never interprets its bytes** — ownership derivation (`sraOf`) is entirely L2's
+/// **never interprets its bytes** — ownership derivation (`sraOf`) is entirely Outbe's
 /// concern (there is no EVM / ownership logic in the FS). Its exact 32-byte layout
-/// is a cross-repo wire contract (BDP ↔ FS ↔ TP ↔ L2) owned by the BDP; here it is
+/// is a cross-repo wire contract (BDP ↔ FS ↔ TP ↔ Outbe) owned by the BDP; here it is
 /// opaque, which is all dedup needs.
 ///
 /// Ordering/equality/hash are over the raw bytes, so it is a deterministic
@@ -122,7 +122,7 @@ impl FixedSize for ClaimEntry {
 }
 
 /// A sealed-batch record (`FR-3`): what the FS established about a batch, plus the height it
-/// finalized at. The sealed *handle* L2 reads is `(ctx, this record)`; the threshold attestation
+/// finalized at. The sealed *handle* Outbe reads is `(ctx, this record)`; the threshold attestation
 /// is the FS block's finalization certificate (FS = the validators), not a separate signature.
 ///
 /// **Every field here is a fact the FS verified itself** — the same principle as the plan's thin
@@ -130,7 +130,7 @@ impl FixedSize for ClaimEntry {
 /// `f_fold` is recomputed from the pool's own accumulator. The pre-plan `cfold`/`total_c` are
 /// deliberately absent: they range over `C`, which the FS does not hold, so it could only ever
 /// store them unchecked — and a record of unverifiable assertions is worse than no record, because
-/// a reader cannot tell which of its fields mean anything. The batch's amount aggregate reaches L2
+/// a reader cannot tell which of its fields mean anything. The batch's amount aggregate reaches Outbe
 /// through the enclave's quote, not through here.
 ///
 /// No `C`, `ρ`, or amount plaintext appears here (`SEC-2`/`T-9`) — the FS is amount-blind.
@@ -208,8 +208,8 @@ pub struct SealRecord {
     /// the sum binding established, not a value the request declared. It is also the epoch
     /// whose attestation key signs the handle (`PK_att(pool_epoch)`), and it is in the handle.
     pub fs_epoch: u32,
-    /// The 20-byte L2 address of the attester that sealed this batch — **established** before
-    /// the seal was submitted (the enclave's signature verified, and L2 holds that enclave as an
+    /// The 20-byte Outbe address of the attester that sealed this batch — **established** before
+    /// the seal was submitted (the enclave's signature verified, and Outbe holds that enclave as an
     /// active deployment of this attester), never merely copied off the wire. It is the first field of the handle
     /// message the committee signs.
     pub attester: [u8; 20],
@@ -239,7 +239,7 @@ pub struct SealRecord {
 /// A `Seal` request **proposes** an attempt: the bindings run, the attempt's record is cut and
 /// certified, and the committee's handle goes back to the caller — but the pool stays open,
 /// because nothing has used the handle yet, so a later attempt (a fresh `seal_id`) can claim
-/// more and propose again beside it. The batch's extent is fixed only when L2 settles one
+/// more and propose again beside it. The batch's extent is fixed only when Outbe settles one
 /// attempt (`SUCreated`), which is what moves that attempt to `Confirmed` and attaches the
 /// `ClaimAfterConfirm` freeze. That transition (`ConfirmSeal`) is not wired yet, so every record a
 /// live network holds today is `Proposed`.
@@ -448,7 +448,7 @@ pub struct ClaimOutcome {
     pub status: ClaimStatus,
 }
 
-/// The handle returned for a sealed batch (`FR-3`). L2 (same validators) verifies
+/// The handle returned for a sealed batch (`FR-3`). Outbe (same validators) verifies
 /// it by reading FS-finalized state; the threshold attestation is the FS block's
 /// finalization certificate, not a separate signature.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

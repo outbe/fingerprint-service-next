@@ -93,7 +93,7 @@ impl DedupBackend for FsBackendAdapter {
         if !self.enabled {
             return Err(DedupBackendError::NotConfigured);
         }
-        // `attester`/`seal_id` were verified at the front door (the enclave signed them and L2
+        // `attester`/`seal_id` were verified at the front door (the enclave signed them and Outbe
         // holds the enclave as an active deployment of that attester); this adapter only
         // forwards them into the log.
         self.handle

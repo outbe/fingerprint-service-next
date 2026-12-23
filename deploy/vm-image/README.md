@@ -48,9 +48,9 @@ FP_VM_GATEWAY=10.77.0.1
 FP_VM_DNS=1.1.1.1,8.8.8.8
 ```
 
-### `node.conf` Template — Path A: L2 Enclave Authentication Enabled (`authenticate = true`)
+### `node.conf` Template — Path A: Outbe Enclave Authentication Enabled (`authenticate = true`)
 
-Use when an L2 RPC with `EnclaveRegistry` (`0x...EE17`) is reachable from the VM:
+Use when an Outbe RPC with `EnclaveRegistry` (`0x...EE17`) is reachable from the VM:
 
 ```hocon
 node { index = 0 }
@@ -86,7 +86,7 @@ enclaves {
   authenticate = true
 }
 
-l2 {
+outbe_registry {
   rpc_url          = "http://10.10.99.8:8545"
   enclave_registry = "0x000000000000000000000000000000000000EE17"
 }
@@ -97,7 +97,7 @@ log  { level = "info" }
 
 ### `node.conf` Template — Path B: Unauthenticated Dev Mode (`authenticate = false`)
 
-When running without L2 enclave authentication, set `enclaves { authenticate = false }` and **omit the `l2 { }` block completely** (`node-full` rejects configs that contain both `enclaves.authenticate = false` and `l2 { }`):
+When running without Outbe enclave authentication, set `enclaves { authenticate = false }` and **omit the `outbe_registry { }` block completely** (`node-full` rejects configs that contain both `enclaves.authenticate = false` and `outbe_registry { }`):
 
 ```hocon
 node { index = 0 }

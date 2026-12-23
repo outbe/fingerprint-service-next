@@ -201,7 +201,7 @@ mod tests {
             "fp-test",
             addr,
             Some(fp_client::Signer {
-                l2_chain_id: 7,
+                outbe_chain_id: 7,
                 attester: ATTESTER,
                 seed: SEED,
             }),

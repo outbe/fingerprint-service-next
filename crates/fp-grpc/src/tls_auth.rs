@@ -3,7 +3,7 @@
 //! # Protocol Flow
 //! 1. **Server authentication (TLS 1.3 handshake)**:
 //!    The FS node presents a self-signed Ed25519 X.509 certificate whose SPKI equals its
-//!    `fs_node_pk` registered in `FsCommitteeRegistry` on L1. The TLS 1.3 `CertificateVerify`
+//!    `fs_node_pk` registered in `FsCommitteeRegistry` on Outbe. The TLS 1.3 `CertificateVerify`
 //!    proves possession of `fs_node_sk`.
 //! 2. **Challenge + TLS 1.3 exporter**:
 //!    After the TLS 1.3 handshake completes, both sides derive a 32-byte `tls_exporter` via
@@ -15,7 +15,7 @@
 //!    and `PoP = Ed25519_Sign(enclave_sk, "outbe-bdp-session-v1" || fs_node_pk || fs_nonce || tls_exporter || SHA-256(snp_report))`.
 //! 4. **Server verification & nonce burn**:
 //!    The FS node atomically burns `fs_nonce` (single-use), verifies the AMD SEV-SNP chain,
-//!    TCB, policy flags, `REPORT_DATA`, L1 block freshness & canonicality, `EnclaveRegistry`
+//!    TCB, policy flags, `REPORT_DATA`, Outbe block freshness & canonicality, `EnclaveRegistry`
 //!    `(measurement, binary_hash)` admission, and `PoP` bound to this TLS 1.3 session's
 //!    `tls_exporter` and `fs_node_pk`.
 //! 5. **Session-bound operations**:
@@ -149,35 +149,35 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<S> {
     }
 }
 
-/// Errors returned while verifying an L1 block challenge `(chain_id, block_height, block_hash)`.
+/// Errors returned while verifying an Outbe block challenge `(chain_id, block_height, block_hash)`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BlockChallengeError {
-    /// Chain ID does not match this FS deployment's L1 network.
+    /// Chain ID does not match this FS deployment's Outbe network.
     #[error("chain_id mismatch: expected {expected}, got {actual}")]
     ChainIdMismatch {
-        /// Expected L1 chain ID.
+        /// Expected Outbe chain ID.
         expected: u64,
         /// Chain ID supplied by client.
         actual: u64,
     },
     /// Block is older than the allowed freshness window or ahead of finalized head.
-    #[error("L1 block challenge is stale or not finalized: {0}")]
+    #[error("Outbe block challenge is stale or not finalized: {0}")]
     StaleOrNotFinalized(String),
-    /// Block hash does not match the canonical L1 block at `block_height`.
-    #[error("non-canonical L1 block hash at height {height}")]
+    /// Block hash does not match the canonical Outbe block at `block_height`.
+    #[error("non-canonical Outbe block hash at height {height}")]
     NonCanonicalBlockHash {
         /// Claimed block height.
         height: u64,
     },
-    /// L1 RPC could not be reached to verify the block.
-    #[error("L1 block verification unavailable: {0}")]
+    /// Outbe RPC could not be reached to verify the block.
+    #[error("Outbe block verification unavailable: {0}")]
     Unavailable(String),
 }
 
 /// Errors returned during TLS 1.3 session authorization.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SessionAuthError {
-    /// Serving is blocked because L1 anti-rollback detected rollback or shadow-fork.
+    /// Serving is blocked because Outbe anti-rollback detected rollback or shadow-fork.
     #[error("serving blocked by anti-rollback check")]
     ServingBlocked,
     /// `fs_nonce` is unknown, expired, or was already consumed (replay).
@@ -192,13 +192,13 @@ pub enum SessionAuthError {
     /// SNP `REPORT_DATA` did not match the canonical SHA-512 commitment.
     #[error("SNP REPORT_DATA mismatch")]
     ReportDataMismatch,
-    /// L1 block challenge verification failed.
-    #[error("L1 block challenge failed: {0}")]
+    /// Outbe block challenge verification failed.
+    #[error("Outbe block challenge failed: {0}")]
     BlockChallenge(#[from] BlockChallengeError),
     /// `(measurement, binary_hash)` is not allowed or has been revoked in `EnclaveRegistry`.
     #[error("enclave (measurement, binary_hash) is not allowed or revoked")]
     BinaryNotAllowed,
-    /// `EnclaveRegistry` on L1 is currently unreachable.
+    /// `EnclaveRegistry` on Outbe is currently unreachable.
     #[error("enclave registry unavailable: {0}")]
     RegistryUnavailable(String),
     /// `PoP` Ed25519 signature did not verify for this `(fs_node_pk, fs_nonce, tls_exporter, snp_report)`.
@@ -206,19 +206,19 @@ pub enum SessionAuthError {
     InvalidPopSignature,
 }
 
-/// Async L1 admission seam used by [`FsSessionAuthorizer`] to check `EnclaveRegistry`
-/// `(measurement, binary_hash)` and L1 block challenge freshness/canonicality.
+/// Async Outbe admission seam used by [`FsSessionAuthorizer`] to check `EnclaveRegistry`
+/// `(measurement, binary_hash)` and Outbe block challenge freshness/canonicality.
 pub trait BinaryAdmissionPolicy: Send + Sync + 'static {
     /// Returns `Ok(true)` iff `(Platform::Snp, measurement, binary_hash)` is currently allowed
-    /// and not revoked on L1.
+    /// and not revoked on Outbe.
     fn is_binary_allowed<'a>(
         &'a self,
         measurement: &'a [u8; SNP_MEASUREMENT_LEN],
         binary_hash: &'a [u8; 32],
     ) -> Pin<Box<dyn Future<Output = Result<bool, RegistryUnavailable>> + Send + 'a>>;
 
-    /// Verifies that `(chain_id, block_height, block_hash)` is canonical and fresh on L1.
-    fn verify_l1_block<'a>(
+    /// Verifies that `(chain_id, block_height, block_hash)` is canonical and fresh on Outbe.
+    fn verify_outbe_block<'a>(
         &'a self,
         chain_id: u64,
         block_height: u64,
@@ -287,11 +287,11 @@ pub struct ClientSessionAuth {
     pub ask_der: Vec<u8>,
     /// Versioned Chip Endorsement Key DER certificate.
     pub vcek_der: Vec<u8>,
-    /// L1 chain ID bound in `REPORT_DATA`.
+    /// Outbe chain ID bound in `REPORT_DATA`.
     pub chain_id: u64,
-    /// L1 finalized block height bound in `REPORT_DATA`.
+    /// Outbe finalized block height bound in `REPORT_DATA`.
     pub block_height: u64,
-    /// L1 canonical block hash bound in `REPORT_DATA`.
+    /// Outbe canonical block hash bound in `REPORT_DATA`.
     pub block_hash: [u8; 32],
     /// Enclave Ed25519 public key bound in `REPORT_DATA`.
     pub enclave_pk: [u8; 32],
@@ -541,9 +541,9 @@ impl FsSessionAuthorizer {
             return Err(SessionAuthError::ReportDataMismatch);
         }
 
-        // 4. Verify L1 block canonicality and freshness.
+        // 4. Verify Outbe block canonicality and freshness.
         self.admission
-            .verify_l1_block(auth.chain_id, auth.block_height, &auth.block_hash)
+            .verify_outbe_block(auth.chain_id, auth.block_height, &auth.block_hash)
             .await?;
 
         // 5. Verify (measurement, rm_digest) is allowed and not revoked in EnclaveRegistry.

@@ -1,6 +1,6 @@
-//! End-to-end integration tests for `L1ContractsClient` against a mock L1 JSON-RPC server:
+//! End-to-end integration tests for `OutbeContractsClient` against a mock Outbe JSON-RPC server:
 //! `EnclaveRegistry` (measurement + binary hash), `FsCommitteeRegistry`, `FsSnapshot`,
-//! and finalized L1 block challenge verification.
+//! and finalized Outbe block challenge verification.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -11,14 +11,14 @@ use sha3::{Digest, Keccak256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use fp_l2::{BinaryStatus, L1CheckpointHead, L1ContractsClient, L1Options};
+use fp_outbe::{BinaryStatus, OutbeCheckpointHead, OutbeContractsClient, OutbeOptions};
 
 fn sel(sig: &str) -> [u8; 4] {
     let h = Keccak256::digest(sig.as_bytes());
     [h[0], h[1], h[2], h[3]]
 }
 
-struct MockL1State {
+struct MockOutbeState {
     chain_id: u64,
     finalized_height: u64,
     blocks: HashMap<u64, ([u8; 32], u64)>,
@@ -28,7 +28,7 @@ struct MockL1State {
     latest_checkpoint: (u64, [u8; 32], u64),
 }
 
-async fn start_mock_l1(state: Arc<Mutex<MockL1State>>) -> String {
+async fn start_mock_outbe(state: Arc<Mutex<MockOutbeState>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
 
@@ -146,7 +146,7 @@ async fn start_mock_l1(state: Arc<Mutex<MockL1State>>) -> String {
 }
 
 #[tokio::test]
-async fn l1_contracts_client_reads_enclave_committee_snapshot_and_blocks() {
+async fn outbe_contracts_client_reads_enclave_committee_snapshot_and_blocks() {
     let meas = [0xAAu8; 48];
     let bin_ok = [0x11u8; 32];
     let bin_revoked = [0x22u8; 32];
@@ -164,7 +164,7 @@ async fn l1_contracts_client_reads_enclave_committee_snapshot_and_blocks() {
     binary_statuses.insert((meas, bin_ok), 1);
     binary_statuses.insert((meas, bin_revoked), 2);
 
-    let state = Arc::new(Mutex::new(MockL1State {
+    let state = Arc::new(Mutex::new(MockOutbeState {
         chain_id: 9991,
         finalized_height: 200,
         blocks,
@@ -174,10 +174,10 @@ async fn l1_contracts_client_reads_enclave_committee_snapshot_and_blocks() {
         latest_checkpoint: (42, cp_hash, 1_700_001_000),
     }));
 
-    let rpc_url = start_mock_l1(state).await;
-    let mut opts = L1Options::with_defaults(rpc_url);
+    let rpc_url = start_mock_outbe(state).await;
+    let mut opts = OutbeOptions::with_defaults(rpc_url);
     opts.cache_ttl = Duration::from_secs(1);
-    let client = L1ContractsClient::new(&opts).expect("client");
+    let client = OutbeContractsClient::new(&opts).expect("client");
 
     // 1. Chain ID and EnclaveRegistry binary status
     assert_eq!(client.chain_id().await.unwrap(), 9991);
@@ -209,14 +209,14 @@ async fn l1_contracts_client_reads_enclave_committee_snapshot_and_blocks() {
     // 3. FsSnapshot lastCheckpoint
     assert_eq!(
         client.latest_snapshot_checkpoint().await.unwrap(),
-        L1CheckpointHead {
+        OutbeCheckpointHead {
             last_cp_seq: 42,
             last_cp_hash: cp_hash,
             timestamp: 1_700_001_000,
         }
     );
 
-    // 4. L1 block challenge verification (canonical fresh vs stale vs wrong hash)
+    // 4. Outbe block challenge verification (canonical fresh vs stale vs wrong hash)
     let hdr = client
         .verify_block_challenge(200, &[0x20u8; 32], 50)
         .await

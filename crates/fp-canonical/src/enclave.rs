@@ -2,14 +2,14 @@
 //! it signs.
 //!
 //! A claim page (`ComputeBatchFingerprint`) and a seal (`SealBatch`) are each signed by the
-//! **BDP enclave's Ed25519 key**: the key its SEV-SNP report binds, and the key L2's
+//! **BDP enclave's Ed25519 key**: the key its SEV-SNP report binds, and the key Outbe's
 //! `EnclaveRegistry` records a deployment under. The FS verifies the signature under the
 //! request's `enclave_pk` and then asks the registry whether that key is an active deployment
 //! of the attester the request declares — the registry is what makes the key worth trusting,
 //! this module only proves that the key signed these bytes.
 //!
 //! The organisation's secp256k1 **attester** key signs nothing the FS sees. It registers the
-//! enclave on L2, and the attester **address** stays the identity the FS records (handle,
+//! enclave on Outbe, and the attester **address** stays the identity the FS records (handle,
 //! seal record, the pool's binding), now learnt from the deployment record rather than
 //! recovered from a signature. An enclave key, unlike the attester key, cannot be used outside
 //! the attested code, so holding the organisation's wallet no longer lets anyone claim or
@@ -30,9 +30,9 @@
 //!                                   ‖ u8(direction)
 //! TAG_SEAL_REQUEST 0x17  body = attester(20) ‖ loader_context(32) ‖ seal_id(32)
 //!                               ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch)
-//! TAG_EVALUATE_PAGE 0x18 body = u64le(l2_chain_id) ‖ attester(20) ‖ u32le(fs_epoch)
+//! TAG_EVALUATE_PAGE 0x18 body = u64le(outbe_chain_id) ‖ attester(20) ‖ u32le(fs_epoch)
 //!                               ‖ u32le(n) ‖ n × blinded(48)
-//! TAG_FINGERPRINT_CLAIM 0x19 body = u64le(l2_chain_id) ‖ attester(20) ‖ loader_context(32)
+//! TAG_FINGERPRINT_CLAIM 0x19 body = u64le(outbe_chain_id) ‖ attester(20) ‖ loader_context(32)
 //!                               ‖ u32le(fs_epoch) ‖ u32le(n)
 //!                               ‖ n × ( lp(item_id) ‖ fingerprint(32) )
 //!
@@ -188,7 +188,7 @@ pub fn claim_page_message<'a>(
 /// If the page holds more than `u32::MAX` points — unreachable for any request a gRPC frame
 /// can carry.
 pub fn evaluate_page_message<'a>(
-    l2_chain_id: u64,
+    outbe_chain_id: u64,
     attester: &[u8; ATTESTER_ADDRESS_LEN],
     fs_epoch: u32,
     blinded: impl ExactSizeIterator<Item = &'a [u8; BLINDED_POINT_LEN]>,
@@ -198,7 +198,7 @@ pub fn evaluate_page_message<'a>(
         TAG_EVALUATE_PAGE,
         8 + 20 + 4 + 4 + blinded.len() * BLINDED_POINT_LEN,
     );
-    out.extend_from_slice(&l2_chain_id.to_le_bytes());
+    out.extend_from_slice(&outbe_chain_id.to_le_bytes());
     out.extend_from_slice(attester);
     out.extend_from_slice(&fs_epoch.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
@@ -217,7 +217,7 @@ pub fn evaluate_page_message<'a>(
 /// If the claim holds more than `u32::MAX` items, or an `item_id` is longer than `u32::MAX`
 /// bytes — unreachable for any request a gRPC frame can carry.
 pub fn fingerprint_claim_message<'a>(
-    l2_chain_id: u64,
+    outbe_chain_id: u64,
     attester: &[u8; ATTESTER_ADDRESS_LEN],
     loader_context: &[u8; 32],
     fs_epoch: u32,
@@ -228,7 +228,7 @@ pub fn fingerprint_claim_message<'a>(
         TAG_FINGERPRINT_CLAIM,
         8 + 20 + 32 + 4 + 4 + items.len() * 64,
     );
-    out.extend_from_slice(&l2_chain_id.to_le_bytes());
+    out.extend_from_slice(&outbe_chain_id.to_le_bytes());
     out.extend_from_slice(attester);
     out.extend_from_slice(loader_context);
     out.extend_from_slice(&fs_epoch.to_le_bytes());
@@ -291,7 +291,7 @@ pub fn sign_as_enclave(seed: &[u8; 32], message: &[u8]) -> [u8; ENCLAVE_SIG_LEN]
     SigningKey::from_bytes(seed).sign(message).to_bytes()
 }
 
-/// The public key of the enclave whose Ed25519 seed is `seed` — the value its L2 deployment is
+/// The public key of the enclave whose Ed25519 seed is `seed` — the value its Outbe deployment is
 /// keyed by. Tooling/test companion to [`sign_as_enclave`].
 pub fn enclave_public_key(seed: &[u8; 32]) -> [u8; ENCLAVE_PK_LEN] {
     SigningKey::from_bytes(seed).verifying_key().to_bytes()
@@ -345,7 +345,11 @@ mod tests {
         assert_eq!(msg.len(), 14 + 1 + 8 + 20 + 4 + 4 + 96);
         assert_eq!(&msg[..14], b"bdp-enclave-v1");
         assert_eq!(msg[14], 0x18, "tag");
-        assert_eq!(&msg[15..23], &0x0102u64.to_le_bytes(), "u64le l2_chain_id");
+        assert_eq!(
+            &msg[15..23],
+            &0x0102u64.to_le_bytes(),
+            "u64le outbe_chain_id"
+        );
         assert_eq!(&msg[23..43], &ATTESTER, "attester");
         assert_eq!(&msg[43..47], &9u32.to_le_bytes(), "u32le fs_epoch");
         assert_eq!(&msg[47..51], &2u32.to_le_bytes(), "u32le point count");
@@ -369,7 +373,11 @@ mod tests {
             14 + 1 + 8 + 20 + 32 + 4 + 4 + (4 + 6 + 32) + (4 + 3 + 32)
         );
         assert_eq!(msg[14], 0x19, "tag");
-        assert_eq!(&msg[15..23], &0x0102u64.to_le_bytes(), "u64le l2_chain_id");
+        assert_eq!(
+            &msg[15..23],
+            &0x0102u64.to_le_bytes(),
+            "u64le outbe_chain_id"
+        );
         assert_eq!(&msg[23..43], &ATTESTER, "attester");
         assert_eq!(&msg[43..75], &CTX, "loader_context");
         assert_eq!(&msg[75..79], &9u32.to_le_bytes(), "u32le fs_epoch");

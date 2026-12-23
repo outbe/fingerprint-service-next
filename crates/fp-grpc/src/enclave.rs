@@ -5,18 +5,18 @@
 //! it; this seam answers the question that makes the key worth trusting: **is `enclave_pk` an
 //! active deployment, and of which attester?**
 //!
-//! ## The source of truth is L2
+//! ## The source of truth is Outbe
 //!
-//! L2's `EnclaveRegistry` records a deployment when an attester registers it, and only after
+//! Outbe's `EnclaveRegistry` records a deployment when an attester registers it, and only after
 //! verifying the enclave's SEV-SNP report and that the report binds this key. Its `isActive`
 //! then covers everything that can make a registered enclave untrustworthy later: the
 //! deployment's status, its attester being active with the right permission, the provider,
 //! the TCB floor, the measurement allowlist and revoked chips. The FS does not verify TEE
-//! evidence itself — it asks L2, through the source in `fp-l2`.
+//! evidence itself — it asks Outbe, through the source in `fp-outbe`.
 //!
 //! There is deliberately no config-listed source. A key written into a config file would skip
 //! every one of those checks and could only be revoked by editing every node; a deployment
-//! without L2 is a dev deployment and runs with authentication off.
+//! without Outbe is a dev deployment and runs with authentication off.
 //!
 //! ## Why the lookup is async and fallible
 //!
@@ -25,7 +25,7 @@
 //! the lookup an I/O call, and an I/O call can fail. A failure is **not** a verdict: it is
 //! [`RegistryUnavailable`], which the front door returns as `UNAVAILABLE` — retryable — and
 //! never as `PERMISSION_DENIED`. A producer treats a denial as final, and a denial caused by
-//! this node's own view of L2 being down would make it give up on requests that are fine.
+//! this node's own view of Outbe being down would make it give up on requests that are fine.
 //!
 //! The trait is object-safe and used behind `Arc<dyn …>`, unlike the generic async seams
 //! ([`OprfBackend`](crate::OprfBackend), [`DedupBackend`](crate::DedupBackend)) whose
@@ -37,7 +37,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-/// What L2 says about an enclave key right now.
+/// What Outbe says about an enclave key right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnclaveStatus {
     /// A registered deployment that may be relied on now, registered by `attester`.
@@ -56,8 +56,8 @@ pub enum EnclaveStatus {
     Unknown,
 }
 
-/// The registry could not answer: this node has no current view of L2. Not a statement about
-/// the key — the same request may succeed once L2 is reachable again.
+/// The registry could not answer: this node has no current view of Outbe. Not a statement about
+/// the key — the same request may succeed once Outbe is reachable again.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct RegistryUnavailable(pub String);
@@ -68,11 +68,11 @@ pub type LookupFuture<'a> =
 
 /// The enclave deployments this node accepts claims and seals from.
 pub trait EnclaveRegistry: Send + Sync + 'static {
-    /// What L2 says about `enclave_pk`, or why this node cannot currently tell.
+    /// What Outbe says about `enclave_pk`, or why this node cannot currently tell.
     fn lookup<'a>(&'a self, enclave_pk: &'a [u8; 32]) -> LookupFuture<'a>;
 }
 
-/// A shared registry is a registry: the L2 source arrives as an `Arc`, because the binary
+/// A shared registry is a registry: the Outbe source arrives as an `Arc`, because the binary
 /// keeps a handle to it for its boot log.
 impl<T: EnclaveRegistry + ?Sized> EnclaveRegistry for Arc<T> {
     fn lookup<'a>(&'a self, enclave_pk: &'a [u8; 32]) -> LookupFuture<'a> {

@@ -17,14 +17,14 @@
 //!
 //! 1. the signature verifies under `enclave_pk` over the bytes rebuilt from the request's own
 //!    fields ([`fp_core::claim_page_message`] / [`fp_core::seal_request_message`]);
-//! 2. the [`EnclaveRegistry`](crate::EnclaveRegistry) — L2's `EnclaveRegistry`, in production
+//! 2. the [`EnclaveRegistry`](crate::EnclaveRegistry) — Outbe's `EnclaveRegistry`, in production
 //!    — knows `enclave_pk` as an **active** deployment;
 //! 3. that deployment's attester **equals** the request's `attester`.
 //!
 //! A failure is `PERMISSION_DENIED` with an `EnclaveRejectedError` detail and nothing is
 //! claimed or sealed — the check is an authorisation gate, not an annotation. A registry that
 //! cannot answer is `UNAVAILABLE` (`EnclaveRegistryUnavailableError`), never a denial: the
-//! producer gives up on a denial, and this node's view of L2 being down is no verdict on the
+//! producer gives up on a denial, and this node's view of Outbe being down is no verdict on the
 //! request.
 //!
 //! **Every committee signing round on this surface sits behind that check.** Certification runs
@@ -77,7 +77,7 @@
 //! round again, which is how a failed one heals.
 //!
 //! The FS is amount-blind and stays that way: the seal carries no amount aggregate, because
-//! the FS could not check one. `Σ C_j` is computed in the BDP enclave and travels to L2 through
+//! the FS could not check one. `Σ C_j` is computed in the BDP enclave and travels to Outbe through
 //! its per-batch quote.
 //!
 //! ## The pool epoch's directory entry
@@ -171,7 +171,7 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
     /// Accept claims and seals from the enclaves this registry knows as active, instead of
     /// from nobody.
     ///
-    /// Production wiring passes the L2 source (`fp_l2::L2EnclaveRegistry`). Without this call
+    /// Production wiring passes the Outbe source (`fp_outbe::OutbeEnclaveRegistry`). Without this call
     /// every claim and seal is refused `PERMISSION_DENIED`, which is a loud failure for a
     /// misconfigured node rather than a silently open one.
     pub fn with_enclave_registry(mut self, enclaves: impl EnclaveRegistry) -> Self {
@@ -340,12 +340,12 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
     /// `PERMISSION_DENIED` + `EnclaveRejectedError`), with the reasons kept distinct because
     /// they call for different fixes: a bad signature is an encoder bug or the wrong key, an
     /// unknown key is an enclave nobody registered (or one revoked), an inactive one is a
-    /// deployment L2 no longer trusts, and a mismatch is a request speaking for an
+    /// deployment Outbe no longer trusts, and a mismatch is a request speaking for an
     /// organisation its enclave does not belong to. A registry that cannot answer is
     /// [`FpError::EnclaveRegistryUnavailable`] (→ `UNAVAILABLE`), because that is a fact about
     /// this node, not about the request.
     ///
-    /// The signature is checked first so an unsigned or forged request costs this node no L2
+    /// The signature is checked first so an unsigned or forged request costs this node no Outbe
     /// read at all.
     async fn authenticate(
         &self,
@@ -509,7 +509,7 @@ fn epoch_entry(signed: SignedEpochEntry) -> pb::EpochEntry {
 }
 
 /// An address or key as lowercase hex, for log lines. Attester addresses and enclave public
-/// keys are public identities (L2 lists them) — no secret and no user data, so logging one is
+/// keys are public identities (Outbe lists them) — no secret and no user data, so logging one is
 /// safe and is what makes a refusal diagnosable at all.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -760,7 +760,7 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
             let signature =
                 fixed::<64>(inner.claim_sig.as_ref(), "claim_sig").map_err(fp_error_to_status)?;
             let message = fingerprint_claim_message(
-                inner.l2_chain_id,
+                inner.outbe_chain_id,
                 &attester,
                 ctx.as_bytes(),
                 epoch,
@@ -824,7 +824,7 @@ impl<B: OprfBackend, D: DedupBackend> pb::FingerprintService for FingerprintServ
     ///
     /// The seal declares only what the FS can check — `count` and `f_fold`. The pre-plan
     /// `cfold`/`total_c` are gone: they ranged over `C`, which the FS does not hold, so it could
-    /// only relay them. The batch's amount aggregate is computed in the BDP enclave and reaches L2
+    /// only relay them. The batch's amount aggregate is computed in the BDP enclave and reaches Outbe
     /// through the enclave's per-batch quote, not through here.
     ///
     /// **The enclave check runs in this handler, first.** `attester`, `seal_id`, `enclave_pk`
@@ -1036,7 +1036,7 @@ impl<B: OprfBackend, D: DedupBackend> pb::EvaluationService for FingerprintServi
                 fixed::<32>(inner.enclave_pk.as_ref(), "enclave_pk").map_err(fp_error_to_status)?;
             let signature =
                 fixed::<64>(inner.page_sig.as_ref(), "page_sig").map_err(fp_error_to_status)?;
-            let message = evaluate_page_message(inner.l2_chain_id, &attester, epoch, raw.iter());
+            let message = evaluate_page_message(inner.outbe_chain_id, &attester, epoch, raw.iter());
             self.authenticate(
                 "EvaluateBlinded",
                 &attester,
@@ -1135,9 +1135,9 @@ mod tests {
         ATTESTER
     }
 
-    /// L2's answers, written down: what a production node gets from `EnclaveRegistry`. Counts
-    /// its lookups, so a test can assert that a request refused on its signature cost no L2
-    /// read, and can play an L2 that is down.
+    /// Outbe's answers, written down: what a production node gets from `EnclaveRegistry`. Counts
+    /// its lookups, so a test can assert that a request refused on its signature cost no Outbe
+    /// read, and can play an Outbe that is down.
     #[derive(Default)]
     struct StaticRegistry {
         known: HashMap<[u8; 32], EnclaveStatus>,
@@ -1162,7 +1162,7 @@ mod tests {
         fn lookup<'a>(&'a self, enclave_pk: &'a [u8; 32]) -> LookupFuture<'a> {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             let answer = if self.down {
-                Err(RegistryUnavailable("L2 is down".into()))
+                Err(RegistryUnavailable("Outbe is down".into()))
             } else {
                 Ok(self
                     .known
@@ -2061,13 +2061,13 @@ mod tests {
                 .await
                 .expect_err("must reject");
             assert_eq!(status.code(), Code::InvalidArgument, "{case}");
-            assert_eq!(lookups.load(Ordering::SeqCst), 0, "{case}: no L2 read");
+            assert_eq!(lookups.load(Ordering::SeqCst), 0, "{case}: no Outbe read");
         }
     }
 
     // A page whose items were altered after signing — a field, the order, the number — does
     // not verify, and is refused before the registry is even asked: a forged page costs this
-    // node neither an L2 read nor a committee round.
+    // node neither an Outbe read nor a committee round.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_batch_refuses_a_tampered_page() {
         type Mutate = fn(&mut pb::ComputeBatchFingerprintRequest);
@@ -2115,7 +2115,7 @@ mod tests {
                 .await
                 .expect_err("must refuse");
             assert_eq!(status.code(), Code::PermissionDenied, "tampered {field}");
-            assert_eq!(lookups.load(Ordering::SeqCst), 0, "{field}: no L2 read");
+            assert_eq!(lookups.load(Ordering::SeqCst), 0, "{field}: no Outbe read");
         }
     }
 
@@ -2165,7 +2165,7 @@ mod tests {
     }
 
     // A registry that cannot answer is UNAVAILABLE — retryable — never PERMISSION_DENIED: the
-    // producer gives up on a denial, and this node's view of L2 being down says nothing about
+    // producer gives up on a denial, and this node's view of Outbe being down says nothing about
     // the page. Nothing is claimed either way.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_batch_is_unavailable_while_the_registry_is() {
@@ -2594,7 +2594,7 @@ mod tests {
         );
     }
 
-    // A registered deployment L2 no longer trusts — retiring past its grace, a suspended
+    // A registered deployment Outbe no longer trusts — retiring past its grace, a suspended
     // attester, a measurement taken off the allowlist — may not seal.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_refuses_an_inactive_deployment() {
@@ -2725,7 +2725,7 @@ mod tests {
                 seals.lock().unwrap().is_empty(),
                 "tampered {field} must not reach consensus"
             );
-            assert_eq!(lookups.load(Ordering::SeqCst), 0, "{field}: no L2 read");
+            assert_eq!(lookups.load(Ordering::SeqCst), 0, "{field}: no Outbe read");
         }
     }
 
@@ -3141,7 +3141,7 @@ mod tests {
     ) -> pb::EvaluateBlindedRequest {
         let message = evaluate_page_message(CHAIN_ID, &ATTESTER, epoch, points.iter());
         pb::EvaluateBlindedRequest {
-            l2_chain_id: CHAIN_ID,
+            outbe_chain_id: CHAIN_ID,
             fs_epoch: epoch,
             blinded: points.iter().map(|p| Bytes::copy_from_slice(p)).collect(),
             attester: Bytes::copy_from_slice(&ATTESTER),
@@ -3161,7 +3161,7 @@ mod tests {
             items.iter().map(|(id, f)| (*id, f)),
         );
         pb::ClaimBatchRequest {
-            l2_chain_id: CHAIN_ID,
+            outbe_chain_id: CHAIN_ID,
             loader_context: Bytes::copy_from_slice(&CTX),
             fs_epoch: epoch,
             items: items
@@ -3282,7 +3282,7 @@ mod tests {
         let f = fr_to_be32(&fr_from_be32(&[0x11; 32]));
 
         let evaluations: [fn(&mut pb::EvaluateBlindedRequest); 4] = [
-            |r| r.l2_chain_id += 1,
+            |r| r.outbe_chain_id += 1,
             |r| r.fs_epoch += 1,
             |r| r.attester = Bytes::copy_from_slice(&OTHER_ATTESTER),
             |r| r.blinded.push(r.blinded[0].clone()),
@@ -3295,7 +3295,7 @@ mod tests {
         }
 
         let claims: [fn(&mut pb::ClaimBatchRequest); 7] = [
-            |r| r.l2_chain_id += 1,
+            |r| r.outbe_chain_id += 1,
             |r| r.fs_epoch += 1,
             |r| r.attester = Bytes::copy_from_slice(&OTHER_ATTESTER),
             |r| r.loader_context = Bytes::copy_from_slice(&[0x34; 32]),

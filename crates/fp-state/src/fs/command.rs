@@ -56,7 +56,7 @@ pub enum FsCommand<S: FpSuite> {
     ///
     /// Carries only what the FS can check. The pre-plan `cfold`/`total_c` are gone: they range
     /// over `C`, which the FS does not hold, so replicating them through consensus only to store
-    /// them unchecked bought nothing. The batch's amount aggregate reaches L2 through the
+    /// them unchecked bought nothing. The batch's amount aggregate reaches Outbe through the
     /// enclave's quote instead.
     Seal {
         /// The batch cursor being sealed.
@@ -71,8 +71,8 @@ pub enum FsCommand<S: FpSuite> {
         /// **recompute**, since it holds every finalized `F`, and does, on every seal. See the
         /// wire contract on `SealBatchRequest.f_fold`.
         f_fold: [u8; 32],
-        /// The 20-byte L2 address of the attester that asked for this seal, as the front door
-        /// **established it**: the enclave's signature verified, and L2 holds that enclave as an
+        /// The 20-byte Outbe address of the attester that asked for this seal, as the front door
+        /// **established it**: the enclave's signature verified, and Outbe holds that enclave as an
         /// active deployment of this attester.
         /// A seal that failed that check never becomes a command, so this address is an
         /// established fact by the time it is replicated — which is what lets the seal record

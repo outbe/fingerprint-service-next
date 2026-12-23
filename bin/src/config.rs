@@ -31,8 +31,8 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 pub use fp_config::{
-    DedupConfig, EnclavesConfig, FingerprintConfig, GrpcConfig, L1Config, L2Config, LogConfig,
-    MetricsConfig,
+    DedupConfig, EnclavesConfig, FingerprintConfig, GrpcConfig, LogConfig, MetricsConfig,
+    OutbeConfig, OutbeRegistryConfig,
 };
 
 /// One validator process's config.
@@ -56,18 +56,18 @@ pub struct Config {
     #[serde(default)]
     pub fingerprint: FingerprintConfig,
     /// Whether claims and seals are authenticated (`enclaves { authenticate }`, default on).
-    /// Authenticated with no `l2 { }` ⇒ no claim or seal is accepted (`PERMISSION_DENIED`).
+    /// Authenticated with no `outbe_registry { }` ⇒ no claim or seal is accepted (`PERMISSION_DENIED`).
     #[serde(default)]
     pub enclaves: EnclavesConfig,
-    /// The L2 enclave-registry read (`l2 { … }`). **Its presence selects the L2 source**:
-    /// the node looks every enclave key a claim or seal names up in the co-located L2 node's
+    /// The Outbe enclave-registry read (`outbe_registry { … }`). **Its presence selects the Outbe source**:
+    /// the node looks every enclave key a claim or seal names up in the co-located Outbe node's
     /// `EnclaveRegistry`. See [`Config::enclave_source`].
-    #[serde(default)]
-    pub l2: Option<L2Config>,
-    /// Optional Outbe L1 contracts configuration (`l1 { … }`) for `EnclaveRegistry`,
+    #[serde(default, alias = "l2")]
+    pub outbe_registry: Option<OutbeRegistryConfig>,
+    /// Optional Outbe Chain contracts configuration (`outbe { … }`) for `EnclaveRegistry`,
     /// `FsCommitteeRegistry`, `FsSnapshot` anti-rollback, and TLS 1.3 mutual auth.
-    #[serde(default)]
-    pub l1: Option<L1Config>,
+    #[serde(default, alias = "l1")]
+    pub outbe: Option<OutbeConfig>,
     /// The gRPC front door (`grpc { … }`).
     pub grpc: GrpcConfig,
     /// The Prometheus scrape endpoint (`metrics { … }`). Absent ⇒ not served.
@@ -259,17 +259,17 @@ pub enum IdentityMode<'a> {
     Mesh(&'a MeshConfig),
 }
 
-/// Where the enclave check gets its answers — chosen by the PRESENCE of `l2 { }` and by
+/// Where the enclave check gets its answers — chosen by the PRESENCE of `outbe_registry { }` and by
 /// `enclaves.authenticate`, and nothing else. Built by [`Config::enclave_source`], which
 /// rejects a config that switches the check off next to a source.
 ///
 /// The first two arms are the registries behind `fp_grpc::EnclaveRegistry`:
-/// `fp_l2::L2EnclaveRegistry`, `fp_grpc::NoEnclaves`. The third is no registry at all.
+/// `fp_outbe::OutbeEnclaveRegistry`, `fp_grpc::NoEnclaves`. The third is no registry at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnclaveSource<'a> {
-    /// `l2 { }` present: look keys up in the L2 node's finalized `EnclaveRegistry`.
-    L2(&'a L2Config),
-    /// No `l2 { }`: **no claims or seals are accepted**. A misconfiguration an
+    /// `outbe_registry { }` present: look keys up in the Outbe node's finalized `EnclaveRegistry`.
+    OutbeRegistry(&'a OutbeRegistryConfig),
+    /// No `outbe_registry { }`: **no claims or seals are accepted**. A misconfiguration an
     /// authenticating node must see in its startup log.
     None,
     /// `enclaves.authenticate = false`: **every claim and seal is accepted unauthenticated** —
@@ -356,34 +356,34 @@ impl Config {
         // Reject an invalid calendar (epoch_len_secs not a positive multiple of 7) at load,
         // so the engine's `calendar()` reads can never fail on a booted node.
         cfg.dedup.calendar().map_err(|e| anyhow::anyhow!(e))?;
-        // Reject an unusable `l2 { }` section, or authentication switched off next to it: an
+        // Reject an unusable `outbe_registry { }` section, or authentication switched off next to it: an
         // operator's typo must be a boot failure, not a production request refused for a reason
         // invisible from the config file.
         cfg.enclave_source()?;
-        if let Some(l1) = &cfg.l1 {
-            l1.validate()?;
+        if let Some(outbe) = &cfg.outbe {
+            outbe.validate()?;
         }
         Ok(cfg)
     }
 
     /// Where this node's enclave check gets its answers, rejecting the contradictory state.
     ///
-    /// Serde cannot express this (a document carrying both `l2 { }` and
+    /// Serde cannot express this (a document carrying both `outbe_registry { }` and
     /// `enclaves.authenticate = false` parses cleanly), so the exclusion lives here and it
     /// **rejects** rather than picking a winner: a config that names a source and switches the
     /// check off is one an operator cannot read the node's behaviour from.
     ///
     /// Cheap and side-effect-free, so both `Config::load` and the engine's phase 8 call it.
     pub fn enclave_source(&self) -> anyhow::Result<EnclaveSource<'_>> {
-        match (&self.l2, self.enclaves.authenticate) {
+        match (&self.outbe_registry, self.enclaves.authenticate) {
             (Some(_), false) => anyhow::bail!(
-                "`enclaves.authenticate = false` next to `l2 {{ }}` names an enclave source and \
-                 then ignores it. Delete the flag, or delete `l2 {{ }}`."
+                "`enclaves.authenticate = false` next to `outbe_registry {{ }}` names an enclave source and \
+                 then ignores it. Delete the flag, or delete `outbe_registry {{ }}`."
             ),
             (None, false) => Ok(EnclaveSource::Unauthenticated),
-            (Some(l2), true) => {
-                l2.validate()?;
-                Ok(EnclaveSource::L2(l2))
+            (Some(outbe_registry), true) => {
+                outbe_registry.validate()?;
+                Ok(EnclaveSource::OutbeRegistry(outbe_registry))
             }
             (None, true) => Ok(EnclaveSource::None),
         }
@@ -872,17 +872,23 @@ mod tests {
     const REQUIRED: &str = "node { seed = 7, size = 4, index = 0, base_port = 29000 }\n\
                             grpc { listen = \"127.0.0.1:53000\" }\n";
 
-    /// The three enclave sources, selected exactly as documented: `l2 { }` present, neither,
+    /// The three enclave sources, selected exactly as documented: `outbe_registry { }` present, neither,
     /// or the check switched off.
     #[test]
     fn the_enclave_source_is_selected_by_the_config() {
-        let l2: Config = fp_config::load_str(&format!(
-            "{REQUIRED}l2 {{ rpc_url = \"http://127.0.0.1:8546\" }}\n"
-        ))
-        .unwrap();
-        match l2.enclave_source().expect("valid") {
-            EnclaveSource::L2(cfg) => assert_eq!(cfg.rpc_url, "http://127.0.0.1:8546"),
-            other => panic!("expected the L2 source, got {other:?}"),
+        for (registry_section, contracts_section) in [("outbe_registry", "outbe"), ("l2", "l1")] {
+            let config: Config = fp_config::load_str(&format!(
+                "{REQUIRED}{registry_section} {{ rpc_url = \"http://127.0.0.1:8546\" }}\n\
+                 {contracts_section} {{ rpc_url = \"http://127.0.0.1:8547\" }}\n"
+            ))
+            .unwrap();
+            match config.enclave_source().expect("valid") {
+                EnclaveSource::OutbeRegistry(cfg) => {
+                    assert_eq!(cfg.rpc_url, "http://127.0.0.1:8546")
+                }
+                other => panic!("expected the Outbe registry, got {other:?}"),
+            }
+            assert_eq!(config.outbe.unwrap().rpc_url, "http://127.0.0.1:8547");
         }
 
         let none: Config = fp_config::load_str(REQUIRED).unwrap();
@@ -901,7 +907,7 @@ mod tests {
     #[test]
     fn authentication_off_next_to_a_source_is_rejected() {
         let cfg: Config = fp_config::load_str(&format!(
-            "{REQUIRED}enclaves {{ authenticate = false }}\nl2 {{ rpc_url = \"http://127.0.0.1:8546\" }}\n"
+            "{REQUIRED}enclaves {{ authenticate = false }}\noutbe_registry {{ rpc_url = \"http://127.0.0.1:8546\" }}\n"
         ))
         .unwrap();
         let err = cfg.enclave_source().expect_err("must reject").to_string();
@@ -926,26 +932,30 @@ mod tests {
         );
     }
 
-    /// An unusable `l2 { }` fails the LOAD, not the first request — and the message names the
+    /// An unusable `outbe_registry { }` fails the LOAD, not the first request — and the message names the
     /// key an operator has to fix.
     #[test]
-    fn an_unusable_l2_section_fails_the_load() {
+    fn an_unusable_outbe_section_fails_the_load() {
         for (body, expected) in [
-            (r#"rpc_url = "ws://127.0.0.1:8546""#, "l2.rpc_url"),
+            (
+                r#"rpc_url = "ws://127.0.0.1:8546""#,
+                "outbe_registry.rpc_url",
+            ),
             (
                 r#"rpc_url = "http://127.0.0.1:8546", cache_secs = 0"#,
-                "l2.cache_secs",
+                "outbe_registry.cache_secs",
             ),
             (
                 r#"rpc_url = "http://127.0.0.1:8546", cache_secs = 30, max_stale_secs = 30"#,
-                "l2.max_stale_secs",
+                "outbe_registry.max_stale_secs",
             ),
             (
                 r#"rpc_url = "http://127.0.0.1:8546", enclave_registry = "0x5200""#,
-                "l2.enclave_registry",
+                "outbe_registry.enclave_registry",
             ),
         ] {
-            let cfg: Config = fp_config::load_str(&format!("{REQUIRED}l2 {{ {body} }}\n")).unwrap();
+            let cfg: Config =
+                fp_config::load_str(&format!("{REQUIRED}outbe_registry {{ {body} }}\n")).unwrap();
             let err = cfg.enclave_source().expect_err("must reject").to_string();
             assert!(err.contains(expected), "expected `{expected}`, got: {err}");
         }
@@ -967,13 +977,13 @@ mod tests {
         );
 
         // Mode-selecting shapes must survive the layer untouched: no active `mesh { }`
-        // (presence would flip every config to mesh mode), no active `l2 { }` (presence
-        // would put every config on the L2 enclave source, boot gate and all), and no
+        // (presence would flip every config to mesh mode), no active `outbe_registry { }` (presence
+        // would put every config on the Outbe enclave source, boot gate and all), and no
         // active seed scalar (each is rejected by name beside an operator's `mesh { }`
         // block).
         assert!(
-            eff.l2.is_none(),
-            "the reference must never activate `l2 {{ }}`"
+            eff.outbe_registry.is_none(),
+            "the reference must never activate `outbe_registry {{ }}`"
         );
         assert!(
             eff.mesh.is_none(),
@@ -1058,7 +1068,7 @@ mod tests {
             "financial_institution_id_schemes",
             "authenticate",
             "level",
-            // l2 { … } — documentation-only, commented out (presence selects the source)
+            // outbe_registry { … } — documentation-only, commented out (presence selects the source)
             "rpc_url",
             "enclave_registry",
             "cache_secs",

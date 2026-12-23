@@ -1,4 +1,4 @@
-//! Hand-encoded Solidity ABI for the three Outbe L1 Fingerprint Service contracts
+//! Hand-encoded Solidity ABI for the three Outbe Chain Fingerprint Service contracts
 //! (aligned with `outbe-chain-reforge` commit `92c8199`):
 //!
 //! 1. `IEnclaveRegistry` (`0x000000000000000000000000000000000000EE17`):
@@ -18,7 +18,7 @@
 use sha3::{Digest, Keccak256};
 
 use crate::releases::{BinaryStatus, TeePlatform};
-use crate::L2Error;
+use crate::OutbeError;
 
 /// Compute a 4-byte Solidity function selector from its canonical signature.
 pub(crate) fn selector(sig: &str) -> [u8; 4] {
@@ -119,11 +119,11 @@ pub(crate) fn encode_platform_measurement_binary(
 }
 
 /// Decode `getBinaryStatus(...) returns (BinaryStatus)`.
-pub(crate) fn decode_binary_status(data: &[u8]) -> Result<BinaryStatus, L2Error> {
+pub(crate) fn decode_binary_status(data: &[u8]) -> Result<BinaryStatus, OutbeError> {
     const METHOD: &str = "EnclaveRegistry.getBinaryStatus";
     let v = crate::abi::decode_u64(data, METHOD)?;
     let byte = u8::try_from(v).ok().and_then(BinaryStatus::from_u8);
-    byte.ok_or_else(|| L2Error::Decode {
+    byte.ok_or_else(|| OutbeError::Decode {
         method: METHOD,
         reason: format!("invalid BinaryStatus enum value {v}"),
     })
@@ -133,44 +133,44 @@ pub(crate) fn decode_binary_status(data: &[u8]) -> Result<BinaryStatus, L2Error>
 pub(crate) fn decode_bytes32_array(
     data: &[u8],
     method: &'static str,
-) -> Result<Vec<[u8; 32]>, L2Error> {
+) -> Result<Vec<[u8; 32]>, OutbeError> {
     if data.len() < 64 {
-        return Err(L2Error::Decode {
+        return Err(OutbeError::Decode {
             method,
             reason: format!("return data too short ({} bytes) for bytes32[]", data.len()),
         });
     }
     let offset = crate::abi::decode_u64(&data[..32], method)?;
     if !offset.is_multiple_of(32) {
-        return Err(L2Error::Decode {
+        return Err(OutbeError::Decode {
             method,
             reason: format!("bytes32[] offset {offset} not word-aligned"),
         });
     }
-    let start = usize::try_from(offset).map_err(|_| L2Error::Decode {
+    let start = usize::try_from(offset).map_err(|_| OutbeError::Decode {
         method,
         reason: "offset overflow".into(),
     })?;
     if data.len() < start + 32 {
-        return Err(L2Error::Decode {
+        return Err(OutbeError::Decode {
             method,
             reason: "missing array length word".into(),
         });
     }
     let count = crate::abi::decode_u64(&data[start..start + 32], method)?;
-    let count_usize = usize::try_from(count).map_err(|_| L2Error::Decode {
+    let count_usize = usize::try_from(count).map_err(|_| OutbeError::Decode {
         method,
         reason: "array length overflow".into(),
     })?;
     let body_start = start + 32;
     let needed = body_start
         .checked_add(count_usize.saturating_mul(32))
-        .ok_or_else(|| L2Error::Decode {
+        .ok_or_else(|| OutbeError::Decode {
             method,
             reason: "array byte length overflow".into(),
         })?;
     if data.len() < needed {
-        return Err(L2Error::Decode {
+        return Err(OutbeError::Decode {
             method,
             reason: format!(
                 "return data truncated: need {needed} bytes for {count_usize} elements, got {}",
@@ -199,10 +199,10 @@ pub(crate) fn encode_u64_bytes32(sel: [u8; 4], seq: u64, root: &[u8; 32]) -> Vec
 }
 
 /// Decode `lastCheckpoint() returns (uint64 cpSeq, bytes32 cpHash, uint64 timestamp)`.
-pub(crate) fn decode_last_checkpoint(data: &[u8]) -> Result<(u64, [u8; 32], u64), L2Error> {
+pub(crate) fn decode_last_checkpoint(data: &[u8]) -> Result<(u64, [u8; 32], u64), OutbeError> {
     const METHOD: &str = "FsSnapshot.lastCheckpoint";
     if data.len() < 96 {
-        return Err(L2Error::Decode {
+        return Err(OutbeError::Decode {
             method: METHOD,
             reason: format!(
                 "return data is {} bytes, expected at least 96 bytes for (uint64, bytes32, uint64)",

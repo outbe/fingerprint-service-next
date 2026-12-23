@@ -1,5 +1,5 @@
 //! `FsSnapshot` windowed Merkle tree, 62-hour / 10-minute checkpoint history, dedup index,
-//! inclusion proof generation, and L1 anti-rollback self-verification.
+//! inclusion proof generation, and Outbe anti-rollback self-verification.
 //!
 //! # Retention & Cadence
 //! - Snapshot window duration: **10 minutes** (`600` seconds).
@@ -265,7 +265,7 @@ pub fn verify_checkpoint_quorum(
     true
 }
 
-/// A committee-signed 10-minute checkpoint ready for `FsSnapshot` / `submitSU` on L1.
+/// A committee-signed 10-minute checkpoint ready for `FsSnapshot` / `submitSU` on Outbe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedCheckpoint {
     /// The checkpoint header.
@@ -320,35 +320,35 @@ pub enum SnapshotError {
         /// Number of leaves in the window.
         leaf_count: u32,
     },
-    /// Serving is blocked because an anti-rollback check against L1 failed.
+    /// Serving is blocked because an anti-rollback check against Outbe failed.
     #[error("serving blocked by anti-rollback check: {0}")]
     ServingBlocked(String),
 }
 
-/// Critical errors detected during the L1 `FsSnapshot` anti-rollback self-check.
+/// Critical errors detected during the Outbe `FsSnapshot` anti-rollback self-check.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RollbackError {
-    /// L1 has finalized a checkpoint ahead of this node's local history (node state rolled back).
-    #[error("anti-rollback violation: L1 cp_seq ({l1_seq}) is ahead of local latest cp_seq ({local_seq})")]
-    LocalBehindL1 {
+    /// Outbe has finalized a checkpoint ahead of this node's local history (node state rolled back).
+    #[error("anti-rollback violation: Outbe cp_seq ({outbe_seq}) is ahead of local latest cp_seq ({local_seq})")]
+    LocalBehindOutbe {
         /// Node's latest local checkpoint sequence.
         local_seq: u64,
-        /// L1 `FsSnapshot.latestCheckpoint()` sequence.
-        l1_seq: u64,
+        /// Outbe `FsSnapshot.latestCheckpoint()` sequence.
+        outbe_seq: u64,
     },
-    /// L1's checkpoint hash disagrees with this node's local checkpoint hash (shadow-fork).
+    /// Outbe's checkpoint hash disagrees with this node's local checkpoint hash (shadow-fork).
     #[error(
-        "shadow-fork divergence at cp_seq {cp_seq}: local hash 0x{} != L1 hash 0x{}",
+        "shadow-fork divergence at cp_seq {cp_seq}: local hash 0x{} != Outbe hash 0x{}",
         hex::encode(local_hash),
-        hex::encode(l1_hash)
+        hex::encode(outbe_hash)
     )]
     CheckpointHashMismatch {
         /// Conflicting checkpoint sequence.
         cp_seq: u64,
         /// Hash in local history.
         local_hash: [u8; 32],
-        /// Hash recorded on L1.
-        l1_hash: [u8; 32],
+        /// Hash recorded on Outbe.
+        outbe_hash: [u8; 32],
     },
 }
 
@@ -472,7 +472,7 @@ struct FinalizedWindow {
 }
 
 /// In-memory 62-hour / 10-minute `FsSnapshot` store with dedup index `HM[F] => ID`,
-/// Merkle proof issuance, `unseen_checkpoints[]` delivery, and L1 anti-rollback protection.
+/// Merkle proof issuance, `unseen_checkpoints[]` delivery, and Outbe anti-rollback protection.
 #[derive(Debug)]
 pub struct SnapshotStore {
     /// Current open (in-progress) window sequence number (starts at 1).
@@ -697,57 +697,57 @@ impl SnapshotStore {
         })
     }
 
-    /// Return the chain of checkpoints newer than `l1_last_cp_seq` (`unseen_checkpoints[]`)
-    /// in ascending `cp_seq` order for submission to `FsSnapshot` / `submitSU` on L1.
-    pub fn unseen_checkpoints(&self, l1_last_cp_seq: u64) -> Vec<SignedCheckpoint> {
+    /// Return the chain of checkpoints newer than `outbe_last_cp_seq` (`unseen_checkpoints[]`)
+    /// in ascending `cp_seq` order for submission to `FsSnapshot` / `submitSU` on Outbe.
+    pub fn unseen_checkpoints(&self, outbe_last_cp_seq: u64) -> Vec<SignedCheckpoint> {
         self.finalized
-            .range((l1_last_cp_seq + 1)..)
+            .range((outbe_last_cp_seq + 1)..)
             .map(|(_, w)| w.signed_cp.clone())
             .collect()
     }
 
-    /// Anti-rollback self-check against L1 `FsSnapshot.latestCheckpoint()`.
+    /// Anti-rollback self-check against Outbe `FsSnapshot.latestCheckpoint()`.
     ///
     /// Verifies that:
-    /// 1. L1 is not ahead of this node's local finalized checkpoint history (`LocalBehindL1`), and
-    /// 2. If `l1_cp_seq` is in local history, its hash matches `l1_cp_hash` (`CheckpointHashMismatch`).
+    /// 1. Outbe is not ahead of this node's local finalized checkpoint history (`LocalBehindOutbe`), and
+    /// 2. If `outbe_cp_seq` is in local history, its hash matches `outbe_cp_hash` (`CheckpointHashMismatch`).
     ///
     /// On violation, logs a critical error and permanently blocks serving on this node.
-    pub fn verify_l1_checkpoint(
+    pub fn verify_outbe_checkpoint(
         &mut self,
-        l1_cp_seq: u64,
-        l1_cp_hash: [u8; 32],
+        outbe_cp_seq: u64,
+        outbe_cp_hash: [u8; 32],
     ) -> Result<(), RollbackError> {
-        if l1_cp_seq == 0 && l1_cp_hash == [0u8; 32] {
+        if outbe_cp_seq == 0 && outbe_cp_hash == [0u8; 32] {
             return Ok(());
         }
         let local_seq = self.latest_finalized_cp_seq();
-        if l1_cp_seq > local_seq {
-            let err = RollbackError::LocalBehindL1 {
+        if outbe_cp_seq > local_seq {
+            let err = RollbackError::LocalBehindOutbe {
                 local_seq,
-                l1_seq: l1_cp_seq,
+                outbe_seq: outbe_cp_seq,
             };
             error!(
                 local_seq,
-                l1_seq = l1_cp_seq,
-                "CRITICAL: anti-rollback detected local FS behind L1 FsSnapshot — blocking serving"
+                outbe_seq = outbe_cp_seq,
+                "CRITICAL: anti-rollback detected local FS behind Outbe FsSnapshot — blocking serving"
             );
             self.block_reason = Some(err.to_string());
             self.serving_blocked.store(true, Ordering::Release);
             return Err(err);
         }
-        if let Some(win) = self.finalized.get(&l1_cp_seq) {
-            if win.signed_cp.cp_hash != l1_cp_hash {
+        if let Some(win) = self.finalized.get(&outbe_cp_seq) {
+            if win.signed_cp.cp_hash != outbe_cp_hash {
                 let err = RollbackError::CheckpointHashMismatch {
-                    cp_seq: l1_cp_seq,
+                    cp_seq: outbe_cp_seq,
                     local_hash: win.signed_cp.cp_hash,
-                    l1_hash: l1_cp_hash,
+                    outbe_hash: outbe_cp_hash,
                 };
                 error!(
-                    cp_seq = l1_cp_seq,
+                    cp_seq = outbe_cp_seq,
                     local_hash = %hex::encode(win.signed_cp.cp_hash),
-                    l1_hash = %hex::encode(l1_cp_hash),
-                    "CRITICAL: shadow-fork divergence between local FS and L1 FsSnapshot — blocking serving"
+                    outbe_hash = %hex::encode(outbe_cp_hash),
+                    "CRITICAL: shadow-fork divergence between local FS and Outbe FsSnapshot — blocking serving"
                 );
                 self.block_reason = Some(err.to_string());
                 self.serving_blocked.store(true, Ordering::Release);
@@ -858,24 +858,24 @@ mod tests {
     }
 
     #[test]
-    fn anti_rollback_detects_local_behind_l1_and_shadow_fork_hash_mismatch() {
+    fn anti_rollback_detects_local_behind_outbe_and_shadow_fork_hash_mismatch() {
         let mut store = SnapshotStore::new();
         let cp1 = store.finalize_window(1_000_000, dummy_sign).expect("cp1");
         let cp2 = store
             .finalize_window(1_000_000 + SNAPSHOT_WINDOW_SECS, dummy_sign)
             .expect("cp2");
 
-        // Matching L1 head succeeds.
+        // Matching Outbe head succeeds.
         store
-            .verify_l1_checkpoint(2, cp2.cp_hash)
-            .expect("matching L1 head");
+            .verify_outbe_checkpoint(2, cp2.cp_hash)
+            .expect("matching Outbe head");
         assert!(!store.is_serving_blocked());
 
         // Shadow-fork: wrong hash at cp_seq 1 => blocks serving!
         let mut wrong_hash = cp1.cp_hash;
         wrong_hash[0] ^= 0xFF;
         let err = store
-            .verify_l1_checkpoint(1, wrong_hash)
+            .verify_outbe_checkpoint(1, wrong_hash)
             .expect_err("hash mismatch");
         assert!(matches!(
             err,
@@ -887,24 +887,24 @@ mod tests {
             Err(SnapshotError::ServingBlocked(_))
         ));
 
-        // Fresh store where L1 is ahead of local => LocalBehindL1 blocks serving!
+        // Fresh store where Outbe is ahead of local => LocalBehindOutbe blocks serving!
         let mut store2 = SnapshotStore::new();
         store2.finalize_window(1_000_000, dummy_sign).expect("cp1");
         let err2 = store2
-            .verify_l1_checkpoint(5, [0x44; 32])
-            .expect_err("local behind L1");
+            .verify_outbe_checkpoint(5, [0x44; 32])
+            .expect_err("local behind Outbe");
         assert!(matches!(
             err2,
-            RollbackError::LocalBehindL1 {
+            RollbackError::LocalBehindOutbe {
                 local_seq: 1,
-                l1_seq: 5
+                outbe_seq: 5
             }
         ));
         assert!(store2.is_serving_blocked());
     }
 
     #[test]
-    fn committee_checkpoint_quorum_matches_l1_fs_snapshot_contract() {
+    fn committee_checkpoint_quorum_matches_outbe_fs_snapshot_contract() {
         let fs_snapshot_addr = [
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xEE, 0x19,
         ];

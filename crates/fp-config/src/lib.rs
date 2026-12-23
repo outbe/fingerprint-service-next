@@ -4,7 +4,7 @@
 //! top-level `Config` (`node { }` identity, `committee { }` timing, plus the sections
 //! defined here: `dedup { }`, `fingerprint { }`, `grpc { }`, `log { }`). Everything
 //! reusable (the dedup / FS-consensus knobs, the accepted financial-institution identifier schemes, the
-//! enclave check — `enclaves { }` and `l2 { }` — the gRPC listener, the log level) lives in this
+//! enclave check — `enclaves { }` and `outbe_registry { }` — the gRPC listener, the log level) lives in this
 //! crate, and the node loads via [`load`] (HOCON, not TOML).
 
 use std::net::SocketAddr;
@@ -147,19 +147,19 @@ impl FingerprintConfig {
 /// Whether claim pages and seals are authenticated (`enclaves { authenticate = … }`).
 ///
 /// Both writes on the v2 surface are signed by a BDP enclave, and a node checks each one
-/// against L2's `EnclaveRegistry` (`l2 { }`): the signature must verify under the request's
+/// against Outbe's `EnclaveRegistry` (`outbe_registry { }`): the signature must verify under the request's
 /// `enclave_pk`, and that key must be an active deployment of the attester the request
 /// declares. There is no config-listed set of enclaves — a key written into a config file would
-/// skip every check L2 makes (the SEV-SNP report, the measurement allowlist, the TCB floor,
+/// skip every check Outbe makes (the SEV-SNP report, the measurement allowlist, the TCB floor,
 /// revoked chips) and could only be revoked by editing every node.
 ///
-/// **Authenticated (the default) and no `l2 { }` means no claim or seal is accepted at all.**
+/// **Authenticated (the default) and no `outbe_registry { }` means no claim or seal is accepted at all.**
 /// A node that was never told where its enclaves come from cannot authenticate one, and
 /// failing open on a missing section would silently turn an authenticated surface into an
 /// unauthenticated one.
 ///
 /// **`authenticate = false` switches the check off** — for a dev deployment whose client is no
-/// enclave. It is rejected next to `l2 { }`, so a config cannot both name a source and ignore
+/// enclave. It is rejected next to `outbe_registry { }`, so a config cannot both name a source and ignore
 /// it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -183,48 +183,48 @@ impl EnclavesConfig {
     }
 }
 
-/// The L2 enclave-registry read (`l2 { rpc_url = "…", … }`) — **the** source of the enclave
+/// The Outbe enclave-registry read (`outbe_registry { rpc_url = "…", … }`) — **the** source of the enclave
 /// check for an authenticating node.
 ///
-/// The co-located PSO L2 node serves its finalized state over JSON-RPC; this node looks each
+/// The co-located Outbe Chain node serves its finalized state over JSON-RPC; this node looks each
 /// enclave key a request names up in the `EnclaveRegistry` contract (`getDeployment` +
 /// `isActive`, both at the latest finalized block) and caches the answer per key
-/// (`fp_l2::L2EnclaveRegistry`).
+/// (`fp_outbe::OutbeEnclaveRegistry`).
 ///
 /// Every value is validated at load ([`Self::validate`]), so a typo is a boot failure and
 /// never a production request refused for a reason invisible from the config file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct L2Config {
+pub struct OutbeRegistryConfig {
     /// REQUIRED. The Outbe node's JSON-RPC endpoint (e.g. `http://127.0.0.1:8545` for the
     /// co-located node), which serves `eth_getBlockByNumber` and `eth_call` against the Outbe
     /// native precompiles. Must be an `http`/`https` URL with a host.
     pub rpc_url: String,
     /// The `EnclaveRegistry` contract address, 20-byte hex with or without `0x` (default
     /// `0x000000000000000000000000000000000000ee17`, the Outbe native precompile).
-    #[serde(default = "L2Config::default_enclave_registry")]
+    #[serde(default = "OutbeRegistryConfig::default_enclave_registry")]
     pub enclave_registry: String,
     /// How long one key's answer is served before it is re-read, in seconds (default 5,
-    /// minimum 1). This is the worst-case lag between an L2 revocation and this node refusing
+    /// minimum 1). This is the worst-case lag between an Outbe revocation and this node refusing
     /// that enclave. An unknown key is never cached, so a new registration is seen at once.
-    #[serde(default = "L2Config::default_cache_secs")]
+    #[serde(default = "OutbeRegistryConfig::default_cache_secs")]
     pub cache_secs: u64,
-    /// How old a cached answer may be and still be served while L2 cannot be read, in seconds
+    /// How old a cached answer may be and still be served while Outbe cannot be read, in seconds
     /// (default 600). Past it the answer is **unavailable** (`UNAVAILABLE`, retryable) rather
-    /// than a guess — a node that keeps honouring a deployment L2 revoked ten minutes ago is
+    /// than a guess — a node that keeps honouring a deployment Outbe revoked ten minutes ago is
     /// worse than one that asks its callers to retry. Must be greater than `cache_secs`.
-    #[serde(default = "L2Config::default_max_stale_secs")]
+    #[serde(default = "OutbeRegistryConfig::default_max_stale_secs")]
     pub max_stale_secs: u64,
-    /// How long the boot waits for L2 to answer a probe (a finalized block, and the registry
+    /// How long the boot waits for Outbe to answer a probe (a finalized block, and the registry
     /// contract at the configured address), in seconds (default 30). No answer in that window
     /// ⇒ the node refuses to start, rather than coming up healthy and answering `UNAVAILABLE`
-    /// to every claim and seal. `0` means "probe once", which only makes sense against an L2
+    /// to every claim and seal. `0` means "probe once", which only makes sense against an Outbe
     /// node that is already serving.
-    #[serde(default = "L2Config::default_boot_wait_secs")]
+    #[serde(default = "OutbeRegistryConfig::default_boot_wait_secs")]
     pub boot_wait_secs: u64,
 }
 
-impl L2Config {
+impl OutbeRegistryConfig {
     /// The Outbe `EnclaveRegistry` native precompile.
     fn default_enclave_registry() -> String {
         "0x000000000000000000000000000000000000ee17".to_string()
@@ -243,29 +243,36 @@ impl L2Config {
     }
 
     /// Reject an unusable section at load — an `rpc_url` that is not an http(s) URL, a
-    /// registry address that is not 20 bytes of hex, a cache lifetime of zero (a read of L2
+    /// registry address that is not 20 bytes of hex, a cache lifetime of zero (a read of Outbe
     /// on every request), or a staleness horizon at or below the cache lifetime.
     pub fn validate(&self) -> anyhow::Result<()> {
-        let url = url::Url::parse(&self.rpc_url)
-            .map_err(|e| anyhow::anyhow!("l2.rpc_url: `{}` is not a URL ({e})", self.rpc_url))?;
+        let url = url::Url::parse(&self.rpc_url).map_err(|e| {
+            anyhow::anyhow!(
+                "outbe_registry.rpc_url: `{}` is not a URL ({e})",
+                self.rpc_url
+            )
+        })?;
         if !matches!(url.scheme(), "http" | "https") {
             anyhow::bail!(
-                "l2.rpc_url: `{}` must be an http or https URL (got scheme `{}`)",
+                "outbe_registry.rpc_url: `{}` must be an http or https URL (got scheme `{}`)",
                 self.rpc_url,
                 url.scheme()
             );
         }
         if url.host().is_none() {
-            anyhow::bail!("l2.rpc_url: `{}` has no host", self.rpc_url);
+            anyhow::bail!("outbe_registry.rpc_url: `{}` has no host", self.rpc_url);
         }
         self.enclave_registry_address()?;
         if self.cache_secs < 1 {
-            anyhow::bail!("l2.cache_secs must be at least 1 (got {})", self.cache_secs);
+            anyhow::bail!(
+                "outbe_registry.cache_secs must be at least 1 (got {})",
+                self.cache_secs
+            );
         }
         if self.max_stale_secs <= self.cache_secs {
             anyhow::bail!(
-                "l2.max_stale_secs ({}) must be greater than l2.cache_secs ({}) — otherwise an \
-                 L2 outage makes every cached answer unusable the moment it is due for a re-read",
+                "outbe_registry.max_stale_secs ({}) must be greater than outbe_registry.cache_secs ({}) — otherwise an \
+                 Outbe outage makes every cached answer unusable the moment it is due for a re-read",
                 self.max_stale_secs,
                 self.cache_secs
             );
@@ -281,11 +288,12 @@ impl L2Config {
             .strip_prefix("0x")
             .or_else(|| entry.strip_prefix("0X"))
             .unwrap_or(entry);
-        let bytes = hex::decode(digits)
-            .map_err(|e| anyhow::anyhow!("l2.enclave_registry: `{entry}` is not hex ({e})"))?;
-        bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("l2.enclave_registry: `{entry}` is not a 20-byte address"))
+        let bytes = hex::decode(digits).map_err(|e| {
+            anyhow::anyhow!("outbe_registry.enclave_registry: `{entry}` is not hex ({e})")
+        })?;
+        bytes.try_into().map_err(|_| {
+            anyhow::anyhow!("outbe_registry.enclave_registry: `{entry}` is not a 20-byte address")
+        })
     }
 
     /// The cache lifetime.
@@ -315,37 +323,37 @@ pub struct GrpcConfig {
     pub tls_listen: Option<SocketAddr>,
 }
 
-/// Outbe L1 contracts configuration (`l1 { ... }`): `EnclaveRegistry` (`0x...EE17`),
+/// Outbe Chain contracts configuration (`outbe { ... }`): `EnclaveRegistry` (`0x...EE17`),
 /// `FsCommitteeRegistry` (`0x...EE18`), and `FsSnapshot` (`0x...EE19`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct L1Config {
-    /// L1 JSON-RPC endpoint (`http://` or `https://`).
+pub struct OutbeConfig {
+    /// Outbe JSON-RPC endpoint (`http://` or `https://`).
     pub rpc_url: String,
-    /// Expected L1 chain ID bound in BDP SNP `REPORT_DATA`.
-    #[serde(default = "L1Config::default_chain_id")]
+    /// Expected Outbe chain ID bound in BDP SNP `REPORT_DATA`.
+    #[serde(default = "OutbeConfig::default_chain_id")]
     pub chain_id: u64,
     /// `IEnclaveRegistry` contract address (default `0x000000000000000000000000000000000000EE17`).
-    #[serde(default = "L1Config::default_enclave_registry")]
+    #[serde(default = "OutbeConfig::default_enclave_registry")]
     pub enclave_registry: String,
     /// `IFsCommitteeRegistry` contract address (default `0x000000000000000000000000000000000000EE18`).
-    #[serde(default = "L1Config::default_committee_registry")]
+    #[serde(default = "OutbeConfig::default_committee_registry")]
     pub committee_registry: String,
     /// `IFsSnapshot` contract address (default `0x000000000000000000000000000000000000EE19`).
-    #[serde(default = "L1Config::default_snapshot_contract")]
+    #[serde(default = "OutbeConfig::default_snapshot_contract")]
     pub snapshot_contract: String,
-    /// Maximum age (in finalized L1 blocks) accepted for a BDP SNP report block challenge.
-    #[serde(default = "L1Config::default_max_block_age")]
+    /// Maximum age (in finalized Outbe blocks) accepted for a BDP SNP report block challenge.
+    #[serde(default = "OutbeConfig::default_max_block_age")]
     pub max_block_age: u64,
     /// Cache TTL in seconds for `EnclaveRegistry` and `FsCommitteeRegistry` reads.
-    #[serde(default = "L1Config::default_cache_secs")]
+    #[serde(default = "OutbeConfig::default_cache_secs")]
     pub cache_secs: u64,
-    /// Maximum staleness horizon in seconds when L1 RPC is unreachable.
-    #[serde(default = "L1Config::default_max_stale_secs")]
+    /// Maximum staleness horizon in seconds when Outbe RPC is unreachable.
+    #[serde(default = "OutbeConfig::default_max_stale_secs")]
     pub max_stale_secs: u64,
 }
 
-impl L1Config {
+impl OutbeConfig {
     fn default_chain_id() -> u64 {
         1
     }
@@ -374,10 +382,10 @@ impl L1Config {
             .or_else(|| raw.strip_prefix("0X"))
             .unwrap_or(raw);
         let bytes = hex::decode(digits)
-            .map_err(|e| anyhow::anyhow!("l1.{field}: `{raw}` is not hex ({e})"))?;
+            .map_err(|e| anyhow::anyhow!("outbe.{field}: `{raw}` is not hex ({e})"))?;
         bytes
             .try_into()
-            .map_err(|_| anyhow::anyhow!("l1.{field}: `{raw}` is not a 20-byte address"))
+            .map_err(|_| anyhow::anyhow!("outbe.{field}: `{raw}` is not a 20-byte address"))
     }
 
     /// Parsed `EnclaveRegistry` address.
@@ -398,21 +406,21 @@ impl L1Config {
     /// Validate URL, addresses, and cache/stale bounds.
     pub fn validate(&self) -> anyhow::Result<()> {
         let url = url::Url::parse(&self.rpc_url)
-            .map_err(|e| anyhow::anyhow!("l1.rpc_url: `{}` is not a URL ({e})", self.rpc_url))?;
+            .map_err(|e| anyhow::anyhow!("outbe.rpc_url: `{}` is not a URL ({e})", self.rpc_url))?;
         if !matches!(url.scheme(), "http" | "https") {
-            anyhow::bail!("l1.rpc_url must be http or https");
+            anyhow::bail!("outbe.rpc_url must be http or https");
         }
         if url.host().is_none() {
-            anyhow::bail!("l1.rpc_url has no host");
+            anyhow::bail!("outbe.rpc_url has no host");
         }
         self.enclave_registry_address()?;
         self.committee_registry_address()?;
         self.snapshot_contract_address()?;
         if self.cache_secs < 1 {
-            anyhow::bail!("l1.cache_secs must be at least 1");
+            anyhow::bail!("outbe.cache_secs must be at least 1");
         }
         if self.max_stale_secs <= self.cache_secs {
-            anyhow::bail!("l1.max_stale_secs must be greater than l1.cache_secs");
+            anyhow::bail!("outbe.max_stale_secs must be greater than outbe.cache_secs");
         }
         Ok(())
     }
@@ -526,7 +534,7 @@ mod tests {
         #[serde(default)]
         enclaves: EnclavesConfig,
         #[serde(default)]
-        l2: Option<L2Config>,
+        outbe_registry: Option<OutbeRegistryConfig>,
         grpc: GrpcConfig,
         #[serde(default)]
         log: LogConfig,
@@ -607,81 +615,108 @@ mod tests {
         assert!(err.contains("addresses"), "names the key: {err}");
     }
 
-    /// `l2 { }` parses, defaults every knob but `rpc_url`, and is ABSENT unless written —
-    /// its presence is what selects the L2 enclave source.
+    /// `outbe_registry { }` parses, defaults every knob but `rpc_url`, and is ABSENT unless written —
+    /// its presence is what selects the Outbe enclave source.
     #[test]
-    fn hocon_l2_section() {
+    fn hocon_outbe_section() {
         let s: Sample =
-            load_str(r#"grpc { listen = "0.0.0.0:1" }, l2 { rpc_url = "http://127.0.0.1:8546" }"#)
+            load_str(r#"grpc { listen = "0.0.0.0:1" }, outbe_registry { rpc_url = "http://127.0.0.1:8546" }"#)
                 .unwrap();
-        let l2 = s.l2.expect("the section is present");
-        assert_eq!(l2.rpc_url, "http://127.0.0.1:8546");
+        let outbe_registry = s.outbe_registry.expect("the section is present");
+        assert_eq!(outbe_registry.rpc_url, "http://127.0.0.1:8546");
         assert_eq!(
-            l2.enclave_registry_address().expect("default address"),
+            outbe_registry
+                .enclave_registry_address()
+                .expect("default address"),
             [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xee, 0x17]
         );
-        assert_eq!(l2.cache_secs, 5);
-        assert_eq!(l2.max_stale_secs, 600);
-        assert_eq!(l2.boot_wait_secs, 30);
-        assert_eq!(l2.cache_ttl(), std::time::Duration::from_secs(5));
-        assert_eq!(l2.max_stale(), std::time::Duration::from_secs(600));
-        assert_eq!(l2.boot_wait(), std::time::Duration::from_secs(30));
-        l2.validate().expect("the default shape is valid");
+        assert_eq!(outbe_registry.cache_secs, 5);
+        assert_eq!(outbe_registry.max_stale_secs, 600);
+        assert_eq!(outbe_registry.boot_wait_secs, 30);
+        assert_eq!(
+            outbe_registry.cache_ttl(),
+            std::time::Duration::from_secs(5)
+        );
+        assert_eq!(
+            outbe_registry.max_stale(),
+            std::time::Duration::from_secs(600)
+        );
+        assert_eq!(
+            outbe_registry.boot_wait(),
+            std::time::Duration::from_secs(30)
+        );
+        outbe_registry
+            .validate()
+            .expect("the default shape is valid");
 
         let overridden: Sample = load_str(
             r#"grpc { listen = "0.0.0.0:1" }
-               l2 { rpc_url = "https://l2.example.net/rpc", enclave_registry = "0xA7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7", cache_secs = 2, max_stale_secs = 60, boot_wait_secs = 5 }"#,
+               outbe_registry { rpc_url = "https://outbe.example.net/rpc", enclave_registry = "0xA7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7", cache_secs = 2, max_stale_secs = 60, boot_wait_secs = 5 }"#,
         )
         .unwrap();
-        let l2 = overridden.l2.expect("present");
+        let outbe_registry = overridden.outbe_registry.expect("present");
         assert_eq!(
-            (l2.cache_secs, l2.max_stale_secs, l2.boot_wait_secs),
+            (
+                outbe_registry.cache_secs,
+                outbe_registry.max_stale_secs,
+                outbe_registry.boot_wait_secs
+            ),
             (2, 60, 5)
         );
-        assert_eq!(l2.enclave_registry_address().expect("valid"), [0xA7; 20]);
-        l2.validate().expect("valid");
+        assert_eq!(
+            outbe_registry.enclave_registry_address().expect("valid"),
+            [0xA7; 20]
+        );
+        outbe_registry.validate().expect("valid");
 
         let none: Sample = load_str(r#"grpc { listen = "0.0.0.0:1" }"#).unwrap();
-        assert!(none.l2.is_none(), "no section ⇒ no L2 source");
+        assert!(
+            none.outbe_registry.is_none(),
+            "no section ⇒ no Outbe source"
+        );
     }
 
-    /// Every rejected `l2 { }` shape names the key it rejected — at load, not at the first
+    /// Every rejected `outbe_registry { }` shape names the key it rejected — at load, not at the first
     /// request.
     #[test]
-    fn bad_l2_settings_are_errors() {
+    fn bad_outbe_settings_are_errors() {
         let cases = [
-            (r#"rpc_url = "ws://127.0.0.1:8546""#, "l2.rpc_url"),
-            (r#"rpc_url = "127.0.0.1:8546""#, "l2.rpc_url"),
-            (r#"rpc_url = "http://""#, "l2.rpc_url"),
+            (
+                r#"rpc_url = "ws://127.0.0.1:8546""#,
+                "outbe_registry.rpc_url",
+            ),
+            (r#"rpc_url = "127.0.0.1:8546""#, "outbe_registry.rpc_url"),
+            (r#"rpc_url = "http://""#, "outbe_registry.rpc_url"),
             (
                 r#"rpc_url = "http://127.0.0.1:8546", cache_secs = 0"#,
-                "l2.cache_secs",
+                "outbe_registry.cache_secs",
             ),
             (
                 r#"rpc_url = "http://127.0.0.1:8546", cache_secs = 60, max_stale_secs = 60"#,
-                "l2.max_stale_secs",
+                "outbe_registry.max_stale_secs",
             ),
             (
                 r#"rpc_url = "http://127.0.0.1:8546", cache_secs = 60, max_stale_secs = 30"#,
-                "l2.max_stale_secs",
+                "outbe_registry.max_stale_secs",
             ),
             (
                 r#"rpc_url = "http://127.0.0.1:8546", enclave_registry = "0x52""#,
-                "l2.enclave_registry",
+                "outbe_registry.enclave_registry",
             ),
             (
                 r#"rpc_url = "http://127.0.0.1:8546", enclave_registry = "nothex""#,
-                "l2.enclave_registry",
+                "outbe_registry.enclave_registry",
             ),
         ];
         for (body, expected) in cases {
-            let src = format!(r#"grpc {{ listen = "0.0.0.0:1" }}, l2 {{ {body} }}"#);
+            let src = format!(r#"grpc {{ listen = "0.0.0.0:1" }}, outbe_registry {{ {body} }}"#);
             let s: Sample = load_str(&src).unwrap_or_else(|e| panic!("{body} should parse: {e}"));
-            let err =
-                s.l2.expect("present")
-                    .validate()
-                    .expect_err("must reject")
-                    .to_string();
+            let err = s
+                .outbe_registry
+                .expect("present")
+                .validate()
+                .expect_err("must reject")
+                .to_string();
             assert!(
                 err.contains(expected),
                 "error should name `{expected}`, got: {err}"
@@ -689,13 +724,13 @@ mod tests {
         }
     }
 
-    /// An unknown key inside `l2 { }` is refused (`deny_unknown_fields`) — a mistyped knob
+    /// An unknown key inside `outbe_registry { }` is refused (`deny_unknown_fields`) — a mistyped knob
     /// must not silently keep its default, and the retired `poll_secs` (the attester-snapshot
     /// cadence) must not be read as if it still meant something.
     #[test]
-    fn an_unknown_l2_key_is_refused() {
+    fn an_unknown_outbe_key_is_refused() {
         let err = load_str::<Sample>(
-            r#"grpc { listen = "0.0.0.0:1" }, l2 { rpc_url = "http://127.0.0.1:8546", poll_secs = 2 }"#,
+            r#"grpc { listen = "0.0.0.0:1" }, outbe_registry { rpc_url = "http://127.0.0.1:8546", poll_secs = 2 }"#,
         )
         .expect_err("must reject")
         .to_string();

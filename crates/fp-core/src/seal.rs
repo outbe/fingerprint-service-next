@@ -9,7 +9,7 @@
 //!
 //! **This is a cross-repo wire contract.** The consumers are the BDP enclave
 //! (`bank-data-provider`, `bdp-sync-prover`'s `seal::handle_message` / `verify_handle`;
-//! `docs/rfc/0015-batch-seal.md`, revised by `docs/rfc/0019-settlement-day.md`), L2's
+//! `docs/rfc/0015-batch-seal.md`, revised by `docs/rfc/0019-settlement-day.md`), Outbe's
 //! spending-unit contract and the attester library, each of which recomputes these bytes and
 //! verifies
 //!
@@ -55,7 +55,7 @@ pub const HANDLE_DOMAIN: &[u8] = b"bdp-fs-handle-v4";
 /// and why it is byte-frozen).
 ///
 /// Every argument is a value the FS **established** and recorded, never one it relayed:
-/// `attester` is the 20-byte L2 address whose active deployment the front door verified the
+/// `attester` is the 20-byte Outbe address whose active deployment the front door verified the
 /// sealing enclave to be, `ctx` the batch cursor, `seal_id` the BDP-supplied per-attempt id the
 /// enclave's signature covered (32 bytes as the front door requires, but length-prefixed here
 /// because the consumer's format is generic), `count` and `f_fold` the finalized record's contents

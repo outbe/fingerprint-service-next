@@ -2,8 +2,8 @@
 //!
 //! - [`CommitteeCertVerifier`] enforces **TLS 1.3 only** and checks that the server's
 //!   Ed25519 TLS certificate SPKI (`fs_node_pk`) belongs to the active `FsCommitteeRegistry`
-//!   set from L1, while verifying the TLS 1.3 `CertificateVerify` handshake signature.
-//! - [`BdpAttestationBundle`] holds a portable AMD SEV-SNP report bound to an L1 finalized
+//!   set from Outbe, while verifying the TLS 1.3 `CertificateVerify` handshake signature.
+//! - [`BdpAttestationBundle`] holds a portable AMD SEV-SNP report bound to an Outbe finalized
 //!   block challenge so the same report can authenticate against multiple FS committee nodes.
 //! - [`TlsAuthClient`] establishes a mutually-authenticated TLS 1.3 session (`fs_nonce` +
 //!   `tls_exporter` + `PoP`) and returns a [`TlsAuthSession`].
@@ -65,7 +65,7 @@ pub enum TlsAuthClientError {
 }
 
 /// Portable BDP enclave attestation evidence reusable across FS committee nodes while
-/// `(block_height, block_hash)` remains fresh on L1.
+/// `(block_height, block_hash)` remains fresh on Outbe.
 #[derive(Debug, Clone)]
 pub struct BdpAttestationBundle {
     /// Raw 1184-byte AMD SEV-SNP attestation report.
@@ -76,11 +76,11 @@ pub struct BdpAttestationBundle {
     pub ask_der: Vec<u8>,
     /// Versioned Chip Endorsement Key DER certificate.
     pub vcek_der: Vec<u8>,
-    /// L1 chain ID bound in `REPORT_DATA`.
+    /// Outbe chain ID bound in `REPORT_DATA`.
     pub chain_id: u64,
-    /// L1 finalized block height bound in `REPORT_DATA`.
+    /// Outbe finalized block height bound in `REPORT_DATA`.
     pub block_height: u64,
-    /// L1 canonical block hash bound in `REPORT_DATA`.
+    /// Outbe canonical block hash bound in `REPORT_DATA`.
     pub block_hash: [u8; 32],
     /// Enclave Ed25519 private key seed (held inside TEE).
     pub enclave_sk_seed: [u8; 32],
@@ -413,7 +413,7 @@ pub struct TlsAuthGrpcConnector {
 }
 
 impl TlsAuthGrpcConnector {
-    /// Create a connector backed by the L1 `FsCommitteeRegistry` key set and a fresh
+    /// Create a connector backed by the Outbe `FsCommitteeRegistry` key set and a fresh
     /// portable [`BdpAttestationBundle`].
     pub fn new(
         active_committee: Arc<RwLock<HashSet<[u8; 32]>>>,
@@ -425,7 +425,7 @@ impl TlsAuthGrpcConnector {
         }
     }
 
-    /// Replace the portable [`BdpAttestationBundle`] (for example after refreshing the L1
+    /// Replace the portable [`BdpAttestationBundle`] (for example after refreshing the Outbe
     /// block challenge).
     pub fn update_bundle(&mut self, bundle: BdpAttestationBundle) {
         self.bundle = bundle;

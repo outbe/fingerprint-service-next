@@ -95,7 +95,7 @@ pub trait DedupBackend: Send + Sync + 'static {
     /// first-claim pool, and `f_fold` ranges over the `(F, ctx)` pairs the FS finalized itself, so
     /// the apply **recomputes and compares** it (all-zero ⇒ not declared; the binding is gated on
     /// a configured height). The seal carries no amount aggregate at all: the FS could not check
-    /// one, so `Σ C_j` stays in the BDP enclave and reaches L2 through its per-batch quote.
+    /// one, so `Σ C_j` stays in the BDP enclave and reaches Outbe through its per-batch quote.
     ///
     /// `attester` and `seal_id` are ESTABLISHED FACTS by the time they cross this seam: the
     /// handler verified the enclave's signature over them and found the enclave an active

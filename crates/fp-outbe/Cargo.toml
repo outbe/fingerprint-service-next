@@ -1,5 +1,5 @@
 [package]
-name = "fp-l2"
+name = "fp-outbe"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ fp-grpc = { path = "../fp-grpc" }
 # (commonware-runtime's telemetry → opentelemetry-otlp → opentelemetry-http), so this
 # adds a direct dependency, not a new HTTP stack; `default-features = false` drops the
 # charset/http2/system-proxy defaults this client has no use for, and `rustls` (0.13's
-# name for what was `rustls-tls`) is what lets an operator point `l2.rpc_url` at an
+# name for what was `rustls-tls`) is what lets an operator point `outbe_registry.rpc_url` at an
 # `https://` endpoint instead of a loopback one.
 reqwest = { workspace = true }
 serde = { version = "1", features = ["derive"] }

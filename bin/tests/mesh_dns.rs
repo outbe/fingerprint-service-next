@@ -109,8 +109,8 @@ const OPTS: ClusterOpts = ClusterOpts {
     rust_log: Some(NODE_LOG_FILTER),
     client_name: "fp-mesh-dns",
     // Authentication off (`enclaves { authenticate = false }`) — this gate is not about who
-    // may claim or seal. The L2-authenticated path is exercised by `multiprocess.rs`.
-    l2_rpc_port: None,
+    // may claim or seal. The Outbe-authenticated path is exercised by `multiprocess.rs`.
+    outbe_rpc_port: None,
     metrics_base: None,
 };
 

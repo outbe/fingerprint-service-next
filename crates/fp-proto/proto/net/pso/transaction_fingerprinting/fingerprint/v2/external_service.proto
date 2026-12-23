@@ -15,16 +15,16 @@ import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
 // signature that are REQUIRED and VERIFIED before anything is evaluated or submitted to
 // consensus; a request that fails is
 // `PERMISSION_DENIED` (`EnclaveRejectedError`) and changes nothing. A request the service
-// cannot check because its view of L2 is unavailable or stale is `UNAVAILABLE`
+// cannot check because its view of Outbe is unavailable or stale is `UNAVAILABLE`
 // (`EnclaveRegistryUnavailableError`) — retryable, never a verdict. Empty ⇒ absent.
 //
 // **Who signs a request.** The **BDP enclave**, with its Ed25519 identity key — the key
-// its SEV-SNP report binds and L2's `EnclaveRegistry` records. The service verifies the
+// its SEV-SNP report binds and Outbe's `EnclaveRegistry` records. The service verifies the
 // signature under the request's `enclave_pk`, then requires that key to be an ACTIVE
 // deployment (`EnclaveRegistry.isActive`: deployment status, its attester active with
 // `SubmitSpendingUnit`, provider, TCB floor, measurement allowlist, revoked chips) whose
 // recorded attester EQUALS the `attester` the request declares. The organisation's
-// secp256k1 attester key signs nothing here: it registers the enclave on L2, and that
+// secp256k1 attester key signs nothing here: it registers the enclave on Outbe, and that
 // registration is what the service relies on.
 //
 // The signatures share the BDP's enclave signing domain — `"bdp-enclave-v1" ‖ tag ‖
@@ -113,7 +113,7 @@ message ComputeBatchFingerprintRequest {
   // reproduce the service's canonicalisation to sign a page.
   //
   // **Verified before the page is claimed.** The signature must verify under `enclave_pk`,
-  // and `enclave_pk` must be an active L2 deployment of `attester` (see the file header). A
+  // and `enclave_pk` must be an active Outbe deployment of `attester` (see the file header). A
   // failure is `PERMISSION_DENIED` with an `EnclaveRejectedError` detail and nothing is
   // claimed.
   bytes page_sig = 31;
@@ -124,12 +124,12 @@ message ComputeBatchFingerprintRequest {
   reserved "attester_sig";
 
   // REQUIRED. The 20-byte Ethereum address of the attester the request claims to be —
-  // the identity L2's `AttesterRegistry` lists. Empty or not-20-bytes ⇒ `INVALID_ARGUMENT`.
-  // It must equal the attester L2's `EnclaveRegistry` records for `enclave_pk`.
+  // the identity Outbe's `AttesterRegistry` lists. Empty or not-20-bytes ⇒ `INVALID_ARGUMENT`.
+  // It must equal the attester Outbe's `EnclaveRegistry` records for `enclave_pk`.
   bytes attester = 33;
 
   // REQUIRED. The 32-byte Ed25519 public key of the enclave that signed `page_sig` — the
-  // key L2's `EnclaveRegistry` is keyed by. Empty or not-32-bytes ⇒ `INVALID_ARGUMENT`.
+  // key Outbe's `EnclaveRegistry` is keyed by. Empty or not-32-bytes ⇒ `INVALID_ARGUMENT`.
   bytes enclave_pk = 34;
 }
 
@@ -190,7 +190,7 @@ message SealBatchRequest {
 
   // Removed: the pre-plan `cfold` and `total_c`. Both ranged over `C`, which the FS does not hold,
   // so it could neither recompute nor refute them — it only relayed them. The batch's amount
-  // aggregate is computed in the BDP enclave and reaches L2 through the enclave's per-batch quote,
+  // aggregate is computed in the BDP enclave and reaches Outbe through the enclave's per-batch quote,
   // so the FS is not in that path at all and has no reason to carry them.
   //
   // Reserved so the numbers cannot be reused for something that means anything different. A
@@ -237,10 +237,10 @@ message SealBatchRequest {
   reserved "attester_sig";
 
   // REQUIRED. The 20-byte Ethereum address of the attester the request claims to be —
-  // `keccak256(uncompressed secp256k1 pubkey without 0x04)[12..32]`, the identity L2's
+  // `keccak256(uncompressed secp256k1 pubkey without 0x04)[12..32]`, the identity Outbe's
   // `AttesterRegistry` lists. Empty or not-20-bytes ⇒ `INVALID_ARGUMENT`.
   //
-  // It must equal the attester L2's `EnclaveRegistry` records for `enclave_pk`; a mismatch
+  // It must equal the attester Outbe's `EnclaveRegistry` records for `enclave_pk`; a mismatch
   // is `PERMISSION_DENIED`. It is also the first field of the handle message the committee
   // signs, and the BDP echo-checks the value it sent.
   bytes attester = 13;
@@ -260,7 +260,7 @@ message SealBatchRequest {
   bytes seal_id = 14;
 
   // REQUIRED. The 32-byte Ed25519 public key of the enclave that signed `enclave_sig` — the
-  // key L2's `EnclaveRegistry` is keyed by. Empty or not-32-bytes ⇒ `INVALID_ARGUMENT`.
+  // key Outbe's `EnclaveRegistry` is keyed by. Empty or not-32-bytes ⇒ `INVALID_ARGUMENT`.
   bytes enclave_pk = 16;
 
   // REQUIRED. The enclave's 64-byte Ed25519 signature over this request — what authorises
@@ -276,7 +276,7 @@ message SealBatchRequest {
   // does not verify.
   //
   // **Verified before the seal is submitted.** The signature must verify under
-  // `enclave_pk`, and `enclave_pk` must be an active L2 deployment of `attester` (see the
+  // `enclave_pk`, and `enclave_pk` must be an active Outbe deployment of `attester` (see the
   // file header). A failure is `PERMISSION_DENIED` with an `EnclaveRejectedError` detail
   // and the batch is NOT sealed; nothing reaches consensus.
   bytes enclave_sig = 17;
@@ -344,7 +344,7 @@ message SealBatchResponse {
   // once, because the BDP is not a place a committee's key set can be kept current:
   // it pins no committee, verifies under exactly the two values delivered here, and
   // discloses both on the wire bound into its own signature. Whether `group_key` is
-  // the committee's real key for the pool epoch is L2's question, answered against the
+  // the committee's real key for the pool epoch is Outbe's question, answered against the
   // committee's on-chain epoch directory — not the BDP's, and not a config file.
   //
   // The BDP additionally echo-checks `{attester, loader_context, seal_id}` against
@@ -415,7 +415,7 @@ message SealBatchResponse {
 }
 
 // One epoch of the self-certifying directory — the canonical bytes an external verifier
-// (the L2 epoch-directory contract, an auditor) checks an epoch by, and the previous
+// (the Outbe epoch-directory contract, an auditor) checks an epoch by, and the previous
 // epoch's committee signature over them.
 //
 //     canonical = u8(version = 1) ‖ u32be(epoch) ‖ pk_att(256) ‖ u8(len(dst)) ‖ dst
@@ -547,7 +547,7 @@ message GetSealedBatchResponse {
   bytes handle_sig = 11;
 
   // The 20-byte attester address and the 32-byte seal id the seal was recorded under —
-  // the FS-established facts (the attester L2 records for the enclave whose `enclave_sig`
+  // the FS-established facts (the attester Outbe records for the enclave whose `enclave_sig`
   // verified, and the id that signature covered), not values echoed off a request.
   //
   // They are here so a reader can **rebuild the handle message from this response alone**:
@@ -600,8 +600,8 @@ enum EpochRefusal {
 }
 
 message EvaluateBlindedRequest {
-  // The L2 the enclave is deployed on. Bound by `page_sig`.
-  uint64 l2_chain_id = 1;
+  // The Outbe the enclave is deployed on. Bound by `page_sig`.
+  uint64 outbe_chain_id = 1;
   // The key epoch to evaluate under.
   uint32 fs_epoch = 2;
   // The blinded points, each a 48-byte compressed BLS12-381 G1 point. On an authenticated
@@ -614,7 +614,7 @@ message EvaluateBlindedRequest {
   bytes enclave_pk = 5;
   // REQUIRED. The enclave's 64-byte Ed25519 signature over:
   //
-  //     "bdp-enclave-v1" ‖ 0x18 ‖ u64le(l2_chain_id) ‖ attester(20) ‖ u32le(fs_epoch)
+  //     "bdp-enclave-v1" ‖ 0x18 ‖ u64le(outbe_chain_id) ‖ attester(20) ‖ u32le(fs_epoch)
   //       ‖ u32le(n) ‖ n × blinded(48)
   //
   // Verified exactly as a claim's (see the file header) before any committee work is spent.
@@ -637,8 +637,8 @@ message ClaimBatchRequest {
     bytes fingerprint = 2;
   }
 
-  // The L2 the enclave is deployed on. Bound by `claim_sig`.
-  uint64 l2_chain_id = 1;
+  // The Outbe the enclave is deployed on. Bound by `claim_sig`.
+  uint64 outbe_chain_id = 1;
   // REQUIRED. The 32-byte batch cursor the fingerprints are recorded under.
   bytes loader_context = 2;
   // The key epoch the fingerprints were evaluated under: the `(loader_context, fs_epoch)`
@@ -651,7 +651,7 @@ message ClaimBatchRequest {
   bytes enclave_pk = 6;
   // REQUIRED. The enclave's 64-byte Ed25519 signature over:
   //
-  //     "bdp-enclave-v1" ‖ 0x19 ‖ u64le(l2_chain_id) ‖ attester(20) ‖ loader_context(32)
+  //     "bdp-enclave-v1" ‖ 0x19 ‖ u64le(outbe_chain_id) ‖ attester(20) ‖ loader_context(32)
   //       ‖ u32le(fs_epoch) ‖ u32le(n)
   //       ‖ for each item, in request order: lp(item_id) ‖ fingerprint(32)
   //
@@ -678,7 +678,7 @@ message ClaimBatchResponse {
  *
  * INVALID_ARGUMENT - when the input data is wrong
  * PERMISSION_DENIED - when a claim page's or seal's enclave signature does not authenticate
- * UNAVAILABLE - when the service cannot currently check an enclave against L2, or (on a
+ * UNAVAILABLE - when the service cannot currently check an enclave against Outbe, or (on a
  *   claim page) has applied no block since it started
  * ABORTED - when the computation, dedup, or seal could not complete
  */
@@ -701,7 +701,7 @@ service FingerprintService {
   //
   // INVALID_ARGUMENT - a malformed cursor, identity field or fingerprint
   // PERMISSION_DENIED - the claim signature does not authenticate an active enclave of `attester`
-  // UNAVAILABLE - the service cannot currently check the enclave against L2
+  // UNAVAILABLE - the service cannot currently check the enclave against Outbe
   // RESOURCE_EXHAUSTED - the dedup plane is overloaded; retry
   // FAILED_PRECONDITION - dedup is not enabled on this node
   // ABORTED (DedupRejectedError) - the claim was rejected in the apply
@@ -731,7 +731,7 @@ service FingerprintService {
  * The error codes:
  * INVALID_ARGUMENT - a malformed point or identity field
  * PERMISSION_DENIED - the page signature does not authenticate an active enclave of `attester`
- * UNAVAILABLE - the service cannot currently check an enclave against L2, has applied no
+ * UNAVAILABLE - the service cannot currently check an enclave against Outbe, has applied no
  *   block since it started, or cannot reach the committee
  * FAILED_PRECONDITION - the committee holds no key for the epoch (`KeyUnavailableError`), or
  *   dedup is not enabled on this node

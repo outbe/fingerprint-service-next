@@ -8,7 +8,7 @@
 //! 3. MITM / substituted `tls_exporter` rejected with `INVALID_POP_SIGNATURE`.
 //! 4. Replayed `fs_nonce` rejected with `InvalidOrReplayedNonce`.
 //! 5. Disallowed binary hash (`rm_digest`) with valid VM `launch_measurement` rejected with `BINARY_NOT_ALLOWED`.
-//! 6. Stale or non-canonical L1 `block_hash` rejected with `INVALID_BLOCK_CHALLENGE`.
+//! 6. Stale or non-canonical Outbe `block_hash` rejected with `INVALID_BLOCK_CHALLENGE`.
 //! 7. Mid-session revocation of binary hash blocks further operations on the live TLS session.
 //! 8. Anti-rollback `serving_blocked` flag blocks both new handshakes and live sessions.
 
@@ -81,7 +81,7 @@ impl BinaryAdmissionPolicy for MockAdmission {
         Box::pin(std::future::ready(Ok(ok)))
     }
 
-    fn verify_l1_block<'a>(
+    fn verify_outbe_block<'a>(
         &'a self,
         chain_id: u64,
         block_height: u64,
@@ -291,12 +291,12 @@ async fn tls13_rejects_foreign_fs_node_pk_mitm_exporter_disallowed_binary_stale_
         "expected BINARY_NOT_ALLOWED, got {err:?}"
     );
 
-    // 4. Stale L1 block_hash => INVALID_BLOCK_CHALLENGE!
+    // 4. Stale Outbe block_hash => INVALID_BLOCK_CHALLENGE!
     let bundle_stale = make_bundle(&pki, ALLOWED_MEAS, ALLOWED_BIN, STALE_HEIGHT, STALE_HASH);
     let err = TlsAuthSession::connect(addr, good_committee.clone(), &bundle_stale)
         .await
         .err()
-        .expect("stale L1 block must be rejected");
+        .expect("stale Outbe block must be rejected");
     assert!(
         matches!(
             err,
@@ -597,7 +597,7 @@ async fn tls13_accepted_transitions_to_http2_grpc_and_enforces_revocation_and_pr
 
     let eval_resp = grpc
         .evaluate_blinded(v2::EvaluateBlindedRequest {
-            l2_chain_id: 7,
+            outbe_chain_id: 7,
             fs_epoch: EPOCH_V1,
             blinded: points.iter().map(|p| Bytes::copy_from_slice(p)).collect(),
             attester: Bytes::copy_from_slice(&ATTESTER),
@@ -626,7 +626,7 @@ async fn tls13_accepted_transitions_to_http2_grpc_and_enforces_revocation_and_pr
     let claim_sig = fp_core::enclave::sign_as_enclave(&ENCLAVE_SEED, &claim_msg);
     let claim_resp = grpc
         .claim_batch(v2::ClaimBatchRequest {
-            l2_chain_id: 7,
+            outbe_chain_id: 7,
             loader_context: Bytes::copy_from_slice(&ctx),
             fs_epoch: EPOCH_V1,
             items: vec![v2::claim_batch_request::Item {

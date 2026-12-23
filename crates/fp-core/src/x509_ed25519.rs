@@ -2,7 +2,7 @@
 //! TLS 1.3 FS node authentication.
 //!
 //! Each FS committee node presents a TLS 1.3 server certificate whose SubjectPublicKeyInfo
-//! **directly equals** its Ed25519 `fs_node_pk` registered in `FsCommitteeRegistry` on L1.
+//! **directly equals** its Ed25519 `fs_node_pk` registered in `FsCommitteeRegistry` on Outbe.
 //! The TLS 1.3 `CertificateVerify` handshake message proves possession of `fs_node_sk`, and
 //! the client verifies `fs_node_pk` against `FsCommitteeRegistry`.
 

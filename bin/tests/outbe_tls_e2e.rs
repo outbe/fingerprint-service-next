@@ -1,4 +1,4 @@
-//! Full-stack e2e test wiring `fp-bin::l1_tls` + `L1ContractsClient` (mock L1 JSON-RPC
+//! Full-stack e2e test wiring `fp-bin::outbe_tls` + `OutbeContractsClient` (mock Outbe JSON-RPC
 //! serving `EnclaveRegistry`, `FsCommitteeRegistry`, `FsSnapshot`, and finalized blocks)
 //! + `SnapshotStore` (62h/10m Merkle checkpoints & anti-rollback) + TLS 1.3 `FsSessionAuthorizer`
 //! + `fp-client::tls_auth::TlsAuthSession`.
@@ -12,13 +12,13 @@ use sha3::{Digest, Keccak256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use fp_bin::l1_tls::{
-    build_l1_client, build_tls_authorizer, is_rollback_error, sync_and_verify_anti_rollback,
+use fp_bin::outbe_tls::{
+    build_outbe_client, build_tls_authorizer, is_rollback_error, sync_and_verify_anti_rollback,
 };
 use fp_client::tls_auth::{
     BdpAttestationBundle, SessionResponse, TlsAuthClientError, TlsAuthSession,
 };
-use fp_config::L1Config;
+use fp_config::OutbeConfig;
 use fp_core::attestation::compute_report_data;
 use fp_core::enclave::enclave_public_key;
 use fp_core::snp::test_fixture::SnpTestPki;
@@ -30,7 +30,7 @@ fn sel(sig: &str) -> [u8; 4] {
     [h[0], h[1], h[2], h[3]]
 }
 
-struct MockL1 {
+struct MockOutbe {
     chain_id: u64,
     finalized_height: u64,
     blocks: HashMap<u64, ([u8; 32], u64)>,
@@ -39,7 +39,7 @@ struct MockL1 {
     latest_checkpoint: (u64, [u8; 32], u64),
 }
 
-async fn spawn_mock_l1(state: Arc<Mutex<MockL1>>) -> String {
+async fn spawn_mock_outbe(state: Arc<Mutex<MockOutbe>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
@@ -154,7 +154,7 @@ async fn spawn_mock_l1(state: Arc<Mutex<MockL1>>) -> String {
 }
 
 #[tokio::test]
-async fn full_stack_l1_contracts_tls13_and_anti_rollback_enforcement() {
+async fn full_stack_outbe_contracts_tls13_and_anti_rollback_enforcement() {
     let pki = SnpTestPki::generate();
     let node_seed = [0x33u8; 32];
     let node_pk = enclave_public_key(&node_seed);
@@ -178,7 +178,7 @@ async fn full_stack_l1_contracts_tls13_and_anti_rollback_enforcement() {
     let mut binary_statuses = HashMap::new();
     binary_statuses.insert((meas, bin_ok), 1);
 
-    let mock_state = Arc::new(Mutex::new(MockL1 {
+    let mock_state = Arc::new(Mutex::new(MockOutbe {
         chain_id,
         finalized_height: 500,
         blocks,
@@ -186,9 +186,9 @@ async fn full_stack_l1_contracts_tls13_and_anti_rollback_enforcement() {
         committee_members: vec![node_pk],
         latest_checkpoint: (cp1.checkpoint.cp_seq, cp1.cp_hash, cp1.checkpoint.timestamp),
     }));
-    let rpc_url = spawn_mock_l1(mock_state.clone()).await;
+    let rpc_url = spawn_mock_outbe(mock_state.clone()).await;
 
-    let l1_cfg = L1Config {
+    let outbe_cfg = OutbeConfig {
         rpc_url,
         chain_id,
         enclave_registry: "0x000000000000000000000000000000000000EE17".into(),
@@ -198,18 +198,18 @@ async fn full_stack_l1_contracts_tls13_and_anti_rollback_enforcement() {
         cache_secs: 1,
         max_stale_secs: 60,
     };
-    let l1_client = build_l1_client(&l1_cfg).expect("build l1 client");
+    let outbe_client = build_outbe_client(&outbe_cfg).expect("build outbe client");
     let serving_blocked = Arc::new(AtomicBool::new(false));
 
-    // 1. Anti-rollback check passes when L1 matches local checkpoint cp1.
-    sync_and_verify_anti_rollback(&l1_client, &mut store, &serving_blocked)
+    // 1. Anti-rollback check passes when Outbe matches local checkpoint cp1.
+    sync_and_verify_anti_rollback(&outbe_client, &mut store, &serving_blocked)
         .await
         .expect("matching checkpoint passes");
 
-    // 2. Start TLS 1.3 authorizer wired directly to L1ContractsClient.
+    // 2. Start TLS 1.3 authorizer wired directly to OutbeContractsClient.
     let authz = build_tls_authorizer(
-        &l1_cfg,
-        l1_client.clone(),
+        &outbe_cfg,
+        outbe_client.clone(),
         &node_seed,
         Some(pki.ark_der.clone()),
         SnpPolicyRequirements::default(),
@@ -220,8 +220,8 @@ async fn full_stack_l1_contracts_tls13_and_anti_rollback_enforcement() {
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(authz.serve_listener(listener));
 
-    // 3. Client fetches active committee from L1 FsCommitteeRegistry and connects over TLS 1.3!
-    let (_, active_members) = l1_client
+    // 3. Client fetches active committee from Outbe FsCommitteeRegistry and connects over TLS 1.3!
+    let (_, active_members) = outbe_client
         .active_committee_members()
         .await
         .expect("committee");
@@ -256,7 +256,7 @@ async fn full_stack_l1_contracts_tls13_and_anti_rollback_enforcement() {
 
     let mut session = TlsAuthSession::connect(addr, committee.clone(), &bundle)
         .await
-        .expect("TLS 1.3 mutual auth succeeds against L1");
+        .expect("TLS 1.3 mutual auth succeeds against Outbe");
     assert_eq!(
         session.ping().await.expect("ping"),
         SessionResponse::Pong {
@@ -265,7 +265,7 @@ async fn full_stack_l1_contracts_tls13_and_anti_rollback_enforcement() {
         }
     );
 
-    // 4. Simulate L1 FsSnapshot shadow-fork divergence (different last_cp_hash at cp_seq 1)
+    // 4. Simulate Outbe FsSnapshot shadow-fork divergence (different last_cp_hash at cp_seq 1)
     //    => anti-rollback trips serving_blocked and TLS 1.3 immediately refuses new connections!
     let _cp2 = store
         .finalize_window(1_700_000_000 + SNAPSHOT_WINDOW_SECS, |h| {
@@ -274,7 +274,7 @@ async fn full_stack_l1_contracts_tls13_and_anti_rollback_enforcement() {
         .expect("cp2");
     mock_state.lock().unwrap().latest_checkpoint = (1, [0xEE; 32], 1_700_000_000);
 
-    let err = sync_and_verify_anti_rollback(&l1_client, &mut store, &serving_blocked)
+    let err = sync_and_verify_anti_rollback(&outbe_client, &mut store, &serving_blocked)
         .await
         .expect_err("shadow-fork must trigger rollback error");
     assert!(is_rollback_error(&err));
@@ -290,8 +290,8 @@ async fn full_stack_l1_contracts_tls13_and_anti_rollback_enforcement() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn full_stack_l1_tls13_transitions_directly_into_http2_grpc() {
-    use fp_bin::l1_tls::build_tls_authorizer_with_grpc;
+async fn full_stack_outbe_tls13_transitions_directly_into_http2_grpc() {
+    use fp_bin::outbe_tls::build_tls_authorizer_with_grpc;
     use fp_client::tls_auth::TlsAuthGrpcClient;
     use fp_grpc::grpc::health::v1::health_check_response::ServingStatus;
     use fp_grpc::grpc::health::v1::HealthCheckRequest;
@@ -391,7 +391,7 @@ async fn full_stack_l1_tls13_transitions_directly_into_http2_grpc() {
     let mut binary_statuses = HashMap::new();
     binary_statuses.insert((meas, bin_ok), 1);
 
-    let mock_state = Arc::new(Mutex::new(MockL1 {
+    let mock_state = Arc::new(Mutex::new(MockOutbe {
         chain_id,
         finalized_height: 600,
         blocks,
@@ -399,9 +399,9 @@ async fn full_stack_l1_tls13_transitions_directly_into_http2_grpc() {
         committee_members: vec![node_pk],
         latest_checkpoint: (0, [0u8; 32], 0),
     }));
-    let rpc_url = spawn_mock_l1(mock_state.clone()).await;
+    let rpc_url = spawn_mock_outbe(mock_state.clone()).await;
 
-    let l1_cfg = L1Config {
+    let outbe_cfg = OutbeConfig {
         rpc_url,
         chain_id,
         enclave_registry: "0x000000000000000000000000000000000000EE17".into(),
@@ -411,14 +411,14 @@ async fn full_stack_l1_tls13_transitions_directly_into_http2_grpc() {
         cache_secs: 1,
         max_stale_secs: 60,
     };
-    let l1_client = build_l1_client(&l1_cfg).expect("build l1 client");
+    let outbe_client = build_outbe_client(&outbe_cfg).expect("build outbe client");
     let serving_blocked = Arc::new(AtomicBool::new(false));
     let health = HealthReporter::full();
     health.set(OVERALL, true);
 
     let authz = build_tls_authorizer_with_grpc(
-        &l1_cfg,
-        l1_client.clone(),
+        &outbe_cfg,
+        outbe_client.clone(),
         &node_seed,
         Some(pki.ark_der.clone()),
         SnpPolicyRequirements::default(),
@@ -432,7 +432,7 @@ async fn full_stack_l1_tls13_transitions_directly_into_http2_grpc() {
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(authz.serve_listener(listener));
 
-    let (_, active_members) = l1_client
+    let (_, active_members) = outbe_client
         .active_committee_members()
         .await
         .expect("committee");
@@ -473,7 +473,7 @@ async fn full_stack_l1_tls13_transitions_directly_into_http2_grpc() {
             service: FastStr::new(OVERALL),
         })
         .await
-        .expect("Health/Check over L1 TLS+HTTP/2");
+        .expect("Health/Check over Outbe TLS+HTTP/2");
     assert_eq!(hc.status, ServingStatus::SERVING);
 
     // GetEpoch reaches FingerprintService and returns NotFound for unknown epoch (proving gRPC dispatch).
@@ -486,7 +486,7 @@ async fn full_stack_l1_tls13_transitions_directly_into_http2_grpc() {
         .expect_err("unknown epoch");
     assert_eq!(err.code(), volo_grpc::Code::NotFound);
 
-    // Revoke (meas, bin_ok) on mock L1 and let the 1s cache expire => next gRPC call on the same
+    // Revoke (meas, bin_ok) on mock Outbe and let the 1s cache expire => next gRPC call on the same
     // open HTTP/2 stream is rejected!
     mock_state
         .lock()

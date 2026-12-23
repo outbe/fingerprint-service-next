@@ -2,9 +2,9 @@
 //!
 //! An **order-independent** commitment to a bucket's `(F → loader_context)` set,
 //! used purely for **cross-node divergence detection** (`FR-12`/`T-4`/`T-5`) and
-//! for L2 (the same validators) to read (`FR-16`). It is deliberately **not** an
+//! for Outbe (the same validators) to read (`FR-16`). It is deliberately **not** an
 //! on-chain indexed-Merkle tree: there is no EVM in the FS, so the IMT and the
-//! state records live in L2. All the FS needs is a cheap, deterministic set hash.
+//! state records live in Outbe. All the FS needs is a cheap, deterministic set hash.
 //!
 //! The default [`SumAccumulator`] is a commutative multiset accumulator: the
 //! bucket root is the field-sum of a Poseidon2 leaf per entry. Field addition is
@@ -79,7 +79,7 @@ fn leaf<S: FpSuite>(f: &[u8; 32], ctx: &LoaderContext) -> S::Field {
 
 /// An order-independent commitment to a bucket's claimed set.
 ///
-/// Swappable so a stronger construction (e.g. an indexed Merkle tree, if L2 ever
+/// Swappable so a stronger construction (e.g. an indexed Merkle tree, if Outbe ever
 /// needs succinct per-claim proofs) can replace the sum without touching the state
 /// machine. The default [`SumAccumulator`] satisfies every FS requirement.
 pub trait BucketAccumulator<S: FpSuite>: Clone {
