@@ -1,5 +1,5 @@
 //! End-to-end integration tests for `OutbeContractsClient` against a mock Outbe JSON-RPC server:
-//! `EnclaveRegistry` (measurement + binary hash), `FsCommitteeRegistry`, `FsSnapshot`,
+//! `BdpEnclaveRegistry` (measurement + binary hash), `FsCommitteeRegistry`, `FsSnapshot`,
 //! and finalized Outbe block challenge verification.
 
 use std::collections::HashMap;
@@ -208,7 +208,7 @@ async fn outbe_contracts_client_reads_enclave_committee_snapshot_and_blocks() {
     opts.cache_ttl = Duration::from_secs(1);
     let client = OutbeContractsClient::new(&opts).expect("client");
 
-    // 1. Chain ID and EnclaveRegistry binary status
+    // 1. Chain ID and BdpEnclaveRegistry binary status
     assert_eq!(client.chain_id().await.unwrap(), 9991);
     assert_eq!(
         client.get_binary_status(&meas, &bin_ok).await.unwrap(),
@@ -239,7 +239,7 @@ async fn outbe_contracts_client_reads_enclave_committee_snapshot_and_blocks() {
     assert!(matches!(
         client.measurement_count().await,
         Err(fp_outbe::OutbeError::Decode {
-            method: "EnclaveRegistry.measurementCount",
+            method: "BdpEnclaveRegistry.measurementCount",
             ..
         })
     ));

@@ -1,4 +1,4 @@
-//! Production wiring between Outbe contracts (`EnclaveRegistry`, `FsCommitteeRegistry`,
+//! Production wiring between Outbe contracts (`BdpEnclaveRegistry`, `FsCommitteeRegistry`,
 //! `FsSnapshot`), the 62h/10m [`SnapshotStore`], anti-rollback self-verification, and the
 //! TLS 1.3 mutually-authenticated BDP front door ([`FsSessionAuthorizer`]).
 
@@ -18,7 +18,7 @@ pub fn build_outbe_client(cfg: &OutbeConfig) -> anyhow::Result<Arc<OutbeContract
     cfg.validate()?;
     let opts = OutbeOptions {
         rpc_url: cfg.rpc_url.clone(),
-        enclave_registry: cfg.enclave_registry_address()?,
+        bdp_enclave_registry: cfg.bdp_enclave_registry_address()?,
         committee_registry: cfg.committee_registry_address()?,
         snapshot_contract: cfg.snapshot_contract_address()?,
         cache_ttl: Duration::from_secs(cfg.cache_secs),
@@ -28,7 +28,7 @@ pub fn build_outbe_client(cfg: &OutbeConfig) -> anyhow::Result<Arc<OutbeContract
         .map_err(|e| anyhow::anyhow!("build Outbe contracts client: {e}"))
 }
 
-/// Build the node's TLS 1.3 [`FsSessionAuthorizer`] backed by Outbe `EnclaveRegistry` and
+/// Build the node's TLS 1.3 [`FsSessionAuthorizer`] backed by Outbe `BdpEnclaveRegistry` and
 /// finalized Outbe block challenges.
 pub fn build_tls_authorizer(
     cfg: &OutbeConfig,

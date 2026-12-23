@@ -15,7 +15,7 @@
 //!    and `PoP = Ed25519_Sign(enclave_sk, "outbe-bdp-session-v1" || fs_node_pk || fs_nonce || tls_exporter || SHA-256(snp_report))`.
 //! 4. **Server verification & nonce burn**:
 //!    The FS node atomically burns `fs_nonce` (single-use), verifies the AMD SEV-SNP chain,
-//!    TCB, policy flags, `REPORT_DATA`, Outbe block freshness & canonicality, `EnclaveRegistry`
+//!    TCB, policy flags, `REPORT_DATA`, Outbe block freshness & canonicality, `BdpEnclaveRegistry`
 //!    `(measurement, binary_hash)` admission, and `PoP` bound to this TLS 1.3 session's
 //!    `tls_exporter` and `fs_node_pk`.
 //! 5. **Session-bound operations**:
@@ -195,10 +195,10 @@ pub enum SessionAuthError {
     /// Outbe block challenge verification failed.
     #[error("Outbe block challenge failed: {0}")]
     BlockChallenge(#[from] BlockChallengeError),
-    /// `(measurement, binary_hash)` is not allowed or has been revoked in `EnclaveRegistry`.
+    /// `(measurement, binary_hash)` is not allowed or has been revoked in `BdpEnclaveRegistry`.
     #[error("enclave (measurement, binary_hash) is not allowed or revoked")]
     BinaryNotAllowed,
-    /// `EnclaveRegistry` on Outbe is currently unreachable.
+    /// `BdpEnclaveRegistry` on Outbe is currently unreachable.
     #[error("enclave registry unavailable: {0}")]
     RegistryUnavailable(String),
     /// `PoP` Ed25519 signature did not verify for this `(fs_node_pk, fs_nonce, tls_exporter, snp_report)`.
@@ -206,7 +206,7 @@ pub enum SessionAuthError {
     InvalidPopSignature,
 }
 
-/// Async Outbe admission seam used by [`FsSessionAuthorizer`] to check `EnclaveRegistry`
+/// Async Outbe admission seam used by [`FsSessionAuthorizer`] to check `BdpEnclaveRegistry`
 /// `(measurement, binary_hash)` and Outbe block challenge freshness/canonicality.
 pub trait BinaryAdmissionPolicy: Send + Sync + 'static {
     /// Returns `Ok(true)` iff `(Platform::Snp, measurement, binary_hash)` is currently allowed
@@ -546,7 +546,7 @@ impl FsSessionAuthorizer {
             .verify_outbe_block(auth.chain_id, auth.block_height, &auth.block_hash)
             .await?;
 
-        // 5. Verify (measurement, rm_digest) is allowed and not revoked in EnclaveRegistry.
+        // 5. Verify (measurement, rm_digest) is allowed and not revoked in BdpEnclaveRegistry.
         let allowed = self
             .admission
             .is_binary_allowed(&report.measurement, &auth.rm_digest)

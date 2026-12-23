@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 
-/// Status of a `(platform, measurement, binary_hash)` tuple in `EnclaveRegistry`.
+/// Status of a `(platform, measurement, binary_hash)` tuple in `BdpEnclaveRegistry`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum BinaryHashStatus {
@@ -24,7 +24,7 @@ pub enum BinaryHashStatus {
 }
 
 impl BinaryHashStatus {
-    /// Decode from the Solidity `IEnclaveRegistry.BinaryHashStatus` enum value.
+    /// Decode from the Solidity `IBdpEnclaveRegistry.BinaryHashStatus` enum value.
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Self::Unknown),
@@ -35,7 +35,7 @@ impl BinaryHashStatus {
     }
 }
 
-/// TEE platform enum matching `IEnclaveRegistry.Platform`.
+/// TEE platform enum matching `IBdpEnclaveRegistry.Platform`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum TeePlatform {
@@ -300,7 +300,7 @@ impl ReleaseAllowlist {
         self.revoked_measurements.insert(measurement);
     }
 
-    /// Query status matching `IEnclaveRegistry.binaryHashStatus`.
+    /// Query status matching `IBdpEnclaveRegistry.binaryHashStatus`.
     pub fn get_binary_status(
         &self,
         measurement: &[u8; 48],

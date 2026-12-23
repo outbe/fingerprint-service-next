@@ -2,7 +2,7 @@
 //!
 //! Deliberately not a chain SDK: the only things this service asks Outbe are "which block is
 //! finalized" (`eth_getBlockByNumber("finalized", false)`) and "what do these views of
-//! `EnclaveRegistry` return at that block" (`eth_call`). A provider/codec stack would be a
+//! `BdpEnclaveRegistry` return at that block" (`eth_call`). A provider/codec stack would be a
 //! large dependency surface carrying exactly that.
 //!
 //! ## Why every read is pinned to one finalized block
@@ -11,7 +11,7 @@
 //! finalized block number, so the attester and the activity they report are one consistent
 //! read of finalized state — never the attester of one block and the status of the next, and
 //! never a block that could still be reorganised away. The Outbe node's JSON-RPC endpoint serves
-//! both methods against the native precompiles, `EnclaveRegistry` among them.
+//! both methods against the native precompiles, `BdpEnclaveRegistry` among them.
 //!
 //! Every failure — transport, HTTP status, JSON-RPC error (including a revert), malformed
 //! body — is an `Err`, because the caller does the same thing with all of them: no fresh

@@ -128,9 +128,9 @@ is a startup error, never a silently defaulted one.
 | `committee` | `combine_timeout_ms`, DKG/reshare phase and agreement deadlines (no mesh-warmup knob: gen-0 boot DKGs are height-anchored, fail-safe keyring-driver rounds) |
 | `dedup` | `enabled`, `genesis_secs`, `block_interval_secs`, `blocks_per_epoch`, `reshare_interval_blocks` (`0` disables proactive resharing), `rollover_lead_days` (days of DKG lead before each new week opens; default `2`, `0` = **kill switch** back to single-epoch behavior), `active_generations` |
 | `fingerprint` | `financial_institution_id_schemes` — the accepted `{scheme}:{value}` identifier schemes, default `["dbc", "aba"]` |
-| `enclaves` | `authenticate` (true) — `false` switches the evaluation, claim and seal check off entirely, dev only, and is rejected next to `outbe_registry { }` |
-| `outbe_registry` | `rpc_url` (required when present), `enclave_registry` (the Outbe Chain predeploy), `cache_secs` (5), `max_stale_secs` (600), `boot_wait_secs` (30) — the enclave check's read of the co-located Outbe node. **Presence selects it**; without it an authenticating node accepts no claim or seal |
-| `outbe` | `rpc_url`, `chain_id`, `enclave_registry`, `committee_registry`, `snapshot_contract`, `max_block_age`, `cache_secs`, `max_stale_secs` — Outbe contracts for TLS admission and snapshot rollback checks |
+| `enclaves` | `authenticate` (true) — `false` switches the evaluation, claim and seal check off entirely, dev only, and is rejected next to `outbe_bdp_registry { }` |
+| `outbe_bdp_registry` | `rpc_url` (required when present), `bdp_enclave_registry` (the Outbe Chain predeploy), `cache_secs` (5), `max_stale_secs` (600), `boot_wait_secs` (30) — the enclave check's read of the co-located Outbe node. **Presence selects it**; without it an authenticating node accepts no claim or seal |
+| `outbe` | `rpc_url`, `chain_id`, `bdp_enclave_registry`, `committee_registry`, `snapshot_contract`, `max_block_age`, `cache_secs`, `max_stale_secs` — Outbe contracts for TLS admission and snapshot rollback checks |
 | `grpc` | `listen` |
 | `log` | `level` (`RUST_LOG` overrides) |
 
@@ -152,14 +152,14 @@ text each host stringifies into the generation-0 directory.
 **Who may claim and seal.** Both writes on the v2 surface — a claim page and a
 seal — are signed by a bank-data-provider enclave with its Ed25519 key. The node
 verifies the signature under the request's `enclave_pk`, then requires Outbe's
-`EnclaveRegistry` to know that key as an **active** deployment of the attester the
+`BdpEnclaveRegistry` to know that key as an **active** deployment of the attester the
 request declares. Outbe is what verified the enclave's SEV-SNP report when the
 deployment was registered, and what keeps its status, its attester's standing,
 the measurement allowlist, the TCB floor and revoked chips current; the node
 asks it rather than re-checking TEE evidence itself. An authenticating node
-configures `outbe_registry { rpc_url = "http://127.0.0.1:8545" }` (the Outbe node's JSON-RPC port,
+configures `outbe_bdp_registry { rpc_url = "http://127.0.0.1:8545" }` (the Outbe node's JSON-RPC port,
 which serves `eth_getBlockByNumber` and `eth_call` against the Outbe native
-precompiles, with `EnclaveRegistry` at `0x000000000000000000000000000000000000ee17` by
+precompiles, with `BdpEnclaveRegistry` at `0x000000000000000000000000000000000000ee17` by
 default); without it, it accepts no claim or seal at all. A dev deployment
 whose client is no enclave sets `enclaves { authenticate = false }`.
 
@@ -187,7 +187,7 @@ replicates carries the attester the admitting node established.
 | `fp-p2p` | Authenticated transport, one p2p identity per host: the merged Evaluate actor (answers peers' shard requests, routes replies, serves a remote combine, and gathers its own rounds — contributing its own shard in-process), and DKG and reshare |
 | `fp-proto` | The gRPC contract: the proto files and the generated messages, service traits and clients |
 | `fp-grpc` / `fp-client` | The client-facing service (blinded evaluation, dedup and seal) and a typed client for it, which blinds and unblinds on the caller's side. With `default-features = false` the client is the contract, the canonical preimage and the signed-message layouts only, free of commonware and `blst` |
-| `fp-outbe` | The Outbe read behind the service's enclave seam: per-key `eth_call` lookups in the co-located node's finalized `EnclaveRegistry`, cached and fail-closed |
+| `fp-outbe` | The Outbe read behind the service's enclave seam: per-key `eth_call` lookups in the co-located node's finalized `BdpEnclaveRegistry`, cached and fail-closed |
 | `fp-config` / `fp-types` | HOCON config types; shared p2p namespaces, channel IDs, and suite aliases |
 | `bin/` | The `node-full` and `cli` binaries plus their boot wiring |
 | `deploy/` | The node container image — build and publishing, config supplied at run time |

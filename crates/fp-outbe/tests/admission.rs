@@ -1,5 +1,5 @@
 //! The Outbe registry **at the front door**: the real v2 `FingerprintService`, the real enclave
-//! signature check, and [`fp_outbe::OutbeEnclaveRegistry`] as its registry.
+//! signature check, and [`fp_outbe::OutbeBdpEnclaveRegistry`] as its registry.
 //!
 //! The service's own tests already pin the signature rules against an in-memory registry;
 //! this asserts what only the Outbe source can state: the very same, correctly signed request is
@@ -174,7 +174,7 @@ async fn the_outbe_registry_admits_an_active_deployment_and_refuses_everything_e
     let reg = registry(&stub, Duration::from_millis(20), Duration::from_secs(600));
     let dedup = RecordingDedup::default();
     let seals = dedup.seals.clone();
-    let svc = FingerprintService::new(NoCommittee, dedup).with_enclave_registry(reg);
+    let svc = FingerprintService::new(NoCommittee, dedup).with_bdp_enclave_registry(reg);
 
     let resp = svc
         .seal_batch(Request::new(signed_seal(ATTESTER)))
@@ -240,7 +240,7 @@ async fn an_unreadable_outbe_is_unavailable_at_the_front_door() {
     let reg = registry(&stub, Duration::from_secs(5), Duration::from_secs(600));
     let dedup = RecordingDedup::default();
     let seals = dedup.seals.clone();
-    let svc = FingerprintService::new(NoCommittee, dedup).with_enclave_registry(reg);
+    let svc = FingerprintService::new(NoCommittee, dedup).with_bdp_enclave_registry(reg);
 
     let status = svc
         .seal_batch(Request::new(signed_seal(ATTESTER)))

@@ -1,4 +1,4 @@
-//! [`OutbeEnclaveRegistry`] — enclave deployments, looked up in Outbe's `EnclaveRegistry` per key and
+//! [`OutbeBdpEnclaveRegistry`] — enclave deployments, looked up in Outbe's `BdpEnclaveRegistry` per key and
 //! cached.
 
 use std::collections::HashMap;
@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 
-use fp_grpc::{EnclaveRegistry, EnclaveStatus, LookupFuture, RegistryUnavailable};
+use fp_grpc::{BdpEnclaveRegistry, EnclaveStatus, LookupFuture, RegistryUnavailable};
 
 use crate::abi;
 use crate::rpc::JsonRpcClient;
-use crate::{OutbeError, OutbeRegistryOptions};
+use crate::{OutbeBdpRegistryOptions, OutbeError};
 
 /// How often a degraded answer (served from a stale cache, or unavailable) may say so at
 /// `warn`.
@@ -44,16 +44,16 @@ struct Cached {
 }
 
 /// What the boot probe established about Outbe: that the node answers, has a finalized block,
-/// and holds an `EnclaveRegistry` at the configured address.
+/// and holds a `BdpEnclaveRegistry` at the configured address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Probe {
     /// The finalized height the probe read at.
     pub finalized_height: u64,
-    /// `EnclaveRegistry.enclaveCount()` there — registrations ever made, for the boot log.
+    /// `BdpEnclaveRegistry.enclaveCount()` there — registrations ever made, for the boot log.
     pub enclave_count: u64,
 }
 
-/// Enclave deployments, looked up in the co-located Outbe node's finalized `EnclaveRegistry`
+/// Enclave deployments, looked up in the co-located Outbe node's finalized `BdpEnclaveRegistry`
 /// when a request names a key, and cached per key.
 ///
 /// ## What one lookup reads
@@ -83,9 +83,9 @@ pub struct Probe {
 /// node lagging is a node that admits a request a peer would also have admitted a moment
 /// earlier — never a fork.
 #[derive(Debug)]
-pub struct OutbeEnclaveRegistry {
+pub struct OutbeBdpEnclaveRegistry {
     client: JsonRpcClient,
-    /// The `EnclaveRegistry` contract.
+    /// The `BdpEnclaveRegistry` contract.
     contract: [u8; 20],
     cache_ttl: Duration,
     max_stale: Duration,
@@ -98,16 +98,16 @@ pub struct OutbeEnclaveRegistry {
     last_warn_ms: AtomicU64,
 }
 
-impl OutbeEnclaveRegistry {
+impl OutbeBdpEnclaveRegistry {
     /// Build the registry. **Nothing is read until a request or [`Self::probe`] asks**, so a
     /// node that skips the boot probe learns that Outbe is unreachable from its first request.
     ///
     /// Errors only on an unusable `rpc_url` or an unbuildable HTTP client; both are config
-    /// faults and both are already refused at config load (`fp_config::OutbeRegistryConfig::validate`).
-    pub fn new(options: &OutbeRegistryOptions) -> Result<Arc<Self>, OutbeError> {
+    /// faults and both are already refused at config load (`fp_config::OutbeBdpRegistryConfig::validate`).
+    pub fn new(options: &OutbeBdpRegistryOptions) -> Result<Arc<Self>, OutbeError> {
         Ok(Arc::new(Self {
             client: JsonRpcClient::new(&options.rpc_url, REQUEST_TIMEOUT)?,
-            contract: options.enclave_registry,
+            contract: options.bdp_enclave_registry,
             cache_ttl: options.cache_ttl,
             max_stale: options.max_stale,
             cache: Mutex::new(HashMap::new()),
@@ -136,7 +136,7 @@ impl OutbeEnclaveRegistry {
             .await?;
         Ok(Probe {
             finalized_height,
-            enclave_count: abi::decode_u64(&data, "EnclaveRegistry.enclaveCount")?,
+            enclave_count: abi::decode_u64(&data, "BdpEnclaveRegistry.enclaveCount")?,
         })
     }
 
@@ -187,7 +187,7 @@ impl OutbeEnclaveRegistry {
                 )
                 .await?;
             let attester = deployment.attester;
-            if abi::decode_bool(&data, "EnclaveRegistry.isActive")? {
+            if abi::decode_bool(&data, "BdpEnclaveRegistry.isActive")? {
                 EnclaveStatus::Active { attester }
             } else {
                 EnclaveStatus::Inactive { attester }
@@ -334,7 +334,7 @@ impl OutbeEnclaveRegistry {
     }
 }
 
-impl EnclaveRegistry for OutbeEnclaveRegistry {
+impl BdpEnclaveRegistry for OutbeBdpEnclaveRegistry {
     fn lookup<'a>(&'a self, enclave_pk: &'a [u8; 32]) -> LookupFuture<'a> {
         Box::pin(self.resolve(enclave_pk))
     }
@@ -344,10 +344,10 @@ impl EnclaveRegistry for OutbeEnclaveRegistry {
 mod tests {
     use super::*;
 
-    fn registry() -> Arc<OutbeEnclaveRegistry> {
-        OutbeEnclaveRegistry::new(&OutbeRegistryOptions {
+    fn registry() -> Arc<OutbeBdpEnclaveRegistry> {
+        OutbeBdpEnclaveRegistry::new(&OutbeBdpRegistryOptions {
             rpc_url: "http://127.0.0.1:1/".into(),
-            enclave_registry: crate::DEFAULT_ENCLAVE_REGISTRY,
+            bdp_enclave_registry: crate::DEFAULT_BDP_ENCLAVE_REGISTRY,
             cache_ttl: Duration::from_secs(5),
             max_stale: Duration::from_secs(600),
         })

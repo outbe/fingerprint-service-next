@@ -37,7 +37,7 @@ use fp_consensus::keyring::{BootParams, KeyringDriver, KeyringParams};
 use fp_consensus::{FsEngine, FsEngineConfig, FsMailbox};
 use fp_core::ed25519::{PrivateKey, PublicKey};
 use fp_core::{FpSuite, Sharing};
-use fp_grpc::{EnclaveRegistry, FingerprintService};
+use fp_grpc::{BdpEnclaveRegistry, FingerprintService};
 use fp_node::FpNode;
 use fp_p2p::{DirectGateway, EvalActor, EvalConfig, EvalMailbox};
 use fp_state::dedup::DedupConfig as DedupStoreConfig;
@@ -137,8 +137,8 @@ pub enum BootError {
     /// internal invariant, not an operator error.
     #[error(transparent)]
     InvariantViolated(anyhow::Error),
-    /// `outbe_registry { }` is configured and the Outbe node did not answer the enclave-registry probe within
-    /// `outbe_registry.boot_wait_secs` — refusing to start beats coming up healthy and answering
+    /// `outbe_bdp_registry { }` is configured and the Outbe node did not answer the enclave-registry probe within
+    /// `outbe_bdp_registry.boot_wait_secs` — refusing to start beats coming up healthy and answering
     /// `UNAVAILABLE` to every claim and seal.
     #[error(transparent)]
     RegistryUnavailable(anyhow::Error),
@@ -1279,11 +1279,11 @@ impl BootComplete {
 /// an active deployment, and of which attester", from whichever source the config names, and
 /// say which one in the log.
 ///
-/// One seam (`fp_grpc::EnclaveRegistry`), three outcomes:
+/// One seam (`fp_grpc::BdpEnclaveRegistry`), three outcomes:
 ///
-/// * `outbe_registry { }` — [`fp_outbe::OutbeEnclaveRegistry`]: look keys up in the co-located Outbe node's
-///   finalized `EnclaveRegistry`. **Fail fast**: the boot probes Outbe (a finalized block, and the
-///   contract at the configured address) and waits up to `outbe_registry.boot_wait_secs` for it to answer,
+/// * `outbe_bdp_registry { }` — [`fp_outbe::OutbeBdpEnclaveRegistry`]: look keys up in the co-located Outbe node's
+///   finalized `BdpEnclaveRegistry`. **Fail fast**: the boot probes Outbe (a finalized block, and the
+///   contract at the configured address) and waits up to `outbe_bdp_registry.boot_wait_secs` for it to answer,
 ///   because a node that comes up without a working source passes its health check and answers
 ///   `UNAVAILABLE` to every claim and seal.
 /// * no source — `NoEnclaves`: no claims or seals at all, a misconfiguration an
@@ -1295,9 +1295,9 @@ impl BootComplete {
 /// that installs it is the phase that names it; `Config::enclave_source` is side-effect free
 /// and already validated once, so the only errors this can add are the Outbe client build and
 /// the probe.
-async fn install_enclave_registry(
+async fn install_bdp_enclave_registry(
     core: &Core,
-) -> Result<Option<Arc<dyn EnclaveRegistry>>, BootError> {
+) -> Result<Option<Arc<dyn BdpEnclaveRegistry>>, BootError> {
     let source = core
         .cfg
         .enclave_source()
@@ -1313,41 +1313,42 @@ async fn install_enclave_registry(
             );
             Ok(None)
         }
-        EnclaveSource::OutbeRegistry(outbe_registry) => {
-            let registry = fp_outbe::OutbeEnclaveRegistry::new(&fp_outbe::OutbeRegistryOptions {
-                rpc_url: outbe_registry.rpc_url.clone(),
-                enclave_registry: outbe_registry
-                    .enclave_registry_address()
-                    .map_err(BootError::ConfigRejected)?,
-                cache_ttl: outbe_registry.cache_ttl(),
-                max_stale: outbe_registry.max_stale(),
-            })
-            .map_err(|e| BootError::ConfigRejected(anyhow::anyhow!(e)))?;
+        EnclaveSource::BdpEnclaveRegistry(outbe_bdp_registry) => {
+            let registry =
+                fp_outbe::OutbeBdpEnclaveRegistry::new(&fp_outbe::OutbeBdpRegistryOptions {
+                    rpc_url: outbe_bdp_registry.rpc_url.clone(),
+                    bdp_enclave_registry: outbe_bdp_registry
+                        .bdp_enclave_registry_address()
+                        .map_err(BootError::ConfigRejected)?,
+                    cache_ttl: outbe_bdp_registry.cache_ttl(),
+                    max_stale: outbe_bdp_registry.max_stale(),
+                })
+                .map_err(|e| BootError::ConfigRejected(anyhow::anyhow!(e)))?;
             let probe = registry
-                .wait_until_reachable(outbe_registry.boot_wait())
+                .wait_until_reachable(outbe_bdp_registry.boot_wait())
                 .await
                 .map_err(|e| {
                     BootError::RegistryUnavailable(anyhow::anyhow!(
-                        "the Outbe enclave registry at {} did not answer within \
-                         outbe_registry.boot_wait_secs = {}s ({e}) — refusing to start rather than \
+                        "the Outbe BDP enclave registry at {} did not answer within \
+                         outbe_bdp_registry.boot_wait_secs = {}s ({e}) — refusing to start rather than \
                          serving UNAVAILABLE to every claim and seal. Is the node up and its \
                          JSON-RPC port reachable, does it have a finalized block, and does \
-                         outbe_registry.enclave_registry = {} name the EnclaveRegistry contract?",
+                         outbe_bdp_registry.bdp_enclave_registry = {} name the BdpEnclaveRegistry contract?",
                         registry.rpc_url(),
-                        outbe_registry.boot_wait_secs,
-                        outbe_registry.enclave_registry,
+                        outbe_bdp_registry.boot_wait_secs,
+                        outbe_bdp_registry.bdp_enclave_registry,
                     ))
                 })?;
             tracing::info!(
-                source = "outbe_registry",
+                source = "outbe_bdp_registry",
                 rpc_url = %registry.rpc_url(),
-                enclave_registry = %outbe_registry.enclave_registry,
+                bdp_enclave_registry = %outbe_bdp_registry.bdp_enclave_registry,
                 finalized_height = probe.finalized_height,
                 registrations = probe.enclave_count,
-                cache_secs = outbe_registry.cache_secs,
-                max_stale_secs = outbe_registry.max_stale_secs,
+                cache_secs = outbe_bdp_registry.cache_secs,
+                max_stale_secs = outbe_bdp_registry.max_stale_secs,
                 boot_ms = core.boot_ms(),
-                "enclave registry installed — claims and seals are authenticated against Outbe"
+                "BDP enclave registry installed — claims and seals are authenticated against Outbe"
             );
             Ok(Some(registry))
         }
@@ -1356,13 +1357,13 @@ async fn install_enclave_registry(
                 tracing::warn!(
                     "dedup is enabled but no enclave source is configured — every claim page \
                      and SealBatch will be refused PERMISSION_DENIED until this node is told \
-                     where its enclaves come from (`outbe_registry {{ }}`)"
+                     where its enclaves come from (`outbe_bdp_registry {{ }}`)"
                 );
             }
             tracing::info!(
                 source = "none",
                 boot_ms = core.boot_ms(),
-                "enclave registry installed — none, so no claims or seals are accepted"
+                "BDP enclave registry installed — none, so no claims or seals are accepted"
             );
             Ok(Some(Arc::new(fp_grpc::NoEnclaves)))
         }
@@ -1420,9 +1421,9 @@ impl Serving {
             .into());
         };
         // The enclaves this node accepts claims and seals from, and where it learns them. With
-        // `outbe_registry { }` configured this is also a BOOT GATE: no answer to the probe inside
-        // `outbe_registry.boot_wait_secs` and the node refuses to start.
-        let enclaves = match install_enclave_registry(&core).await {
+        // `outbe_bdp_registry { }` configured this is also a BOOT GATE: no answer to the probe inside
+        // `outbe_bdp_registry.boot_wait_secs` and the node refuses to start.
+        let enclaves = match install_bdp_enclave_registry(&core).await {
             Ok(enclaves) => enclaves,
             Err(e) => {
                 ordered_teardown(fs_engine_handles, net_handles);
@@ -1437,7 +1438,7 @@ impl Serving {
         .with_scheme_policy(schemes)
         .with_calendar(core.calendar());
         let fingerprint = match enclaves {
-            Some(registry) => fingerprint.with_enclave_registry(registry),
+            Some(registry) => fingerprint.with_bdp_enclave_registry(registry),
             None => fingerprint.without_enclave_authentication(),
         };
         // Day-1 health (§4, resolved decision 3): SERVING on entering `Serving` — flipped

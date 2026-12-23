@@ -82,21 +82,21 @@ pub fn signed_page(
 }
 
 /// A stand-in for the co-located Outbe node's JSON-RPC port: answers
-/// `eth_getBlockByNumber("finalized")` and `eth_call` of `EnclaveRegistry`'s three views, with
+/// `eth_getBlockByNumber("finalized")` and `eth_call` of `BdpEnclaveRegistry`'s three views, with
 /// the e2e enclave registered to [`E2E_ATTESTER`], active or not, flippable mid-test.
 ///
 /// A raw tokio listener speaking just enough HTTP/1.1 and JSON-RPC, for the same reason the
 /// crate-level tests use one: the whole point is to control the answer — not to run a chain.
 /// The nodes reach it over real loopback TCP, so what the e2e exercises is the production
-/// path (`fp_outbe::OutbeEnclaveRegistry` reading a socket), not a test seam.
-pub struct StubOutbeRegistry {
+/// path (`fp_outbe::OutbeBdpEnclaveRegistry` reading a socket), not a test seam.
+pub struct StubOutbeBdpRegistry {
     /// Whether `isActive` answers `true` for the e2e enclave. Read on every request.
     active: Arc<AtomicBool>,
     /// The finalized height served, bumped on every flip so the nodes see the chain move.
     height: Arc<AtomicU64>,
 }
 
-impl StubOutbeRegistry {
+impl StubOutbeBdpRegistry {
     /// Bind `127.0.0.1:port` and serve until the test process exits.
     pub async fn spawn(port: u16) -> Self {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -380,9 +380,9 @@ pub struct ClusterOpts {
     pub rust_log: Option<&'static str>,
     /// volo caller name for [`ClusterOpts::client`].
     pub client_name: &'static str,
-    /// `Some(port)` ⇒ every FULL node is configured with `outbe_registry { rpc_url =
+    /// `Some(port)` ⇒ every FULL node is configured with `outbe_bdp_registry { rpc_url =
     /// "http://127.0.0.1:{port}" }`, i.e. it authenticates every claim and seal against the
-    /// Outbe read of a [`StubOutbeRegistry`] bound on that port. `None` (the default shape) runs
+    /// Outbe read of a [`StubOutbeBdpRegistry`] bound on that port. `None` (the default shape) runs
     /// `enclaves { authenticate = false }`: the gate is not about authentication, and its
     /// unsigned claims and seals are accepted as-is.
     pub outbe_rpc_port: Option<u16>,
@@ -414,7 +414,7 @@ impl ClusterOpts {
             // `boot_wait_secs` is generous because the probe happens at the very end of a slow
             // multi-process boot and a stub that is up answers it immediately.
             Some(port) => format!(
-                "outbe_registry {{ rpc_url = \"http://127.0.0.1:{port}\", cache_secs = 1, \
+                "outbe_bdp_registry {{ rpc_url = \"http://127.0.0.1:{port}\", cache_secs = 1, \
                  max_stale_secs = 30, boot_wait_secs = 60 }}\n"
             ),
             None => "enclaves { authenticate = false }\n".to_string(),

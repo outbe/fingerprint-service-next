@@ -1,4 +1,4 @@
-//! The three `EnclaveRegistry` views this crate calls, as Solidity ABI bytes — by hand.
+//! The three `BdpEnclaveRegistry` views this crate calls, as Solidity ABI bytes — by hand.
 //!
 //! Deliberately not an ABI library: three calls, each with at most one `bytes32` argument,
 //! and two of the three answers are a single word. The one structured answer,
@@ -6,7 +6,7 @@
 //! head and nothing else. A codec stack would be a large dependency surface carrying exactly
 //! that.
 //!
-//! The interface, from the contract (`IEnclaveRegistry`):
+//! The interface, from the contract (`IBdpEnclaveRegistry`):
 //!
 //! ```text
 //! function getDeployment(bytes32 enclavePk) external view returns (Deployment memory);  0x8fc7bdc6
@@ -80,7 +80,7 @@ fn word<'a>(
             method,
             reason: format!(
                 "return data is {} bytes, too short for word {index} — is the configured \
-                 address the EnclaveRegistry contract?",
+                 address the BdpEnclaveRegistry contract?",
                 data.len()
             ),
         })
@@ -102,7 +102,7 @@ fn small_uint(w: &[u8; 32], method: &'static str, what: &str) -> Result<u64, Out
 /// Every word read is range-checked as its Solidity type, so return data from a different
 /// contract — or none — is refused rather than read as some attester.
 pub(crate) fn decode_deployment(data: &[u8]) -> Result<DeploymentHead, OutbeError> {
-    const METHOD: &str = "EnclaveRegistry.getDeployment";
+    const METHOD: &str = "BdpEnclaveRegistry.getDeployment";
     let offset = small_uint(word(data, 0, METHOD)?, METHOD, "the tuple offset")?;
     if offset % 32 != 0 {
         return Err(OutbeError::Decode {

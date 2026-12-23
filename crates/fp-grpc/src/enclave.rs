@@ -7,7 +7,7 @@
 //!
 //! ## The source of truth is Outbe
 //!
-//! Outbe's `EnclaveRegistry` records a deployment when an attester registers it, and only after
+//! Outbe's `BdpEnclaveRegistry` records a deployment when an attester registers it, and only after
 //! verifying the enclave's SEV-SNP report and that the report binds this key. Its `isActive`
 //! then covers everything that can make a registered enclave untrustworthy later: the
 //! deployment's status, its attester being active with the right permission, the provider,
@@ -62,19 +62,19 @@ pub enum EnclaveStatus {
 #[error("{0}")]
 pub struct RegistryUnavailable(pub String);
 
-/// The future [`EnclaveRegistry::lookup`] returns.
+/// The future [`BdpEnclaveRegistry::lookup`] returns.
 pub type LookupFuture<'a> =
     Pin<Box<dyn Future<Output = Result<EnclaveStatus, RegistryUnavailable>> + Send + 'a>>;
 
-/// The enclave deployments this node accepts claims and seals from.
-pub trait EnclaveRegistry: Send + Sync + 'static {
+/// The BDP enclave deployments this node accepts claims and seals from.
+pub trait BdpEnclaveRegistry: Send + Sync + 'static {
     /// What Outbe says about `enclave_pk`, or why this node cannot currently tell.
     fn lookup<'a>(&'a self, enclave_pk: &'a [u8; 32]) -> LookupFuture<'a>;
 }
 
 /// A shared registry is a registry: the Outbe source arrives as an `Arc`, because the binary
 /// keeps a handle to it for its boot log.
-impl<T: EnclaveRegistry + ?Sized> EnclaveRegistry for Arc<T> {
+impl<T: BdpEnclaveRegistry + ?Sized> BdpEnclaveRegistry for Arc<T> {
     fn lookup<'a>(&'a self, enclave_pk: &'a [u8; 32]) -> LookupFuture<'a> {
         (**self).lookup(enclave_pk)
     }
@@ -89,7 +89,7 @@ impl<T: EnclaveRegistry + ?Sized> EnclaveRegistry for Arc<T> {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct NoEnclaves;
 
-impl EnclaveRegistry for NoEnclaves {
+impl BdpEnclaveRegistry for NoEnclaves {
     fn lookup<'a>(&'a self, _enclave_pk: &'a [u8; 32]) -> LookupFuture<'a> {
         Box::pin(std::future::ready(Ok(EnclaveStatus::Unknown)))
     }
@@ -105,7 +105,7 @@ mod tests {
             NoEnclaves.lookup(&[7; 32]).await,
             Ok(EnclaveStatus::Unknown)
         );
-        let shared: Arc<dyn EnclaveRegistry> = Arc::new(NoEnclaves);
+        let shared: Arc<dyn BdpEnclaveRegistry> = Arc::new(NoEnclaves);
         assert_eq!(shared.lookup(&[7; 32]).await, Ok(EnclaveStatus::Unknown));
     }
 }

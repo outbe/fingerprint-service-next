@@ -1,5 +1,5 @@
-//! **The Outbe read**: the enclave deployments behind [`fp_grpc::EnclaveRegistry`], looked up in
-//! the co-located Outbe Chain node's finalized `EnclaveRegistry` contract over JSON-RPC.
+//! **The Outbe read**: the enclave deployments behind [`fp_grpc::BdpEnclaveRegistry`], looked up in
+//! the co-located Outbe Chain node's finalized `BdpEnclaveRegistry` contract over JSON-RPC.
 //!
 //! Every claim page and seal names the enclave key that signed it. This crate answers "is that
 //! key an active deployment, and of which attester?" by reading Outbe — the only place the answer
@@ -11,7 +11,7 @@
 //!   Outbe node (co-located)                       this crate                       fp-grpc
 //!   ────────────────────                       ──────────                       ───────
 //!   eth_getBlockByNumber("finalized")  ──┐
-//!   eth_call EnclaveRegistry             ├──▶  per-key cache       ──▶  EnclaveRegistry
+//!   eth_call BdpEnclaveRegistry          ├──▶  per-key cache       ──▶  BdpEnclaveRegistry
 //!     .getDeployment(pk) / .isActive(pk) ┘     (cache_secs, bounded        ::lookup
 //!   (JSON-RPC, the node's SRA port)             by max_stale_secs)
 //! ```
@@ -27,7 +27,7 @@
 //! on: putting an HTTP client behind the trait would hand every client build a TLS stack it
 //! never calls.
 //!
-//! So the **seam** stays where the call site is (`fp_grpc::EnclaveRegistry`) and the
+//! So the **seam** stays where the call site is (`fp_grpc::BdpEnclaveRegistry`) and the
 //! **source** lives here, one crate that the binary wires in.
 //!
 //! # Why a lookup per key, and not a mirrored registry
@@ -56,34 +56,34 @@ mod rpc;
 
 pub use contracts::{
     OutbeAdmissionAdapter, OutbeCheckpointHead, OutbeContractsClient, OutbeOptions,
-    DEFAULT_OUTBE_COMMITTEE_REGISTRY, DEFAULT_OUTBE_ENCLAVE_REGISTRY,
+    DEFAULT_OUTBE_BDP_ENCLAVE_REGISTRY, DEFAULT_OUTBE_COMMITTEE_REGISTRY,
     DEFAULT_OUTBE_SNAPSHOT_CONTRACT,
 };
-pub use registry::{OutbeEnclaveRegistry, Probe};
+pub use registry::{OutbeBdpEnclaveRegistry, Probe};
 pub use releases::{BinaryHashStatus, ReleaseAllowlist, TeePlatform};
 pub use rpc::OutbeBlockHeader;
 
-/// The `EnclaveRegistry` native precompile address on Outbe — the default for
-/// `outbe_registry.enclave_registry`.
-pub const DEFAULT_ENCLAVE_REGISTRY: [u8; 20] = [
+/// The `BdpEnclaveRegistry` native precompile address on Outbe — the default for
+/// `outbe_bdp_registry.bdp_enclave_registry`.
+pub const DEFAULT_BDP_ENCLAVE_REGISTRY: [u8; 20] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0xee, 0x17,
 ];
 
-/// What [`OutbeEnclaveRegistry::new`] needs: the endpoint, the contract, and the two durations.
+/// What [`OutbeBdpEnclaveRegistry::new`] needs: the endpoint, the contract, and the two durations.
 ///
-/// Built by the binary from the `outbe_registry { }` config section (`fp_config::OutbeRegistryConfig`), which is
+/// Built by the binary from the `outbe_bdp_registry { }` config section (`fp_config::OutbeBdpRegistryConfig`), which is
 /// also where an operator's mistake is caught — this struct is already-validated values.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutbeRegistryOptions {
-    /// The Outbe node's JSON-RPC endpoint (`outbe_registry.rpc_url`, e.g. `http://127.0.0.1:8545`).
+pub struct OutbeBdpRegistryOptions {
+    /// The Outbe node's JSON-RPC endpoint (`outbe_bdp_registry.rpc_url`, e.g. `http://127.0.0.1:8545`).
     pub rpc_url: String,
-    /// The `EnclaveRegistry` contract address (`outbe_registry.enclave_registry`).
-    pub enclave_registry: [u8; 20],
-    /// How long an answer is served before it is re-read (`outbe_registry.cache_secs`).
+    /// The `BdpEnclaveRegistry` contract address (`outbe_bdp_registry.bdp_enclave_registry`).
+    pub bdp_enclave_registry: [u8; 20],
+    /// How long an answer is served before it is re-read (`outbe_bdp_registry.cache_secs`).
     pub cache_ttl: Duration,
     /// How old an answer may be and still be served while Outbe cannot be read
-    /// (`outbe_registry.max_stale_secs`).
+    /// (`outbe_bdp_registry.max_stale_secs`).
     pub max_stale: Duration,
 }
 
@@ -94,8 +94,8 @@ pub struct OutbeRegistryOptions {
 /// registry — *no fresh answer from this read*.
 #[derive(Debug, thiserror::Error)]
 pub enum OutbeError {
-    /// `outbe_registry.rpc_url` is not a usable http(s) URL.
-    #[error("outbe_registry.rpc_url `{url}` is not a usable http(s) URL: {reason}")]
+    /// `outbe_bdp_registry.rpc_url` is not a usable http(s) URL.
+    #[error("outbe_bdp_registry.rpc_url `{url}` is not a usable http(s) URL: {reason}")]
     BadUrl {
         /// The offending value, verbatim from the config.
         url: String,

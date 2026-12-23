@@ -71,7 +71,7 @@ message EnclaveRejectedError {
 }
 
 // The service could not check the request's enclave against Outbe: it has no current view of
-// the `EnclaveRegistry` (the Outbe node is unreachable, or its last answer is older than the
+// the `BdpEnclaveRegistry` (the Outbe node is unreachable, or its last answer is older than the
 // configured staleness bound). Not a verdict on the request — the same request may succeed
 // once Outbe is reachable again, so a client retries it.
 message EnclaveRegistryUnavailableError {

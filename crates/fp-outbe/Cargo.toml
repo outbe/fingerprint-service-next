@@ -6,14 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-# The seam this crate implements (`EnclaveRegistry`) — the trait stays at the call site
+# The seam this crate implements (`BdpEnclaveRegistry`) — the trait stays at the call site
 # in fp-grpc; only the SOURCE behind it lives here.
 fp-grpc = { path = "../fp-grpc" }
 # The JSON-RPC transport. `reqwest` is already in the binary's dependency graph
 # (commonware-runtime's telemetry → opentelemetry-otlp → opentelemetry-http), so this
 # adds a direct dependency, not a new HTTP stack; `default-features = false` drops the
 # charset/http2/system-proxy defaults this client has no use for, and `rustls` (0.13's
-# name for what was `rustls-tls`) is what lets an operator point `outbe_registry.rpc_url` at an
+# name for what was `rustls-tls`) is what lets an operator point `outbe_bdp_registry.rpc_url` at an
 # `https://` endpoint instead of a loopback one.
 reqwest = { workspace = true }
 serde = { version = "1", features = ["derive"] }

@@ -1,5 +1,5 @@
 //! Full-stack e2e test wiring `fp-bin::outbe_tls` + `OutbeContractsClient` (mock Outbe JSON-RPC
-//! serving `EnclaveRegistry`, `FsCommitteeRegistry`, `FsSnapshot`, and finalized blocks)
+//! serving `BdpEnclaveRegistry`, `FsCommitteeRegistry`, `FsSnapshot`, and finalized blocks)
 //! + `SnapshotStore` (62h/10m Merkle checkpoints & anti-rollback) + TLS 1.3 `FsSessionAuthorizer`
 //! + `fp-client::tls_auth::TlsAuthSession`.
 
@@ -191,7 +191,7 @@ async fn full_stack_outbe_contracts_tls13_and_anti_rollback_enforcement() {
     let outbe_cfg = OutbeConfig {
         rpc_url,
         chain_id,
-        enclave_registry: "0x000000000000000000000000000000000000EE17".into(),
+        bdp_enclave_registry: "0x000000000000000000000000000000000000EE17".into(),
         committee_registry: "0x000000000000000000000000000000000000EE18".into(),
         snapshot_contract: "0x000000000000000000000000000000000000EE19".into(),
         max_block_age: 64,
@@ -404,7 +404,7 @@ async fn full_stack_outbe_tls13_transitions_directly_into_http2_grpc() {
     let outbe_cfg = OutbeConfig {
         rpc_url,
         chain_id,
-        enclave_registry: "0x000000000000000000000000000000000000EE17".into(),
+        bdp_enclave_registry: "0x000000000000000000000000000000000000EE17".into(),
         committee_registry: "0x000000000000000000000000000000000000EE18".into(),
         snapshot_contract: "0x000000000000000000000000000000000000EE19".into(),
         max_block_age: 64,

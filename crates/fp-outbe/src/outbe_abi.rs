@@ -1,7 +1,7 @@
 //! Hand-encoded Solidity ABI for the three Outbe Chain Fingerprint Service contracts
 //! (aligned with `outbe-chain-reforge` commit `41a9c564`):
 //!
-//! 1. `IEnclaveRegistry` (`0x000000000000000000000000000000000000EE17`):
+//! 1. `IBdpEnclaveRegistry` (`0x000000000000000000000000000000000000EE17`):
 //!    - `measurementAllowed(uint8,bytes) returns (bool allowed)`
 //!    - `binaryHashAllowed(uint8,bytes,bytes32) returns (bool allowed)`
 //!    - `binaryHashStatus(uint8,bytes,bytes32) returns (uint8 status)`
@@ -122,7 +122,7 @@ pub(crate) fn encode_platform_measurement_binary(
 
 /// Decode `binaryHashStatus(...) returns (BinaryHashStatus)`.
 pub(crate) fn decode_binary_hash_status(data: &[u8]) -> Result<BinaryHashStatus, OutbeError> {
-    const METHOD: &str = "EnclaveRegistry.binaryHashStatus";
+    const METHOD: &str = "BdpEnclaveRegistry.binaryHashStatus";
     let v = crate::abi::decode_u64(data, METHOD)?;
     let byte = u8::try_from(v).ok().and_then(BinaryHashStatus::from_u8);
     byte.ok_or_else(|| OutbeError::Decode {

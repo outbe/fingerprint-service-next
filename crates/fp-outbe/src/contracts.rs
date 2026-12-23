@@ -1,6 +1,6 @@
 //! [`OutbeContractsClient`] reads three Outbe Chain contracts.
 //!
-//! - `IEnclaveRegistry` (`0x...EE17`) provides admission and revocation for
+//! - `IBdpEnclaveRegistry` (`0x...EE17`) provides admission and revocation for
 //!   `(platform, measurement, binary_hash)`, with TTL caching and an optional `releases.json` fallback.
 //! - `IFsCommitteeRegistry` (`0x...EE18`) provides active FS node public keys (`fs_node_pk`)
 //!   used by TLS 1.3 server verification and committee checks.
@@ -25,8 +25,8 @@ use crate::releases::{BinaryHashStatus, ReleaseAllowlist, TeePlatform};
 use crate::rpc::{JsonRpcClient, OutbeBlockHeader};
 use crate::OutbeError;
 
-/// Default Outbe `EnclaveRegistry` precompile address (`0x...EE17`, matches `outbe-chain-reforge`).
-pub const DEFAULT_OUTBE_ENCLAVE_REGISTRY: [u8; 20] = [
+/// Default Outbe `BdpEnclaveRegistry` precompile address (`0x...EE17`, matches `outbe-chain-reforge`).
+pub const DEFAULT_OUTBE_BDP_ENCLAVE_REGISTRY: [u8; 20] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0xEE, 0x17,
 ];
@@ -45,13 +45,13 @@ pub const DEFAULT_OUTBE_SNAPSHOT_CONTRACT: [u8; 20] = [
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Configuration for the unified Outbe contracts client (`EnclaveRegistry`, `FsCommitteeRegistry`, `FsSnapshot`).
+/// Configuration for the unified Outbe contracts client (`BdpEnclaveRegistry`, `FsCommitteeRegistry`, `FsSnapshot`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutbeOptions {
     /// Outbe JSON-RPC endpoint URL (`http://` or `https://`).
     pub rpc_url: String,
-    /// `IEnclaveRegistry` contract address (default `0x...EE17`).
-    pub enclave_registry: [u8; 20],
+    /// `IBdpEnclaveRegistry` contract address (default `0x...EE17`).
+    pub bdp_enclave_registry: [u8; 20],
     /// `IFsCommitteeRegistry` contract address (default `0x...EE18`).
     pub committee_registry: [u8; 20],
     /// `IFsSnapshot` contract address (default `0x...EE19`).
@@ -67,7 +67,7 @@ impl OutbeOptions {
     pub fn with_defaults(rpc_url: impl Into<String>) -> Self {
         Self {
             rpc_url: rpc_url.into(),
-            enclave_registry: DEFAULT_OUTBE_ENCLAVE_REGISTRY,
+            bdp_enclave_registry: DEFAULT_OUTBE_BDP_ENCLAVE_REGISTRY,
             committee_registry: DEFAULT_OUTBE_COMMITTEE_REGISTRY,
             snapshot_contract: DEFAULT_OUTBE_SNAPSHOT_CONTRACT,
             cache_ttl: Duration::from_secs(5),
@@ -104,12 +104,12 @@ struct CachedCommittee {
 
 type BinaryCacheMap = HashMap<([u8; 48], [u8; 32]), CachedBinaryHashStatus>;
 
-/// Unified Outbe contracts client for `EnclaveRegistry`, `FsCommitteeRegistry`, `FsSnapshot`,
+/// Unified Outbe contracts client for `BdpEnclaveRegistry`, `FsCommitteeRegistry`, `FsSnapshot`,
 /// and finalized block challenge verification.
 #[derive(Debug)]
 pub struct OutbeContractsClient {
     rpc: JsonRpcClient,
-    enclave_registry: [u8; 20],
+    bdp_enclave_registry: [u8; 20],
     committee_registry: [u8; 20],
     snapshot_contract: [u8; 20],
     cache_ttl: Duration,
@@ -125,7 +125,7 @@ impl OutbeContractsClient {
     pub fn new(options: &OutbeOptions) -> Result<Arc<Self>, OutbeError> {
         Ok(Arc::new(Self {
             rpc: JsonRpcClient::new(&options.rpc_url, REQUEST_TIMEOUT)?,
-            enclave_registry: options.enclave_registry,
+            bdp_enclave_registry: options.bdp_enclave_registry,
             committee_registry: options.committee_registry,
             snapshot_contract: options.snapshot_contract,
             cache_ttl: options.cache_ttl,
@@ -203,7 +203,7 @@ impl OutbeContractsClient {
         Ok(header)
     }
 
-    /// Query `IEnclaveRegistry.binaryHashStatus(Platform.Snp, measurement, binary_hash)`
+    /// Query `IBdpEnclaveRegistry.binaryHashStatus(Platform.Snp, measurement, binary_hash)`
     /// with TTL caching and stale-while-error fallback bounded by `max_stale`.
     pub async fn get_binary_status(
         &self,
@@ -248,7 +248,7 @@ impl OutbeContractsClient {
             }
             Err(e) => {
                 if let Some(c) = cached.filter(|c| c.fetched_at.elapsed() <= self.max_stale) {
-                    warn!(error = %e, "Outbe EnclaveRegistry read failed; serving cached binary status");
+                    warn!(error = %e, "Outbe BdpEnclaveRegistry read failed; serving cached binary status");
                     return Ok(c.status);
                 }
                 Err(e)
@@ -265,7 +265,7 @@ impl OutbeContractsClient {
         Ok(self.get_binary_status(measurement, binary_hash).await? == BinaryHashStatus::Allowed)
     }
 
-    /// Direct uncached `eth_call` to `IEnclaveRegistry.binaryHashAllowed(Platform.Snp, measurement, binary_hash)`.
+    /// Direct uncached `eth_call` to `IBdpEnclaveRegistry.binaryHashAllowed(Platform.Snp, measurement, binary_hash)`.
     pub async fn is_binary_allowed_direct(
         &self,
         measurement: &[u8; 48],
@@ -280,9 +280,9 @@ impl OutbeContractsClient {
         );
         let data = self
             .rpc
-            .eth_call(&self.enclave_registry, &calldata, height)
+            .eth_call(&self.bdp_enclave_registry, &calldata, height)
             .await?;
-        abi::decode_bool(&data, "EnclaveRegistry.binaryHashAllowed")
+        abi::decode_bool(&data, "BdpEnclaveRegistry.binaryHashAllowed")
     }
 
     async fn read_binary_status_outbe(
@@ -299,12 +299,12 @@ impl OutbeContractsClient {
         );
         let data = self
             .rpc
-            .eth_call(&self.enclave_registry, &calldata, height)
+            .eth_call(&self.bdp_enclave_registry, &calldata, height)
             .await?;
         outbe_abi::decode_binary_hash_status(&data)
     }
 
-    /// Query `IEnclaveRegistry.measurementAllowed(Platform.Snp, measurement)`.
+    /// Query `IBdpEnclaveRegistry.measurementAllowed(Platform.Snp, measurement)`.
     pub async fn is_measurement_allowed(&self, measurement: &[u8; 48]) -> Result<bool, OutbeError> {
         let height = self.rpc.finalized_height().await?;
         let calldata = outbe_abi::encode_platform_measurement(
@@ -314,19 +314,19 @@ impl OutbeContractsClient {
         );
         let data = self
             .rpc
-            .eth_call(&self.enclave_registry, &calldata, height)
+            .eth_call(&self.bdp_enclave_registry, &calldata, height)
             .await?;
-        abi::decode_bool(&data, "EnclaveRegistry.measurementAllowed")
+        abi::decode_bool(&data, "BdpEnclaveRegistry.measurementAllowed")
     }
 
-    /// Query `IEnclaveRegistry.measurementCount()`.
+    /// Query `IBdpEnclaveRegistry.measurementCount()`.
     pub async fn measurement_count(&self) -> Result<u32, OutbeError> {
-        const METHOD: &str = "EnclaveRegistry.measurementCount";
+        const METHOD: &str = "BdpEnclaveRegistry.measurementCount";
         let height = self.rpc.finalized_height().await?;
         let data = self
             .rpc
             .eth_call(
-                &self.enclave_registry,
+                &self.bdp_enclave_registry,
                 &abi::call_no_args(outbe_abi::sel_measurement_count()),
                 height,
             )

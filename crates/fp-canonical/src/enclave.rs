@@ -3,7 +3,7 @@
 //!
 //! A claim page (`ComputeBatchFingerprint`) and a seal (`SealBatch`) are each signed by the
 //! **BDP enclave's Ed25519 key**: the key its SEV-SNP report binds, and the key Outbe's
-//! `EnclaveRegistry` records a deployment under. The FS verifies the signature under the
+//! `BdpEnclaveRegistry` records a deployment under. The FS verifies the signature under the
 //! request's `enclave_pk` and then asks the registry whether that key is an active deployment
 //! of the attester the request declares — the registry is what makes the key worth trusting,
 //! this module only proves that the key signed these bytes.

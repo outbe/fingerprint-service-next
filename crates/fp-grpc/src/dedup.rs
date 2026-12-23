@@ -99,7 +99,7 @@ pub trait DedupBackend: Send + Sync + 'static {
     ///
     /// `attester` and `seal_id` are ESTABLISHED FACTS by the time they cross this seam: the
     /// handler verified the enclave's signature over them and found the enclave an active
-    /// deployment of that attester in the [`EnclaveRegistry`](crate::EnclaveRegistry) before
+    /// deployment of that attester in the [`BdpEnclaveRegistry`](crate::BdpEnclaveRegistry) before
     /// calling, and a request that failed either check never gets here. They are replicated with
     /// the seal so the record can carry them — they are the remaining inputs to the handle
     /// message the committee signs, and holding them is what lets `get_sealed_batch` return a

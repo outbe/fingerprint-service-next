@@ -19,9 +19,9 @@ import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
 // (`EnclaveRegistryUnavailableError`) — retryable, never a verdict. Empty ⇒ absent.
 //
 // **Who signs a request.** The **BDP enclave**, with its Ed25519 identity key — the key
-// its SEV-SNP report binds and Outbe's `EnclaveRegistry` records. The service verifies the
+// its SEV-SNP report binds and Outbe's `BdpEnclaveRegistry` records. The service verifies the
 // signature under the request's `enclave_pk`, then requires that key to be an ACTIVE
-// deployment (`EnclaveRegistry.isActive`: deployment status, its attester active with
+// deployment (`BdpEnclaveRegistry.isActive`: deployment status, its attester active with
 // `SubmitSpendingUnit`, provider, TCB floor, measurement allowlist, revoked chips) whose
 // recorded attester EQUALS the `attester` the request declares. The organisation's
 // secp256k1 attester key signs nothing here: it registers the enclave on Outbe, and that
@@ -125,11 +125,11 @@ message ComputeBatchFingerprintRequest {
 
   // REQUIRED. The 20-byte Ethereum address of the attester the request claims to be —
   // the identity Outbe's `AttesterRegistry` lists. Empty or not-20-bytes ⇒ `INVALID_ARGUMENT`.
-  // It must equal the attester Outbe's `EnclaveRegistry` records for `enclave_pk`.
+  // It must equal the attester Outbe's `BdpEnclaveRegistry` records for `enclave_pk`.
   bytes attester = 33;
 
   // REQUIRED. The 32-byte Ed25519 public key of the enclave that signed `page_sig` — the
-  // key Outbe's `EnclaveRegistry` is keyed by. Empty or not-32-bytes ⇒ `INVALID_ARGUMENT`.
+  // key Outbe's `BdpEnclaveRegistry` is keyed by. Empty or not-32-bytes ⇒ `INVALID_ARGUMENT`.
   bytes enclave_pk = 34;
 }
 
@@ -240,7 +240,7 @@ message SealBatchRequest {
   // `keccak256(uncompressed secp256k1 pubkey without 0x04)[12..32]`, the identity Outbe's
   // `AttesterRegistry` lists. Empty or not-20-bytes ⇒ `INVALID_ARGUMENT`.
   //
-  // It must equal the attester Outbe's `EnclaveRegistry` records for `enclave_pk`; a mismatch
+  // It must equal the attester Outbe's `BdpEnclaveRegistry` records for `enclave_pk`; a mismatch
   // is `PERMISSION_DENIED`. It is also the first field of the handle message the committee
   // signs, and the BDP echo-checks the value it sent.
   bytes attester = 13;
@@ -260,7 +260,7 @@ message SealBatchRequest {
   bytes seal_id = 14;
 
   // REQUIRED. The 32-byte Ed25519 public key of the enclave that signed `enclave_sig` — the
-  // key Outbe's `EnclaveRegistry` is keyed by. Empty or not-32-bytes ⇒ `INVALID_ARGUMENT`.
+  // key Outbe's `BdpEnclaveRegistry` is keyed by. Empty or not-32-bytes ⇒ `INVALID_ARGUMENT`.
   bytes enclave_pk = 16;
 
   // REQUIRED. The enclave's 64-byte Ed25519 signature over this request — what authorises

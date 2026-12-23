@@ -32,12 +32,12 @@ const FROZEN: &[(&str, &str)] = &[
     // becomes `EnclaveRejectedError { reason }` (`PERMISSION_DENIED` — the signature does not
     // verify, or the key is not an active deployment of the declared attester), and NEW
     // `EnclaveRegistryUnavailableError { reason }` (`UNAVAILABLE` — this node has no current
-    // view of Outbe's `EnclaveRegistry`; retryable, never a verdict). A renamed message changes the
+    // view of Outbe's `BdpEnclaveRegistry`; retryable, never a verdict). A renamed message changes the
     // detail's type URL: a hard cutover, FS and BDP upgraded together.
     // (1): the seal-time attester check's `AttesterRejectedError`, now gone.
     (
         "net/pso/transaction_fingerprinting/common/v1/errors.proto",
-        "b6892294ab24055d8e4e8122ab631d73350d2c22ab2b5ecc50bff9798e809e8f",
+        "1cb80858ba81f9b0a42ac237ecbf4cd16cefe25b37a7fa72055bf2e5927c02f6",
     ),
     (
         "net/pso/transaction_fingerprinting/common/v1/money.proto",
@@ -159,7 +159,7 @@ const FROZEN: &[(&str, &str)] = &[
     //     `enclave_pk` (16, 32-byte Ed25519 key) and `enclave_sig` (17, 64-byte Ed25519 over
     //     `"bdp-enclave-v1" ‖ 0x17 ‖ attester ‖ loader_context ‖ seal_id ‖ u64le(count) ‖
     //     f_fold ‖ u32le(fs_epoch)`), both REQUIRED. `attester` (13) stays REQUIRED and must be
-    //     the attester Outbe's `EnclaveRegistry` records for `enclave_pk`.
+    //     the attester Outbe's `BdpEnclaveRegistry` records for `enclave_pk`.
     //   * `ComputeBatchFingerprintRequest`: `page_sig` (31) is now the REQUIRED 64-byte Ed25519
     //     signature over `"bdp-enclave-v1" ‖ 0x16 ‖ attester ‖ loader_context ‖ u32le(n) ‖
     //     items…` (raw request values, frozen); `attester_sig` (32) REMOVED and reserved;
@@ -192,7 +192,7 @@ const FROZEN: &[(&str, &str)] = &[
     //   * `fingerprint.v1` is removed; the header no longer describes v2 relative to it.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "3b03fe76409b736d05247829e7ee2d049a82c94ee171c234061c5a85fa90e9be",
+        "2f811cfeb5a088d45c9cf224ea07ae30ec3a90fbae96af2e68fdf0e9f3ddb492",
     ),
 ];
 

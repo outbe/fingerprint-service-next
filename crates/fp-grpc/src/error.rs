@@ -66,7 +66,7 @@ pub enum FpError {
     #[error("enclave rejected: {0}")]
     EnclaveRejected(String),
     /// The request's enclave could not be checked: this node has no current view of Outbe's
-    /// `EnclaveRegistry`. Retryable, and deliberately NOT a permission failure — a producer
+    /// `BdpEnclaveRegistry`. Retryable, and deliberately NOT a permission failure — a producer
     /// treats `PERMISSION_DENIED` as final, and this node's own outage is no verdict on the
     /// request.
     #[error("enclave registry unavailable: {0}")]

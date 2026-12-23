@@ -365,7 +365,7 @@ async fn tls13_accepted_transitions_to_http2_grpc_and_enforces_revocation_and_pr
     use fp_grpc::health::OVERALL;
     use fp_grpc::tls_auth::{build_grpc_service, ServerChallenge};
     use fp_grpc::{
-        DedupBackend, DedupBackendError, EnclaveRegistry, EnclaveStatus, FingerprintService,
+        BdpEnclaveRegistry, DedupBackend, DedupBackendError, EnclaveStatus, FingerprintService,
         HandleCertificate, HealthReporter, LookupFuture, OprfBackend, OprfBackendError,
         SignedEpochEntry,
     };
@@ -480,11 +480,11 @@ async fn tls13_accepted_transitions_to_http2_grpc_and_enforces_revocation_and_pr
         }
     }
 
-    struct TestEnclaveRegistry {
+    struct TestBdpEnclaveRegistry {
         enclave_pk: [u8; 32],
     }
 
-    impl EnclaveRegistry for TestEnclaveRegistry {
+    impl BdpEnclaveRegistry for TestBdpEnclaveRegistry {
         fn lookup<'a>(&'a self, enclave_pk: &'a [u8; 32]) -> LookupFuture<'a> {
             let known = *enclave_pk == self.enclave_pk;
             Box::pin(async move {
@@ -529,7 +529,7 @@ async fn tls13_accepted_transitions_to_http2_grpc_and_enforces_revocation_and_pr
             entry: signed_entry,
         },
     )
-    .with_enclave_registry(TestEnclaveRegistry { enclave_pk });
+    .with_bdp_enclave_registry(TestBdpEnclaveRegistry { enclave_pk });
     let health = HealthReporter::full();
     health.set(OVERALL, true);
 

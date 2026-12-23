@@ -85,7 +85,7 @@ enum BootError {
     BootHalt(..),           // BootPlan Halt arms (P∧¬D, ¬P∧D, P∩D=∅, cross-checks)
     PlaneClosed(..),        // FS actor closed mid-boot (cascade)
     InvariantViolated(..),  // boot epoch passed the gate but no directory record
-    RegistryUnavailable(..),  // `outbe_registry { }`: the enclave-registry probe got no answer within boot_wait_secs
+    RegistryUnavailable(..),  // `outbe_bdp_registry { }`: the enclave-registry probe got no answer within boot_wait_secs
 }
 ```
 

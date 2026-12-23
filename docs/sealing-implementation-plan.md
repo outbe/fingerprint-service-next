@@ -291,12 +291,12 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
 
 4b. **Enclave-key authentication of claims and seals: ✅ landed (2026-10-20).** Both writes
    are signed by the **BDP enclave's Ed25519 key** — the key its SEV-SNP report binds and Outbe's
-   `EnclaveRegistry` records a deployment under — and the FS checks each one before anything
+   `BdpEnclaveRegistry` records a deployment under — and the FS checks each one before anything
    reaches consensus:
 
    1. the signature verifies (`ed25519-dalek`, strict) under the request's `enclave_pk`, over
       bytes rebuilt from the request's own fields;
-   2. `EnclaveRegistry` knows `enclave_pk` as an **active** deployment (`isActive`: status,
+   2. `BdpEnclaveRegistry` knows `enclave_pk` as an **active** deployment (`isActive`: status,
       the attester active with `SubmitSpendingUnit`, provider, TCB floor, measurement
       allowlist, revoked chips);
    3. that deployment's attester **equals** the request's `attester`.
@@ -329,23 +329,23 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    one) while a pool is open is not a `SealConflict`, and nothing in replicated state or the
    handle contract moved.
 
-   **The source (`fp-outbe`, `OutbeEnclaveRegistry`).** Per key, at the latest finalized block:
+   **The source (`fp-outbe`, `OutbeBdpEnclaveRegistry`).** Per key, at the latest finalized block:
    `eth_getBlockByNumber("finalized")`, then `eth_call` `getDeployment(pk)` and `isActive(pk)`
    pinned to that block number, on the Outbe node's SRA port (its `eth_call` is restricted to the
-   PSO system contracts, `EnclaveRegistry` among them). Answers for registered keys are cached
-   for `outbe_registry.cache_secs`; an unknown key is never cached, so a new registration is admitted on
+   PSO system contracts, `BdpEnclaveRegistry` among them). Answers for registered keys are cached
+   for `outbe_bdp_registry.cache_secs`; an unknown key is never cached, so a new registration is admitted on
    the next request. When Outbe cannot be read a cached answer is served until it is
-   `outbe_registry.max_stale_secs` old, then the request is `UNAVAILABLE`. At boot the node probes Outbe
+   `outbe_bdp_registry.max_stale_secs` old, then the request is `UNAVAILABLE`. At boot the node probes Outbe
    (`enclaveCount()` at the finalized block, which also proves the configured address holds the
-   contract) for up to `outbe_registry.boot_wait_secs` and refuses to start without an answer. A per-key
+   contract) for up to `outbe_bdp_registry.boot_wait_secs` and refuses to start without an answer. A per-key
    lookup rather than a mirrored snapshot because the registry's enumeration keeps every
    registration ever made; the cost of the seam becoming async and fallible is what the
    `UNAVAILABLE` arm exists for.
 
    **Config.** `attesters { addresses }` and the config-listed source are gone (a key in a
    config file would skip every check Outbe makes); `enclaves { authenticate = false }` is the
-   dev switch; `outbe_registry { rpc_url, enclave_registry, cache_secs, max_stale_secs, boot_wait_secs }`
-   is the source. Authenticated with no `outbe_registry { }` accepts nothing.
+   dev switch; `outbe_bdp_registry { rpc_url, bdp_enclave_registry, cache_secs, max_stale_secs, boot_wait_secs }`
+   is the source. Authenticated with no `outbe_bdp_registry { }` accepts nothing.
 
    **Page authentication** — item 4's "still open" — is done with it: every v2
    `ComputeBatchFingerprint` claims, so every one is authenticated. v1 stays compute-only and

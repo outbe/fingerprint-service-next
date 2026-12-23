@@ -41,7 +41,7 @@ const SEED: u64 = 7;
 const BASE_PORT: u16 = 29_000; // ONE identity per host: node i → +i
 const GRPC_BASE: u16 = 53_000; // node i's gRPC → +i
 /// The port this gate's stand-in Outbe node binds — every node of THIS cluster authenticates
-/// claims and seals against its `EnclaveRegistry` (`outbe_registry { rpc_url = "http://127.0.0.1:47546" }`),
+/// claims and seals against its `BdpEnclaveRegistry` (`outbe_bdp_registry { rpc_url = "http://127.0.0.1:47546" }`),
 /// so the assertions below run through the production Outbe read.
 const OUTBE_RPC_PORT: u16 = 47_546;
 const METRICS_BASE: u16 = 57_000; // node i's `/metrics` → +i
@@ -308,7 +308,7 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // The stand-in Outbe node, up BEFORE the nodes: each node's phase 8 probes its enclave
     // registry and refuses to start without an answer, so a cluster spawned against a dead
     // port would never serve at all.
-    let outbe_registry = common::StubOutbeRegistry::spawn(OUTBE_RPC_PORT).await;
+    let outbe_bdp_registry = common::StubOutbeBdpRegistry::spawn(OUTBE_RPC_PORT).await;
     let _cluster = common::spawn_cluster(&dir, &opts);
 
     let c0 = opts.client(0);
@@ -637,7 +637,7 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
     // SAME request that sealed a moment ago comes back PERMISSION_DENIED with the typed
     // `EnclaveRejectedError`. Nothing moved but the registry — not the bytes, not the
     // signature, not the cursor.
-    outbe_registry.set_active(false);
+    outbe_bdp_registry.set_active(false);
     let status = seal_refused_until(&c0v2, ctx_a, epoch_a, 1, f_fold, "revoked@node0").await;
     assert_eq!(
         status.code(),

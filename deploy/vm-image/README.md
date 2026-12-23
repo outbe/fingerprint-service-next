@@ -50,7 +50,7 @@ FP_VM_DNS=1.1.1.1,8.8.8.8
 
 ### `node.conf` Template — Path A: Outbe Enclave Authentication Enabled (`authenticate = true`)
 
-Use when an Outbe RPC with `EnclaveRegistry` (`0x...EE17`) is reachable from the VM:
+Use when an Outbe RPC with `BdpEnclaveRegistry` (`0x...EE17`) is reachable from the VM:
 
 ```hocon
 node { index = 0 }
@@ -86,9 +86,9 @@ enclaves {
   authenticate = true
 }
 
-outbe_registry {
-  rpc_url          = "http://10.10.99.8:8545"
-  enclave_registry = "0x000000000000000000000000000000000000EE17"
+outbe_bdp_registry {
+  rpc_url              = "http://10.10.99.8:8545"
+  bdp_enclave_registry = "0x000000000000000000000000000000000000EE17"
 }
 
 grpc { listen = "0.0.0.0:18000" }
@@ -97,7 +97,7 @@ log  { level = "info" }
 
 ### `node.conf` Template — Path B: Unauthenticated Dev Mode (`authenticate = false`)
 
-When running without Outbe enclave authentication, set `enclaves { authenticate = false }` and **omit the `outbe_registry { }` block completely** (`node-full` rejects configs that contain both `enclaves.authenticate = false` and `outbe_registry { }`):
+When running without Outbe enclave authentication, set `enclaves { authenticate = false }` and **omit the `outbe_bdp_registry { }` block completely** (`node-full` rejects configs that contain both `enclaves.authenticate = false` and `outbe_bdp_registry { }`):
 
 ```hocon
 node { index = 0 }

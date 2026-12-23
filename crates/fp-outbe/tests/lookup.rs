@@ -1,11 +1,11 @@
-//! [`OutbeEnclaveRegistry`] against a fake Outbe node over real loopback TCP: what one lookup reads,
+//! [`OutbeBdpEnclaveRegistry`] against a fake Outbe node over real loopback TCP: what one lookup reads,
 //! what is cached and for how long, and what an outage turns into.
 
 mod common;
 
 use std::time::Duration;
 
-use fp_grpc::{EnclaveRegistry, EnclaveStatus};
+use fp_grpc::{BdpEnclaveRegistry, EnclaveStatus};
 
 use common::{registry, Deployment, StubOutbe};
 

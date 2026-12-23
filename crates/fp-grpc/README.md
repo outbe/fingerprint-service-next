@@ -63,7 +63,7 @@ Package `net.pso.transaction_fingerprinting.fingerprint.v2`
 `"bdp-enclave-v1" ‖ tag ‖ body` — `page_sig` under tag `0x18` on an evaluate page,
 `claim_sig` under `0x19` on a fingerprint claim, `page_sig` under `0x16` on a raw page,
 `enclave_sig` under `0x17` on a seal. The signature must verify under `enclave_pk`, and that
-key must be an active deployment of `attester` in the `EnclaveRegistry`, before anything is
+key must be an active deployment of `attester` in the `BdpEnclaveRegistry`, before anything is
 evaluated or submitted to consensus: a failure is `PERMISSION_DENIED`
 (`EnclaveRejectedError`), a registry that cannot answer is `UNAVAILABLE`
 (`EnclaveRegistryUnavailableError`). The two reads carry no signature.

@@ -1,6 +1,6 @@
 //! The fake Outbe node both integration tests drive: a raw tokio TCP listener speaking just
 //! enough HTTP/1.1 and JSON-RPC to answer `eth_getBlockByNumber("finalized")` and `eth_call`
-//! of the three `EnclaveRegistry` views.
+//! of the three `BdpEnclaveRegistry` views.
 //!
 //! Deliberately hand-rolled rather than a test HTTP framework or a dev chain: the whole point
 //! is to control the answer per request (a deployment, a revocation, an outage, an address
@@ -18,9 +18,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use fp_outbe::{OutbeEnclaveRegistry, OutbeRegistryOptions, DEFAULT_ENCLAVE_REGISTRY};
+use fp_outbe::{OutbeBdpEnclaveRegistry, OutbeBdpRegistryOptions, DEFAULT_BDP_ENCLAVE_REGISTRY};
 
-/// One registered deployment, as the stub's `EnclaveRegistry` holds it.
+/// One registered deployment, as the stub's `BdpEnclaveRegistry` holds it.
 #[derive(Debug, Clone, Copy)]
 pub struct Deployment {
     pub attester: [u8; 20],
@@ -211,10 +211,10 @@ pub fn registry(
     stub: &StubOutbe,
     cache_ttl: Duration,
     max_stale: Duration,
-) -> Arc<OutbeEnclaveRegistry> {
-    OutbeEnclaveRegistry::new(&OutbeRegistryOptions {
+) -> Arc<OutbeBdpEnclaveRegistry> {
+    OutbeBdpEnclaveRegistry::new(&OutbeBdpRegistryOptions {
         rpc_url: stub.url(),
-        enclave_registry: DEFAULT_ENCLAVE_REGISTRY,
+        bdp_enclave_registry: DEFAULT_BDP_ENCLAVE_REGISTRY,
         cache_ttl,
         max_stale,
     })

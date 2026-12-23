@@ -32,7 +32,7 @@ use serde::Deserialize;
 
 pub use fp_config::{
     DedupConfig, EnclavesConfig, FingerprintConfig, GrpcConfig, LogConfig, MetricsConfig,
-    OutbeConfig, OutbeRegistryConfig,
+    OutbeBdpRegistryConfig, OutbeConfig,
 };
 
 /// One validator process's config.
@@ -56,15 +56,15 @@ pub struct Config {
     #[serde(default)]
     pub fingerprint: FingerprintConfig,
     /// Whether claims and seals are authenticated (`enclaves { authenticate }`, default on).
-    /// Authenticated with no `outbe_registry { }` ⇒ no claim or seal is accepted (`PERMISSION_DENIED`).
+    /// Authenticated with no `outbe_bdp_registry { }` ⇒ no claim or seal is accepted (`PERMISSION_DENIED`).
     #[serde(default)]
     pub enclaves: EnclavesConfig,
-    /// The Outbe enclave-registry read (`outbe_registry { … }`). **Its presence selects the Outbe source**:
+    /// The Outbe BDP enclave-registry read (`outbe_bdp_registry { … }`). **Its presence selects the Outbe source**:
     /// the node looks every enclave key a claim or seal names up in the co-located Outbe node's
-    /// `EnclaveRegistry`. See [`Config::enclave_source`].
-    #[serde(default, alias = "l2")]
-    pub outbe_registry: Option<OutbeRegistryConfig>,
-    /// Optional Outbe Chain contracts configuration (`outbe { … }`) for `EnclaveRegistry`,
+    /// `BdpEnclaveRegistry`. See [`Config::enclave_source`].
+    #[serde(default, alias = "outbe_registry", alias = "l2")]
+    pub outbe_bdp_registry: Option<OutbeBdpRegistryConfig>,
+    /// Optional Outbe Chain contracts configuration (`outbe { … }`) for `BdpEnclaveRegistry`,
     /// `FsCommitteeRegistry`, `FsSnapshot` anti-rollback, and TLS 1.3 mutual auth.
     #[serde(default, alias = "l1")]
     pub outbe: Option<OutbeConfig>,
@@ -259,17 +259,17 @@ pub enum IdentityMode<'a> {
     Mesh(&'a MeshConfig),
 }
 
-/// Where the enclave check gets its answers — chosen by the PRESENCE of `outbe_registry { }` and by
+/// Where the enclave check gets its answers — chosen by the PRESENCE of `outbe_bdp_registry { }` and by
 /// `enclaves.authenticate`, and nothing else. Built by [`Config::enclave_source`], which
 /// rejects a config that switches the check off next to a source.
 ///
-/// The first two arms are the registries behind `fp_grpc::EnclaveRegistry`:
-/// `fp_outbe::OutbeEnclaveRegistry`, `fp_grpc::NoEnclaves`. The third is no registry at all.
+/// The first two arms are the registries behind `fp_grpc::BdpEnclaveRegistry`:
+/// `fp_outbe::OutbeBdpEnclaveRegistry`, `fp_grpc::NoEnclaves`. The third is no registry at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnclaveSource<'a> {
-    /// `outbe_registry { }` present: look keys up in the Outbe node's finalized `EnclaveRegistry`.
-    OutbeRegistry(&'a OutbeRegistryConfig),
-    /// No `outbe_registry { }`: **no claims or seals are accepted**. A misconfiguration an
+    /// `outbe_bdp_registry { }` present: look keys up in the Outbe node's finalized `BdpEnclaveRegistry`.
+    BdpEnclaveRegistry(&'a OutbeBdpRegistryConfig),
+    /// No `outbe_bdp_registry { }`: **no claims or seals are accepted**. A misconfiguration an
     /// authenticating node must see in its startup log.
     None,
     /// `enclaves.authenticate = false`: **every claim and seal is accepted unauthenticated** —
@@ -356,7 +356,7 @@ impl Config {
         // Reject an invalid calendar (epoch_len_secs not a positive multiple of 7) at load,
         // so the engine's `calendar()` reads can never fail on a booted node.
         cfg.dedup.calendar().map_err(|e| anyhow::anyhow!(e))?;
-        // Reject an unusable `outbe_registry { }` section, or authentication switched off next to it: an
+        // Reject an unusable `outbe_bdp_registry { }` section, or authentication switched off next to it: an
         // operator's typo must be a boot failure, not a production request refused for a reason
         // invisible from the config file.
         cfg.enclave_source()?;
@@ -368,22 +368,22 @@ impl Config {
 
     /// Where this node's enclave check gets its answers, rejecting the contradictory state.
     ///
-    /// Serde cannot express this (a document carrying both `outbe_registry { }` and
+    /// Serde cannot express this (a document carrying both `outbe_bdp_registry { }` and
     /// `enclaves.authenticate = false` parses cleanly), so the exclusion lives here and it
     /// **rejects** rather than picking a winner: a config that names a source and switches the
     /// check off is one an operator cannot read the node's behaviour from.
     ///
     /// Cheap and side-effect-free, so both `Config::load` and the engine's phase 8 call it.
     pub fn enclave_source(&self) -> anyhow::Result<EnclaveSource<'_>> {
-        match (&self.outbe_registry, self.enclaves.authenticate) {
+        match (&self.outbe_bdp_registry, self.enclaves.authenticate) {
             (Some(_), false) => anyhow::bail!(
-                "`enclaves.authenticate = false` next to `outbe_registry {{ }}` names an enclave source and \
-                 then ignores it. Delete the flag, or delete `outbe_registry {{ }}`."
+                "`enclaves.authenticate = false` next to `outbe_bdp_registry {{ }}` names an enclave source and \
+                 then ignores it. Delete the flag, or delete `outbe_bdp_registry {{ }}`."
             ),
             (None, false) => Ok(EnclaveSource::Unauthenticated),
-            (Some(outbe_registry), true) => {
-                outbe_registry.validate()?;
-                Ok(EnclaveSource::OutbeRegistry(outbe_registry))
+            (Some(outbe_bdp_registry), true) => {
+                outbe_bdp_registry.validate()?;
+                Ok(EnclaveSource::BdpEnclaveRegistry(outbe_bdp_registry))
             }
             (None, true) => Ok(EnclaveSource::None),
         }
@@ -872,21 +872,25 @@ mod tests {
     const REQUIRED: &str = "node { seed = 7, size = 4, index = 0, base_port = 29000 }\n\
                             grpc { listen = \"127.0.0.1:53000\" }\n";
 
-    /// The three enclave sources, selected exactly as documented: `outbe_registry { }` present, neither,
+    /// The three enclave sources, selected exactly as documented: `outbe_bdp_registry { }` present, neither,
     /// or the check switched off.
     #[test]
     fn the_enclave_source_is_selected_by_the_config() {
-        for (registry_section, contracts_section) in [("outbe_registry", "outbe"), ("l2", "l1")] {
+        for (registry_section, contracts_section) in [
+            ("outbe_bdp_registry", "outbe"),
+            ("outbe_registry", "outbe"),
+            ("l2", "l1"),
+        ] {
             let config: Config = fp_config::load_str(&format!(
                 "{REQUIRED}{registry_section} {{ rpc_url = \"http://127.0.0.1:8546\" }}\n\
                  {contracts_section} {{ rpc_url = \"http://127.0.0.1:8547\" }}\n"
             ))
             .unwrap();
             match config.enclave_source().expect("valid") {
-                EnclaveSource::OutbeRegistry(cfg) => {
+                EnclaveSource::BdpEnclaveRegistry(cfg) => {
                     assert_eq!(cfg.rpc_url, "http://127.0.0.1:8546")
                 }
-                other => panic!("expected the Outbe registry, got {other:?}"),
+                other => panic!("expected the Outbe BDP registry, got {other:?}"),
             }
             assert_eq!(config.outbe.unwrap().rpc_url, "http://127.0.0.1:8547");
         }
@@ -907,7 +911,7 @@ mod tests {
     #[test]
     fn authentication_off_next_to_a_source_is_rejected() {
         let cfg: Config = fp_config::load_str(&format!(
-            "{REQUIRED}enclaves {{ authenticate = false }}\noutbe_registry {{ rpc_url = \"http://127.0.0.1:8546\" }}\n"
+            "{REQUIRED}enclaves {{ authenticate = false }}\noutbe_bdp_registry {{ rpc_url = \"http://127.0.0.1:8546\" }}\n"
         ))
         .unwrap();
         let err = cfg.enclave_source().expect_err("must reject").to_string();
@@ -932,30 +936,31 @@ mod tests {
         );
     }
 
-    /// An unusable `outbe_registry { }` fails the LOAD, not the first request — and the message names the
+    /// An unusable `outbe_bdp_registry { }` fails the LOAD, not the first request — and the message names the
     /// key an operator has to fix.
     #[test]
     fn an_unusable_outbe_section_fails_the_load() {
         for (body, expected) in [
             (
                 r#"rpc_url = "ws://127.0.0.1:8546""#,
-                "outbe_registry.rpc_url",
+                "outbe_bdp_registry.rpc_url",
             ),
             (
                 r#"rpc_url = "http://127.0.0.1:8546", cache_secs = 0"#,
-                "outbe_registry.cache_secs",
+                "outbe_bdp_registry.cache_secs",
             ),
             (
                 r#"rpc_url = "http://127.0.0.1:8546", cache_secs = 30, max_stale_secs = 30"#,
-                "outbe_registry.max_stale_secs",
+                "outbe_bdp_registry.max_stale_secs",
             ),
             (
-                r#"rpc_url = "http://127.0.0.1:8546", enclave_registry = "0x5200""#,
-                "outbe_registry.enclave_registry",
+                r#"rpc_url = "http://127.0.0.1:8546", bdp_enclave_registry = "0x5200""#,
+                "outbe_bdp_registry.bdp_enclave_registry",
             ),
         ] {
             let cfg: Config =
-                fp_config::load_str(&format!("{REQUIRED}outbe_registry {{ {body} }}\n")).unwrap();
+                fp_config::load_str(&format!("{REQUIRED}outbe_bdp_registry {{ {body} }}\n"))
+                    .unwrap();
             let err = cfg.enclave_source().expect_err("must reject").to_string();
             assert!(err.contains(expected), "expected `{expected}`, got: {err}");
         }
@@ -977,13 +982,13 @@ mod tests {
         );
 
         // Mode-selecting shapes must survive the layer untouched: no active `mesh { }`
-        // (presence would flip every config to mesh mode), no active `outbe_registry { }` (presence
+        // (presence would flip every config to mesh mode), no active `outbe_bdp_registry { }` (presence
         // would put every config on the Outbe enclave source, boot gate and all), and no
         // active seed scalar (each is rejected by name beside an operator's `mesh { }`
         // block).
         assert!(
-            eff.outbe_registry.is_none(),
-            "the reference must never activate `outbe_registry {{ }}`"
+            eff.outbe_bdp_registry.is_none(),
+            "the reference must never activate `outbe_bdp_registry {{ }}`"
         );
         assert!(
             eff.mesh.is_none(),
@@ -1068,9 +1073,9 @@ mod tests {
             "financial_institution_id_schemes",
             "authenticate",
             "level",
-            // outbe_registry { … } — documentation-only, commented out (presence selects the source)
+            // outbe_bdp_registry { … } — documentation-only, commented out (presence selects the source)
             "rpc_url",
-            "enclave_registry",
+            "bdp_enclave_registry",
             "cache_secs",
             "max_stale_secs",
             "boot_wait_secs",

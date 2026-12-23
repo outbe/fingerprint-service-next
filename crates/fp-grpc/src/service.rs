@@ -17,7 +17,7 @@
 //!
 //! 1. the signature verifies under `enclave_pk` over the bytes rebuilt from the request's own
 //!    fields ([`fp_core::claim_page_message`] / [`fp_core::seal_request_message`]);
-//! 2. the [`EnclaveRegistry`](crate::EnclaveRegistry) — Outbe's `EnclaveRegistry`, in production
+//! 2. the [`BdpEnclaveRegistry`](crate::BdpEnclaveRegistry) — Outbe's `BdpEnclaveRegistry`, in production
 //!    — knows `enclave_pk` as an **active** deployment;
 //! 3. that deployment's attester **equals** the request's `attester`.
 //!
@@ -109,7 +109,7 @@ use fp_types::dedup::{
 
 use crate::convert::{fingerprint_parts, fixed, fixed32, preimage_from, require_loader_context};
 use crate::dedup::{DedupBackend, DedupBackendError, SignedEpochEntry};
-use crate::enclave::{EnclaveRegistry, EnclaveStatus, NoEnclaves};
+use crate::enclave::{BdpEnclaveRegistry, EnclaveStatus, NoEnclaves};
 use crate::error::{fp_error_to_status, invalid_argument, FpError};
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2 as pb;
 use crate::oprf_backend::{OprfBackend, OprfBackendError};
@@ -127,7 +127,7 @@ pub struct FingerprintService<B, D> {
     /// Which enclaves may claim and seal here. Defaults to [`NoEnclaves`] — a service that was
     /// never told where its enclaves come from cannot authenticate one, and failing closed is
     /// the only safe reading of a missing source.
-    enclaves: Arc<dyn EnclaveRegistry>,
+    enclaves: Arc<dyn BdpEnclaveRegistry>,
     /// Whether claims and seals are authenticated at all. `false` (dev only) skips the
     /// signature and the registry: a seal's declared `attester` is taken at its word, and a
     /// claim page's identity fields are ignored.
@@ -171,10 +171,10 @@ impl<B: OprfBackend, D: DedupBackend> FingerprintService<B, D> {
     /// Accept claims and seals from the enclaves this registry knows as active, instead of
     /// from nobody.
     ///
-    /// Production wiring passes the Outbe source (`fp_outbe::OutbeEnclaveRegistry`). Without this call
+    /// Production wiring passes the Outbe source (`fp_outbe::OutbeBdpEnclaveRegistry`). Without this call
     /// every claim and seal is refused `PERMISSION_DENIED`, which is a loud failure for a
     /// misconfigured node rather than a silently open one.
-    pub fn with_enclave_registry(mut self, enclaves: impl EnclaveRegistry) -> Self {
+    pub fn with_bdp_enclave_registry(mut self, enclaves: impl BdpEnclaveRegistry) -> Self {
         self.enclaves = Arc::new(enclaves);
         self
     }
@@ -1135,7 +1135,7 @@ mod tests {
         ATTESTER
     }
 
-    /// Outbe's answers, written down: what a production node gets from `EnclaveRegistry`. Counts
+    /// Outbe's answers, written down: what a production node gets from `BdpEnclaveRegistry`. Counts
     /// its lookups, so a test can assert that a request refused on its signature cost no Outbe
     /// read, and can play an Outbe that is down.
     #[derive(Default)]
@@ -1158,7 +1158,7 @@ mod tests {
             }
         }
     }
-    impl EnclaveRegistry for StaticRegistry {
+    impl BdpEnclaveRegistry for StaticRegistry {
         fn lookup<'a>(&'a self, enclave_pk: &'a [u8; 32]) -> LookupFuture<'a> {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             let answer = if self.down {
@@ -1214,7 +1214,7 @@ mod tests {
 
     /// A service whose registry knows the test enclave (so a correctly signed seal passes).
     fn sealing_service(dedup: MockDedup) -> FingerprintService<InProcessOprf, MockDedup> {
-        FingerprintService::new(oprf(), dedup).with_enclave_registry(registry())
+        FingerprintService::new(oprf(), dedup).with_bdp_enclave_registry(registry())
     }
 
     /// The claim-page item exactly as the producer signs it — restated here from the wire
@@ -1263,7 +1263,7 @@ mod tests {
 
     /// A service whose registry knows the test enclave (so a correctly signed page claims).
     fn claiming_service(dedup: MockDedup) -> FingerprintService<InProcessOprf, MockDedup> {
-        FingerprintService::new(oprf(), dedup).with_enclave_registry(registry())
+        FingerprintService::new(oprf(), dedup).with_bdp_enclave_registry(registry())
     }
 
     /// **The BDP's verification rule, written out over the response's own bytes** — the
@@ -2052,8 +2052,8 @@ mod tests {
         for (case, mutate) in cases {
             let registry = registry();
             let lookups = registry.lookups.clone();
-            let svc =
-                FingerprintService::new(oprf(), MockDedup::new([])).with_enclave_registry(registry);
+            let svc = FingerprintService::new(oprf(), MockDedup::new([]))
+                .with_bdp_enclave_registry(registry);
             let mut req = honest_page(vec![item("a", 11)]);
             mutate(&mut req);
             let status = svc
@@ -2106,8 +2106,8 @@ mod tests {
         for (field, mutate) in cases {
             let registry = registry();
             let lookups = registry.lookups.clone();
-            let svc =
-                FingerprintService::new(oprf(), MockDedup::new([])).with_enclave_registry(registry);
+            let svc = FingerprintService::new(oprf(), MockDedup::new([]))
+                .with_bdp_enclave_registry(registry);
             let mut req = honest_page(vec![item("a", 11), item("b", 22)]);
             mutate(&mut req);
             let status = svc
@@ -2146,8 +2146,8 @@ mod tests {
             ),
         ];
         for (case, registry, req) in cases {
-            let svc =
-                FingerprintService::new(oprf(), MockDedup::new([])).with_enclave_registry(registry);
+            let svc = FingerprintService::new(oprf(), MockDedup::new([]))
+                .with_bdp_enclave_registry(registry);
             let status = svc
                 .compute_batch_fingerprint(Request::new(req))
                 .await
@@ -2170,7 +2170,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_batch_is_unavailable_while_the_registry_is() {
         let svc = FingerprintService::new(oprf(), MockDedup::new([]))
-            .with_enclave_registry(StaticRegistry::down());
+            .with_bdp_enclave_registry(StaticRegistry::down());
         let status = svc
             .compute_batch_fingerprint(Request::new(honest_page(vec![item("a", 11)])))
             .await
@@ -2599,7 +2599,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_refuses_an_inactive_deployment() {
         let (mock, seals) = MockDedup::with_seal_capture();
-        let svc = FingerprintService::new(oprf(), mock).with_enclave_registry(
+        let svc = FingerprintService::new(oprf(), mock).with_bdp_enclave_registry(
             StaticRegistry::default().with(
                 &ENCLAVE_SEED,
                 EnclaveStatus::Inactive { attester: ATTESTER },
@@ -2665,7 +2665,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_seal_batch_refuses_another_attesters_name() {
         let (mock, seals) = MockDedup::with_seal_capture();
-        let svc = FingerprintService::new(oprf(), mock).with_enclave_registry(registry().with(
+        let svc = FingerprintService::new(oprf(), mock).with_bdp_enclave_registry(registry().with(
             &OTHER_SEED,
             EnclaveStatus::Active {
                 attester: OTHER_ATTESTER,
@@ -2713,7 +2713,7 @@ mod tests {
             let (mock, seals) = MockDedup::with_seal_capture();
             let registry = registry();
             let lookups = registry.lookups.clone();
-            let svc = FingerprintService::new(oprf(), mock).with_enclave_registry(registry);
+            let svc = FingerprintService::new(oprf(), mock).with_bdp_enclave_registry(registry);
             let mut req = honest_seal();
             mutate(&mut req);
             let status = svc
@@ -2784,7 +2784,7 @@ mod tests {
     async fn v2_seal_batch_is_unavailable_while_the_registry_is() {
         let (mock, seals) = MockDedup::with_seal_capture();
         let svc =
-            FingerprintService::new(oprf(), mock).with_enclave_registry(StaticRegistry::down());
+            FingerprintService::new(oprf(), mock).with_bdp_enclave_registry(StaticRegistry::down());
         let status = svc
             .seal_batch(Request::new(honest_seal()))
             .await
@@ -2998,7 +2998,7 @@ mod tests {
             state: SealState::Proposed,
         };
         let svc = FingerprintService::new(ErasedCommittee, MockDedup::with_stored_seal(record))
-            .with_enclave_registry(registry());
+            .with_bdp_enclave_registry(registry());
         let resp = svc
             .get_sealed_batch(Request::new(pb::GetSealedBatchRequest {
                 fs_epoch: EPOCH_V1,
