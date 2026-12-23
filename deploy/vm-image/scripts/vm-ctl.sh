@@ -136,7 +136,7 @@ cmd_publish_image() {
     esac
   done
   [ -n "$archive" ] || die "publish-image requires --archive"
-  [ -f "$archive" ] && [ ! -L "$archive" ] || die "archive is not a regular file: ${archive}"
+  if [ ! -f "$archive" ] || [ -L "$archive" ]; then die "archive is not a regular file: ${archive}"; fi
 
   local images_root="${DSTACK_VMM_HOME}/image"
   mkdir -p "$images_root"
@@ -200,17 +200,17 @@ cmd_deploy() {
     esac
   done
 
-  [ -n "$name" ] && [ -n "$image" ] && [ -n "$raw_disk" ] \
-    || die "deploy requires --name, --image, and --disk"
+  if [ -z "$name" ] || [ -z "$image" ] || [ -z "$raw_disk" ]; then die "deploy requires --name, --image, and --disk"; fi
   [[ "$vcpu" =~ ^[1-9][0-9]*$ ]] || die "invalid --vcpu: ${vcpu}"
   [[ "$memory" =~ ^[1-9][0-9]*$ ]] || die "invalid --memory: ${memory}"
   [[ "$disk_gib" =~ ^[1-9][0-9]*$ ]] || die "invalid --disk-gib: ${disk_gib}"
-  [ -f "$raw_disk" ] && [ ! -L "$raw_disk" ] || die "raw disk not found or symlink: ${raw_disk}"
-  [ -f "$compose_path" ] && [ ! -L "$compose_path" ] || die "app-compose.json not found: ${compose_path}"
+  if [ ! -f "$raw_disk" ] || [ -L "$raw_disk" ]; then die "raw disk not found or symlink: ${raw_disk}"; fi
+  if [ ! -f "$compose_path" ] || [ -L "$compose_path" ]; then die "app-compose.json not found: ${compose_path}"; fi
 
   local image_dir="${DSTACK_VMM_HOME}/image/${image}"
-  [ -f "${image_dir}/metadata.json" ] && [ -f "${image_dir}/digest.txt" ] \
-    || die "published image '${image}' not found under ${DSTACK_VMM_HOME}/image"
+  if [ ! -f "${image_dir}/metadata.json" ] || [ ! -f "${image_dir}/digest.txt" ]; then
+    die "published image '${image}' not found under ${DSTACK_VMM_HOME}/image"
+  fi
 
   # Refuse duplicate VM names.
   local existing_id
@@ -264,8 +264,9 @@ cmd_deploy() {
   events_len="$(jq -r '(.info.events // []) | length' <<< "$info_resp")"
 
   [ "$found" = "true" ] || die "GetInfo did not find newly created VM ${vm_id}"
-  [ "$running" = "false" ] && [ "$status" = "stopped" ] && [ -z "$boot_progress" ] && [ "$events_len" -eq 0 ] \
-    || die "refusing hda.img replacement on VM ${vm_id} (running=${running}, status=${status}, boot_progress=${boot_progress}, events=${events_len})"
+  if [ "$running" != "false" ] || [ "$status" != "stopped" ] || [ -n "$boot_progress" ] || [ "$events_len" != "0" ]; then
+    die "refusing hda.img replacement on VM ${vm_id} (running=${running}, status=${status}, boot_progress=${boot_progress}, events=${events_len})"
+  fi
 
   local vm_dir="${DSTACK_VMM_HOME}/vm/${vm_id}"
   [ ! -L "$vm_dir" ] || die "refusing symlink VM directory: ${vm_dir}"
@@ -416,8 +417,9 @@ cmd_update_image() {
   done
   [ -n "$image" ] || die "update-image requires --image"
   local image_dir="${DSTACK_VMM_HOME}/image/${image}"
-  [ -f "${image_dir}/metadata.json" ] && [ -f "${image_dir}/digest.txt" ] \
-    || die "published image '${image}' not found under ${DSTACK_VMM_HOME}/image"
+  if [ ! -f "${image_dir}/metadata.json" ] || [ ! -f "${image_dir}/digest.txt" ]; then
+    die "published image '${image}' not found under ${DSTACK_VMM_HOME}/image"
+  fi
   local resolved
   resolved="$(resolve_vm_id "$name" "$vm_id")"
   prpc_post "UpdateVm" "$(jq -n --arg id "$resolved" --arg image "$image" '{id: $id, image: $image}')" >/dev/null

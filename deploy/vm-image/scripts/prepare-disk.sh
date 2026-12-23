@@ -73,8 +73,10 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-[ -n "$CONFIG_FILE" ] && [ -n "$KEY_FILE" ] && [ -n "$NET_ENV_FILE" ] && [ -n "$OUTPUT_FILE" ] \
-  || { usage >&2; die "--config, --key, --net-env, and --output are all required"; }
+if [ -z "$CONFIG_FILE" ] || [ -z "$KEY_FILE" ] || [ -z "$NET_ENV_FILE" ] || [ -z "$OUTPUT_FILE" ]; then
+  usage >&2
+  die "--config, --key, --net-env, and --output are all required"
+fi
 
 [[ "$SIZE_MIB" =~ ^[0-9]+$ ]] || die "--size-mib must be an integer (got ${SIZE_MIB})"
 if (( SIZE_MIB < 32 )); then

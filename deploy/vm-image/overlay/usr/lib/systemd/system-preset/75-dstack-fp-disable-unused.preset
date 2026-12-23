@@ -1,0 +1,4 @@
+disable sysbox.service
+disable sysbox-mgr.service
+disable sysbox-fs.service
+disable dstack-gateway-checker.service
