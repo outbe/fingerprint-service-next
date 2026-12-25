@@ -23,18 +23,18 @@ use fp_grpc::net::pso::transaction_fingerprinting::fingerprint::v2::{
     FingerprintServiceClientBuilder as FingerprintServiceClientBuilderV2,
 };
 
-/// The e2e enclave's Ed25519 seed — the ONE enclave a cluster on the L2 source accepts claims
+/// The e2e enclave's Ed25519 seed — the ONE enclave a cluster on the Outbe source accepts claims
 /// and seals from (the stub registry below answers it as a deployment of [`E2E_ATTESTER`]).
 ///
 /// A write is authenticated by verifying its signature under the request's `enclave_pk` and
-/// asking L2 about that key, so a gate that wants a real claim or seal must sign with THIS
+/// asking Outbe about that key, so a gate that wants a real claim or seal must sign with THIS
 /// key; anything else is `PERMISSION_DENIED`, which is itself worth testing
 /// (`multiprocess.rs`). The public key is derived, never written down, so the harness and the
 /// node cannot disagree about the derivation.
 pub const E2E_ENCLAVE_SEED: [u8; 32] = [0x5A; 32];
 
-/// The L2 chain id the e2e enclave signs for.
-pub const E2E_L2_CHAIN_ID: u64 = 54_211;
+/// The Outbe chain id the e2e enclave signs for.
+pub const E2E_OUTBE_CHAIN_ID: u64 = 54_211;
 
 /// The attester the stub registry records the e2e enclave under.
 pub const E2E_ATTESTER: [u8; 20] = [0xA7; 20];
@@ -81,27 +81,27 @@ pub fn signed_page(
     }
 }
 
-/// A stand-in for the co-located L2 node's JSON-RPC port: answers
-/// `eth_getBlockByNumber("finalized")` and `eth_call` of `EnclaveRegistry`'s three views, with
+/// A stand-in for the co-located Outbe node's JSON-RPC port: answers
+/// `eth_getBlockByNumber("finalized")` and `eth_call` of `BdpEnclaveRegistry`'s three views, with
 /// the e2e enclave registered to [`E2E_ATTESTER`], active or not, flippable mid-test.
 ///
 /// A raw tokio listener speaking just enough HTTP/1.1 and JSON-RPC, for the same reason the
 /// crate-level tests use one: the whole point is to control the answer — not to run a chain.
 /// The nodes reach it over real loopback TCP, so what the e2e exercises is the production
-/// path (`fp_l2::L2EnclaveRegistry` reading a socket), not a test seam.
-pub struct StubL2Registry {
+/// path (`fp_outbe::OutbeBdpEnclaveRegistry` reading a socket), not a test seam.
+pub struct StubOutbeBdpRegistry {
     /// Whether `isActive` answers `true` for the e2e enclave. Read on every request.
     active: Arc<AtomicBool>,
     /// The finalized height served, bumped on every flip so the nodes see the chain move.
     height: Arc<AtomicU64>,
 }
 
-impl StubL2Registry {
+impl StubOutbeBdpRegistry {
     /// Bind `127.0.0.1:port` and serve until the test process exits.
     pub async fn spawn(port: u16) -> Self {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
-            .unwrap_or_else(|e| panic!("stub L2 registry cannot bind 127.0.0.1:{port}: {e}"));
+            .unwrap_or_else(|e| panic!("stub Outbe registry cannot bind 127.0.0.1:{port}: {e}"));
         let stub = Self {
             active: Arc::new(AtomicBool::new(true)),
             height: Arc::new(AtomicU64::new(1)),
@@ -110,7 +110,7 @@ impl StubL2Registry {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let (active, height) = (active.clone(), height.clone());
-                tokio::spawn(async move { serve_l2_connection(stream, active, height).await });
+                tokio::spawn(async move { serve_outbe_connection(stream, active, height).await });
             }
         });
         stub
@@ -167,7 +167,7 @@ fn eth_call_result(data: &[u8], active: bool) -> Vec<u8> {
 /// One connection: read requests (headers + `Content-Length` body) until the peer closes,
 /// answering each from the current state. The client keeps the connection alive, so this
 /// loops rather than answering once.
-async fn serve_l2_connection(
+async fn serve_outbe_connection(
     mut stream: tokio::net::TcpStream,
     active: Arc<AtomicBool>,
     height: Arc<AtomicU64>,
@@ -380,12 +380,12 @@ pub struct ClusterOpts {
     pub rust_log: Option<&'static str>,
     /// volo caller name for [`ClusterOpts::client`].
     pub client_name: &'static str,
-    /// `Some(port)` ⇒ every FULL node is configured with `l2 { rpc_url =
+    /// `Some(port)` ⇒ every FULL node is configured with `outbe_bdp_registry { rpc_url =
     /// "http://127.0.0.1:{port}" }`, i.e. it authenticates every claim and seal against the
-    /// L2 read of a [`StubL2Registry`] bound on that port. `None` (the default shape) runs
+    /// Outbe read of a [`StubOutbeBdpRegistry`] bound on that port. `None` (the default shape) runs
     /// `enclaves { authenticate = false }`: the gate is not about authentication, and its
     /// unsigned claims and seals are accepted as-is.
-    pub l2_rpc_port: Option<u16>,
+    pub outbe_rpc_port: Option<u16>,
     /// `Some(base)` ⇒ every process serves `metrics { }` on the gRPC port layout re-based at
     /// `base` (node `i` → `+i`). `None` writes no `metrics` block.
     pub metrics_base: Option<u16>,
@@ -405,16 +405,16 @@ impl ClusterOpts {
             .unwrap_or_default()
     }
 
-    /// The line that decides whether a node authenticates claims and seals: the L2 read
-    /// against the gate's stub registry when [`Self::l2_rpc_port`] is set, authentication off
+    /// The line that decides whether a node authenticates claims and seals: the Outbe read
+    /// against the gate's stub registry when [`Self::outbe_rpc_port`] is set, authentication off
     /// otherwise.
     fn enclave_block(&self) -> String {
-        match self.l2_rpc_port {
+        match self.outbe_rpc_port {
             // `cache_secs = 1` so a revocation is visible to the assertion a second later;
             // `boot_wait_secs` is generous because the probe happens at the very end of a slow
             // multi-process boot and a stub that is up answers it immediately.
             Some(port) => format!(
-                "l2 {{ rpc_url = \"http://127.0.0.1:{port}\", cache_secs = 1, \
+                "outbe_bdp_registry {{ rpc_url = \"http://127.0.0.1:{port}\", cache_secs = 1, \
                  max_stale_secs = 30, boot_wait_secs = 60 }}\n"
             ),
             None => "enclaves { authenticate = false }\n".to_string(),
@@ -430,7 +430,7 @@ impl ClusterOpts {
                 self.client_name,
                 addr,
                 Some(fp_client::Signer {
-                    l2_chain_id: E2E_L2_CHAIN_ID,
+                    outbe_chain_id: E2E_OUTBE_CHAIN_ID,
                     attester: E2E_ATTESTER,
                     seed: E2E_ENCLAVE_SEED,
                 }),

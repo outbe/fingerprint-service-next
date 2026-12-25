@@ -241,9 +241,9 @@ Target spec: `~/.brain/fingerprint-dedup/fs-requirements.md`. Approved design:
 scale** (per-node processes, disk-resident storage scaling to the ~10^11-key /
 21-day window with bounded RAM, real over-the-wire block dissemination). Confirmed
 decisions: commonware-native storage (**not** rocksdb); FS-internal **commutative**
-state root (no EVM/IMT here — those live in L2); `loader_context` = fixed **32-byte
+state root (no EVM/IMT here — those live in Outbe); `loader_context` = fixed **32-byte
 opaque** value (**no `sraOf` in the FS**); the FS **is** the second Simplex instance
-(L2 is first), so dedup ops ride an always-on FS Simplex, not a new committee.
+(Outbe is first), so dedup ops ride an always-on FS Simplex, not a new committee.
 
 ## REFACTOR DONE (2026-07) — idiomatic + actor, via the commonware Application extension
 
@@ -288,7 +288,7 @@ green (82 tests, clippy clean):**
     dissemination + backfill); `dedup.rs` is now just the `DedupBlock` type.
   - Deps added: `commonware-broadcast`, `commonware-resolver`, `commonware-macros`. Do NOT set
     `commonware_stability_*` cfgs (would strip the ALPHA `Application`/`Inline` API).
-- **Epoch management (production hook):** the FS reuses the **L2 validator set** (rotates per
+- **Epoch management (production hook):** the FS reuses the **Outbe validator set** (rotates per
   epoch) and uses **date-indexed mortal keys** (`L=7d`). commonware consensus has first-class epoch
   management (`Epoch` + `Epocher` + `Provider<Scope=Epoch>`). The current `ConstantProvider` +
   `FixedEpocher` is the fixed-set simplification; production swaps in a per-epoch

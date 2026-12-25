@@ -1,5 +1,5 @@
 {
-  "comment": "Fingerprint-service epoch encoding vectors: canonical = version(u8=1) | epoch(u32 BE) | pk_att(256) | len(dst)(u8) | dst | start_wwd(u32 BE) | members_hash(32) | prev_hash(32); digest = keccak256(canonical). Vectors form a chain: each prev_hash is the preceding vector's digest. The L2 contracts' parity test consumes this file; regenerating it changes on-chain hashes.",
+  "comment": "Fingerprint-service epoch encoding vectors: canonical = version(u8=1) | epoch(u32 BE) | pk_att(256) | len(dst)(u8) | dst | start_wwd(u32 BE) | members_hash(32) | prev_hash(32); digest = keccak256(canonical). Vectors form a chain: each prev_hash is the preceding vector's digest. The Outbe contracts' parity test consumes this file; regenerating it changes on-chain hashes.",
   "schema_version": 1,
   "vectors": [
     {

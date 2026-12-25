@@ -440,8 +440,8 @@ fp-state is already the clean core; the work is tightening and lifting
    rule documented at the API and the one assigned id (`MGMT_SNAPSHOT_SIDECAR`)
    declared beside it, not a module away.
 6. **Accumulator placement decision** (flagged, not decided here): `SumAccumulator`
-   + the committed-root fold is the cross-repo verification primitive (L2
-   recomputes roots); it stays put until the L2 consumer exists, then moves
+   + the committed-root fold is the cross-repo verification primitive (Outbe
+   recomputes roots); it stays put until the Outbe consumer exists, then moves
    beside the other cross-repo facts in fp-canonical. Revisit when FR-13 work
    starts.
 7. **The indexer half: seal-time blinded-sum verification** (requirement added

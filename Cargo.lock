@@ -2042,8 +2042,8 @@ dependencies = [
  "fp-consensus",
  "fp-core",
  "fp-grpc",
- "fp-l2",
  "fp-node",
+ "fp-outbe",
  "fp-p2p",
  "fp-state",
  "fp-types",
@@ -2053,6 +2053,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json",
+ "sha3 0.12.0",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2077,7 +2078,18 @@ dependencies = [
  "fp-canonical",
  "fp-core",
  "fp-proto",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "pilota",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
  "volo-grpc",
 ]
 
@@ -2135,6 +2147,7 @@ version = "0.22.0"
 dependencies = [
  "ark-bn254",
  "ark-ff 0.6.0",
+ "aws-lc-rs",
  "blst",
  "commonware-codec",
  "commonware-cryptography",
@@ -2171,33 +2184,23 @@ dependencies = [
  "fp-state",
  "fp-types",
  "futures",
+ "hex",
+ "http",
+ "hyper",
+ "hyper-util",
  "pilota",
  "rand 0.10.4",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "volo",
- "volo-grpc",
-]
-
-[[package]]
-name = "fp-l2"
-version = "0.22.0"
-dependencies = [
- "ark-bn254",
- "fp-core",
- "fp-grpc",
- "fp-types",
- "hex",
- "pilota",
- "reqwest",
+ "rand_core 0.10.1",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
- "sha3 0.12.0",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "tower 0.5.3",
  "tracing",
- "url",
+ "volo",
  "volo-grpc",
 ]
 
@@ -2215,6 +2218,27 @@ dependencies = [
  "hex",
  "rand 0.10.4",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fp-outbe"
+version = "0.22.0"
+dependencies = [
+ "ark-bn254",
+ "fp-core",
+ "fp-grpc",
+ "fp-types",
+ "hex",
+ "pilota",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha3 0.12.0",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "volo-grpc",
 ]
 
 [[package]]
@@ -2267,13 +2291,17 @@ dependencies = [
  "commonware-runtime",
  "commonware-storage",
  "commonware-utils",
+ "ed25519-dalek",
  "fp-canonical",
  "fp-core",
  "fp-types",
+ "hex",
  "rand 0.10.4",
  "rand_core 0.10.1",
  "sha2 0.11.1",
+ "sha3 0.12.0",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

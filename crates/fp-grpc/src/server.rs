@@ -169,7 +169,7 @@ mod tests {
         const ATTESTER: [u8; 20] = [0xA7; 20];
         /// A registry that knows exactly the test enclave.
         struct OneEnclave;
-        impl crate::EnclaveRegistry for OneEnclave {
+        impl crate::BdpEnclaveRegistry for OneEnclave {
             fn lookup<'a>(&'a self, enclave_pk: &'a [u8; 32]) -> crate::LookupFuture<'a> {
                 let known = *enclave_pk == fp_core::enclave::enclave_public_key(&SEED);
                 Box::pin(async move {
@@ -185,7 +185,7 @@ mod tests {
         let backend = std::sync::Arc::new(InProcessOprf::from_dealt(EPOCH_V1, &dealt));
         let reference = backend.clone();
         let fingerprint =
-            FingerprintService::from_arc(backend, OpenClock).with_enclave_registry(OneEnclave);
+            FingerprintService::from_arc(backend, OpenClock).with_bdp_enclave_registry(OneEnclave);
         let addr: SocketAddr = ([127, 0, 0, 1], free_port()).into();
         let health = HealthReporter::full();
         let serve_health = health.clone();
@@ -201,7 +201,7 @@ mod tests {
             "fp-test",
             addr,
             Some(fp_client::Signer {
-                l2_chain_id: 7,
+                outbe_chain_id: 7,
                 attester: ATTESTER,
                 seed: SEED,
             }),

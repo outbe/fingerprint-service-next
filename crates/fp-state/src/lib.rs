@@ -19,4 +19,6 @@ pub mod dedup;
 
 pub mod fs;
 
+pub mod snapshot;
+
 pub mod wire;

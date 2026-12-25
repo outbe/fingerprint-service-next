@@ -36,7 +36,7 @@
 //! The FS sees **only `F`** (a 32-byte BN254 `Fr`) and opaque `loader_context`s —
 //! never raw transactions, plaintext amounts, `C`, or `ρ` (`SEC-2`). There is no
 //! EVM, no ownership (`sraOf`), no `spent` set, and no indexed-Merkle tree here:
-//! those live in L2, which reads this module's finalized state.
+//! those live in Outbe, which reads this module's finalized state.
 
 pub mod accumulator;
 mod bloom;

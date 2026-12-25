@@ -1,5 +1,5 @@
 //! Cross-repo parity of the epoch directory entry: every vector of the vendored
-//! `fixtures/fs_epoch_parity.json` (the same file the L2 epoch-directory contract's parity
+//! `fixtures/fs_epoch_parity.json` (the same file the Outbe epoch-directory contract's parity
 //! test consumes) must reproduce its canonical bytes and keccak digest byte-for-byte, and
 //! the vectors chain through `prev_hash`.
 

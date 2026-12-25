@@ -444,7 +444,7 @@ mod worldwide_day_tests {
         assert_eq!(worldwide_day(1_709_164_800 + SECS_PER_DAY), 20_240_301);
     }
 
-    /// The cross-repo "today" vector: the provider (`today_at`) and L2
+    /// The cross-repo "today" vector: the provider (`today_at`) and Outbe
     /// (`WorldwideDay.today`) pin the same UTC+14 dates of these instants.
     #[test]
     fn today_matches_the_shared_vector() {

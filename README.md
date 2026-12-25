@@ -94,7 +94,7 @@ point and never sees the transaction. `compute` returns `F` and nothing else.
 `batch` additionally records `F` under a 32-byte `loader_context` through
 consensus, so a second call with the same amount under a *different* context
 reports `DUPLICATE`. An evaluation and a claim are normally signed by a
-bank-data-provider enclave and checked against L2 (see *Who may claim and seal*
+bank-data-provider enclave and checked against Outbe (see *Who may claim and seal*
 below); the bundled client is no enclave, which is why this devnet runs with
 `enclaves { authenticate = false }`.
 
@@ -128,8 +128,9 @@ is a startup error, never a silently defaulted one.
 | `committee` | `combine_timeout_ms`, DKG/reshare phase and agreement deadlines (no mesh-warmup knob: gen-0 boot DKGs are height-anchored, fail-safe keyring-driver rounds) |
 | `dedup` | `enabled`, `genesis_secs`, `block_interval_secs`, `blocks_per_epoch`, `reshare_interval_blocks` (`0` disables proactive resharing), `rollover_lead_days` (days of DKG lead before each new week opens; default `2`, `0` = **kill switch** back to single-epoch behavior), `active_generations` |
 | `fingerprint` | `financial_institution_id_schemes` — the accepted `{scheme}:{value}` identifier schemes, default `["dbc", "aba"]` |
-| `enclaves` | `authenticate` (true) — `false` switches the evaluation, claim and seal check off entirely, dev only, and is rejected next to `l2 { }` |
-| `l2` | `rpc_url` (required when present), `enclave_registry` (the PSO L2 predeploy), `cache_secs` (5), `max_stale_secs` (600), `boot_wait_secs` (30) — the enclave check's read of the co-located L2 node. **Presence selects it**; without it an authenticating node accepts no claim or seal |
+| `enclaves` | `authenticate` (true) — `false` switches the evaluation, claim and seal check off entirely, dev only, and is rejected next to `outbe_bdp_registry { }` |
+| `outbe_bdp_registry` | `rpc_url` (required when present), `bdp_enclave_registry` (the Outbe Chain predeploy), `cache_secs` (5), `max_stale_secs` (600), `boot_wait_secs` (30) — the enclave check's read of the co-located Outbe node. **Presence selects it**; without it an authenticating node accepts no claim or seal |
+| `outbe` | `rpc_url`, `chain_id`, `bdp_enclave_registry`, `committee_registry`, `snapshot_contract`, `max_block_age`, `cache_secs`, `max_stale_secs` — Outbe contracts for TLS admission and snapshot rollback checks |
 | `grpc` | `listen` |
 | `log` | `level` (`RUST_LOG` overrides) |
 
@@ -150,25 +151,25 @@ text each host stringifies into the generation-0 directory.
 
 **Who may claim and seal.** Both writes on the v2 surface — a claim page and a
 seal — are signed by a bank-data-provider enclave with its Ed25519 key. The node
-verifies the signature under the request's `enclave_pk`, then requires L2's
-`EnclaveRegistry` to know that key as an **active** deployment of the attester the
-request declares. L2 is what verified the enclave's SEV-SNP report when the
+verifies the signature under the request's `enclave_pk`, then requires Outbe's
+`BdpEnclaveRegistry` to know that key as an **active** deployment of the attester the
+request declares. Outbe is what verified the enclave's SEV-SNP report when the
 deployment was registered, and what keeps its status, its attester's standing,
 the measurement allowlist, the TCB floor and revoked chips current; the node
 asks it rather than re-checking TEE evidence itself. An authenticating node
-configures `l2 { rpc_url = "http://127.0.0.1:8545" }` (the Outbe node's JSON-RPC port,
+configures `outbe_bdp_registry { rpc_url = "http://127.0.0.1:8545" }` (the Outbe node's JSON-RPC port,
 which serves `eth_getBlockByNumber` and `eth_call` against the Outbe native
-precompiles, with `EnclaveRegistry` at `0x000000000000000000000000000000000000ee17` by
+precompiles, with `BdpEnclaveRegistry` at `0x000000000000000000000000000000000000ee17` by
 default); without it, it accepts no claim or seal at all. A dev deployment
 whose client is no enclave sets `enclaves { authenticate = false }`.
 
-The L2 read looks each key up at the latest **finalized** block (`getDeployment`
-and `isActive`) and caches the answer for `cache_secs`, so a revocation on L2 is
+The Outbe read looks each key up at the latest **finalized** block (`getDeployment`
+and `isActive`) and caches the answer for `cache_secs`, so a revocation on Outbe is
 refused here within that window. An unknown key is never cached, so a new
-registration is admitted on the next request. When L2 cannot be read, a cached
+registration is admitted on the next request. When Outbe cannot be read, a cached
 answer is served until it is `max_stale_secs` old and the request is answered
 `UNAVAILABLE` after that — retryable, never a `PERMISSION_DENIED` a producer would
-treat as final. At boot the node probes L2 for up to `boot_wait_secs` and
+treat as final. At boot the node probes Outbe for up to `boot_wait_secs` and
 **refuses to start** without an answer. Nodes read independently and may briefly
 disagree about one key; that is fine, because this is *admission*, not consensus
 — each node decides alone about the request in its hands, and what consensus
@@ -186,7 +187,7 @@ replicates carries the attester the admitting node established.
 | `fp-p2p` | Authenticated transport, one p2p identity per host: the merged Evaluate actor (answers peers' shard requests, routes replies, serves a remote combine, and gathers its own rounds — contributing its own shard in-process), and DKG and reshare |
 | `fp-proto` | The gRPC contract: the proto files and the generated messages, service traits and clients |
 | `fp-grpc` / `fp-client` | The client-facing service (blinded evaluation, dedup and seal) and a typed client for it, which blinds and unblinds on the caller's side. With `default-features = false` the client is the contract, the canonical preimage and the signed-message layouts only, free of commonware and `blst` |
-| `fp-l2` | The L2 read behind the service's enclave seam: per-key `eth_call` lookups in the co-located node's finalized `EnclaveRegistry`, cached and fail-closed |
+| `fp-outbe` | The Outbe read behind the service's enclave seam: per-key `eth_call` lookups in the co-located node's finalized `BdpEnclaveRegistry`, cached and fail-closed |
 | `fp-config` / `fp-types` | HOCON config types; shared p2p namespaces, channel IDs, and suite aliases |
 | `bin/` | The `node-full` and `cli` binaries plus their boot wiring |
 | `deploy/` | The node container image — build and publishing, config supplied at run time |
@@ -280,7 +281,7 @@ The deep design lives in [`docs/unified-plane-architecture.md`](docs/unified-pla
   attester's name. Each claim page and seal request carries an Ed25519
   signature by the enclave over its own contents — the page's items, or the
   seal's cursor, attempt id, count, fold and pool — and the service checks the
-  key against L2's enclave registry before anything reaches consensus. Holding
+  key against Outbe's enclave registry before anything reaches consensus. Holding
   the organisation's wallet key is not enough: it registers enclaves, it does not
   sign requests. The attester the enclave is registered to is recorded with the
   seal, so who sealed a batch under which attempt is an established fact, a

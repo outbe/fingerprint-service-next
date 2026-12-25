@@ -48,7 +48,7 @@ Package `net.pso.transaction_fingerprinting.fingerprint.v2`
 
   The pre-plan `cfold` / `total_c` are **gone** (numbers 2/3 reserved). Both ranged over `C`,
   which the FS does not hold, so it could neither recompute nor refute them — only relay them. The
-  batch's amount aggregate is computed in the BDP enclave and reaches L2 through the enclave's
+  batch's amount aggregate is computed in the BDP enclave and reaches Outbe through the enclave's
   per-batch quote, so the FS is not in that path. A producer still sending them is unaffected: v2
   is generated with `keep_unknown_fields`, so the bytes land in the unknown-field set.
 - **`GetSealedBatch`** — read a seal attempt's finalized record by `(loader_context,
@@ -63,7 +63,7 @@ Package `net.pso.transaction_fingerprinting.fingerprint.v2`
 `"bdp-enclave-v1" ‖ tag ‖ body` — `page_sig` under tag `0x18` on an evaluate page,
 `claim_sig` under `0x19` on a fingerprint claim, `page_sig` under `0x16` on a raw page,
 `enclave_sig` under `0x17` on a seal. The signature must verify under `enclave_pk`, and that
-key must be an active deployment of `attester` in the `EnclaveRegistry`, before anything is
+key must be an active deployment of `attester` in the `BdpEnclaveRegistry`, before anything is
 evaluated or submitted to consensus: a failure is `PERMISSION_DENIED`
 (`EnclaveRejectedError`), a registry that cannot answer is `UNAVAILABLE`
 (`EnclaveRegistryUnavailableError`). The two reads carry no signature.

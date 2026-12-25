@@ -32,12 +32,12 @@ const FROZEN: &[(&str, &str)] = &[
     // becomes `EnclaveRejectedError { reason }` (`PERMISSION_DENIED` — the signature does not
     // verify, or the key is not an active deployment of the declared attester), and NEW
     // `EnclaveRegistryUnavailableError { reason }` (`UNAVAILABLE` — this node has no current
-    // view of L2's `EnclaveRegistry`; retryable, never a verdict). A renamed message changes the
+    // view of Outbe's `BdpEnclaveRegistry`; retryable, never a verdict). A renamed message changes the
     // detail's type URL: a hard cutover, FS and BDP upgraded together.
     // (1): the seal-time attester check's `AttesterRejectedError`, now gone.
     (
         "net/pso/transaction_fingerprinting/common/v1/errors.proto",
-        "99f7461f043ea109eb205419b8798571e686b2aa03d8c3a206361d7c04ae1325",
+        "1cb80858ba81f9b0a42ac237ecbf4cd16cefe25b37a7fa72055bf2e5927c02f6",
     ),
     (
         "net/pso/transaction_fingerprinting/common/v1/money.proto",
@@ -53,7 +53,7 @@ const FROZEN: &[(&str, &str)] = &[
     //   * the request-signature field is renamed `attester_sig` on both requests
     //     (`SealBatchRequest` 11 → 12, `ComputeBatchFingerprintRequest` 30 → 32), with the old
     //     numbers reserved, plus `attester` (the 20-byte address to look the key up by). A request is
-    //     authenticated by the ORGANISATION's attester key against the L2 `AttesterRegistry`,
+    //     authenticated by the ORGANISATION's attester key against the Outbe `AttesterRegistry`,
     //     never by a per-enclave key — the rename says what the check actually is.
     //   * `SealBatchRequest.seal_id` (14) — the BDP-supplied id that goes into the signed handle
     //     message; today's request carries none.
@@ -79,7 +79,7 @@ const FROZEN: &[(&str, &str)] = &[
     //     from fresh genesis, so there is no existing producer to migrate.
     //   * `SealBatchRequest.cfold`/`total_c` — REMOVED (2/3 reserved). They ranged over `C`, which
     //     the FS does not hold, so it could only relay them; the amount aggregate is computed in
-    //     the BDP enclave and reaches L2 through its per-batch quote. A producer still sending them
+    //     the BDP enclave and reaches Outbe through its per-batch quote. A producer still sending them
     //     is unaffected — v2 is generated with `keep_unknown_fields`.
     //   * `GetSealedBatchResponse` — returns `f_fold` and reserves 2/3, because the seal record no
     //     longer stores the two unverifiable aggregates and the read has nothing truthful to say
@@ -159,17 +159,17 @@ const FROZEN: &[(&str, &str)] = &[
     //     `enclave_pk` (16, 32-byte Ed25519 key) and `enclave_sig` (17, 64-byte Ed25519 over
     //     `"bdp-enclave-v1" ‖ 0x17 ‖ attester ‖ loader_context ‖ seal_id ‖ u64le(count) ‖
     //     f_fold ‖ u32le(fs_epoch)`), both REQUIRED. `attester` (13) stays REQUIRED and must be
-    //     the attester L2's `EnclaveRegistry` records for `enclave_pk`.
+    //     the attester Outbe's `BdpEnclaveRegistry` records for `enclave_pk`.
     //   * `ComputeBatchFingerprintRequest`: `page_sig` (31) is now the REQUIRED 64-byte Ed25519
     //     signature over `"bdp-enclave-v1" ‖ 0x16 ‖ attester ‖ loader_context ‖ u32le(n) ‖
     //     items…` (raw request values, frozen); `attester_sig` (32) REMOVED and reserved;
     //     `attester` (33) REQUIRED; NEW `enclave_pk` (34) REQUIRED.
     //   * The header, the response comments and the service docs say who signs and what an
     //     `UNAVAILABLE` from the registry means. `GetSealedBatchResponse.attester` is now the
-    //     attester L2 records for the enclave that signed, not a recovered address.
+    //     attester Outbe records for the enclave that signed, not a recovered address.
     //
     // Re-pinned (9), 2026-11-04: the settlement day (RFC-0019) — the service states
-    // transaction facts only. A hard cutover with the BDP, L2 and the attester library.
+    // transaction facts only. A hard cutover with the BDP, Outbe and the attester library.
     //   * `SealBatchResponse.worldwide_day` (4) and `GetSealedBatchResponse.worldwide_day` (8)
     //     REMOVED and reserved (number and name): the day derived from when the seal applied.
     //   * `handle_sig` is over the `"bdp-fs-handle-v4"` message — the `v3` fields without the
@@ -192,7 +192,7 @@ const FROZEN: &[(&str, &str)] = &[
     //   * `fingerprint.v1` is removed; the header no longer describes v2 relative to it.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "37184f3da5eaa512022ac178748fa425952fa362af77ceb95a4ba244f4b5bcc0",
+        "2f811cfeb5a088d45c9cf224ea07ae30ec3a90fbae96af2e68fdf0e9f3ddb492",
     ),
 ];
 

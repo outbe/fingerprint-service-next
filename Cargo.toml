@@ -11,7 +11,7 @@ members = [
     "crates/fp-p2p",
     "crates/fp-proto",
     "crates/fp-grpc",
-    "crates/fp-l2",
+    "crates/fp-outbe",
     "crates/fp-client",
     "bin",
 ]
@@ -26,7 +26,7 @@ default-members = [
     "crates/fp-p2p",
     "crates/fp-proto",
     "crates/fp-grpc",
-    "crates/fp-l2",
+    "crates/fp-outbe",
     "crates/fp-client",
     "bin",
 ]
@@ -76,7 +76,7 @@ sha3 = { version = "0.12", default-features = false }
 # `blst` is what commonware wraps, so this names the crate already in the graph.
 blst = "0.3.17"
 thiserror = "2.0"
-# The L2 enclave-registry read (`fp-l2`): JSON-RPC 2.0 POSTs at the co-located PSO L2
+# The Outbe enclave-registry read (`fp-outbe`): JSON-RPC 2.0 POSTs at the co-located Outbe Chain
 # node's SRA port. `reqwest` is NOT a new HTTP stack here — it is already compiled
 # into the binaries through commonware-runtime's telemetry (opentelemetry-otlp →
 # opentelemetry-http → reqwest); this only names it directly. `default-features = false`
@@ -86,6 +86,10 @@ thiserror = "2.0"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde_json = "1"
 url = "2"
+aws-lc-rs = "1.19"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+rustls-pki-types = "1"
 
 # Dev builds are sized for disk, not debugger comfort: no incremental cache
 # (set CARGO_INCREMENTAL=1 to opt back in) and line-table debuginfo only.

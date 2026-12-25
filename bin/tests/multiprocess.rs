@@ -40,10 +40,10 @@ const N: usize = 4;
 const SEED: u64 = 7;
 const BASE_PORT: u16 = 29_000; // ONE identity per host: node i → +i
 const GRPC_BASE: u16 = 53_000; // node i's gRPC → +i
-/// The port this gate's stand-in L2 node binds — every node of THIS cluster authenticates
-/// claims and seals against its `EnclaveRegistry` (`l2 { rpc_url = "http://127.0.0.1:47546" }`),
-/// so the assertions below run through the production L2 read.
-const L2_RPC_PORT: u16 = 47_546;
+/// The port this gate's stand-in Outbe node binds — every node of THIS cluster authenticates
+/// claims and seals against its `BdpEnclaveRegistry` (`outbe_bdp_registry { rpc_url = "http://127.0.0.1:47546" }`),
+/// so the assertions below run through the production Outbe read.
+const OUTBE_RPC_PORT: u16 = 47_546;
 const METRICS_BASE: u16 = 57_000; // node i's `/metrics` → +i
 
 const OPTS: ClusterOpts = ClusterOpts {
@@ -64,11 +64,11 @@ const OPTS: ClusterOpts = ClusterOpts {
     log_to_files: false,
     rust_log: None,
     client_name: "fp-mp",
-    // THIS gate authenticates against L2: every node looks the e2e enclave up in the stub
-    // registry on `L2_RPC_PORT`, so the claim and seal paths below are authenticated exactly as
+    // THIS gate authenticates against Outbe: every node looks the e2e enclave up in the stub
+    // registry on `OUTBE_RPC_PORT`, so the claim and seal paths below are authenticated exactly as
     // a production node authenticates them. The rollover gate below (and every other e2e)
     // runs with authentication off — they are not about it.
-    l2_rpc_port: Some(L2_RPC_PORT),
+    outbe_rpc_port: Some(OUTBE_RPC_PORT),
     metrics_base: Some(METRICS_BASE),
 };
 
@@ -95,7 +95,7 @@ async fn try_claim(
     settle: u64,
     ctx: [u8; 32],
 ) -> Option<(Vec<u8>, pbv2::DedupStatus, Vec<u8>, u32)> {
-    // Signed by the e2e enclave: required by the L2-authenticated cluster, ignored by the
+    // Signed by the e2e enclave: required by the Outbe-authenticated cluster, ignored by the
     // unauthenticated one.
     let req = common::signed_page(
         &E2E_ENCLAVE_SEED,
@@ -207,7 +207,7 @@ async fn seal_once_with(
 
 /// Retry `SealBatch` until it is REFUSED, and return the refusal's status.
 ///
-/// The refusal this gate waits for is an L2 revocation, which every node sees once its cached
+/// The refusal this gate waits for is an Outbe revocation, which every node sees once its cached
 /// answer ages out (`cache_secs = 1`), so the first attempt after the flip may still be
 /// admitted.
 /// A seal that keeps succeeding for the whole budget fails the test.
@@ -305,10 +305,10 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         genesis_secs: genesis,
         ..OPTS
     };
-    // The stand-in L2 node, up BEFORE the nodes: each node's phase 8 probes its enclave
+    // The stand-in Outbe node, up BEFORE the nodes: each node's phase 8 probes its enclave
     // registry and refuses to start without an answer, so a cluster spawned against a dead
     // port would never serve at all.
-    let l2 = common::StubL2Registry::spawn(L2_RPC_PORT).await;
+    let outbe_bdp_registry = common::StubOutbeBdpRegistry::spawn(OUTBE_RPC_PORT).await;
     let _cluster = common::spawn_cluster(&dir, &opts);
 
     let c0 = opts.client(0);
@@ -476,7 +476,7 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "a declared fold covering a record the cursor never won must be refused"
     );
 
-    // ENCLAVE AUTHENTICATION, over real processes and a real L2 read. A seal signed by an
+    // ENCLAVE AUTHENTICATION, over real processes and a real Outbe read. A seal signed by an
     // enclave the registry holds no deployment for is refused — and it must be ANSWERED
     // (`Some(false)`), so a node that never replied fails the test rather than satisfying it.
     // This runs BEFORE the honest seal, so the cursor is still unsealed afterwards: proof the
@@ -632,12 +632,12 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         "an unsealed cursor reads back sealed=false"
     );
 
-    // THE L2 DEACTIVATION, over real processes. Everything above was authenticated against the
+    // THE Outbe DEACTIVATION, over real processes. Everything above was authenticated against the
     // stub registry's finalized state; flip the e2e enclave's deployment to inactive and the
     // SAME request that sealed a moment ago comes back PERMISSION_DENIED with the typed
     // `EnclaveRejectedError`. Nothing moved but the registry — not the bytes, not the
     // signature, not the cursor.
-    l2.set_active(false);
+    outbe_bdp_registry.set_active(false);
     let status = seal_refused_until(&c0v2, ctx_a, epoch_a, 1, f_fold, "revoked@node0").await;
     assert_eq!(
         status.code(),
@@ -653,7 +653,7 @@ async fn multiprocess_dkg_and_cross_node_dedup() {
         String::from_utf8_lossy(status.details()).contains("EnclaveRejectedError"),
         "the typed detail must survive the wire"
     );
-    // Every node reads L2 for itself, so the verdict is not one process's opinion.
+    // Every node reads Outbe for itself, so the verdict is not one process's opinion.
     let status = seal_refused_until(&c1v2, ctx_a, epoch_a, 1, f_fold, "revoked@node1").await;
     assert_eq!(
         status.code(),
@@ -722,8 +722,8 @@ const RO_OPTS: ClusterOpts = ClusterOpts {
     rust_log: None,
     client_name: "fp-ro",
     // Authentication off — this gate is about epoch rollover, not about who may claim
-    // (`multiprocess_dkg_and_cross_node_dedup` covers the L2-authenticated path).
-    l2_rpc_port: None,
+    // (`multiprocess_dkg_and_cross_node_dedup` covers the Outbe-authenticated path).
+    outbe_rpc_port: None,
     metrics_base: None,
 };
 

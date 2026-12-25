@@ -1,10 +1,10 @@
-//! The L2 registry **at the front door**: the real v2 `FingerprintService`, the real enclave
-//! signature check, and [`fp_l2::L2EnclaveRegistry`] as its registry.
+//! The Outbe registry **at the front door**: the real v2 `FingerprintService`, the real enclave
+//! signature check, and [`fp_outbe::OutbeBdpEnclaveRegistry`] as its registry.
 //!
 //! The service's own tests already pin the signature rules against an in-memory registry;
-//! this asserts what only the L2 source can state: the very same, correctly signed request is
-//! admitted while L2 holds an active deployment of its attester, refused (`PERMISSION_DENIED`)
-//! once L2 says otherwise, and answered `UNAVAILABLE` — not refused — while L2 cannot be read,
+//! this asserts what only the Outbe source can state: the very same, correctly signed request is
+//! admitted while Outbe holds an active deployment of its attester, refused (`PERMISSION_DENIED`)
+//! once Outbe says otherwise, and answered `UNAVAILABLE` — not refused — while Outbe cannot be read,
 //! with **nothing reaching consensus** in either failure.
 //!
 //! The backends are local stubs: the only interesting collaborator here is the registry, and
@@ -30,7 +30,7 @@ use fp_types::dedup::{
     ClaimCheck, ClaimEntry, ClaimOutcome, LoaderContext, SealHandle, SealRecord, SealState,
 };
 
-use common::{registry, Deployment, StubL2};
+use common::{registry, Deployment, StubOutbe};
 
 /// The enclave's Ed25519 seed. Its public key is DERIVED everywhere below — the stub's
 /// registry rows included — so a test cannot pass against a wrong derivation.
@@ -155,12 +155,12 @@ fn signed_seal(attester: [u8; 20]) -> pb::SealBatchRequest {
     }
 }
 
-/// L2 holds an active deployment of the declared attester ⇒ the seal is admitted and reaches
+/// Outbe holds an active deployment of the declared attester ⇒ the seal is admitted and reaches
 /// the dedup plane. Declaring another attester, the deployment going inactive, and a
 /// revocation each make the SAME enclave's request `PERMISSION_DENIED`, reaching nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_l2_registry_admits_an_active_deployment_and_refuses_everything_else() {
-    let stub = StubL2::spawn().await;
+async fn the_outbe_registry_admits_an_active_deployment_and_refuses_everything_else() {
+    let stub = StubOutbe::spawn().await;
     let pk = enclave_public_key(&ENCLAVE_SEED);
     stub.register(
         pk,
@@ -170,11 +170,11 @@ async fn the_l2_registry_admits_an_active_deployment_and_refuses_everything_else
             active: true,
         },
     );
-    // A short cache, so each change on L2 is visible to the next request.
+    // A short cache, so each change on Outbe is visible to the next request.
     let reg = registry(&stub, Duration::from_millis(20), Duration::from_secs(600));
     let dedup = RecordingDedup::default();
     let seals = dedup.seals.clone();
-    let svc = FingerprintService::new(NoCommittee, dedup).with_enclave_registry(reg);
+    let svc = FingerprintService::new(NoCommittee, dedup).with_bdp_enclave_registry(reg);
 
     let resp = svc
         .seal_batch(Request::new(signed_seal(ATTESTER)))
@@ -191,7 +191,7 @@ async fn the_l2_registry_admits_an_active_deployment_and_refuses_everything_else
         .expect_err("an enclave speaks only for its own attester");
     assert_eq!(status.code(), Code::PermissionDenied);
 
-    // L2 stops vouching for the deployment.
+    // Outbe stops vouching for the deployment.
     stub.register(
         pk,
         Deployment {
@@ -207,7 +207,7 @@ async fn the_l2_registry_admits_an_active_deployment_and_refuses_everything_else
         .expect_err("an inactive deployment may not seal");
     assert_eq!(status.code(), Code::PermissionDenied);
 
-    // L2 revokes it outright.
+    // Outbe revokes it outright.
     stub.revoke(&pk);
     tokio::time::sleep(Duration::from_millis(40)).await;
     let status = svc
@@ -223,11 +223,11 @@ async fn the_l2_registry_admits_an_active_deployment_and_refuses_everything_else
     );
 }
 
-/// L2 cannot be read and nothing is cached ⇒ `UNAVAILABLE`, the retryable answer. A denial
+/// Outbe cannot be read and nothing is cached ⇒ `UNAVAILABLE`, the retryable answer. A denial
 /// here would make the producer give up on a batch that is fine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unreadable_l2_is_unavailable_at_the_front_door() {
-    let stub = StubL2::spawn().await;
+async fn an_unreadable_outbe_is_unavailable_at_the_front_door() {
+    let stub = StubOutbe::spawn().await;
     stub.register(
         enclave_public_key(&ENCLAVE_SEED),
         Deployment {
@@ -240,7 +240,7 @@ async fn an_unreadable_l2_is_unavailable_at_the_front_door() {
     let reg = registry(&stub, Duration::from_secs(5), Duration::from_secs(600));
     let dedup = RecordingDedup::default();
     let seals = dedup.seals.clone();
-    let svc = FingerprintService::new(NoCommittee, dedup).with_enclave_registry(reg);
+    let svc = FingerprintService::new(NoCommittee, dedup).with_bdp_enclave_registry(reg);
 
     let status = svc
         .seal_batch(Request::new(signed_seal(ATTESTER)))
@@ -252,5 +252,5 @@ async fn an_unreadable_l2_is_unavailable_at_the_front_door() {
     stub.set_down(false);
     svc.seal_batch(Request::new(signed_seal(ATTESTER)))
         .await
-        .expect("admitted once L2 answers");
+        .expect("admitted once Outbe answers");
 }

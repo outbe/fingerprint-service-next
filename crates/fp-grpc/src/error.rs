@@ -59,14 +59,14 @@ pub enum FpError {
     #[error("dedup rejected: {0}")]
     DedupRejected(String),
     /// The request did not authenticate as an active enclave of the attester it declares: its
-    /// signature does not verify under `enclave_pk`, L2 holds no deployment for that key, the
+    /// signature does not verify under `enclave_pk`, Outbe holds no deployment for that key, the
     /// deployment is not active, or it belongs to another attester. An authorisation failure,
     /// not a bad argument — the request is well-formed, it simply is not allowed to claim or
     /// seal.
     #[error("enclave rejected: {0}")]
     EnclaveRejected(String),
-    /// The request's enclave could not be checked: this node has no current view of L2's
-    /// `EnclaveRegistry`. Retryable, and deliberately NOT a permission failure — a producer
+    /// The request's enclave could not be checked: this node has no current view of Outbe's
+    /// `BdpEnclaveRegistry`. Retryable, and deliberately NOT a permission failure — a producer
     /// treats `PERMISSION_DENIED` as final, and this node's own outage is no verdict on the
     /// request.
     #[error("enclave registry unavailable: {0}")]

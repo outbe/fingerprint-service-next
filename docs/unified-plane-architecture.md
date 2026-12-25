@@ -346,7 +346,7 @@ overflow) is `docs/channels.md` §1.
 ## 6. Settled decisions
 
 1. **Membership** — the FS **owns its own membership commands in the log** (via `Finalize.members`),
-   over the *same* validator set as L2 but **controlled independently** (not passively inherited).
+   over the *same* validator set as Outbe but **controlled independently** (not passively inherited).
 2. **Proactive reshare** — enabled, every `R` blocks (tunable), keeping `k_e`/`F` stable; adds the
    `(epoch, generation)` model of §3.7 with an `N`-generation buffer.
 3. **`Finalize`** — kept as-is (carries the full `Sharing` inline; now with a `generation` field).

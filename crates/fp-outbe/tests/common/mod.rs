@@ -1,6 +1,6 @@
-//! The fake L2 node both integration tests drive: a raw tokio TCP listener speaking just
+//! The fake Outbe node both integration tests drive: a raw tokio TCP listener speaking just
 //! enough HTTP/1.1 and JSON-RPC to answer `eth_getBlockByNumber("finalized")` and `eth_call`
-//! of the three `EnclaveRegistry` views.
+//! of the three `BdpEnclaveRegistry` views.
 //!
 //! Deliberately hand-rolled rather than a test HTTP framework or a dev chain: the whole point
 //! is to control the answer per request (a deployment, a revocation, an outage, an address
@@ -18,9 +18,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use fp_l2::{L2EnclaveRegistry, L2Options, DEFAULT_ENCLAVE_REGISTRY};
+use fp_outbe::{OutbeBdpEnclaveRegistry, OutbeBdpRegistryOptions, DEFAULT_BDP_ENCLAVE_REGISTRY};
 
-/// One registered deployment, as the stub's `EnclaveRegistry` holds it.
+/// One registered deployment, as the stub's `BdpEnclaveRegistry` holds it.
 #[derive(Debug, Clone, Copy)]
 pub struct Deployment {
     pub attester: [u8; 20],
@@ -43,13 +43,13 @@ pub struct Chain {
     pub calls: Vec<(String, Option<String>)>,
 }
 
-/// The fake L2 node.
-pub struct StubL2 {
+/// The fake Outbe node.
+pub struct StubOutbe {
     addr: SocketAddr,
     pub chain: Arc<Mutex<Chain>>,
 }
 
-impl StubL2 {
+impl StubOutbe {
     /// Bind on an ephemeral loopback port and serve until the test ends.
     pub async fn spawn() -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -207,10 +207,14 @@ pub fn encode_deployment(deployment: Option<Deployment>) -> Vec<u8> {
 }
 
 /// A registry against `stub`.
-pub fn registry(stub: &StubL2, cache_ttl: Duration, max_stale: Duration) -> Arc<L2EnclaveRegistry> {
-    L2EnclaveRegistry::new(&L2Options {
+pub fn registry(
+    stub: &StubOutbe,
+    cache_ttl: Duration,
+    max_stale: Duration,
+) -> Arc<OutbeBdpEnclaveRegistry> {
+    OutbeBdpEnclaveRegistry::new(&OutbeBdpRegistryOptions {
         rpc_url: stub.url(),
-        enclave_registry: DEFAULT_ENCLAVE_REGISTRY,
+        bdp_enclave_registry: DEFAULT_BDP_ENCLAVE_REGISTRY,
         cache_ttl,
         max_stale,
     })

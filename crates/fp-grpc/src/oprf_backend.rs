@@ -74,7 +74,7 @@ pub enum OprfBackendError {
 ///
 /// The key and the tag travel per seal because the BDP configures no committee: it pins no
 /// group key, no committee id and no tag, and verifies under exactly what it was handed.
-/// Whether that key is the committee's real key for the epoch is L2's question, answered
+/// Whether that key is the committee's real key for the epoch is Outbe's question, answered
 /// against the on-chain epoch directory.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct HandleCertificate {

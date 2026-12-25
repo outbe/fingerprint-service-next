@@ -62,7 +62,7 @@ into that document.
    recoverable from finalized state; an unsealed cursor reads back `sealed=false` (a normal
    negative, not an error). Owner-scoping for metadata privacy (batch sizes/timing are
    business-sensitive even though the aggregates are opaque) is **deferred** — it needs the
-   caller identity that arrives with the identity-on-the-wire milestone; validators/L2 read
+   caller identity that arrives with the identity-on-the-wire milestone; validators/Outbe read
    finalized state directly regardless.
 
 **Seal sum binding + per-pool read model** ✅ **landed** (refactoring-plan Phase 7,
@@ -163,7 +163,7 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
 > deduplicated one — is now TEE-rooted, bound by the enclave quote rather than by FS consensus.
 > **Consequence for the certificate:** the FS must therefore not threshold-sign `blinded_sum`, or
 > it signs a fact it did not verify. `blinded_sum` moves to the quote's `report_data` beside
-> `total`/`currency`/`wwd`. That is a cross-repo change (`PL-239`'s handle, L2's sum-proof check,
+> `total`/`currency`/`wwd`. That is a cross-repo change (`PL-239`'s handle, Outbe's sum-proof check,
 > the BDP's `report_data` layout) and is **not** done here. The handle's own shape — which was
 > sketched here as `{attester, ctx, seal_id, N}` — is now settled as the v2 five-field message in
 > phase 3 below: the ephemeral `N` is gone, and the epoch and the day the committee dated the
@@ -191,8 +191,8 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    **The identity model (settled, project owner).** An attester — one per SRA infrastructure
    — is the organisation's **secp256k1 wallet key**, and the attester's name is its
    **Ethereum address**, `keccak256(uncompressed pubkey without 0x04, 64 bytes)[12..32]`,
-   which is exactly what L2's `AttesterRegistry` lists. That same key signs the BDP's seal
-   requests. The Ed25519 consensus key L2 also lists per attester is that attester's **L2
+   which is exactly what Outbe's `AttesterRegistry` lists. That same key signs the BDP's seal
+   requests. The Ed25519 consensus key Outbe also lists per attester is that attester's **Outbe
    node identity** and is **not** used here. Earlier text in this plan calling `attester_sig`
    an Ed25519 signature is superseded by this.
 
@@ -228,33 +228,33 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    background-maintained snapshot in practice, and a registry that could fail would have to
    fail closed anyway.
 
-   **The L2 read: ✅ landed** (`fp-l2`, `L2AttesterRegistry`). It replaced the *source* behind
+   **The Outbe read: ✅ landed** (`fp-outbe`, `OutbeAttesterRegistry`). It replaced the *source* behind
    the trait and nothing else — not the check, not the wire, not the error surface. Three
-   sources now sit behind one seam, selected by config and mutually exclusive: `l2 { }` (a
+   sources now sit behind one seam, selected by config and mutually exclusive: `outbe_registry { }` (a
    sealing node), `attesters.addresses` (compute-only / dev), neither (`NoAttesters`).
 
-   *What the snapshot is.* The co-located PSO L2 node exposes its finalized attester registry
+   *What the snapshot is.* The co-located Outbe Chain node exposes its finalized attester registry
    on its attester JSON-RPC port (default `http://127.0.0.1:8546`) as
    `attesters_snapshot` → `{ finalizedHeight, attesters: [{ address, active, permissionMask,
    registeredAt, rotationCandidate }] }`, addresses lowercase `0x`-hex, sorted. A background
-   task polls it every `l2.poll_secs` and swaps in `{ finalized_height, fetched_at,
+   task polls it every `outbe_registry.poll_secs` and swaps in `{ finalized_height, fetched_at,
    active: HashSet<[u8;20]> }`; `is_active` is a lookup in that set. Only `address` and
    `active` are decoded — the check is a membership test — and unknown fields are ignored so
    the node repo can add one without taking every FS node's registry down. A poll that fails
    (transport, HTTP status, or the node's `-32000 … not ready` while its index builds) keeps
    the installed snapshot: one blip must not revoke every attester. `attesters_isActive` is
    deliberately unused — a per-seal round trip would put the front door's error surface behind
-   the L2 node's availability.
+   the Outbe node's availability.
 
    *Staleness, and fail-closed.* No snapshot ⇒ nobody may seal. A snapshot older than
-   `l2.max_stale_secs` ⇒ nobody may seal, including the addresses it lists, with a
+   `outbe_registry.max_stale_secs` ⇒ nobody may seal, including the addresses it lists, with a
    rate-limited `warn` naming the stuck height and the age. The rule is deliberately not
-   "answer from whatever we last saw": a registry that keeps honouring an attester L2 revoked
+   "answer from whatever we last saw": a registry that keeps honouring an attester Outbe revoked
    an hour ago is worse than one that admits nobody, because the revocation is the urgent half
-   of the set. At boot the node **waits** up to `l2.boot_wait_secs` for the first snapshot and
+   of the set. At boot the node **waits** up to `outbe_registry.boot_wait_secs` for the first snapshot and
    **refuses to start** without one — a sealing node that comes up registry-less passes its
    health check and answers `PERMISSION_DENIED` to every seal, which reads as an authorisation
-   bug to whoever is holding the batch. The startup log names the installed source (`l2 <url>`
+   bug to whoever is holding the batch. The startup log names the installed source (`outbe_registry <url>`
    with the finalized height and active count, `config list (N)`, or `none`).
 
    *Why per-node skew is acceptable.* Two nodes poll at different instants and may briefly
@@ -279,9 +279,9 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    [item_id ‖ …]` — which fields, what framing, is not frozen). Freezing it with the BDP and
    verifying it is its own item; when it lands the identity rule above applies unchanged.
 
-   **Settled — the L2 source.** Landed as described above. Suspension/liveness state, which a
+   **Settled — the Outbe source.** Landed as described above. Suspension/liveness state, which a
    config list has no way to express, arrived with it: a revocation is visible to every node
-   within one `l2.poll_secs`, with no file edit and no restart. `permissionMask` is carried by
+   within one `outbe_registry.poll_secs`, with no file edit and no restart. `permissionMask` is carried by
    the snapshot and **not** interpreted here — a per-permission seal policy would be a new
    product decision, not a source swap.
 
@@ -290,20 +290,20 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    and is a statement about the enclave, never the authenticator of a request.
 
 4b. **Enclave-key authentication of claims and seals: ✅ landed (2026-10-20).** Both writes
-   are signed by the **BDP enclave's Ed25519 key** — the key its SEV-SNP report binds and L2's
-   `EnclaveRegistry` records a deployment under — and the FS checks each one before anything
+   are signed by the **BDP enclave's Ed25519 key** — the key its SEV-SNP report binds and Outbe's
+   `BdpEnclaveRegistry` records a deployment under — and the FS checks each one before anything
    reaches consensus:
 
    1. the signature verifies (`ed25519-dalek`, strict) under the request's `enclave_pk`, over
       bytes rebuilt from the request's own fields;
-   2. `EnclaveRegistry` knows `enclave_pk` as an **active** deployment (`isActive`: status,
+   2. `BdpEnclaveRegistry` knows `enclave_pk` as an **active** deployment (`isActive`: status,
       the attester active with `SubmitSpendingUnit`, provider, TCB floor, measurement
       allowlist, revoked chips);
    3. that deployment's attester **equals** the request's `attester`.
 
    A failure is `PERMISSION_DENIED` (`EnclaveRejectedError { reason }`); a registry that cannot
    be read is `UNAVAILABLE` (`EnclaveRegistryUnavailableError`), never a denial — the BDP
-   treats a denial as final, and an FS node's own L2 outage is no verdict on the batch.
+   treats a denial as final, and an FS node's own Outbe outage is no verdict on the batch.
 
    **The bytes (frozen, cross-repo, `fp_canonical::enclave`).** The BDP's enclave signing domain,
    one tag per statement, little-endian integers, `lp(x) = u32le(len(x)) ‖ x`:
@@ -329,23 +329,23 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    one) while a pool is open is not a `SealConflict`, and nothing in replicated state or the
    handle contract moved.
 
-   **The source (`fp-l2`, `L2EnclaveRegistry`).** Per key, at the latest finalized block:
+   **The source (`fp-outbe`, `OutbeBdpEnclaveRegistry`).** Per key, at the latest finalized block:
    `eth_getBlockByNumber("finalized")`, then `eth_call` `getDeployment(pk)` and `isActive(pk)`
-   pinned to that block number, on the L2 node's SRA port (its `eth_call` is restricted to the
-   PSO system contracts, `EnclaveRegistry` among them). Answers for registered keys are cached
-   for `l2.cache_secs`; an unknown key is never cached, so a new registration is admitted on
-   the next request. When L2 cannot be read a cached answer is served until it is
-   `l2.max_stale_secs` old, then the request is `UNAVAILABLE`. At boot the node probes L2
+   pinned to that block number, on the Outbe node's SRA port (its `eth_call` is restricted to the
+   PSO system contracts, `BdpEnclaveRegistry` among them). Answers for registered keys are cached
+   for `outbe_bdp_registry.cache_secs`; an unknown key is never cached, so a new registration is admitted on
+   the next request. When Outbe cannot be read a cached answer is served until it is
+   `outbe_bdp_registry.max_stale_secs` old, then the request is `UNAVAILABLE`. At boot the node probes Outbe
    (`enclaveCount()` at the finalized block, which also proves the configured address holds the
-   contract) for up to `l2.boot_wait_secs` and refuses to start without an answer. A per-key
+   contract) for up to `outbe_bdp_registry.boot_wait_secs` and refuses to start without an answer. A per-key
    lookup rather than a mirrored snapshot because the registry's enumeration keeps every
    registration ever made; the cost of the seam becoming async and fallible is what the
    `UNAVAILABLE` arm exists for.
 
    **Config.** `attesters { addresses }` and the config-listed source are gone (a key in a
-   config file would skip every check L2 makes); `enclaves { authenticate = false }` is the
-   dev switch; `l2 { rpc_url, enclave_registry, cache_secs, max_stale_secs, boot_wait_secs }`
-   is the source. Authenticated with no `l2 { }` accepts nothing.
+   config file would skip every check Outbe makes); `enclaves { authenticate = false }` is the
+   dev switch; `outbe_bdp_registry { rpc_url, bdp_enclave_registry, cache_secs, max_stale_secs, boot_wait_secs }`
+   is the source. Authenticated with no `outbe_bdp_registry { }` accepts nothing.
 
    **Page authentication** — item 4's "still open" — is done with it: every v2
    `ComputeBatchFingerprint` claims, so every one is authenticated. v1 stays compute-only and
@@ -355,7 +355,7 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
 
 5. Maintain the commutative F-accumulator per `(ctx, fs_epoch)` at claim time; on
    `ProposeSeal`, compare against the message and finalize the `PROPOSED` record;
-   `ConfirmSeal` command + L2-event verification; release-by-height. The certificate is
+   `ConfirmSeal` command + Outbe-event verification; release-by-height. The certificate is
    **signed with the epoch's attestation shares `s_e` under `PK_att` with `DST_SEAL` —
    implemented**: `PK_att` is a second polynomial dealt in the same DKG ceremony as the OPRF
    key, reshared with `k_e`, and never evaluated. Per-ctx state grows by one accumulator
@@ -520,7 +520,7 @@ extending `PL-255` — server-side only, gRPC API frozen, no proto change):
    be kept current, and the enclave's statement is about the key it *actually verified
    against*. So it verifies under exactly the `group_key`/`dst` delivered with the seal and
    discloses both on the wire, bound into its own signature; whether that key is the
-   committee's real key for `fs_epoch` is **L2's** check against the committee's epoch
+   committee's real key for `fs_epoch` is **Outbe's** check against the committee's epoch
    directory. The BDP additionally echo-checks `{attester, ctx, seal_id}` against what it
    sent, so a valid signature over a different tuple unlocks nothing. The **DST is ours to
    choose** — a protocol constant on this service's existing naming scheme, e.g.
@@ -570,7 +570,7 @@ each claim's pool from `ItemFingerprint.fs_epoch` and tallies per `(ctx, fs_epoc
 ## Addendum (2026-10-09): a seal request proposes an attempt, it does not freeze
 
 The seal now follows the design's two steps (sealing protocol §8 Step 3 and §12 Step 7), short
-of the L2 side. `SealRecord` carries a trailing `state` byte, `Proposed` (0) or `Confirmed` (1),
+of the Outbe side. `SealRecord` carries a trailing `state` byte, `Proposed` (0) or `Confirmed` (1),
 and a record is one **attempt** at the batch.
 
 **Terminology.** As in the sealing protocol, a seal is **proposed**, then **confirmed**
@@ -610,7 +610,7 @@ SealState`); `sealed` keeps meaning "a record exists", so a client that ignores 
 before. Additive; the proto-freeze pin is updated with the reason.
 
 Nothing on the live path produces `Confirmed` yet. The transition belongs to a `ConfirmSeal` driven
-by L2's finalized `SUCreated` (sealing protocol §12), which is not wired. Until then:
+by Outbe's finalized `SUCreated` (sealing protocol §12), which is not wired. Until then:
 
 - The `ClaimAfterConfirm` freeze is dormant on a live network. Its tests reach `Confirmed` through a
   test-only transition that seals one attempt and makes it the head.

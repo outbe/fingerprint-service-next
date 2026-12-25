@@ -27,7 +27,7 @@ Every transition is a pure function of the totally-ordered log: the single FS Si
 | `DedupCommand` / `ClaimEntry` | Totally-ordered inputs (Claim / Seal / Evict) carried inline in each block; suite-agnostic (all payloads are opaque bytes) with a deterministic codec. |
 | `BucketAccumulator` / `SumAccumulator` / `committed_root` | Order-independent per-bucket set commitment (commutative Poseidon2 field-sum, O(1) update); `committed_root` folds live bucket roots in fs-epoch order — a pure function of logical state. |
 | `DedupValue` / `SealRecord` / `FLAG_CLAIMED` | Fixed-layout freezer records; hold only opaque BDP-attested commitments (no `C`, `ρ`, or amounts). |
-| `LoaderContext` / `CONTEXT_LEN` | The opaque 32-byte per-batch dedup discriminator (equality token only; ownership derivation is L2's). |
+| `LoaderContext` / `CONTEXT_LEN` | The opaque 32-byte per-batch dedup discriminator (equality token only; ownership derivation is Outbe's). |
 | `is_expired`, `bucket_expires_day` | Day-deterministic retention arithmetic — the day is the applying block's consensus timestamp through the deployment `Calendar` (no local wall-clock — that would fork the root). |
 | `DedupConfig` | Freezer tuning (page cache, table sizing, write buffers) + the per-bucket negative-cache bloom size. |
 | `DedupError` / `ApplyError` | Deterministic `Rejected` divergence signals (claim/seal conflict, evict-not-expired, epoch expired) vs local `Storage` faults. |
@@ -48,7 +48,7 @@ Every transition is a pure function of the totally-ordered log: the single FS Si
 - **The `DkgAgreement` trait lives here** (not in the transport crate) because qualified-log agreement is a management-plane concept: `fp-p2p` (the `dkg_run` consumer) and `fp-consensus` (the Simplex-backed provider) both depend on this crate, so neither depends on the other.
 - **Dedup rule.** Accept-first: a first `(fs_epoch, F)` is `Claimed`; a replay under the same cursor is `Idempotent` (no state change); a different cursor is a `Duplicate` reporting the winning cursor. Seals are idempotent for identical aggregates, else `SealConflict`.
 - **Freezer store + negative-cache bloom.** The heavy claim set is disk-resident (one freezer bucket per fs-epoch, bounded RAM); a per-bucket `NegativeCache`/`ClaimBloom` lets a *first* claim skip the freezer dup-check `get` (a sound "absent" verdict has no false negatives), while a "maybe" (or an unsound recovered bloom) always falls back to the true on-disk state.
-- **Commutative accumulator.** `committed_root` is a field-sum of Poseidon2 leaves, so the root is independent of intra-block batching order and recomputable from the set alone (snap-sync verification) — deliberately not an on-chain indexed-Merkle tree (that lives in L2).
+- **Commutative accumulator.** `committed_root` is a field-sum of Poseidon2 leaves, so the root is independent of intra-block batching order and recomputable from the set alone (snap-sync verification) — deliberately not an on-chain indexed-Merkle tree (that lives in Outbe).
 - **`ApplyError` split.** A deterministic `Rejected` is a value — identical on every node, recorded and folding continues; a local `Storage` fault is non-deterministic and halts the replica so it never forks.
 - **The `dkg` simulation is test-only** — an in-process, all-honest trusted-dealer ceremony; the real distributed DKG runs over `fp-p2p`.
 

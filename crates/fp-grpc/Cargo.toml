@@ -29,8 +29,21 @@ tracing = "0.1"
 # The grpc.health.v1 registry (`health`): one watch channel per registered service —
 # single writer (the engine lifecycle), many readers (Check/Watch streams). volo already
 # depends on tokio, so this adds no new transitive weight.
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync", "net", "io-util", "time"] }
 futures = "0.3" # the Watch stream (unfold over a watch::Receiver)
+# TLS 1.3 mutual authentication (`tls_auth`: RFC 8446 exporter + SNP PoP + HTTP/2 gRPC handoff).
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+rand.workspace = true
+rand_core.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+hex.workspace = true
+http = "1"
+hyper = { version = "1.6", features = ["server", "http2"] }
+hyper-util = { version = "0.1.11", features = ["tokio", "server", "http2"] }
+tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
 commonware-utils.workspace = true # Participant, for the folded in-process reference gateway (tests)

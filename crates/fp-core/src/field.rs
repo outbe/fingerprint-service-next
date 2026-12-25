@@ -3,7 +3,7 @@
 //! `F` is a BN254 scalar (`ark_bn254::Fr`, always `< FIELD_MODULUS`). Its
 //! canonical wire/store form is a fixed **32-byte big-endian** array (left
 //! zero-padded) — the same `srId` domain the rest of the network uses. This is
-//! the encoding the BDP sends in `Claim`, that keys the dedup store, and that L2
+//! the encoding the BDP sends in `Claim`, that keys the dedup store, and that Outbe
 //! reads; pinning it in one place keeps every consumer byte-identical.
 
 use ark_bn254::Fr;

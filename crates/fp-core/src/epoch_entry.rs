@@ -22,7 +22,7 @@
 //!   in ascending node-id order, each member prefixed by its node id.
 //! - `prev_hash` — the digest of epoch `e−1`'s entry; all zero for epoch 0.
 //!
-//! **This is a cross-repo wire contract**: the L2 epoch-directory contract and its parity
+//! **This is a cross-repo wire contract**: the Outbe epoch-directory contract and its parity
 //! test consume the same bytes (the vendored `tests/fixtures/fs_epoch_parity.json`), so the
 //! layout is frozen — a change is a new `version`, never an edit.
 //!

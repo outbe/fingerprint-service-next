@@ -25,7 +25,7 @@ pub struct DedupValue {
     pub ctx: LoaderContext,
     /// The finalized FS block height at which the claim was applied.
     pub submit_height: u64,
-    /// Status bits (claimed; never spent — spend is L2's fact).
+    /// Status bits (claimed; never spent — spend is Outbe's fact).
     pub flags: u8,
 }
 

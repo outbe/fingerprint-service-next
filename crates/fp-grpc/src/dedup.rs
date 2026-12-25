@@ -95,11 +95,11 @@ pub trait DedupBackend: Send + Sync + 'static {
     /// first-claim pool, and `f_fold` ranges over the `(F, ctx)` pairs the FS finalized itself, so
     /// the apply **recomputes and compares** it (all-zero ⇒ not declared; the binding is gated on
     /// a configured height). The seal carries no amount aggregate at all: the FS could not check
-    /// one, so `Σ C_j` stays in the BDP enclave and reaches L2 through its per-batch quote.
+    /// one, so `Σ C_j` stays in the BDP enclave and reaches Outbe through its per-batch quote.
     ///
     /// `attester` and `seal_id` are ESTABLISHED FACTS by the time they cross this seam: the
     /// handler verified the enclave's signature over them and found the enclave an active
-    /// deployment of that attester in the [`EnclaveRegistry`](crate::EnclaveRegistry) before
+    /// deployment of that attester in the [`BdpEnclaveRegistry`](crate::BdpEnclaveRegistry) before
     /// calling, and a request that failed either check never gets here. They are replicated with
     /// the seal so the record can carry them — they are the remaining inputs to the handle
     /// message the committee signs, and holding them is what lets `get_sealed_batch` return a

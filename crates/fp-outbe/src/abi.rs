@@ -1,4 +1,4 @@
-//! The three `EnclaveRegistry` views this crate calls, as Solidity ABI bytes — by hand.
+//! The three `BdpEnclaveRegistry` views this crate calls, as Solidity ABI bytes — by hand.
 //!
 //! Deliberately not an ABI library: three calls, each with at most one `bytes32` argument,
 //! and two of the three answers are a single word. The one structured answer,
@@ -6,7 +6,7 @@
 //! head and nothing else. A codec stack would be a large dependency surface carrying exactly
 //! that.
 //!
-//! The interface, from the contract (`IEnclaveRegistry`):
+//! The interface, from the contract (`IBdpEnclaveRegistry`):
 //!
 //! ```text
 //! function getDeployment(bytes32 enclavePk) external view returns (Deployment memory);  0x8fc7bdc6
@@ -31,7 +31,7 @@
 //! The struct holds dynamic arrays, so it is returned as a dynamic tuple: word 0 of the
 //! return data is the offset of the tuple, and the head words above follow from there.
 
-use crate::L2Error;
+use crate::OutbeError;
 
 /// `getDeployment(bytes32)`.
 pub(crate) const GET_DEPLOYMENT: [u8; 4] = [0x8f, 0xc7, 0xbd, 0xc6];
@@ -69,23 +69,27 @@ pub(crate) fn call_no_args(selector: [u8; 4]) -> Vec<u8> {
 }
 
 /// The 32-byte word at `index` of `data`.
-fn word<'a>(data: &'a [u8], index: usize, method: &'static str) -> Result<&'a [u8; 32], L2Error> {
+fn word<'a>(
+    data: &'a [u8],
+    index: usize,
+    method: &'static str,
+) -> Result<&'a [u8; 32], OutbeError> {
     data.get(index * 32..index * 32 + 32)
         .map(|w| w.try_into().expect("a 32-byte slice"))
-        .ok_or_else(|| L2Error::Decode {
+        .ok_or_else(|| OutbeError::Decode {
             method,
             reason: format!(
                 "return data is {} bytes, too short for word {index} — is the configured \
-                 address the EnclaveRegistry contract?",
+                 address the BdpEnclaveRegistry contract?",
                 data.len()
             ),
         })
 }
 
 /// A word holding an integer that must fit in `u64` (an offset, a count, an enum, a bool).
-fn small_uint(w: &[u8; 32], method: &'static str, what: &str) -> Result<u64, L2Error> {
+fn small_uint(w: &[u8; 32], method: &'static str, what: &str) -> Result<u64, OutbeError> {
     if w[..24].iter().any(|b| *b != 0) {
-        return Err(L2Error::Decode {
+        return Err(OutbeError::Decode {
             method,
             reason: format!("{what} does not fit 64 bits"),
         });
@@ -97,16 +101,16 @@ fn small_uint(w: &[u8; 32], method: &'static str, what: &str) -> Result<u64, L2E
 ///
 /// Every word read is range-checked as its Solidity type, so return data from a different
 /// contract — or none — is refused rather than read as some attester.
-pub(crate) fn decode_deployment(data: &[u8]) -> Result<DeploymentHead, L2Error> {
-    const METHOD: &str = "EnclaveRegistry.getDeployment";
+pub(crate) fn decode_deployment(data: &[u8]) -> Result<DeploymentHead, OutbeError> {
+    const METHOD: &str = "BdpEnclaveRegistry.getDeployment";
     let offset = small_uint(word(data, 0, METHOD)?, METHOD, "the tuple offset")?;
     if offset % 32 != 0 {
-        return Err(L2Error::Decode {
+        return Err(OutbeError::Decode {
             method: METHOD,
             reason: format!("the tuple offset {offset} is not word-aligned"),
         });
     }
-    let base = usize::try_from(offset / 32).map_err(|_| L2Error::Decode {
+    let base = usize::try_from(offset / 32).map_err(|_| OutbeError::Decode {
         method: METHOD,
         reason: "the tuple offset is out of range".into(),
     })?;
@@ -115,7 +119,7 @@ pub(crate) fn decode_deployment(data: &[u8]) -> Result<DeploymentHead, L2Error> 
 
     let attester_word = word(data, base, METHOD)?;
     if attester_word[..12].iter().any(|b| *b != 0) {
-        return Err(L2Error::Decode {
+        return Err(OutbeError::Decode {
             method: METHOD,
             reason: "the attester word is not an address".into(),
         });
@@ -127,7 +131,7 @@ pub(crate) fn decode_deployment(data: &[u8]) -> Result<DeploymentHead, L2Error> 
     let status = u8::try_from(status)
         .ok()
         .filter(|s| *s <= 2)
-        .ok_or_else(|| L2Error::Decode {
+        .ok_or_else(|| OutbeError::Decode {
             method: METHOD,
             reason: format!("status {status} is not a DeploymentStatus"),
         })?;
@@ -135,11 +139,11 @@ pub(crate) fn decode_deployment(data: &[u8]) -> Result<DeploymentHead, L2Error> 
 }
 
 /// Decode a `bool` return.
-pub(crate) fn decode_bool(data: &[u8], method: &'static str) -> Result<bool, L2Error> {
+pub(crate) fn decode_bool(data: &[u8], method: &'static str) -> Result<bool, OutbeError> {
     match small_uint(word(data, 0, method)?, method, "the bool")? {
         0 => Ok(false),
         1 => Ok(true),
-        other => Err(L2Error::Decode {
+        other => Err(OutbeError::Decode {
             method,
             reason: format!("{other} is not a bool"),
         }),
@@ -147,7 +151,7 @@ pub(crate) fn decode_bool(data: &[u8], method: &'static str) -> Result<bool, L2E
 }
 
 /// Decode a `uint256` return that must fit in `u64`.
-pub(crate) fn decode_u64(data: &[u8], method: &'static str) -> Result<u64, L2Error> {
+pub(crate) fn decode_u64(data: &[u8], method: &'static str) -> Result<u64, OutbeError> {
     small_uint(word(data, 0, method)?, method, "the integer")
 }
 

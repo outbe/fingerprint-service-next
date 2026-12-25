@@ -10,7 +10,7 @@
 //! - `FingerprintService` — the trust surface: `ClaimBatch` and `ComputeBatchFingerprint`
 //!   (dedup under a `loader_context`), and `SealBatch`. Every write is **authenticated**: it
 //!   carries a BDP enclave's Ed25519 signature, verified and then checked against this
-//!   deployment's [`EnclaveRegistry`] before anything is submitted, and the sealed batch
+//!   deployment's [`BdpEnclaveRegistry`] before anything is submitted, and the sealed batch
 //!   comes back with the committee's certificate (as does `GetSealedBatch`) plus the pool
 //!   epoch's self-certifying directory entry, which `GetEpoch` serves for any epoch.
 //!
@@ -42,9 +42,12 @@ mod oprf;
 pub mod oprf_backend;
 mod server;
 mod service;
+pub mod tls_auth;
 
 pub use dedup::{DedupBackend, DedupBackendError, SignedEpochEntry};
-pub use enclave::{EnclaveRegistry, EnclaveStatus, LookupFuture, NoEnclaves, RegistryUnavailable};
+pub use enclave::{
+    BdpEnclaveRegistry, EnclaveStatus, LookupFuture, NoEnclaves, RegistryUnavailable,
+};
 pub use error::{fp_error_to_status, FpError};
 pub use health::HealthReporter;
 pub use oprf_backend::{HandleCertificate, OprfBackend, OprfBackendError};

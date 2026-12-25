@@ -1,13 +1,13 @@
-//! [`L2EnclaveRegistry`] against a fake L2 node over real loopback TCP: what one lookup reads,
+//! [`OutbeBdpEnclaveRegistry`] against a fake Outbe node over real loopback TCP: what one lookup reads,
 //! what is cached and for how long, and what an outage turns into.
 
 mod common;
 
 use std::time::Duration;
 
-use fp_grpc::{EnclaveRegistry, EnclaveStatus};
+use fp_grpc::{BdpEnclaveRegistry, EnclaveStatus};
 
-use common::{registry, Deployment, StubL2};
+use common::{registry, Deployment, StubOutbe};
 
 const PK: [u8; 32] = [0xE1; 32];
 const ATTESTER: [u8; 20] = [0xA7; 20];
@@ -22,10 +22,10 @@ fn active() -> Deployment {
 }
 
 /// An active deployment resolves to its attester, and a second lookup inside `cache_ttl` is
-/// answered from the cache — no second L2 read.
+/// answered from the cache — no second Outbe read.
 #[tokio::test]
 async fn an_active_deployment_resolves_and_is_cached() {
-    let stub = StubL2::spawn().await;
+    let stub = StubOutbe::spawn().await;
     stub.register(PK, active());
     let reg = registry(&stub, LONG, LONG);
 
@@ -46,7 +46,7 @@ async fn an_active_deployment_resolves_and_is_cached() {
 /// finalized state, never the attester of one block and the status of the next.
 #[tokio::test]
 async fn one_lookup_is_one_finalized_block() {
-    let stub = StubL2::spawn().await;
+    let stub = StubOutbe::spawn().await;
     stub.register(PK, active());
     let reg = registry(&stub, LONG, LONG);
     reg.lookup(&PK).await.expect("resolves");
@@ -70,7 +70,7 @@ async fn one_lookup_is_one_finalized_block() {
 /// A registered deployment that `isActive` disowns resolves as inactive, with its attester.
 #[tokio::test]
 async fn an_inactive_deployment_resolves_as_inactive() {
-    let stub = StubL2::spawn().await;
+    let stub = StubOutbe::spawn().await;
     stub.register(
         PK,
         Deployment {
@@ -90,7 +90,7 @@ async fn an_inactive_deployment_resolves_as_inactive() {
 /// registered a moment later is admitted on the very next lookup.
 #[tokio::test]
 async fn an_unknown_key_is_never_cached() {
-    let stub = StubL2::spawn().await;
+    let stub = StubOutbe::spawn().await;
     let reg = registry(&stub, LONG, LONG);
 
     assert_eq!(reg.lookup(&PK).await, Ok(EnclaveStatus::Unknown));
@@ -111,7 +111,7 @@ async fn an_unknown_key_is_never_cached() {
 /// A revocation is visible once the cached answer is older than `cache_ttl`.
 #[tokio::test]
 async fn a_revocation_lands_after_the_cache_ttl() {
-    let stub = StubL2::spawn().await;
+    let stub = StubOutbe::spawn().await;
     stub.register(PK, active());
     let reg = registry(&stub, Duration::from_millis(50), LONG);
     assert!(matches!(
@@ -124,11 +124,11 @@ async fn a_revocation_lands_after_the_cache_ttl() {
     assert_eq!(reg.lookup(&PK).await, Ok(EnclaveStatus::Unknown));
 }
 
-/// L2 down: a cached answer is served while younger than `max_stale`, and past it the answer
+/// Outbe down: a cached answer is served while younger than `max_stale`, and past it the answer
 /// is unavailable — never a guess, never a denial.
 #[tokio::test]
 async fn an_outage_serves_the_cache_until_max_stale_then_is_unavailable() {
-    let stub = StubL2::spawn().await;
+    let stub = StubOutbe::spawn().await;
     stub.register(PK, active());
     let reg = registry(&stub, Duration::from_millis(20), Duration::from_millis(300));
     assert!(matches!(
@@ -148,11 +148,11 @@ async fn an_outage_serves_the_cache_until_max_stale_then_is_unavailable() {
     let err = reg.lookup(&PK).await.expect_err("too old to serve");
     assert!(err.0.contains("cannot be read"), "{err}");
 
-    // An unknown key with L2 down has no cached answer at all.
+    // An unknown key with Outbe down has no cached answer at all.
     let err = reg.lookup(&[0xE2; 32]).await.expect_err("nothing to serve");
     assert!(err.0.contains("503"), "{err}");
 
-    // L2 back: answers resume.
+    // Outbe back: answers resume.
     stub.set_down(false);
     assert!(matches!(
         reg.lookup(&PK).await,
@@ -164,7 +164,7 @@ async fn an_outage_serves_the_cache_until_max_stale_then_is_unavailable() {
 /// configured address answers as the contract.
 #[tokio::test]
 async fn the_boot_probe_needs_a_node_and_a_contract() {
-    let stub = StubL2::spawn().await;
+    let stub = StubOutbe::spawn().await;
     stub.register(PK, active());
     let reg = registry(&stub, LONG, LONG);
     let probe = reg

@@ -105,10 +105,10 @@ carries its anchor `file:line` (as of the review). Checkboxes track progress.
   `fp-consensus/Cargo.toml:12`.
 - [x] **Rename test files** — `fp-consensus/tests/fs_marshal_live.rs` → `marshal_live.rs`,
   `fs_reshare_live.rs` → `reshare_live.rs` (match the renamed modules).
-- [x] **Dead / over-exposed pub:** (deleted: `bucket_opens_day`, `Error::Hash`, `EpochDirectory::{live_epochs,purge}`; tightened: `field_to_be32`/`FLAG_CLAIMED`/`bucket_expires_day` private, `is_expired`/`epoch_of_day`/`SECS_PER_DAY`/`CONTEXT_LEN` pub(crate), `live_entries` pub(crate)+cfg(test); kept pub with evidence: `WINDOW_DAYS`/`ack_count`/`is_destroyed` (integration tests), `Member` (pub field cross-crate), the documented L2 read surfaces) delete `bucket_opens_day` (`dedup/window.rs:53`, zero refs) and
+- [x] **Dead / over-exposed pub:** (deleted: `bucket_opens_day`, `Error::Hash`, `EpochDirectory::{live_epochs,purge}`; tightened: `field_to_be32`/`FLAG_CLAIMED`/`bucket_expires_day` private, `is_expired`/`epoch_of_day`/`SECS_PER_DAY`/`CONTEXT_LEN` pub(crate), `live_entries` pub(crate)+cfg(test); kept pub with evidence: `WINDOW_DAYS`/`ack_count`/`is_destroyed` (integration tests), `Member` (pub field cross-crate), the documented Outbe read surfaces) delete `bucket_opens_day` (`dedup/window.rs:53`, zero refs) and
   `fp-core` `Error::Hash` variant (never constructed); `pub(crate)` the KNOWN ~10 fp-state helpers +
   `live_entries`, `ManagementState::{ack_count,is_destroyed}`, `EpochDirectory::{live_epochs,purge}`;
-  keep documented L2-read surfaces (`bucket_root`, `seal_of`, `get_generation`).
+  keep documented Outbe-read surfaces (`bucket_root`, `seal_of`, `get_generation`).
   (`BucketAccumulator::{remove,restore_from_bytes}` stay — recovery scaffolding, see note below.)
 - [x] **Test-support gating** — resolved DOC-ONLY: the user explicitly removed cargo features from fp-state, so re-adding a `test-support` feature would contradict that; the dkg sim module + `LocalAgreement` now carry prominent "test support only — simulation" docs naming the production path (`dkg_run` + `FsConsensusAgreement`) instead — `management::dkg::{LocalCommittee,Ceremony,MemberSpec}` +
   `LocalAgreement` behind a `test-support` feature/module. Prereq: refactor

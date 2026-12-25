@@ -1,4 +1,4 @@
-//! [`L2EnclaveRegistry`] — enclave deployments, looked up in L2's `EnclaveRegistry` per key and
+//! [`OutbeBdpEnclaveRegistry`] — enclave deployments, looked up in Outbe's `BdpEnclaveRegistry` per key and
 //! cached.
 
 use std::collections::HashMap;
@@ -8,52 +8,52 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 
-use fp_grpc::{EnclaveRegistry, EnclaveStatus, LookupFuture, RegistryUnavailable};
+use fp_grpc::{BdpEnclaveRegistry, EnclaveStatus, LookupFuture, RegistryUnavailable};
 
 use crate::abi;
 use crate::rpc::JsonRpcClient;
-use crate::{L2Error, L2Options};
+use crate::{OutbeBdpRegistryOptions, OutbeError};
 
 /// How often a degraded answer (served from a stale cache, or unavailable) may say so at
 /// `warn`.
 ///
-/// The degradation is per REQUEST, so an unrate-limited line would turn one unreachable L2
+/// The degradation is per REQUEST, so an unrate-limited line would turn one unreachable Outbe
 /// node into a log flood exactly when an operator needs to read the log. One line every 30 s
 /// names the error and the age, which is all a diagnosis needs.
 const WARN_EVERY: Duration = Duration::from_secs(30);
 
 /// The longest one JSON-RPC request may take. A lookup sits on the request path of a claim
-/// or a seal, so an L2 node that hangs must cost that request seconds, not the producer's
+/// or a seal, so an Outbe node that hangs must cost that request seconds, not the producer's
 /// whole deadline.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the boot probe waits between attempts.
 const PROBE_RETRY: Duration = Duration::from_secs(1);
 
-/// One answer L2 gave about a key, and when this node took it. Only registered keys
+/// One answer Outbe gave about a key, and when this node took it. Only registered keys
 /// (`Active` / `Inactive`) are ever cached.
 #[derive(Debug, Clone, Copy)]
 struct Cached {
     status: EnclaveStatus,
-    /// The finalized L2 height the answer was read at — the number an operator matches against
-    /// the L2 node's own head.
+    /// The finalized Outbe height the answer was read at — the number an operator matches against
+    /// the Outbe node's own head.
     finalized_height: u64,
     /// Monotonic — never the wall clock, which a step or an NTP correction would move under
     /// the staleness rule.
     fetched_at: Instant,
 }
 
-/// What the boot probe established about L2: that the node answers, has a finalized block,
-/// and holds an `EnclaveRegistry` at the configured address.
+/// What the boot probe established about Outbe: that the node answers, has a finalized block,
+/// and holds a `BdpEnclaveRegistry` at the configured address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Probe {
     /// The finalized height the probe read at.
     pub finalized_height: u64,
-    /// `EnclaveRegistry.enclaveCount()` there — registrations ever made, for the boot log.
+    /// `BdpEnclaveRegistry.enclaveCount()` there — registrations ever made, for the boot log.
     pub enclave_count: u64,
 }
 
-/// Enclave deployments, looked up in the co-located L2 node's finalized `EnclaveRegistry`
+/// Enclave deployments, looked up in the co-located Outbe node's finalized `BdpEnclaveRegistry`
 /// when a request names a key, and cached per key.
 ///
 /// ## What one lookup reads
@@ -70,22 +70,22 @@ pub struct Probe {
 /// * no record ⇒ [`EnclaveStatus::Unknown`] (refused), **never cached**: a deployment
 ///   registered a moment ago is admitted on the very next request;
 /// * a record ⇒ cached for `cache_ttl`, then re-read;
-/// * L2 unreadable ⇒ the cached answer while it is younger than `max_stale` (logged,
+/// * Outbe unreadable ⇒ the cached answer while it is younger than `max_stale` (logged,
 ///   rate-limited), else [`RegistryUnavailable`] — which the front door returns as
 ///   `UNAVAILABLE`, never as a denial.
 ///
 /// ## Per-node skew is acceptable, because this is admission and not consensus
 ///
-/// Two FS nodes may read L2 at different instants and briefly disagree about one key. Nothing
+/// Two FS nodes may read Outbe at different instants and briefly disagree about one key. Nothing
 /// is decided by majority here: each node decides, alone, whether to accept the request in its
 /// hands, and what consensus then replicates is the attester the *admitting* node
 /// established. A revocation is therefore visible within one `cache_ttl` on every node, and a
 /// node lagging is a node that admits a request a peer would also have admitted a moment
 /// earlier — never a fork.
 #[derive(Debug)]
-pub struct L2EnclaveRegistry {
+pub struct OutbeBdpEnclaveRegistry {
     client: JsonRpcClient,
-    /// The `EnclaveRegistry` contract.
+    /// The `BdpEnclaveRegistry` contract.
     contract: [u8; 20],
     cache_ttl: Duration,
     max_stale: Duration,
@@ -98,16 +98,16 @@ pub struct L2EnclaveRegistry {
     last_warn_ms: AtomicU64,
 }
 
-impl L2EnclaveRegistry {
+impl OutbeBdpEnclaveRegistry {
     /// Build the registry. **Nothing is read until a request or [`Self::probe`] asks**, so a
-    /// node that skips the boot probe learns that L2 is unreachable from its first request.
+    /// node that skips the boot probe learns that Outbe is unreachable from its first request.
     ///
     /// Errors only on an unusable `rpc_url` or an unbuildable HTTP client; both are config
-    /// faults and both are already refused at config load (`fp_config::L2Config::validate`).
-    pub fn new(options: &L2Options) -> Result<Arc<Self>, L2Error> {
+    /// faults and both are already refused at config load (`fp_config::OutbeBdpRegistryConfig::validate`).
+    pub fn new(options: &OutbeBdpRegistryOptions) -> Result<Arc<Self>, OutbeError> {
         Ok(Arc::new(Self {
             client: JsonRpcClient::new(&options.rpc_url, REQUEST_TIMEOUT)?,
-            contract: options.enclave_registry,
+            contract: options.bdp_enclave_registry,
             cache_ttl: options.cache_ttl,
             max_stale: options.max_stale,
             cache: Mutex::new(HashMap::new()),
@@ -124,7 +124,7 @@ impl L2EnclaveRegistry {
     /// One read that proves the source works end to end: the node answers, it has a
     /// finalized block, and the configured address answers `enclaveCount()` as the contract
     /// would (an address holding no contract answers empty return data, which fails here).
-    pub async fn probe(&self) -> Result<Probe, L2Error> {
+    pub async fn probe(&self) -> Result<Probe, OutbeError> {
         let finalized_height = self.client.finalized_height().await?;
         let data = self
             .client
@@ -136,17 +136,17 @@ impl L2EnclaveRegistry {
             .await?;
         Ok(Probe {
             finalized_height,
-            enclave_count: abi::decode_u64(&data, "EnclaveRegistry.enclaveCount")?,
+            enclave_count: abi::decode_u64(&data, "BdpEnclaveRegistry.enclaveCount")?,
         })
     }
 
     /// [`Self::probe`] until it succeeds or `timeout` has passed; the last error otherwise.
     ///
     /// The boot gate: a node that starts without a working source would serve
-    /// `UNAVAILABLE` to every claim and seal until L2 answered, which is a node that looks
+    /// `UNAVAILABLE` to every claim and seal until Outbe answered, which is a node that looks
     /// healthy and stalls production traffic. Refusing to start says it once, at boot, where
     /// a supervisor and an operator both see it.
-    pub async fn wait_until_reachable(&self, timeout: Duration) -> Result<Probe, L2Error> {
+    pub async fn wait_until_reachable(&self, timeout: Duration) -> Result<Probe, OutbeError> {
         let deadline = Instant::now() + timeout;
         loop {
             match self.probe().await {
@@ -156,15 +156,15 @@ impl L2EnclaveRegistry {
                     if remaining.is_zero() {
                         return Err(e);
                     }
-                    debug!(rpc_url = %self.rpc_url(), error = %e, "L2 enclave registry not reachable yet");
+                    debug!(rpc_url = %self.rpc_url(), error = %e, "Outbe enclave registry not reachable yet");
                     tokio::time::sleep(remaining.min(PROBE_RETRY)).await;
                 }
             }
         }
     }
 
-    /// Read what L2 says about `enclave_pk` now, at one finalized block.
-    async fn read(&self, enclave_pk: &[u8; 32]) -> Result<Cached, L2Error> {
+    /// Read what Outbe says about `enclave_pk` now, at one finalized block.
+    async fn read(&self, enclave_pk: &[u8; 32]) -> Result<Cached, OutbeError> {
         let finalized_height = self.client.finalized_height().await?;
         let data = self
             .client
@@ -187,7 +187,7 @@ impl L2EnclaveRegistry {
                 )
                 .await?;
             let attester = deployment.attester;
-            if abi::decode_bool(&data, "EnclaveRegistry.isActive")? {
+            if abi::decode_bool(&data, "BdpEnclaveRegistry.isActive")? {
                 EnclaveStatus::Active { attester }
             } else {
                 EnclaveStatus::Inactive { attester }
@@ -200,7 +200,7 @@ impl L2EnclaveRegistry {
         })
     }
 
-    /// The answer for `enclave_pk`: the cache while fresh, else L2, else the cache while not
+    /// The answer for `enclave_pk`: the cache while fresh, else Outbe, else the cache while not
     /// stale, else unavailable.
     async fn resolve(&self, enclave_pk: &[u8; 32]) -> Result<EnclaveStatus, RegistryUnavailable> {
         let cached = self.cached(enclave_pk);
@@ -222,7 +222,7 @@ impl L2EnclaveRegistry {
                             finalized_height = c.finalized_height,
                             age_secs = c.fetched_at.elapsed().as_secs(),
                             max_stale_secs = self.max_stale.as_secs(),
-                            "L2 enclave registry read failed — answering from the cached read \
+                            "Outbe enclave registry read failed — answering from the cached read \
                              until it is max_stale_secs old"
                         );
                     });
@@ -237,12 +237,12 @@ impl L2EnclaveRegistry {
                             rpc_url = %self.rpc_url(),
                             error = %e,
                             enclave_pk = %hex::encode(enclave_pk),
-                            "L2 enclave registry unavailable — claims and seals by this key are \
-                             answered UNAVAILABLE until L2 can be read"
+                            "Outbe enclave registry unavailable — claims and seals by this key are \
+                             answered UNAVAILABLE until Outbe can be read"
                         );
                     });
                     Err(RegistryUnavailable(format!(
-                        "the L2 enclave registry cannot be read: {e}"
+                        "the Outbe enclave registry cannot be read: {e}"
                     )))
                 }
             },
@@ -278,13 +278,13 @@ impl L2EnclaveRegistry {
                     info!(
                         enclave_pk = %enclave_pk_hex,
                         finalized_height = fresh.finalized_height,
-                        "L2 enclave registry: the deployment is no longer registered (revoked)"
+                        "Outbe enclave registry: the deployment is no longer registered (revoked)"
                     );
                 } else {
                     debug!(
                         enclave_pk = %enclave_pk_hex,
                         finalized_height = fresh.finalized_height,
-                        "L2 enclave registry: no deployment under this key"
+                        "Outbe enclave registry: no deployment under this key"
                     );
                 }
                 return;
@@ -297,14 +297,14 @@ impl L2EnclaveRegistry {
                         attester = %format!("0x{}", hex::encode(attester)),
                         active,
                         finalized_height = fresh.finalized_height,
-                        "L2 enclave registry: deployment status read"
+                        "Outbe enclave registry: deployment status read"
                     );
                 } else {
                     debug!(
                         enclave_pk = %enclave_pk_hex,
                         active,
                         finalized_height = fresh.finalized_height,
-                        "L2 enclave registry: deployment re-read"
+                        "Outbe enclave registry: deployment re-read"
                     );
                 }
             }
@@ -334,7 +334,7 @@ impl L2EnclaveRegistry {
     }
 }
 
-impl EnclaveRegistry for L2EnclaveRegistry {
+impl BdpEnclaveRegistry for OutbeBdpEnclaveRegistry {
     fn lookup<'a>(&'a self, enclave_pk: &'a [u8; 32]) -> LookupFuture<'a> {
         Box::pin(self.resolve(enclave_pk))
     }
@@ -344,17 +344,17 @@ impl EnclaveRegistry for L2EnclaveRegistry {
 mod tests {
     use super::*;
 
-    fn registry() -> Arc<L2EnclaveRegistry> {
-        L2EnclaveRegistry::new(&L2Options {
+    fn registry() -> Arc<OutbeBdpEnclaveRegistry> {
+        OutbeBdpEnclaveRegistry::new(&OutbeBdpRegistryOptions {
             rpc_url: "http://127.0.0.1:1/".into(),
-            enclave_registry: crate::DEFAULT_ENCLAVE_REGISTRY,
+            bdp_enclave_registry: crate::DEFAULT_BDP_ENCLAVE_REGISTRY,
             cache_ttl: Duration::from_secs(5),
             max_stale: Duration::from_secs(600),
         })
         .expect("valid options")
     }
 
-    /// The degraded-answer warning is rate-limited: an unreachable L2 cannot flood the log,
+    /// The degraded-answer warning is rate-limited: an unreachable Outbe cannot flood the log,
     /// one line per request.
     #[test]
     fn the_degraded_answer_warning_is_rate_limited() {

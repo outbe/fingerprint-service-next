@@ -58,22 +58,22 @@ message DedupRejectedError {
 }
 
 // The request was not authenticated as an active enclave of the attester it declares: its
-// enclave signature did not verify under `enclave_pk`, L2 holds no deployment for that
+// enclave signature did not verify under `enclave_pk`, Outbe holds no deployment for that
 // key, the deployment is not active, or the deployment's attester differs from the one the
 // request declared in `attester`.
 //
 // `reason` names WHICH of those it was, in service terms, and carries no secret: the key
-// and the address are public (L2 lists them) and the signature travelled on the wire. It is
+// and the address are public (Outbe lists them) and the signature travelled on the wire. It is
 // deliberately specific — an operator debugging a rejected request otherwise cannot tell an
 // unregistered deployment from a retired one from an encoder bug.
 message EnclaveRejectedError {
   string reason = 1;
 }
 
-// The service could not check the request's enclave against L2: it has no current view of
-// the `EnclaveRegistry` (the L2 node is unreachable, or its last answer is older than the
+// The service could not check the request's enclave against Outbe: it has no current view of
+// the `BdpEnclaveRegistry` (the Outbe node is unreachable, or its last answer is older than the
 // configured staleness bound). Not a verdict on the request — the same request may succeed
-// once L2 is reachable again, so a client retries it.
+// once Outbe is reachable again, so a client retries it.
 message EnclaveRegistryUnavailableError {
   string reason = 1;
 }

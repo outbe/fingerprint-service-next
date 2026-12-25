@@ -16,8 +16,8 @@ use crate::{canonical, connect_evaluation, connect_v2, v2, EvaluationClient, Fin
 /// [`crate::fingerprint_claim_message`]).
 #[derive(Clone)]
 pub struct Signer {
-    /// The L2 the enclave is deployed on.
-    pub l2_chain_id: u64,
+    /// The Outbe the enclave is deployed on.
+    pub outbe_chain_id: u64,
     /// The 20-byte attester address the requests speak for.
     pub attester: [u8; 20],
     /// The enclave's Ed25519 seed.
@@ -85,19 +85,19 @@ impl BlindedClient {
         &self.fingerprint
     }
 
-    /// `(l2_chain_id, attester, enclave_pk, sign)` for the request fields; empty when unsigned.
+    /// `(outbe_chain_id, attester, enclave_pk, sign)` for the request fields; empty when unsigned.
     fn identity(
         &self,
         message: impl FnOnce(u64, &[u8; 20]) -> Vec<u8>,
     ) -> (u64, Bytes, Bytes, Bytes) {
         match &self.signer {
             Some(s) => (
-                s.l2_chain_id,
+                s.outbe_chain_id,
                 Bytes::copy_from_slice(&s.attester),
                 Bytes::copy_from_slice(&fp_core::enclave::enclave_public_key(&s.seed)),
                 Bytes::copy_from_slice(&fp_core::enclave::sign_as_enclave(
                     &s.seed,
-                    &message(s.l2_chain_id, &s.attester),
+                    &message(s.outbe_chain_id, &s.attester),
                 )),
             ),
             None => (0, Bytes::new(), Bytes::new(), Bytes::new()),
@@ -166,13 +166,13 @@ impl BlindedClient {
                     .expect("G1 compresses to 48 bytes")
             })
             .collect();
-        let (l2_chain_id, attester, enclave_pk, page_sig) = self.identity(|chain, attester| {
+        let (outbe_chain_id, attester, enclave_pk, page_sig) = self.identity(|chain, attester| {
             fp_core::evaluate_page_message(chain, attester, fs_epoch, points.iter())
         });
         let resp = self
             .evaluation
             .evaluate_blinded(v2::EvaluateBlindedRequest {
-                l2_chain_id,
+                outbe_chain_id,
                 fs_epoch,
                 blinded: points.iter().map(|p| Bytes::copy_from_slice(p)).collect(),
                 attester,
@@ -201,7 +201,7 @@ impl BlindedClient {
         fs_epoch: u32,
         items: &[(&str, [u8; 32])],
     ) -> Result<v2::ClaimBatchResponse, Status> {
-        let (l2_chain_id, attester, enclave_pk, claim_sig) = self.identity(|chain, attester| {
+        let (outbe_chain_id, attester, enclave_pk, claim_sig) = self.identity(|chain, attester| {
             fp_core::fingerprint_claim_message(
                 chain,
                 attester,
@@ -213,7 +213,7 @@ impl BlindedClient {
         let resp = self
             .fingerprint
             .claim_batch(v2::ClaimBatchRequest {
-                l2_chain_id,
+                outbe_chain_id,
                 loader_context: Bytes::copy_from_slice(&ctx),
                 fs_epoch,
                 items: items

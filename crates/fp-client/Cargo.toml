@@ -18,6 +18,18 @@ fp-canonical = { path = "../fp-canonical" }
 fp-core = { path = "../fp-core", optional = true }
 volo-grpc = "0.12"
 pilota = "0.13"
+# TLS 1.3 mutual authentication (`tls_auth`: FsCommitteeRegistry server verifier + SNP PoP + HTTP/2 gRPC).
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio = { version = "1", features = ["io-util", "net", "sync", "rt"] }
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1.6", features = ["client", "http2"] }
+hyper-util = { version = "0.1.11", features = ["tokio", "client", "http2"] }
 
 # Inherit [workspace.lints]. Without this the table at the workspace root
 # applies to nothing.
