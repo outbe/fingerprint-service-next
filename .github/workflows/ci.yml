@@ -33,10 +33,49 @@ env:
 
 jobs:
   # ------------------------------------------------------------------ #
+  # Fast path-classifier so docs-only PRs skip heavy Rust/E2E jobs.
+  # ------------------------------------------------------------------ #
+  changes:
+    name: detect changes
+    runs-on: depot-ubuntu-24.04
+    permissions:
+      pull-requests: read
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "pull_request" ] || [ -z "${PR_NUMBER}" ]; then
+            echo "code=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if ! files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename')" || [ -z "${files}" ]; then
+            echo "::warning::Could not fetch PR file list; running full CI"
+            echo "code=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if grep -Evq '(^docs/.*\.(md|txt|png|svg|jpg|jpeg|gif|webp)$|\.md$)' <<< "${files}"; then
+            echo "code=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::Docs-only PR detected; skipping Rust/build jobs"
+            echo "code=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+  # ------------------------------------------------------------------ #
   # Stage 1 — check. Workflow/shell lint, gRPC IDL lint, and clippy.
   # ------------------------------------------------------------------ #
   check:
     name: check (clippy, actionlint, buf lint)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: depot-ubuntu-24.04-4
     defaults:
       run:
@@ -262,6 +301,8 @@ jobs:
   # ------------------------------------------------------------------ #
   supply-chain:
     name: supply chain
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -299,7 +340,9 @@ jobs:
 
   coverage:
     name: coverage
-    runs-on: depot-ubuntu-24.04-8
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: depot-ubuntu-24.04-4
     defaults:
       run:
         shell: bash
@@ -353,7 +396,7 @@ jobs:
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 5
     if: always()
-    needs: [check, test, e2e-gate, mesh-gate, build, typos, supply-chain]
+    needs: [changes, check, test, e2e-gate, mesh-gate, build, typos, supply-chain]
     steps:
       - name: Check dependency results
         env:
