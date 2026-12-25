@@ -26,7 +26,7 @@ permissions:
 jobs:
   resolve:
     name: Resolve release metadata
-    runs-on: ci-light
+    runs-on: depot-ubuntu-24.04
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.r.outputs.tag }}
@@ -78,14 +78,7 @@ jobs:
   release-binaries:
     name: Release binaries (linux x86-64-v3)
     needs: [resolve]
-    runs-on: ci-heavy
-    container:
-      image: ubuntu:24.04
-      volumes:
-        - outbe-rust-cache:/__w/_outbe_rust_cache
-    concurrency:
-      group: rust-cache-${{ github.workflow }}-release-binaries-${{ github.ref }}
-      cancel-in-progress: false
+    runs-on: depot-ubuntu-24.04-8
     defaults:
       run:
         shell: bash
@@ -98,21 +91,13 @@ jobs:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
     steps:
-      - name: Install base tooling
-        run: |
-          set -euxo pipefail
-          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl ca-certificates xz-utils build-essential pkg-config \
-            cmake clang zlib1g-dev python3
-          git config --system --add safe.directory '*'
-
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
       - uses: ./.github/actions/setup-rust-env
+        with:
+          cache-key: "release-v3"
 
       - name: Build release binaries + smoke
         run: ./scripts/ci/build-release-binaries.sh
@@ -149,14 +134,11 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            runner: ci-heavy
+            runner: depot-ubuntu-24.04-8
           - platform: linux/arm64
-            runner: ubuntu-24.04-arm
+            runner: depot-ubuntu-24.04-arm-8
     env:
       IMAGE: ghcr.io/${{ github.repository }}
-      # Container jobs can leave root-owned files in the runner's default checkout.
-      # Keep this host-side Docker build in a dedicated directory that checkout owns.
-      RELEASE_CHECKOUT: _release-image-source
     steps:
       - name: Prepare platform tag
         env:
@@ -165,7 +147,6 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          path: ${{ env.RELEASE_CHECKOUT }}
           persist-credentials: false
 
       - id: meta
@@ -184,8 +165,8 @@ jobs:
       - id: build
         uses: docker/build-push-action@v6
         with:
-          context: ${{ env.RELEASE_CHECKOUT }}
-          file: ${{ env.RELEASE_CHECKOUT }}/deploy/Dockerfile
+          context: .
+          file: deploy/Dockerfile
           platforms: ${{ matrix.platform }}
           provenance: false
           labels: ${{ steps.meta.outputs.labels }}
@@ -219,7 +200,7 @@ jobs:
   image-merge:
     name: Publish multi-arch image
     needs: [resolve, image]
-    runs-on: ci-light
+    runs-on: depot-ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -286,7 +267,7 @@ jobs:
   github-release:
     name: GitHub release
     needs: [resolve, release-binaries, image-merge]
-    runs-on: ci-light
+    runs-on: depot-ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
