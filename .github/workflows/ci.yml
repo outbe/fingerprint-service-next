@@ -8,11 +8,10 @@ name: CI
 # Parallel checks (no `needs:`): typos, supply-chain, coverage (non-gating).
 # Aggregator job `ci` summarizes all required jobs for branch protection.
 #
-# Heavy Rust/E2E jobs run in `ubuntu:24.04` containers on Outbe's on-prem
-# `ci-heavy` runner pool, sharing the host `outbe-rust-cache` Docker
-# volume via `.github/actions/setup-rust-env` (isolated by repository ID and
-# per-job cache key, coordinated with the host cleanup timer via flock).
-# Lightweight jobs run on the dedicated self-hosted `ci-light` pool.
+# Heavy Rust/E2E jobs run on bare-host `depot-ubuntu-24.04-8` runners with
+# Depot Cache (`sccache` WebDAV + `Swatinem/rust-cache@v2`, configured via
+# `.github/actions/setup-rust-env`; `coverage` disables `sccache` for
+# `cargo-llvm-cov` compatibility). Lightweight jobs run on `depot-ubuntu-24.04`.
 
 on:
   pull_request:
@@ -38,28 +37,12 @@ jobs:
   # ------------------------------------------------------------------ #
   check:
     name: check (clippy, actionlint, buf lint)
-    runs-on: ci-heavy
-    container:
-      image: ubuntu:24.04
-      volumes:
-        - outbe-rust-cache:/__w/_outbe_rust_cache
-    concurrency:
-      group: rust-cache-${{ github.workflow }}-check-${{ github.ref }}
-      cancel-in-progress: false
+    runs-on: depot-ubuntu-24.04-8
     defaults:
       run:
         shell: bash
     timeout-minutes: 30
     steps:
-      - name: Install base tooling
-        run: |
-          set -euxo pipefail
-          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl ca-certificates xz-utils build-essential pkg-config \
-            cmake clang zlib1g-dev python3 shellcheck
-          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -71,7 +54,7 @@ jobs:
           set -euo pipefail
           curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
             | tar -xzC "${RUNNER_TEMP}" actionlint
-          # Base tooling installs shellcheck above, so actionlint also lints embedded run blocks.
+          # depot-ubuntu-24.04 includes shellcheck, so actionlint also lints embedded run blocks.
           "${RUNNER_TEMP}/actionlint" -color
 
       - name: shellcheck (scripts/ci and deploy/vm-image)
@@ -80,6 +63,7 @@ jobs:
       - uses: ./.github/actions/setup-rust-env
         with:
           components: "clippy rustfmt"
+          cache-key: "check"
 
       - name: buf lint (gRPC IDL)
         run: buf lint
@@ -93,32 +77,18 @@ jobs:
   test:
     name: standard suite
     needs: [check]
-    runs-on: ci-heavy
-    container:
-      image: ubuntu:24.04
-      volumes:
-        - outbe-rust-cache:/__w/_outbe_rust_cache
-    concurrency:
-      group: rust-cache-${{ github.workflow }}-test-${{ github.ref }}
-      cancel-in-progress: false
+    runs-on: depot-ubuntu-24.04-8
     defaults:
       run:
         shell: bash
     timeout-minutes: 30
     steps:
-      - name: Install base tooling
-        run: |
-          set -euxo pipefail
-          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl ca-certificates xz-utils build-essential pkg-config \
-            cmake clang zlib1g-dev python3
-          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust-env
+        with:
+          cache-key: "ci"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -133,7 +103,7 @@ jobs:
             echo "::notice::python3 unavailable; skipping the flaky-test report"
             exit 0
           }
-          python3 .github/scripts/warn_flaky.py "${CARGO_TARGET_DIR}/nextest/ci/junit.xml"
+          python3 .github/scripts/warn_flaky.py "${CARGO_TARGET_DIR:-target}/nextest/ci/junit.xml"
 
       - name: cargo test --doc
         run: cargo test --doc --workspace --locked
@@ -147,32 +117,18 @@ jobs:
   e2e-gate:
     name: I0 e2e gate (multi-node claim -> seal -> replay + TP compute)
     needs: [test]
-    runs-on: ci-heavy
-    container:
-      image: ubuntu:24.04
-      volumes:
-        - outbe-rust-cache:/__w/_outbe_rust_cache
-    concurrency:
-      group: rust-cache-${{ github.workflow }}-e2e-gate-${{ github.ref }}
-      cancel-in-progress: false
+    runs-on: depot-ubuntu-24.04-8
     defaults:
       run:
         shell: bash
     timeout-minutes: 45
     steps:
-      - name: Install base tooling
-        run: |
-          set -euxo pipefail
-          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl ca-certificates xz-utils build-essential pkg-config \
-            cmake clang zlib1g-dev python3
-          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust-env
+        with:
+          cache-key: "ci"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -185,32 +141,18 @@ jobs:
   mesh-gate:
     name: mesh gates (declared committee, IP + DNS)
     needs: [test]
-    runs-on: ci-heavy
-    container:
-      image: ubuntu:24.04
-      volumes:
-        - outbe-rust-cache:/__w/_outbe_rust_cache
-    concurrency:
-      group: rust-cache-${{ github.workflow }}-mesh-gate-${{ github.ref }}
-      cancel-in-progress: false
+    runs-on: depot-ubuntu-24.04-8
     defaults:
       run:
         shell: bash
     timeout-minutes: 45
     steps:
-      - name: Install base tooling
-        run: |
-          set -euxo pipefail
-          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl ca-certificates xz-utils build-essential pkg-config \
-            cmake clang zlib1g-dev python3
-          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust-env
+        with:
+          cache-key: "ci"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -228,32 +170,18 @@ jobs:
     name: production handshake profile (manual)
     needs: [test]
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ci-heavy
-    container:
-      image: ubuntu:24.04
-      volumes:
-        - outbe-rust-cache:/__w/_outbe_rust_cache
-    concurrency:
-      group: rust-cache-${{ github.workflow }}-recommended-profile-${{ github.ref }}
-      cancel-in-progress: false
+    runs-on: depot-ubuntu-24.04-8
     defaults:
       run:
         shell: bash
     timeout-minutes: 45
     steps:
-      - name: Install base tooling
-        run: |
-          set -euxo pipefail
-          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl ca-certificates xz-utils build-essential pkg-config \
-            cmake clang zlib1g-dev python3
-          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust-env
+        with:
+          cache-key: "ci"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -268,14 +196,7 @@ jobs:
     name: throughput (manual)
     needs: [test]
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ci-heavy
-    container:
-      image: ubuntu:24.04
-      volumes:
-        - outbe-rust-cache:/__w/_outbe_rust_cache
-    concurrency:
-      group: rust-cache-${{ github.workflow }}-throughput-${{ github.ref }}
-      cancel-in-progress: false
+    runs-on: depot-ubuntu-24.04-8
     defaults:
       run:
         shell: bash
@@ -283,19 +204,12 @@ jobs:
     env:
       FP_TP_CONCURRENCY: "16"
     steps:
-      - name: Install base tooling
-        run: |
-          set -euxo pipefail
-          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl ca-certificates xz-utils build-essential pkg-config \
-            cmake clang zlib1g-dev python3
-          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust-env
+        with:
+          cache-key: "release-default"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -311,14 +225,7 @@ jobs:
   build:
     name: release build (linux x86-64-v3)
     needs: [e2e-gate, mesh-gate]
-    runs-on: ci-heavy
-    container:
-      image: ubuntu:24.04
-      volumes:
-        - outbe-rust-cache:/__w/_outbe_rust_cache
-    concurrency:
-      group: rust-cache-${{ github.workflow }}-build-${{ github.ref }}
-      cancel-in-progress: false
+    runs-on: depot-ubuntu-24.04-8
     defaults:
       run:
         shell: bash
@@ -328,19 +235,12 @@ jobs:
       CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64-v3"
       CXXFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64-v3"
     steps:
-      - name: Install base tooling
-        run: |
-          set -euxo pipefail
-          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl ca-certificates xz-utils build-essential pkg-config \
-            cmake clang zlib1g-dev python3
-          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust-env
+        with:
+          cache-key: "release-v3"
       - name: Build release binaries + smoke
         run: ./scripts/ci/build-release-binaries.sh
       - name: Stage release binaries
@@ -362,12 +262,9 @@ jobs:
   # ------------------------------------------------------------------ #
   supply-chain:
     name: supply chain
-    runs-on: ci-light
+    runs-on: depot-ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Isolate CARGO_HOME in runner temp
-        shell: bash
-        run: echo "CARGO_HOME=${RUNNER_TEMP}/cargo" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -390,7 +287,7 @@ jobs:
 
   typos:
     name: typos
-    runs-on: ci-light
+    runs-on: depot-ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -402,14 +299,7 @@ jobs:
 
   coverage:
     name: coverage
-    runs-on: ci-heavy
-    container:
-      image: ubuntu:24.04
-      volumes:
-        - outbe-rust-cache:/__w/_outbe_rust_cache
-    concurrency:
-      group: rust-cache-${{ github.workflow }}-coverage-${{ github.ref }}
-      cancel-in-progress: false
+    runs-on: depot-ubuntu-24.04-8
     defaults:
       run:
         shell: bash
@@ -418,21 +308,14 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - name: Install base tooling
-        run: |
-          set -euxo pipefail
-          sed -i 's|http://\(archive\|security\).ubuntu.com/ubuntu/|http://ubuntu.mirrors.ovh.net/ubuntu/|g' /etc/apt/sources.list.d/ubuntu.sources
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl ca-certificates xz-utils build-essential pkg-config \
-            cmake clang zlib1g-dev python3
-          git config --system --add safe.directory '*'
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust-env
         with:
           components: "llvm-tools-preview rustfmt"
+          use-sccache: "false"
+          cache-key: "coverage"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov,cargo-nextest
@@ -468,7 +351,7 @@ jobs:
   # Single required status check for branch protection.
   ci:
     name: ci
-    runs-on: ci-light
+    runs-on: depot-ubuntu-24.04
     timeout-minutes: 5
     if: always()
     needs: [check, test, e2e-gate, mesh-gate, build, typos, supply-chain]

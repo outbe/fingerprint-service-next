@@ -1,54 +1,34 @@
 name: Setup Rust CI environment
-description: Configure persistent outbe-rust-cache volume and install pinned mise toolchain
+description: Configure mise toolchain, sccache (Depot Cache), and Swatinem/rust-cache
 
 inputs:
   components:
     description: Space-separated rustup components to add (e.g. "clippy rustfmt")
     required: false
     default: "rustfmt"
+  use-sccache:
+    description: Enable sccache via Depot Cache WebDAV (disable for cargo-llvm-cov)
+    required: false
+    default: "true"
+  cache-key:
+    description: Shared Swatinem/rust-cache key prefix for this job/profile
+    required: false
+    default: ""
 
 runs:
   using: composite
   steps:
-    - name: Set up persistent local Rust cache
+    - name: Configure mise and rustup cache paths
       shell: bash
       run: |
         set -euo pipefail
-        cache_key="$(
-          {
-            printf '%s\n' "$GITHUB_WORKFLOW" "$GITHUB_JOB" "$GITHUB_REF" "$(uname -m)"
-            sha256sum mise.toml .github/actions/setup-rust-env/action.yml
-          } | sha256sum | cut -d ' ' -f1
-        )"
-        # The Docker volume is shared by all runner instances on this host.
-        # Coordinate with the host cleanup timer before registering this container.
-        exec 9>/__w/_outbe_rust_cache/.maintenance.lock
-        flock -x 9
-        cache_dir="/__w/_outbe_rust_cache/$GITHUB_REPOSITORY_ID/$cache_key"
-        mkdir -p "$cache_dir/cargo" "$cache_dir/target" "$cache_dir/mise" "$cache_dir/rustup"
-        [[ "$HOSTNAME" =~ ^[0-9a-f]{12,64}$ ]]
-        printf '%s\n' "$HOSTNAME" > "$cache_dir/.active-container"
-        touch "$cache_dir/.last-used"
-        if [ -L "$GITHUB_WORKSPACE/target" ]; then
-          rm -f "$GITHUB_WORKSPACE/target"
-        fi
-        test ! -e "$GITHUB_WORKSPACE/target"
-        ln -s "$cache_dir/target" "$GITHUB_WORKSPACE/target"
-        if [[ "${OUTBE_CARGO_BUILD_JOBS:-}" =~ ^[1-9][0-9]*$ ]]; then
-          build_jobs="$OUTBE_CARGO_BUILD_JOBS"
-        else
-          cpus="$(nproc)"
-          build_jobs="$(( (cpus - 2) / 2 ))"
-          if (( build_jobs < 2 )); then
-            build_jobs=2
-          fi
-        fi
+        mise_dir="${HOME}/.local/share/mise"
+        rustup_home="${mise_dir}/rustup"
+        mkdir -p "$rustup_home"
         {
-          printf 'CARGO_HOME=%s\n' "$cache_dir/cargo"
-          printf 'CARGO_TARGET_DIR=%s\n' "$GITHUB_WORKSPACE/target"
-          printf 'CARGO_BUILD_JOBS=%s\n' "$build_jobs"
-          printf 'MISE_DATA_DIR=%s\n' "$cache_dir/mise"
-          printf 'RUSTUP_HOME=%s\n' "$cache_dir/rustup"
+          printf 'MISE_DATA_DIR=%s\n' "$mise_dir"
+          printf 'RUSTUP_HOME=%s\n' "$rustup_home"
+          printf 'MISE_RUSTUP_HOME=%s\n' "$rustup_home"
         } >> "$GITHUB_ENV"
 
     - uses: jdx/mise-action@v2
@@ -57,7 +37,7 @@ runs:
         # and that endpoint has advertised a release before its GitHub assets existed.
         version: 2026.9.2
         install: true
-        cache: false # MISE_DATA_DIR is on outbe-rust-cache
+        cache: true
 
     - name: Install rustup components
       shell: bash
@@ -65,7 +45,35 @@ runs:
         INPUT_COMPONENTS: ${{ inputs.components }}
       run: |
         set -euo pipefail
+        rustc --version
         if [ -n "$INPUT_COMPONENTS" ]; then
           read -r -a components <<< "$INPUT_COMPONENTS"
           rustup component add "${components[@]}"
         fi
+
+    - name: Install sccache
+      if: ${{ inputs.use-sccache == 'true' }}
+      uses: mozilla-actions/sccache-action@v0.0.11
+
+    - name: Configure sccache (Depot Cache)
+      if: ${{ inputs.use-sccache == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        {
+          echo "RUSTC_WRAPPER=sccache"
+          echo "CARGO_INCREMENTAL=0"
+        } >> "$GITHUB_ENV"
+        sccache --version
+        if [ -n "${SCCACHE_WEBDAV_ENDPOINT:-}" ]; then
+          echo "Depot sccache WebDAV endpoint detected"
+        else
+          echo "::warning::SCCACHE_WEBDAV_ENDPOINT is not set; sccache will fall back to local cache"
+        fi
+
+    - name: Restore Rust cache (Depot Cache)
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ${{ inputs.cache-key }}
+        env-vars: RUSTFLAGS CFLAGS_x86_64_unknown_linux_gnu CXXFLAGS_x86_64_unknown_linux_gnu
+        cache-on-failure: true
