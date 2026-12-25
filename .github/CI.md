@@ -22,12 +22,12 @@ The `ci` job aggregates every required check into a single status context for br
 | build | **`release build (linux x86-64-v3)`** | `depot-ubuntu-24.04-4` | `scripts/ci/build-release-binaries.sh` (`node-full` + `cli` + smoke); uploads artifact on `main` | ✅ required (`ci`) |
 | parallel | **`supply chain`** | `depot-ubuntu-24.04` | `cargo deny` (`licenses`/`sources`/`bans` gating; `advisories` + `cargo audit` warnings) | ✅ required (`ci`) |
 | parallel | **`typos`** | `depot-ubuntu-24.04` | `crate-ci/typos` with `typos.toml` | ✅ required (`ci`) |
-| parallel | **`coverage`** | `depot-ubuntu-24.04-8` | `cargo llvm-cov nextest` summary + sticky PR comment + artifact | informational (outside `ci`) |
+| parallel | **`coverage`** | `depot-ubuntu-24.04-4` | `cargo llvm-cov nextest` summary + sticky PR comment + artifact | informational (outside `ci`) |
 | join | **`ci`** | `depot-ubuntu-24.04` | Single required status check over all gating jobs | ✅ branch protection target |
 
 ## Runners & Build Caching
 
-All workflows run on ephemeral Depot.dev GitHub Actions runners (`depot-ubuntu-24.04-8` for parallel `standard suite`/`coverage`/`throughput`/release builds, `depot-ubuntu-24.04-4` for `check`/serial E2E gates/`build`, `depot-ubuntu-24.04-arm-8` for `linux/arm64` image builds, and `depot-ubuntu-24.04` for lightweight checks and release publishing).
+All workflows run on ephemeral Depot.dev GitHub Actions runners (`depot-ubuntu-24.04-8` for parallel `standard suite`/`throughput`/release builds, `depot-ubuntu-24.04-4` for `check`/`coverage`/serial E2E gates/`build`, `depot-ubuntu-24.04-arm-8` for `linux/arm64` image builds, and `depot-ubuntu-24.04` for lightweight checks and release publishing). A fast `changes` job skips heavy Rust/E2E/build jobs on docs-only pull requests while keeping `typos` and `ci` gating intact.
 
 [`.github/actions/setup-rust-env/action.yml`](actions/setup-rust-env/action.yml) installs the pinned toolchain from `mise.toml` via `jdx/mise-action@v2` (with `RUSTUP_HOME` under `MISE_DATA_DIR` so `mise` and `rustup` cache together via Depot Cache), installs requested `rustup` components, and restores Cargo dependencies and target artifacts via `Swatinem/rust-cache@v2` (automatically backed by Depot Cache, keyed per Cargo build profile).
 
