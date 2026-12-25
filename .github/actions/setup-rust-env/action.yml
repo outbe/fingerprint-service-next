@@ -1,15 +1,11 @@
 name: Setup Rust CI environment
-description: Configure mise toolchain, sccache (Depot Cache), and Swatinem/rust-cache
+description: Configure pinned mise toolchain and Swatinem/rust-cache (Depot Cache)
 
 inputs:
   components:
     description: Space-separated rustup components to add (e.g. "clippy rustfmt")
     required: false
     default: "rustfmt"
-  use-sccache:
-    description: Enable sccache via Depot Cache WebDAV (disable for cargo-llvm-cov)
-    required: false
-    default: "true"
   cache-key:
     description: Shared Swatinem/rust-cache key prefix for this job/profile
     required: false
@@ -49,26 +45,6 @@ runs:
         if [ -n "$INPUT_COMPONENTS" ]; then
           read -r -a components <<< "$INPUT_COMPONENTS"
           rustup component add "${components[@]}"
-        fi
-
-    - name: Install sccache
-      if: ${{ inputs.use-sccache == 'true' }}
-      uses: mozilla-actions/sccache-action@v0.0.11
-
-    - name: Configure sccache (Depot Cache)
-      if: ${{ inputs.use-sccache == 'true' }}
-      shell: bash
-      run: |
-        set -euo pipefail
-        {
-          echo "RUSTC_WRAPPER=sccache"
-          echo "CARGO_INCREMENTAL=0"
-        } >> "$GITHUB_ENV"
-        sccache --version
-        if [ -n "${SCCACHE_WEBDAV_ENDPOINT:-}" ]; then
-          echo "Depot sccache WebDAV endpoint detected"
-        else
-          echo "::warning::SCCACHE_WEBDAV_ENDPOINT is not set; sccache will fall back to local cache"
         fi
 
     - name: Restore Rust cache (Depot Cache)

@@ -13,13 +13,13 @@ The `ci` job aggregates every required check into a single status context for br
 
 | Stage | Job (`name:`) | Runner | What it proves | Gate? |
 |---|---|---|---|---|
-| check | **`check (clippy, actionlint, buf lint)`** | `depot-ubuntu-24.04-8` | `actionlint` (+ `shellcheck`), `shellcheck scripts/ci/*.sh`, `buf lint`, `cargo clippy --workspace --all-targets -- -D warnings` | ✅ required (`ci`) |
+| check | **`check (clippy, actionlint, buf lint)`** | `depot-ubuntu-24.04-4` | `actionlint` (+ `shellcheck`), `shellcheck scripts/ci/*.sh`, `buf lint`, `cargo clippy --workspace --all-targets -- -D warnings` | ✅ required (`ci`) |
 | test | **`standard suite`** | `depot-ubuntu-24.04-8` | `cargo nextest run --workspace --profile ci --locked`, flaky-test warnings, `cargo test --doc`, `fp-client --no-default-features` | ✅ required (`ci`) |
-| gates | **`I0 e2e gate (…)`** | `depot-ubuntu-24.04-8` | `bin/tests/multiprocess.rs` (`--ignored`, `ci` profile): multi-node DKG + blinded eval + dedup/seal/replay | ✅ required (`ci`) |
-| gates | **`mesh gates (declared committee, IP + DNS)`** | `depot-ubuntu-24.04-8` | `mesh_mode` + `mesh_dns` declared-committee cluster boots | ✅ required (`ci`) |
-| gates | **`production handshake profile (manual)`** | `depot-ubuntu-24.04-8` | `mesh_recommended` (~5m, manual `workflow_dispatch` only) | manual only |
+| gates | **`I0 e2e gate (…)`** | `depot-ubuntu-24.04-4` | `bin/tests/multiprocess.rs` (`--ignored`, `ci` profile): multi-node DKG + blinded eval + dedup/seal/replay | ✅ required (`ci`) |
+| gates | **`mesh gates (declared committee, IP + DNS)`** | `depot-ubuntu-24.04-4` | `mesh_mode` + `mesh_dns` declared-committee cluster boots | ✅ required (`ci`) |
+| gates | **`production handshake profile (manual)`** | `depot-ubuntu-24.04-4` | `mesh_recommended` (~5m, manual `workflow_dispatch` only) | manual only |
 | gates | **`throughput (manual)`** | `depot-ubuntu-24.04-8` | `bin/tests/throughput.rs` (`release` profile, manual `workflow_dispatch` only) | manual only |
-| build | **`release build (linux x86-64-v3)`** | `depot-ubuntu-24.04-8` | `scripts/ci/build-release-binaries.sh` (`node-full` + `cli` + smoke); uploads artifact on `main` | ✅ required (`ci`) |
+| build | **`release build (linux x86-64-v3)`** | `depot-ubuntu-24.04-4` | `scripts/ci/build-release-binaries.sh` (`node-full` + `cli` + smoke); uploads artifact on `main` | ✅ required (`ci`) |
 | parallel | **`supply chain`** | `depot-ubuntu-24.04` | `cargo deny` (`licenses`/`sources`/`bans` gating; `advisories` + `cargo audit` warnings) | ✅ required (`ci`) |
 | parallel | **`typos`** | `depot-ubuntu-24.04` | `crate-ci/typos` with `typos.toml` | ✅ required (`ci`) |
 | parallel | **`coverage`** | `depot-ubuntu-24.04-8` | `cargo llvm-cov nextest` summary + sticky PR comment + artifact | informational (outside `ci`) |
@@ -27,9 +27,9 @@ The `ci` job aggregates every required check into a single status context for br
 
 ## Runners & Build Caching
 
-All workflows run on ephemeral Depot.dev GitHub Actions runners (`depot-ubuntu-24.04-8` for Rust/E2E/build jobs, `depot-ubuntu-24.04-arm-8` for `linux/arm64` image builds, and `depot-ubuntu-24.04` for lightweight checks and release publishing).
+All workflows run on ephemeral Depot.dev GitHub Actions runners (`depot-ubuntu-24.04-8` for parallel `standard suite`/`coverage`/`throughput`/release builds, `depot-ubuntu-24.04-4` for `check`/serial E2E gates/`build`, `depot-ubuntu-24.04-arm-8` for `linux/arm64` image builds, and `depot-ubuntu-24.04` for lightweight checks and release publishing).
 
-[`.github/actions/setup-rust-env/action.yml`](actions/setup-rust-env/action.yml) installs the pinned toolchain from `mise.toml` via `jdx/mise-action@v2` (with `RUSTUP_HOME` under `MISE_DATA_DIR` so `mise` and `rustup` cache together via Depot Cache), installs requested `rustup` components, enables `sccache` (`mozilla-actions/sccache-action`) using the runner's pre-configured Depot Cache WebDAV endpoint (`SCCACHE_WEBDAV_ENDPOINT`), and restores Cargo dependencies and target artifacts via `Swatinem/rust-cache@v2` (automatically backed by Depot Cache, keyed per build profile). The `coverage` job passes `use-sccache: "false"` to avoid `cargo-llvm-cov` instrumentation conflicts with `sccache`.
+[`.github/actions/setup-rust-env/action.yml`](actions/setup-rust-env/action.yml) installs the pinned toolchain from `mise.toml` via `jdx/mise-action@v2` (with `RUSTUP_HOME` under `MISE_DATA_DIR` so `mise` and `rustup` cache together via Depot Cache), installs requested `rustup` components, and restores Cargo dependencies and target artifacts via `Swatinem/rust-cache@v2` (automatically backed by Depot Cache, keyed per Cargo build profile).
 
 ## Releases
 

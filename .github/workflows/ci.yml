@@ -8,10 +8,10 @@ name: CI
 # Parallel checks (no `needs:`): typos, supply-chain, coverage (non-gating).
 # Aggregator job `ci` summarizes all required jobs for branch protection.
 #
-# Heavy Rust/E2E jobs run on bare-host `depot-ubuntu-24.04-8` runners with
-# Depot Cache (`sccache` WebDAV + `Swatinem/rust-cache@v2`, configured via
-# `.github/actions/setup-rust-env`; `coverage` disables `sccache` for
-# `cargo-llvm-cov` compatibility). Lightweight jobs run on `depot-ubuntu-24.04`.
+# Rust/E2E jobs run on bare-host `depot-ubuntu-24.04-4` and
+# `depot-ubuntu-24.04-8` runners with Depot Cache (`Swatinem/rust-cache@v2` +
+# cached `mise`/`rustup`, configured via `.github/actions/setup-rust-env`).
+# Lightweight jobs run on `depot-ubuntu-24.04`.
 
 on:
   pull_request:
@@ -37,7 +37,7 @@ jobs:
   # ------------------------------------------------------------------ #
   check:
     name: check (clippy, actionlint, buf lint)
-    runs-on: depot-ubuntu-24.04-8
+    runs-on: depot-ubuntu-24.04-4
     defaults:
       run:
         shell: bash
@@ -88,7 +88,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust-env
         with:
-          cache-key: "ci"
+          cache-key: "test"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -117,7 +117,7 @@ jobs:
   e2e-gate:
     name: I0 e2e gate (multi-node claim -> seal -> replay + TP compute)
     needs: [test]
-    runs-on: depot-ubuntu-24.04-8
+    runs-on: depot-ubuntu-24.04-4
     defaults:
       run:
         shell: bash
@@ -128,7 +128,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust-env
         with:
-          cache-key: "ci"
+          cache-key: "e2e-ci"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -141,7 +141,7 @@ jobs:
   mesh-gate:
     name: mesh gates (declared committee, IP + DNS)
     needs: [test]
-    runs-on: depot-ubuntu-24.04-8
+    runs-on: depot-ubuntu-24.04-4
     defaults:
       run:
         shell: bash
@@ -152,7 +152,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust-env
         with:
-          cache-key: "ci"
+          cache-key: "e2e-ci"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -170,7 +170,7 @@ jobs:
     name: production handshake profile (manual)
     needs: [test]
     if: github.event_name == 'workflow_dispatch'
-    runs-on: depot-ubuntu-24.04-8
+    runs-on: depot-ubuntu-24.04-4
     defaults:
       run:
         shell: bash
@@ -181,7 +181,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust-env
         with:
-          cache-key: "ci"
+          cache-key: "e2e-ci"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -225,7 +225,7 @@ jobs:
   build:
     name: release build (linux x86-64-v3)
     needs: [e2e-gate, mesh-gate]
-    runs-on: depot-ubuntu-24.04-8
+    runs-on: depot-ubuntu-24.04-4
     defaults:
       run:
         shell: bash
@@ -314,7 +314,6 @@ jobs:
       - uses: ./.github/actions/setup-rust-env
         with:
           components: "llvm-tools-preview rustfmt"
-          use-sccache: "false"
           cache-key: "coverage"
       - uses: taiki-e/install-action@v2
         with:
